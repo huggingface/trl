@@ -1181,8 +1181,16 @@ class SDFTTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         metrics = {k: sum(v) / len(v) for k, v in self._metrics[mode].items() if v}
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with the `metric_key_prefix` passed to `evaluate` ("eval", or "eval_<name>" for each dataset of a
+        # dict `eval_dataset`). We add the same prefix to the keys in `metrics`, so that the metrics of each eval dataset
+        # are logged under their own names. "<metric_key_prefix>_runtime" is always in `logs` and is the shortest key
+        # ending in "_runtime", since keys from `compute_metrics` add their own name after the prefix.
         if mode == "eval":
-            metrics = {f"eval_{k}": v for k, v in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
         logs = {**logs, **metrics}
         super().log(logs, start_time)
         self._metrics[mode].clear()
