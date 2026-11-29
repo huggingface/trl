@@ -19,8 +19,9 @@ tok = AutoTokenizer.from_pretrained(model_id, revision=sha)  # for a VLM, AutoPr
 config = AutoConfig.from_pretrained(model_id, revision=sha)
 gen = GenerationConfig.from_pretrained(model_id, revision=sha)
 eos = gen.eos_token_id if isinstance(gen.eos_token_id, list) else [gen.eos_token_id]
+text_tok = tok.tokenizer if isinstance(tok, ProcessorMixin) else tok
 render = lambda msgs, **kw: tok.apply_chat_template(msgs, tokenize=False, **kw)
-ids = lambda text: tok(text, add_special_tokens=False)["input_ids"]
+ids = lambda text: text_tok(text, add_special_tokens=False)["input_ids"]
 
 user = [{"role": "user", "content": "Hi"}]
 turn = user + [{"role": "assistant", "content": "Hello", "reasoning_content": "Greet."}]
@@ -73,25 +74,25 @@ out = tok.apply_chat_template(
 token_ids, mask = out["input_ids"], out["assistant_masks"]
 if isinstance(tok, ProcessorMixin):  # processors return a batch of one
     token_ids, mask = token_ids[0], mask[0]
-print(tok.decode([t for t, m in zip(token_ids, mask) if m]))
+print(text_tok.decode([t for t, m in zip(token_ids, mask) if m]))
 assert is_chat_template_stop_token_trained(tok, template)
 ```
 
 Small things that break rendering in training but not in a chat demo:
 
 ```python
-assert render(user, tools=[]) == render(user)
-assert len({render([*user, {**call, "content": c}]) for c in (None, "")} | {render([*user, call])}) == 1
 if isinstance(tok, ProcessorMixin):  # TRL sends content as parts to processors only
     assert render([{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]) == render(user)
 assert "SYSTEM_SENTINEL" in render([{"role": "system", "content": "SYSTEM_SENTINEL"}, *user])
-assert supports_tool_calling(tok)
-calls = [{"type": "function", "function": {"name": n, "arguments": {"zip": "75001"}}} for n in ("lookup_a", "lookup_b")]
-assert all(n in render([*user, {"role": "assistant", "tool_calls": calls}]) for n in ("lookup_a", "lookup_b"))
-json_args = {"type": "function", "function": {"name": "lookup", "arguments": '{"zip": "75001"}'}}
-assert render([*user, {**call, "tool_calls": [json_args]}]) == render([*user, call])  # some callers send JSON strings
+if supports_tool_calling(tok):  # otherwise report that tools are unsupported and skip these checks
+    assert render(user, tools=[]) == render(user)
+    assert len({render([*user, {**call, "content": c}]) for c in (None, "")} | {render([*user, call])}) == 1
+    calls = [{"type": "function", "function": {"name": n, "arguments": {"zip": "75001"}}} for n in ("lookup_a", "lookup_b")]
+    assert all(n in render([*user, {"role": "assistant", "tool_calls": calls}]) for n in ("lookup_a", "lookup_b"))
+    json_args = {"type": "function", "function": {"name": "lookup", "arguments": '{"zip": "75001"}'}}
+    assert render([*user, {**call, "tool_calls": [json_args]}]) == render([*user, call])  # some callers send JSON strings
 text_ids = ids(render(turn))
-assert ids(tok.decode(text_ids)) == text_ids  # decode then encode gives the same ids
+assert ids(text_tok.decode(text_ids)) == text_ids  # decode then encode gives the same ids
 ```
 
 ## Parsing and stopping
@@ -99,21 +100,22 @@ assert ids(tok.decode(text_ids)) == text_ids  # decode then encode gives the sam
 The token that ends an assistant turn is a stop id. Compare ids: a template that ends a turn with the next role marker, or a model that samples a different token than the template renders, runs past the turn:
 
 ```python
-print(tok.convert_ids_to_tokens(ids(render(turn))[-3:]), tok.convert_ids_to_tokens(eos))
+print(text_tok.convert_ids_to_tokens(ids(render(turn))[-3:]), text_tok.convert_ids_to_tokens(eos))
 ```
 
 Parsing returns what the template rendered, with reasoning in `reasoning_content` and arguments typed by the tool schema:
 
 ```python
-if getattr(tok, "response_template", None) is None:  # what the trainers check before falling back to TRL's copies
-    tok = add_response_schema(tok)  # raises when TRL doesn't know the template
+if getattr(text_tok, "response_template", None) is None:  # what the trainers check before falling back to TRL's copies
+    tok = add_response_schema(tok)  # sets it on the inner tokenizer; raises when TRL doesn't know the template
 prompt = ids(render(user, add_generation_prompt=True))
 expected = turn[-1] if "Greet." in render(turn) else answer[-1]  # a template without reasoning drops it
-assert parse_response(tok, ids(render(turn))[len(prompt):], prefix=prompt) == expected
-prompt = ids(render(user, tools=tools, add_generation_prompt=True))
-completion = ids(render([*user, call], tools=tools))[len(prompt):]
-assert parse_response(tok, completion, prefix=prompt, tools=tools)["tool_calls"] == call["tool_calls"]
-assert "tool_calls" not in parse_response(tok, completion[:-4], prefix=prompt, tools=tools)  # truncated: not executed
+assert parse_response(text_tok, ids(render(turn))[len(prompt):], prefix=prompt) == expected
+if supports_tool_calling(tok):  # otherwise report that tools are unsupported and skip these checks
+    prompt = ids(render(user, tools=tools, add_generation_prompt=True))
+    completion = ids(render([*user, call], tools=tools))[len(prompt):]
+    assert parse_response(text_tok, completion, prefix=prompt, tools=tools)["tool_calls"] == call["tool_calls"]
+    assert "tool_calls" not in parse_response(text_tok, completion[:-4], prefix=prompt, tools=tools)  # truncated: not executed
 ```
 
 In GRPO with tools, look at the completion ids of an episode: the stop token must not appear twice where the tool result is appended.
@@ -130,7 +132,7 @@ assert getattr(transformers, config.architectures[0]).config_class.model_type ==
 
 ```python
 text = config.get_text_config()
-print(text.eos_token_id, gen.eos_token_id, tok.eos_token_id, tok.pad_token_id, tok.bos_token_id)
+print(text.eos_token_id, gen.eos_token_id, text_tok.eos_token_id, text_tok.pad_token_id, text_tok.bos_token_id)
 ```
 
 TRL's fused LM head (`add_fused_lm_head` in `trl/trainer/utils.py`) must read the logit scaling and softcap fields. Random tiny weights never reach a softcap, so compare names, not outputs:
