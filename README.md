@@ -257,6 +257,10 @@ Read more in the [Experimental docs](https://huggingface.co/docs/trl/experimenta
 }
 ```
 
+
+## badges
+
+See the full documentation and contribute guidelines below.
 ## License
 
 This repository's source code is available under the [Apache-2.0 License](LICENSE).
