@@ -16,6 +16,7 @@ import asyncio
 import copy
 import functools
 import hashlib
+import warnings
 import importlib.resources as pkg_resources
 import inspect
 import json
@@ -1376,10 +1377,34 @@ def create_model_from_path(
                     break
             else:
                 architecture = AutoModelForCausalLM
+    # transformers's `from_pretrained` wraps each loaded tensor as `nn.Parameter(tensor, requires_grad=tensor.is_floating_point())`,
+    # ignoring the model's own `requires_grad` setting in `__init__`. This turns frozen parameters (e.g. MoE router bias
+    # `e_score_correction_bias`, which is `requires_grad=False` by design) into trainable ones. Under DDP, parameters
+    # that never receive a gradient cause a crash at the second training step. See huggingface/transformers#51286.
+    # We snapshot the frozen params from a config-only instance and restore them after loading weights.
+    frozen_param_names: set[str] = set()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            skeleton = architecture(config)
+        frozen_param_names = {
+            name for name, param in skeleton.named_parameters() if not param.requires_grad
+        }
+        del skeleton
+    except Exception:
+        # If we can't build the skeleton (e.g. missing remote code), skip the fix — better to load than to fail.
+        pass
+
     model = architecture.from_pretrained(model_id, **kwargs)
     # transformers 5.3.0 skips tying remote-code tied embeddings, leaving them on meta (transformers#44469)
     if Version(transformers.__version__) == Version("5.3.0"):
         model.tie_weights()
+
+    # Restore the `requires_grad` flag for parameters that the model design meant to freeze.
+    for name, param in model.named_parameters():
+        if name in frozen_param_names and param.requires_grad:
+            param.requires_grad_(False)
+
     return model
 
 
@@ -1958,3 +1983,4 @@ def compute_mfu(
         `float`: MFU as a percentage (0-100).
     """
     return 100 * (flops_per_token * tokens_per_second) / (peak_flops_per_device * world_size)
+
