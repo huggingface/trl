@@ -260,3 +260,8 @@ Read more in the [Experimental docs](https://huggingface.co/docs/trl/experimenta
 ## License
 
 This repository's source code is available under the [Apache-2.0 License](LICENSE).
+
+
+## Showcase
+
+See the documentation for projects and use cases built with this library.
