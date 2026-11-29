@@ -58,11 +58,20 @@ for kw, msgs in (({}, turn), ({}, answer), ({"enable_thinking": False}, answer))
     assert ids(render(msgs, chat_template=template, **kw))[: len(prompt)] == prompt, kw
 ```
 
-Appending a turn leaves the earlier ones unchanged (dropping reasoning from history breaks it):
+For the tool loop, appending a tool result leaves the earlier assistant turn unchanged (dropping reasoning from history breaks it). Probe it with token ids and a generation prompt, as TRL does:
 
 ```python
-follow_up = [*turn, {"role": "user", "content": "And?"}]
-assert render(follow_up, chat_template=template).startswith(render(turn, chat_template=template))
+if supports_tool_calling(tok):  # otherwise report that tools are unsupported and skip this check
+    tool_call = {**call, "content": ""}
+    tool_result = {"role": "tool", "name": "lookup", "content": "75001"}
+    prefix = tok.apply_chat_template([*user, tool_call], chat_template=template, tokenize=True, return_dict=False)
+    full = tok.apply_chat_template(
+        [*user, tool_call, tool_result], chat_template=template, tokenize=True, return_dict=False,
+        add_generation_prompt=True,
+    )
+    if isinstance(tok, ProcessorMixin):  # processors return a batch of one
+        prefix, full = prefix[0], full[0]
+    assert full[: len(prefix)] == prefix
 ```
 
 The assistant mask starts right after the generation prompt (a prefilled `<think>` is not trained) and ends on the end-of-turn token:
