@@ -41,6 +41,7 @@ from .testing_utils import (
     ignore_warnings,
     is_ampere_or_newer,
     require_bitsandbytes,
+    require_cudnn_sdpa,
     require_kernels,
     require_peft,
     require_torch_accelerator,
@@ -349,6 +350,14 @@ class TestSFTTrainer(TrlTestCase):
                     reason="GLM4 tokenizer requires transformers>=5.0.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                id="glm-moe-dsa",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
@@ -418,7 +427,24 @@ class TestSFTTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
+            # Assert it stays frozen.
+            if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @require_cudnn_sdpa
+    @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
+        """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        model_init_kwargs = {"attn_implementation": attn_implementation}
+        training_args = SFTConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
+        )
+        assert trainer.args.pad_to_multiple_of == expected
 
     @pytest.mark.parametrize(
         "config_name",
@@ -2341,6 +2367,22 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
+                id="inkling2",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.23.0"),
+                        reason="Inkling 2 models were introduced in transformers-5.23.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0.dev0"),
+                        reason="transformers < 5.24 loads the dequantized FP8 checkpoint in mixed dtypes "
+                        "(huggingface/transformers#50595, huggingface/transformers#50975)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 id="inkling2-loop",
                 marks=pytest.mark.skipif(
@@ -2623,6 +2665,14 @@ class TestSFTTrainer(TrlTestCase):
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.5.0"),
                     reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
+                id="inkling2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="Inkling 2 models were introduced in transformers-5.23.0",
                 ),
             ),
             pytest.param(
@@ -2949,7 +2999,7 @@ class TestSFTTrainer(TrlTestCase):
         [
             ([151645, 151643], [151644, 151645, 151643]),  # a list of ids, as Qwen and Llama ship
             (151645, [151644, 151645]),  # a single id, as Mistral and GPT-2 ship
-            (None, [151644]),  # no id at all
+            (None, [151644, 151645]),  # no id at all: <|im_end|> added (#8564)
             ([151644, 151645], [151644, 151645]),  # a list that already holds the requested token
         ],
     )
@@ -2970,6 +3020,35 @@ class TestSFTTrainer(TrlTestCase):
         assert trainer.model.config.eos_token_id == eos_token_id
         # The model's own eos tokens are kept, since any of them halts generation
         assert trainer.model.generation_config.eos_token_id == expected_eos_token_ids
+
+    @pytest.mark.parametrize("dataset_format", ["messages", "from_value"])
+    def test_end_of_turn_token_added_to_generation_config(self, dataset_format):
+        # The generation config stops only on <eos> (1), not on the template's <end_of_turn> (107) (#8564)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        if dataset_format == "from_value":
+            dataset = dataset.map(
+                lambda example: {
+                    "conversations": [{"from": m["role"], "value": m["content"]} for m in example["messages"]]
+                },
+                remove_columns="messages",
+            )
+        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM", args=training_args, train_dataset=dataset
+        )
+
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
+    def test_pretokenized_conversational_data_without_chat_template(self):
+        # No chat template, and the pre-tokenized dataset keeps its `messages` column (#8564)
+        model_id = "trl-internal-testing/tiny-GPT2LMHeadModel"
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        dataset = dataset.map(lambda example: tokenizer(" ".join(m["content"] for m in example["messages"])))
+        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
+
+        assert trainer.model.generation_config.eos_token_id == tokenizer.eos_token_id
 
     @pytest.mark.parametrize(
         "trainer_cls, topic",
