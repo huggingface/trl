@@ -969,7 +969,8 @@ def maybe_convert_to_chatml(example: dict[str, list]) -> dict[str, list]:
     Convert a conversational dataset with fields `from` and `value` to ChatML format.
 
     This function modifies conversational data to align with OpenAI's ChatML format:
-    - Replaces the key `"from"` with `"role"` in message dictionaries.
+    - Replaces the key `"from"` with `"role"` in message dictionaries, mapping the ShareGPT roles `"human"` and `"gpt"` to
+      `"user"` and `"assistant"`.
     - Replaces the key `"value"` with `"content"` in message dictionaries.
     - Renames `"conversations"` to `"messages"` for consistency with ChatML.
 
@@ -1003,7 +1004,8 @@ def maybe_convert_to_chatml(example: dict[str, list]) -> dict[str, list]:
             for message in messages:
                 if isinstance(message, dict):
                     if "from" in message:
-                        message["role"] = message.pop("from")
+                        role = message.pop("from")
+                        message["role"] = {"human": "user", "gpt": "assistant"}.get(role, role)
                     if "value" in message:
                         message["content"] = message.pop("value")
 

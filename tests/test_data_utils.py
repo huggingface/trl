@@ -1326,6 +1326,24 @@ class TestMaybeConvertToChatML(TrlTestCase):
         }
         assert maybe_convert_to_chatml(example) == expected_output
 
+    def test_sharegpt_roles(self):
+        # ShareGPT roles "human" and "gpt" are mapped to "user" and "assistant"
+        example = {
+            "conversations": [
+                {"from": "system", "value": "You are helpful."},
+                {"from": "human", "value": "What color is the sky?"},
+                {"from": "gpt", "value": "It is blue."},
+            ]
+        }
+        expected_output = {
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "What color is the sky?"},
+                {"role": "assistant", "content": "It is blue."},
+            ]
+        }
+        assert maybe_convert_to_chatml(example) == expected_output
+
     def test_not_conversional(self):
         # When not needed, the example should remain unchanged
         example = {"text": "The sky is blue."}
