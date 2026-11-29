@@ -70,10 +70,10 @@ The assistant mask starts right after the generation prompt (a prefilled `<think
 out = tok.apply_chat_template(
     turn, chat_template=template, tokenize=True, return_dict=True, return_assistant_tokens_mask=True
 )
-ids, mask = out["input_ids"], out["assistant_masks"]
+token_ids, mask = out["input_ids"], out["assistant_masks"]
 if isinstance(tok, ProcessorMixin):  # processors return a batch of one
-    ids, mask = ids[0], mask[0]
-print(tok.decode([t for t, m in zip(ids, mask) if m]))
+    token_ids, mask = token_ids[0], mask[0]
+print(tok.decode([t for t, m in zip(token_ids, mask) if m]))
 assert is_chat_template_stop_token_trained(tok, template)
 ```
 
