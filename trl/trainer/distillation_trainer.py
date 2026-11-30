@@ -420,12 +420,7 @@ class DistillationTrainer(_BaseTrainer):
 
         # Processing class
         if processing_class is None:
-            dataset_sample = next(iter(train_dataset)) if train_dataset is not None else {}
-            is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
-            # Tool calls can inject images during generation even when the dataset is text-only.
-            processor_class = (
-                AutoProcessor if model_accepts_images(model) and (is_vision_dataset or tools) else AutoTokenizer
-            )
+            processor_class = AutoProcessor if model_accepts_images(model) else AutoTokenizer
             processing_class = processor_class.from_pretrained(
                 model_name_or_path,
                 revision=model_revision,
@@ -787,7 +782,6 @@ class DistillationTrainer(_BaseTrainer):
         self._forward_redirection = _ForwardRedirection()
 
         # Teacher model setup
-        self._multi_teacher = isinstance(teacher_model, dict)
         # `teacher_model` may be None: subclasses (e.g. ServerDistillationTrainer) supply the teacher another way. A
         # single teacher is a one-entry mapping keyed by `None`, so one or several teachers share one code path.
         if teacher_model is None:
@@ -909,6 +903,7 @@ class DistillationTrainer(_BaseTrainer):
         self.model.add_model_tags(self._tag_names)
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
+        self._multi_teacher = isinstance(teacher_model, dict)
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -916,12 +911,6 @@ class DistillationTrainer(_BaseTrainer):
             )
         self.teacher_models = {}
         for teacher_id, teacher in teacher_models.items():
-            # VLMs share the student's processed images, which only works within one architecture.
-            if self._multi_teacher and self._is_vlm and teacher.config.model_type != model.config.model_type:
-                raise ValueError(
-                    "Multiple teachers with vision-language models must have the same `model_type` as the student, "
-                    "so they can share the student's processed images."
-                )
             # The divergence compares the full next-token distribution of the student against the teacher's, so both
             # must be defined over the same vocabulary.
             student_vocab_size = self.model.config.get_text_config().vocab_size
@@ -2275,73 +2264,18 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
-            # Build model inputs
-            teacher_multimodal_inputs = multimodal_inputs if not self._multi_teacher else {}
-            pixel_values = inputs.get("pixel_values")
-            image_grid_thw = inputs.get("image_grid_thw")
-            num_images = inputs.get("num_images") if self._multi_teacher else None
-            pixel_attention_mask = inputs.get("pixel_attention_mask")
-            spatial_shapes = inputs.get("spatial_shapes")
-            num_tiles = inputs.get("num_tiles")
-            image_sizes = inputs.get("image_sizes")
-            token_type_ids = inputs.get("token_type_ids")
-            mm_token_type_ids = inputs.get("mm_token_type_ids")
-            image_position_ids = inputs.get("image_position_ids")
-            if num_images is not None:
-                cum_imgs = torch.tensor([0] + num_images).cumsum(0)
-            for start, end in zip(scored, [i + 1 for i in scored], strict=True) if self._multi_teacher else []:
-                if image_grid_thw is not None and pixel_values is not None:
-                    rows_per_image = image_grid_thw.prod(dim=-1)
-                    rows_per_sample = torch.split(rows_per_image, num_images)
-                    rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
-                    cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
-                    row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
-                    img_start, img_end = cum_imgs[start], cum_imgs[end]
-                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[row_start:row_end])
-                    teacher_multimodal_inputs.setdefault("image_grid_thw", []).append(
-                        image_grid_thw[img_start:img_end]
-                    )
-                elif image_position_ids is not None and pixel_values is not None:
-                    img_start, img_end = cum_imgs[start], cum_imgs[end]
-                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[img_start:img_end])
-                    teacher_multimodal_inputs.setdefault("image_position_ids", []).append(
-                        image_position_ids[img_start:img_end]
-                    )
-                elif spatial_shapes is not None and pixel_values is not None:
-                    # LFM2-VL tensors are tile-indexed.
-                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[tile_start:tile_end])
-                    teacher_multimodal_inputs.setdefault("pixel_attention_mask", []).append(
-                        pixel_attention_mask[tile_start:tile_end]
-                    )
-                    teacher_multimodal_inputs.setdefault("spatial_shapes", []).append(
-                        spatial_shapes[tile_start:tile_end]
-                    )
-                elif num_tiles is not None and pixel_values is not None:
-                    # InternVL tensors are tile-indexed.
-                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[tile_start:tile_end])
-                elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
-                    img_start, img_end = cum_imgs[start], cum_imgs[end]
-                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[img_start:img_end])
-                elif pixel_values is not None:
-                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[start:end])
-                if pixel_attention_mask is not None and spatial_shapes is None:
-                    teacher_multimodal_inputs["pixel_attention_mask"] = pixel_attention_mask[scored]
-                if image_sizes is not None:
-                    img_start, img_end = cum_imgs[start], cum_imgs[end]
-                    teacher_multimodal_inputs.setdefault("image_sizes", []).append(image_sizes[img_start:img_end])
-                if token_type_ids is not None:
-                    teacher_multimodal_inputs["token_type_ids"] = token_type_ids[scored]
-                if mm_token_type_ids is not None:
-                    teacher_multimodal_inputs["mm_token_type_ids"] = mm_token_type_ids[scored]
+            teacher_multimodal_inputs = multimodal_inputs
             if self._multi_teacher:
-                teacher_multimodal_inputs = {
-                    key: torch.cat(value) if isinstance(value, list) else value
-                    for key, value in teacher_multimodal_inputs.items()
+                # Select the teacher's rows of the multimodal fields, the way `_prepare_inputs` shuffles them
+                batch = {
+                    k: inputs[k] for k in (*multimodal_keys, "num_images", "num_tiles") if inputs.get(k) is not None
                 }
+                batch = split_pixel_values_by_grid(batch)
+                batch = {
+                    k: v[scored] if isinstance(v, torch.Tensor) else [v[i] for i in scored] for k, v in batch.items()
+                }
+                batch = unsplit_pixel_values_by_grid(batch)
+                teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).

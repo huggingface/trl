@@ -25,13 +25,7 @@ from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
-from transformers import (
-    AutoConfig,
-    AutoModelForCausalLM,
-    BitsAndBytesConfig,
-    PreTrainedTokenizerBase,
-    ProcessorMixin,
-)
+from transformers import AutoConfig, AutoModelForCausalLM, BitsAndBytesConfig
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -2752,28 +2746,28 @@ class TestDistillationTrainerVLM(TrlTestCase):
                 train_dataset=dataset,
             )
 
-    def test_text_data_uses_the_tokenizer_with_several_teachers(self):
+    def test_text_data_with_several_teachers(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
         model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
+            max_steps=1,
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            logging_steps=1,
+            remove_unused_columns=True,  # `teacher_id` must survive column removal
+            report_to="none",
+        )
         trainer = DistillationTrainer(
             model=model_id,
             teacher_model={"a": model_id, "b": model_id},
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=training_args,
             train_dataset=dataset,
         )
-        assert isinstance(trainer.processing_class, PreTrainedTokenizerBase)
-        assert set(trainer.teacher_models) == {"a", "b"}
+        trainer.train()
 
-    def test_image_data_uses_the_processor_with_one_teacher(self):
-        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
-        trainer = DistillationTrainer(
-            model=model_id,
-            teacher_model=model_id,
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
-            train_dataset=dataset,
-        )
-        assert isinstance(trainer.processing_class, ProcessorMixin)
+        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
 
     @pytest.mark.parametrize(
         "model_id",
@@ -2790,7 +2784,14 @@ class TestDistillationTrainerVLM(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
-            pytest.param("trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5", id="lfm2.5-vl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+                id="lfm2.5-vl",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2.5-VL requires transformers>=5.0.0",
+                ),
+            ),
         ],
     )
     def test_image_data_with_several_teachers(self, model_id):
@@ -2804,6 +2805,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
+            remove_unused_columns=True,  # `teacher_id` must survive column removal
             report_to="none",
         )
         trainer = DistillationTrainer(
@@ -2815,41 +2817,12 @@ class TestDistillationTrainerVLM(TrlTestCase):
         trainer.train()
 
         assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
-        # Both teachers score their own share of the completion tokens
+        # Both teachers score their own share of the completion tokens. They are the student's own checkpoint, so their
+        # divergence is zero up to numerical noise (an absent teacher would log NaN).
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
-        assert entry["teacher/a/jsd"] >= 0 and entry["teacher/b/jsd"] >= 0
-
-    @pytest.mark.xfail(
-        condition=Version(transformers.__version__) < Version("5.2.0"),
-        reason="Qwen3.5 models were introduced in transformers-5.2.0",
-        strict=True,
-    )
-    def test_text_data_with_tools_uses_the_processor(self):
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        model_id = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink"
-        trainer = DistillationTrainer(
-            model=model_id,
-            teacher_model={"a": model_id, "b": model_id},
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
-            train_dataset=dataset,
-            tools=[multiply_tool],
-        )
-        assert isinstance(trainer.processing_class, ProcessorMixin)
-        assert set(trainer.teacher_models) == {"a", "b"}
-
-    def test_image_data_with_different_teacher_architectures_raises(self):
-        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        with pytest.raises(ValueError, match="must have the same `model_type`"):
-            DistillationTrainer(
-                model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
-                teacher_model={
-                    "a": "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
-                    "b": "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
-                },
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
-                train_dataset=dataset,
-            )
+        assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
+        assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
