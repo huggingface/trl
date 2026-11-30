@@ -1186,6 +1186,8 @@ class RLOOTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         if mode == "train":
             generate_every = self.args.steps_per_generation * self.num_iterations
+            if self._buffered_inputs is None and not self.args.ignore_data_skip:
+                self._step = self.state.global_step * self.args.gradient_accumulation_steps
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 # self._buffered_inputs=None can occur when resuming from a checkpoint
                 generation_batch = self._generate_and_score_completions(generation_batch)
