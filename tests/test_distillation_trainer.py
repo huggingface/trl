@@ -2800,7 +2800,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=4,
             max_steps=1,
-            max_completion_length=8,
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             shuffle_dataset=False,
             remove_unused_columns=True,
