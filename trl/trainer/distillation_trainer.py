@@ -2272,49 +2272,72 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
-            # Some image tensors are indexed per image, not per example. Keep the images of this teacher's rows.
+            # Build model inputs
             teacher_multimodal_inputs = multimodal_inputs
-            if self._multi_teacher and "num_images" in inputs:
-                image_rows = [i for i in scored if inputs["num_images"][i]]
-                if "num_tiles" in inputs:
-                    counts = inputs["num_tiles"]
-                else:
-                    counts = inputs["num_images"]
-                boundaries = [0, *torch.tensor(counts).cumsum(0).tolist()]
-                teacher_multimodal_inputs = {}
-                per_sample_images = (
-                    "pixel_values" in inputs
-                    and "image_grid_thw" not in inputs
-                    and "spatial_shapes" not in inputs
-                    and "num_tiles" not in inputs
-                    and inputs["pixel_values"].size(0) != sum(counts)
-                )
-                for key, value in multimodal_inputs.items():
-                    if per_sample_images:
-                        indices = scored
-                    elif key == "pixel_values" and "image_grid_thw" in inputs:
-                        lengths = inputs["image_grid_thw"].prod(-1).tolist()
-                        offsets = [0, *torch.tensor(lengths).cumsum(0).tolist()]
-                        indices = torch.cat(
-                            [torch.arange(offsets[i], offsets[i + 1], device=value.device) for i in image_rows]
-                        )
-                    elif key in (
-                        "pixel_values",
-                        "image_grid_thw",
-                        "image_position_ids",
-                        "pixel_attention_mask",
-                        "spatial_shapes",
-                        "image_sizes",
-                    ):
-                        indices = torch.cat(
-                            [torch.arange(boundaries[i], boundaries[i + 1], device=value.device) for i in image_rows]
-                        )
-                    else:
-                        indices = image_rows
-                    if len(indices):
-                        teacher_multimodal_inputs[key] = value[indices]
-                if not image_rows:
-                    teacher_multimodal_inputs = {}
+            pixel_values = inputs.get("pixel_values") if self._multi_teacher else None
+            image_grid_thw = inputs.get("image_grid_thw") if self._multi_teacher else None
+            num_images = inputs.get("num_images") if self._multi_teacher else None
+            pixel_attention_mask = inputs.get("pixel_attention_mask") if self._multi_teacher else None
+            spatial_shapes = inputs.get("spatial_shapes") if self._multi_teacher else None
+            num_tiles = inputs.get("num_tiles") if self._multi_teacher else None
+            image_sizes = inputs.get("image_sizes") if self._multi_teacher else None
+            token_type_ids = inputs.get("token_type_ids") if self._multi_teacher else None
+            mm_token_type_ids = inputs.get("mm_token_type_ids") if self._multi_teacher else None
+            image_position_ids = inputs.get("image_position_ids") if self._multi_teacher else None
+            if num_images is not None:
+                cum_imgs = torch.tensor([0] + num_images).cumsum(0)
+            for start, end in zip(scored if self._multi_teacher else [], [i + 1 for i in scored], strict=True):
+                if image_grid_thw is not None and pixel_values is not None:
+                    rows_per_image = image_grid_thw.prod(dim=-1)
+                    rows_per_sample = torch.split(rows_per_image, num_images)
+                    rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
+                    cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
+                    row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
+                    img_start, img_end = cum_imgs[start], cum_imgs[end]
+                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[row_start:row_end])
+                    teacher_multimodal_inputs.setdefault("image_grid_thw", []).append(
+                        image_grid_thw[img_start:img_end]
+                    )
+                elif image_position_ids is not None and pixel_values is not None:
+                    img_start, img_end = cum_imgs[start], cum_imgs[end]
+                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[img_start:img_end])
+                    teacher_multimodal_inputs.setdefault("image_position_ids", []).append(
+                        image_position_ids[img_start:img_end]
+                    )
+                elif spatial_shapes is not None and pixel_values is not None:
+                    # LFM2-VL tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[tile_start:tile_end])
+                    teacher_multimodal_inputs.setdefault("pixel_attention_mask", []).append(
+                        pixel_attention_mask[tile_start:tile_end]
+                    )
+                    teacher_multimodal_inputs.setdefault("spatial_shapes", []).append(
+                        spatial_shapes[tile_start:tile_end]
+                    )
+                elif num_tiles is not None and pixel_values is not None:
+                    # InternVL tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[tile_start:tile_end])
+                elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
+                    img_start, img_end = cum_imgs[start], cum_imgs[end]
+                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[img_start:img_end])
+                elif pixel_values is not None:
+                    teacher_multimodal_inputs.setdefault("pixel_values", []).append(pixel_values[start:end])
+                if pixel_attention_mask is not None and spatial_shapes is None:
+                    teacher_multimodal_inputs["pixel_attention_mask"] = pixel_attention_mask[scored]
+                if image_sizes is not None:
+                    img_start, img_end = cum_imgs[start], cum_imgs[end]
+                    teacher_multimodal_inputs.setdefault("image_sizes", []).append(image_sizes[img_start:img_end])
+                if token_type_ids is not None:
+                    teacher_multimodal_inputs["token_type_ids"] = token_type_ids[scored]
+                if mm_token_type_ids is not None:
+                    teacher_multimodal_inputs["mm_token_type_ids"] = mm_token_type_ids[scored]
+            teacher_multimodal_inputs = {
+                key: torch.cat(value) if isinstance(value, list) else value
+                for key, value in teacher_multimodal_inputs.items()
+            }
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
