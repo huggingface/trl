@@ -2334,10 +2334,11 @@ class DistillationTrainer(_BaseTrainer):
                     teacher_multimodal_inputs["token_type_ids"] = token_type_ids[scored]
                 if mm_token_type_ids is not None:
                     teacher_multimodal_inputs["mm_token_type_ids"] = mm_token_type_ids[scored]
-            teacher_multimodal_inputs = {
-                key: torch.cat(value) if isinstance(value, list) else value
-                for key, value in teacher_multimodal_inputs.items()
-            }
+            if self._multi_teacher:
+                teacher_multimodal_inputs = {
+                    key: torch.cat(value) if isinstance(value, list) else value
+                    for key, value in teacher_multimodal_inputs.items()
+                }
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
