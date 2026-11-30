@@ -598,7 +598,6 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             if wait_s > 1.0:
                 logger.info(f"waited {wait_s:.1f}s for sample (qsize={self.queue.qsize()})")
             self.consumed_tokens += len(sample.input_ids)
-            self.step_tokens += len(sample.input_ids)
             self.token_allowance.value = self.consumed_tokens + self.lookahead_tokens
 
             version = self.model_version_fn()
@@ -607,6 +606,9 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 logger.info(f"dropping stale sample (staleness={staleness}, max={self.max_staleness})")
                 self.metrics["sample/dropped_stale_count"].append(1.0)
                 continue  # drop stale, pull next
+            # Counted after the stale check: `step_tokens` sizes the next lookahead, and counting dropped samples would
+            # let generation run further ahead, so that even more samples go stale.
+            self.step_tokens += len(sample.input_ids)
 
             # Three different views of the same queue, and they must not be confused with each other:
             #   `rollout/queue_size`         how many scored samples are in it, counted where the TRAINER consumes

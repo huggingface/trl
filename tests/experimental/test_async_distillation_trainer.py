@@ -21,6 +21,7 @@ import os
 import queue
 import time
 from collections import OrderedDict, defaultdict
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -42,6 +43,7 @@ from trl.experimental.async_distillation import async_distillation_trainer as as
 from trl.experimental.async_distillation import weight_transfer as weight_transfer_module
 from trl.experimental.async_distillation.async_distillation_trainer import (
     DataCollatorForRollout,
+    RolloutQueueDataset,
     TokenBudgetBatcher,
     _add_tail_bucket,
     _chunked_jsd_loss,
@@ -351,6 +353,23 @@ def _rollout_sample(length: int, top_k: int = TEACHER_TOP_K, teacher_id: str = "
         "prompt_id": prompt_id,
         "metrics": {},
     }
+
+
+class TestRolloutQueueDataset:
+    def test_stale_samples_do_not_size_the_lookahead(self):
+        PartialState()  # the stale drop logs via accelerate's logger, which needs an initialized state
+        rollout_queue = queue.Queue()
+        for model_version, length in [(5, 40), (9, 10)]:  # at version 10 with max_staleness=4, the first is stale
+            rollout_queue.put(
+                RolloutSample(prompt=[], completion=[], model_version=model_version, **_rollout_sample(length))
+            )
+        dataset = RolloutQueueDataset(
+            rollout_queue, lambda: 10, None, 30.0, defaultdict(list), SimpleNamespace(value=0), max_staleness=4
+        )
+
+        assert len(next(iter(dataset))["input_ids"]) == 10
+        assert dataset.consumed_tokens == 50  # both samples left the queue
+        assert dataset.step_tokens == 10  # only the trained one sizes the step
 
 
 class TestPackingAwareBatching:
