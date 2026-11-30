@@ -4196,6 +4196,30 @@ class TestPackingAwareBatching(TrlTestCase):
             assert collator.metrics["reward"] == [0.5]  # (1.0 + 0.0) / 2, over both samples
             assert collator.metrics["rewards/env/mean"] == [4.0]  # only the sample that carries it
 
+    def test_groups_count_as_trained_after_their_training_step(self):
+        # The dataloader collates the next micro-batch before the current one is trained, so a checkpoint saved at a
+        # step end must not count that prefetched micro-batch's groups as trained.
+        samples = [_rollout_sample(3) for _ in range(3)]
+        batch = DataCollatorForRollout(pad_token_id=0, num_processes=2)(
+            [[_tree_row(samples[:2]), _tree_row(samples[2:])]]
+        )
+        group_ids = sorted(sample["group_id"] for sample in samples)
+        assert batch["global_group_ids"].tolist() == [group_ids, group_ids]
+
+        trainer = object.__new__(AsyncGRPOTrainer)
+        trainer.accelerator = SimpleNamespace(is_main_process=True)
+        trainer._trained_groups = set()
+        trainer._step_microbatches = 0
+        trainer._current_train_step_time = 0.0
+
+        def step(*_args):
+            assert not trainer._trained_groups
+            return torch.tensor(0.0)
+
+        with patch.object(_BaseTrainer, "training_step", side_effect=step):
+            trainer.training_step(None, batch, None)
+        assert trainer._trained_groups == set(group_ids)
+
 
 def _tree_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0, group_id: int = 0):
     return {
