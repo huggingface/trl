@@ -1214,7 +1214,18 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
         # Models that refuse FlashAttention take it on their language model (#8400)
-        (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(attn_implementation)
+        attn_model = model if model._supports_flash_attn else model.get_decoder()
+        # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
+        if (
+            Version(transformers.__version__) < Version("5.24.0")
+            and "flash" in attn_implementation
+            and not attn_model._supports_flash_attn
+        ):
+            raise ValueError(
+                f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
+                f"`{attn_implementation}` kernel."
+            )
+        attn_model.set_attn_implementation(attn_implementation)
 
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
