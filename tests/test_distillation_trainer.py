@@ -25,7 +25,7 @@ from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
-from transformers import AutoConfig, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -2694,6 +2694,27 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
 
         assert trainer.generation_config.suppress_tokens == [trainer.model.config.image_token_id]
+
+    def test_multiple_teachers_with_vlm_raise_and_suggest_the_tokenizer(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        with pytest.raises(ValueError, match="pass the model's tokenizer as `processing_class`"):
+            DistillationTrainer(
+                model=model_id,
+                teacher_model={"a": model_id, "b": model_id},
+                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+            )
+
+        # Text-only data with the tokenizer as processing class takes the text path, so several teachers work
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model={"a": model_id, "b": model_id},
+            processing_class=AutoTokenizer.from_pretrained(model_id),
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert set(trainer.teacher_models) == {"a", "b"}
 
     def test_generation_suppresses_vision_start_token(self):
         # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)

@@ -891,7 +891,9 @@ class DistillationTrainer(_BaseTrainer):
         self._multi_teacher = isinstance(teacher_model, dict)
         if self._multi_teacher and self._is_vlm:
             raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
+                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`. If "
+                "your data is text only, pass the model's tokenizer as `processing_class`: a multimodal checkpoint "
+                "loads its processor by default, which makes the trainer treat it as a vision-language model."
             )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
