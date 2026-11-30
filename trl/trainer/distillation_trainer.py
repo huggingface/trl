@@ -2273,7 +2273,7 @@ class DistillationTrainer(_BaseTrainer):
                 continue
             scored = rows or [0]
             # Build model inputs
-            teacher_multimodal_inputs = multimodal_inputs
+            teacher_multimodal_inputs = multimodal_inputs if not self._multi_teacher else {}
             pixel_values = inputs.get("pixel_values")
             image_grid_thw = inputs.get("image_grid_thw")
             num_images = inputs.get("num_images") if self._multi_teacher else None
@@ -2286,7 +2286,7 @@ class DistillationTrainer(_BaseTrainer):
             image_position_ids = inputs.get("image_position_ids")
             if num_images is not None:
                 cum_imgs = torch.tensor([0] + num_images).cumsum(0)
-            for start, end in zip(scored, [i + 1 for i in scored], strict=True):
+            for start, end in zip(scored, [i + 1 for i in scored], strict=True) if self._multi_teacher else []:
                 if image_grid_thw is not None and pixel_values is not None:
                     rows_per_image = image_grid_thw.prod(dim=-1)
                     rows_per_sample = torch.split(rows_per_image, num_images)
