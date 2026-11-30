@@ -1477,6 +1477,14 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     ),
     pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
     pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+    pytest.param(
+        "trl-internal-testing/tiny-LagunaForCausalLM",
+        id="laguna",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.16.0"),
+            reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+        ),
+    ),
     pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
     pytest.param(
         "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
@@ -1935,6 +1943,14 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     ),
     pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
     pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+    pytest.param(
+        "trl-internal-testing/tiny-LagunaForCausalLM",
+        id="laguna",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.16.0"),
+            reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+        ),
+    ),
     pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
     pytest.param(
         "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",

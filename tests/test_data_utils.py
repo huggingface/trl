@@ -462,6 +462,14 @@ class TestApplyChatTemplate(TrlTestCase):
                 reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
             ),
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
         pytest.param(
             "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
