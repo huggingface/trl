@@ -17,6 +17,7 @@
 import asyncio
 import dataclasses
 import itertools
+import json
 import multiprocessing as mp
 import queue
 import random
@@ -24,6 +25,7 @@ import threading
 import time
 from collections import defaultdict
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -46,8 +48,10 @@ from openenv.core.harness import (
     VerifyResult,
 )
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, async_rollout_worker, openenv_harness
-from trl.experimental.async_grpo.async_rollout_worker import Rollout, TurnRecord, _chain_to_sequences, _SampleBuilder
+from trl import AsyncGRPOConfig
+from trl.experimental.async_grpo import openenv_harness
+from trl.trainer import async_grpo_trainer
+from trl.trainer.async_grpo_trainer import Rollout, TurnRecord, _chain_to_sequences, _SampleBuilder
 
 from ..testing_utils import is_ampere_or_newer, require_vllm
 
@@ -113,8 +117,29 @@ def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter):
         assert factory_calls == [{"sampling": openenv_harness.training_sampling({"temperature": 0.8})}]
 
 
+class ServerInfoHandler(BaseHTTPRequestHandler):
+    """The `/server_info` of a vLLM server started with `--logprobs-mode processed_logprobs`."""
+
+    def do_GET(self):
+        body = json.dumps({"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs"}}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
 @pytest.fixture
-def make_loop():
+def vllm_server_url():
+    # The loop checks the server's logprobs mode before its first rollout (#8624)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ServerInfoHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def make_loop(vllm_server_url):
     PartialState()
     loops = []
 
@@ -122,6 +147,7 @@ def make_loop():
         config_fields = {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
         config_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in config_fields}
         config_kwargs.setdefault("temperature", 0.8)
+        config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
         config = AsyncGRPOConfig(
             max_completion_length=32,
             max_concurrent_rollouts=8,
@@ -140,6 +166,7 @@ def make_loop():
             eos_token_ids=[0],
             rollout_buffer=queue.Queue(),
             model_version_value=mp.Value("i", 0),
+            token_allowance=mp.Value("q", 10**12),
             heartbeat_value=mp.Value("d", 0.0),
             failed_event=threading.Event(),
             exception_info_queue=queue.Queue(),
@@ -203,16 +230,16 @@ def random_reward(outcome):
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
     reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
 )
-def test_harness_trainer_produces_samples_from_sessions_in_the_rollout_process(tmp_path):
+def test_harness_trainer_produces_samples_from_sessions_in_the_rollout_process(tmp_path, vllm_server_url):
     trainer = openenv_harness.HarnessAsyncGRPOTrainer(
-        model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+        model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
         harness_session_factory=SessionFactory,
         args=AsyncGRPOConfig(
             output_dir=str(tmp_path),
             num_generations=2,
             max_steps=1,
             temperature=0.8,
-            vllm_server_base_url="http://127.0.0.1:9",
+            vllm_server_base_url=vllm_server_url,
             report_to="none",
         ),
         train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "task"}]] * 4}),
@@ -396,8 +423,8 @@ def test_white_box_tool_metrics_reach_the_queue_per_tool(make_loop, monkeypatch)
     assert (result.tool_call_count, result.tool_failure_count) == (2, 1)
     loop._push_metrics({})  # in a run, the generate loop pushes after each rollout
     payload = loop._metrics_queue.get_nowait()
-    assert payload["tools/bash/call_total"] == 1 and payload["tools/edit/call_total"] == 1
-    assert payload["tools/edit/failure_total"] == 1 and "tools/bash/failure_total" not in payload
+    assert payload["tools/bash/call_count"] == 1 and payload["tools/edit/call_count"] == 1
+    assert payload["tools/edit/failure_count"] == 1 and "tools/bash/failure_count" not in payload
     assert payload["tools/latency_s"][1] == 2 and payload["tools/latency_s"][0] >= 0.04
     assert payload["tools/bash/latency_s"][1] == 1 and payload["tools/edit/latency_s"][0] >= 0.02
 
@@ -420,7 +447,7 @@ def test_loop_owning_tool_counts_resolve_names_through_call_ids(make_loop):
     assert (result.tool_call_count, result.tool_failure_count) == (1, 1)
     loop._push_metrics({})  # in a run, the generate loop pushes after each rollout
     payload = loop._metrics_queue.get_nowait()
-    assert payload["tools/bash/call_total"] == 1 and payload["tools/edit/failure_total"] == 1
+    assert payload["tools/bash/call_count"] == 1 and payload["tools/edit/failure_count"] == 1
     assert "tools/latency_s" not in payload
 
 
@@ -494,7 +521,7 @@ def test_reconciliation_error_reaches_worker_failure_channel(make_loop, monkeypa
     session = Session(captured_entry())
     loop = make_loop(SimpleNamespace(create=lambda *args, **kwargs: session))
     monkeypatch.setattr(
-        async_rollout_worker, "_chain_to_sequences", MagicMock(side_effect=ValueError("invalid training sequence"))
+        async_grpo_trainer, "_chain_to_sequences", MagicMock(side_effect=ValueError("invalid training sequence"))
     )
     with pytest.raises(ValueError, match="invalid training sequence"):
         loop._run()

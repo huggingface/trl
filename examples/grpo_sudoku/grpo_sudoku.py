@@ -27,7 +27,7 @@ GRPO training with OpenEnv's Sudoku environment and vLLM.
 The model starts from an SFT warmup of Qwen3-1.7B on solver-played games
 ([`openenv/Qwen3-1.7B-Sudoku-SFT`](https://huggingface.co/openenv/Qwen3-1.7B-Sudoku-SFT)): the base model solves no
 puzzle, which leaves GRPO little to learn from. The OpenEnv Sudoku tutorial covers the whole pipeline (data, SFT, GRPO
-and evaluation): https://huggingface.co/docs/openenv/tutorials/sudoku-grpo
+and evaluation): https://openenv.github.io/OpenEnv/main/tutorials/sudoku-grpo
 
 Each step plays 64 games, one environment session each. Duplicate the `openenv/sudoku` Space and set these variables on
 your copy: `TEXTARENA_KW_CLUES=55` (about 26 empty cells, the Space default is 60 clues, about 21) and
@@ -43,7 +43,7 @@ python examples/grpo_sudoku/grpo_sudoku.py --vllm-mode colocate --env-url https:
 
 # Spin up vLLM server (Terminal 1)
 ```sh
-CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve openenv/Qwen3-1.7B-Sudoku-SFT --host 0.0.0.0 --port 8000 \
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve openenv/Qwen3-1.7B-Sudoku-SFT --gpu-memory-utilization 0.9 --host 0.0.0.0 --port 8000 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --max-logprobs -1
@@ -183,7 +183,7 @@ def main() -> None:
             # One game per forward pass: games can reach 16k tokens, since every move returns the whole grid.
             per_device_train_batch_size=1,
             gradient_accumulation_steps=64,
-            gradient_checkpointing=True,
+            activation_checkpointing=True,
             bf16=True,
             chat_template_kwargs={"enable_thinking": True},
             max_completion_length=16384,
