@@ -102,19 +102,9 @@ class PEFTAdapterEMACallback(TrainerCallback):
         self.teacher_adapter_config = None
         self._initialize_teacher_adapter()
 
-    def _get_student_state_dict(self):
-        """Get student adapter state dict using PEFT keys (without adapter name)."""
-        from peft import get_peft_model_state_dict
-
-        if self.accelerator is not None:
-            model = self.accelerator.unwrap_model(self.model)
-        else:
-            model = self.model
-        return get_peft_model_state_dict(model)
-
     def _initialize_teacher_adapter(self):
         """Create teacher adapter with zero weights initialized from student adapter."""
-        from peft import set_peft_model_state_dict
+        from peft import get_peft_model_state_dict, set_peft_model_state_dict
 
         if self.accelerator is not None:
             model = self.accelerator.unwrap_model(self.model)
@@ -127,7 +117,7 @@ class PEFTAdapterEMACallback(TrainerCallback):
 
         self.teacher_adapter_config = model.peft_config.get(adapter_name)
 
-        student_state = self._get_student_state_dict()
+        student_state = get_peft_model_state_dict(model)
 
         teacher_state = {k: torch.zeros_like(v) for k, v in student_state.items()}
 
@@ -143,6 +133,7 @@ class PEFTAdapterEMACallback(TrainerCallback):
         logger.info(f"Initialized PEFT adapter EMA teacher with adapter name: {self.teacher_adapter_name}")
 
     def _sync_teacher_adapter(self, model):
+        """Update the shadow weights with the student adapter and load them into the teacher adapter."""
         from peft import get_peft_model_state_dict, set_peft_model_state_dict
 
         student_state = get_peft_model_state_dict(model)
@@ -171,12 +162,13 @@ class PEFTAdapterEMACallback(TrainerCallback):
         if deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3:
             import deepspeed
 
-            adapter_parameters = [
-                parameter
-                for name, parameter in model.named_parameters()
-                if parameter.requires_grad or f".{self.teacher_adapter_name}." in name
+            # The student adapter is what trains, the teacher adapter is found by name
+            adapter_params = [
+                param
+                for name, param in model.named_parameters()
+                if param.requires_grad or f".{self.teacher_adapter_name}." in name
             ]
-            with deepspeed.zero.GatheredParameters(adapter_parameters, modifier_rank=0):
+            with deepspeed.zero.GatheredParameters(adapter_params, modifier_rank=0):
                 if deepspeed.comm.get_rank() == 0:
                     self._sync_teacher_adapter(model)
         else:

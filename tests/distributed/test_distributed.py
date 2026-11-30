@@ -248,29 +248,31 @@ class TestDistributed(TrlTestCase):
         # fmt: on
 
     @require_peft
-    @pytest.mark.parametrize(
-        "trainer, test_name",
-        [
-            ("sdpo", "test_train_with_peft_ema_teacher[False-1.0-2]"),
-            ("sdft", "test_train_with_peft_model_and_ema_teacher_sync[False]"),
-        ],
-    )
-    def test_peft_ema_teacher_zero3(self, trainer, test_name, get_launch_args):
-        env = os.environ.copy()
-        env["ACCELERATE_USE_DEEPSPEED"] = "true"
-        env["ACCELERATE_DEEPSPEED_CONFIG_FILE"] = get_launch_args("zero3")[1]
+    @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
+        deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
+        # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank, and the teacher sync
+        # would never have to gather them
+        deepspeed_config["zero_optimization"]["stage3_param_persistence_threshold"] = 0
+        deepspeed_config["zero_optimization"]["stage3_gather_16bit_weights_on_model_save"] = True
+        config_file = Path(self.tmp_dir) / "zero3.json"
+        config_file.write_text(json.dumps(deepspeed_config))
         run_command(
             [
                 "torchrun",
                 "--nproc_per_node",
                 "2",
-                "--module",
+                "-m",
                 "pytest",
-                f"tests/experimental/test_{trainer}_trainer.py::Test{trainer.upper()}Trainer::{test_name}",
+                f"tests/{test_file}",
+                "-k",
+                "test_train_with_peft_model_and_ema_teacher_sync",
+                "-x",
                 "-q",
-                "--maxfail=1",
+                "-p",
+                "no:cacheprovider",
             ],
-            env,
+            {**os.environ, "ACCELERATE_USE_DEEPSPEED": "true", "ACCELERATE_DEEPSPEED_CONFIG_FILE": str(config_file)},
         )
 
     @pytest.mark.parametrize(

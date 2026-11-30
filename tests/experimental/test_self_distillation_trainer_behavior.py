@@ -215,7 +215,7 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
             teacher_adapter_name="teacher",
             update_rate=update_rate,
             sync_steps=1,
-            accelerator=Accelerator(cpu=True),
+            accelerator=Accelerator(),
         )
         state = TrainerState(global_step=0)
         control = TrainerControl()
