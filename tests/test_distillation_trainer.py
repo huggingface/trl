@@ -1863,7 +1863,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
-            remove_unused_columns=True,  # `teacher_id` must survive column removal
             report_to="none",
         )
         trainer = DistillationTrainer(
@@ -2397,7 +2396,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
-            remove_unused_columns=True,  # `teacher_id` must survive column removal
             report_to="none",
         )
 
