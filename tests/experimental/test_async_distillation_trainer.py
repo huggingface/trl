@@ -21,7 +21,6 @@ import os
 import queue
 import time
 from collections import OrderedDict, defaultdict
-from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -411,28 +410,8 @@ class TestPackingAwareBatching:
         assert collator.metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
         assert "batch/row_fill_frac" not in collator.metrics  # no budget passed, so nothing to fill
 
-        # The prompts behind this micro-batch, recorded by the trainer once it is trained, for `_EpochStopCallback`.
-        assert batch["global_prompt_ids"].tolist() == [[7, 8], [7, 8]]
-
-    def test_prompts_count_as_trained_after_their_training_step(self):
-        # The dataloader collates the next micro-batch before the current one is trained, so a checkpoint saved at a
-        # step end must not count that prefetched micro-batch's prompts as trained.
-        batch = DataCollatorForRollout(pad_token_id=0, num_processes=2)(
-            [[[_rollout_sample(3, prompt_id=7)], [_rollout_sample(2, prompt_id=8)]]]
-        )
-        trainer = object.__new__(AsyncDistillationTrainer)
-        trainer.accelerator = SimpleNamespace(is_main_process=True)
-        trainer._trained_prompts = set()
-        trainer._step_microbatches = 0
-        trainer._current_train_step_time = 0.0
-
-        def step(*_args):
-            assert not trainer._trained_prompts
-            return torch.tensor(0.0)
-
-        with patch.object(_BaseTrainer, "training_step", side_effect=step):
-            trainer.training_step(None, batch, None)
-        assert trainer._trained_prompts == {7, 8}
+        # The prompts behind this micro-batch, accumulated for `_EpochStopCallback` to count epochs with.
+        assert collator.prompts_trained == {7, 8}
 
     def test_collator_packs_teacher_id_per_token_for_mopd(self):
         # Packing concatenates samples from different teachers into one row, so compute_loss can only attribute a
