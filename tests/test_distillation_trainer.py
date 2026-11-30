@@ -2794,29 +2794,50 @@ class TestDistillationTrainerVLM(TrlTestCase):
         ],
     )
     def test_image_data_with_several_teachers(self, model_id):
+        # With `shuffle_dataset=False`, every batch is [a, b, a, b].
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
         dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
-        args = DistillationConfig(
+        training_args = DistillationConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=4,
+            per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
             max_steps=1,
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
-            shuffle_dataset=False,
-            remove_unused_columns=True,
+            shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
+            remove_unused_columns=True,  # `teacher_id` must survive column removal
             report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
             teacher_model={"a": model_id, "b": model_id},
-            args=args,
+            args=training_args,
             train_dataset=dataset,
         )
         trainer.train()
+
         assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
+        # Both teachers score their own share of the completion tokens
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
         assert entry["teacher/a/jsd"] >= 0 and entry["teacher/b/jsd"] >= 0
+
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.2.0"),
+        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+        strict=True,
+    )
+    def test_text_data_with_tools_uses_the_processor(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink"
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model={"a": model_id, "b": model_id},
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+        assert isinstance(trainer.processing_class, ProcessorMixin)
+        assert set(trainer.teacher_models) == {"a", "b"}
 
     def test_image_data_with_different_teacher_architectures_raises(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
