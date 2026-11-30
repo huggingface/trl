@@ -3775,6 +3775,7 @@ class TestRolloutStateCheckpoint(TrlTestCase):
         )
         rows = [(row_index, row is not None) for _, row_index, row in itertools.islice(loop._repeat_iterator(), 7)]
         assert rows == [(2, True), (2, True), (3, False), (4, False), (5, False), (6, True), (6, True)]
+        assert resumed._dropped_groups == {1, 2, 3}
 
     def test_inner_training_loop_sets_dataset_start_index_from_file(self):
         checkpoint_dir = os.path.join(self.tmp_dir, "checkpoint-10")
