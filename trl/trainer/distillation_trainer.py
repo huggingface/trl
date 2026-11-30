@@ -784,6 +784,7 @@ class DistillationTrainer(_BaseTrainer):
         self._forward_redirection = _ForwardRedirection()
 
         # Teacher model setup
+        self._multi_teacher = isinstance(teacher_model, dict)
         # `teacher_model` may be None: subclasses (e.g. ServerDistillationTrainer) supply the teacher another way. A
         # single teacher is a one-entry mapping keyed by `None`, so one or several teachers share one code path.
         if teacher_model is None:
@@ -905,11 +906,6 @@ class DistillationTrainer(_BaseTrainer):
         self.model.add_model_tags(self._tag_names)
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
-        self._multi_teacher = isinstance(teacher_model, dict)
-        if self._multi_teacher and self._is_vlm:
-            raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
-            )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -917,6 +913,12 @@ class DistillationTrainer(_BaseTrainer):
             )
         self.teacher_models = {}
         for teacher_id, teacher in teacher_models.items():
+            # VLMs share the student's processed images, which only works within one architecture.
+            if self._multi_teacher and self._is_vlm and teacher.config.model_type != model.config.model_type:
+                raise ValueError(
+                    "Multiple teachers with vision-language models must have the same `model_type` as the student, "
+                    "so they can share the student's processed images."
+                )
             # The divergence compares the full next-token distribution of the student against the teacher's, so both
             # must be defined over the same vocabulary.
             student_vocab_size = self.model.config.get_text_config().vocab_size
@@ -2270,6 +2272,49 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
+            # Some image tensors are indexed per image, not per example. Keep the images of this teacher's rows.
+            teacher_multimodal_inputs = multimodal_inputs
+            if self._multi_teacher and "num_images" in inputs:
+                image_rows = [i for i in scored if inputs["num_images"][i]]
+                if "num_tiles" in inputs:
+                    counts = inputs["num_tiles"]
+                else:
+                    counts = inputs["num_images"]
+                boundaries = [0, *torch.tensor(counts).cumsum(0).tolist()]
+                teacher_multimodal_inputs = {}
+                per_sample_images = (
+                    "pixel_values" in inputs
+                    and "image_grid_thw" not in inputs
+                    and "spatial_shapes" not in inputs
+                    and "num_tiles" not in inputs
+                    and inputs["pixel_values"].size(0) != sum(counts)
+                )
+                for key, value in multimodal_inputs.items():
+                    if per_sample_images:
+                        indices = scored
+                    elif key == "pixel_values" and "image_grid_thw" in inputs:
+                        lengths = inputs["image_grid_thw"].prod(-1).tolist()
+                        offsets = [0, *torch.tensor(lengths).cumsum(0).tolist()]
+                        indices = torch.cat(
+                            [torch.arange(offsets[i], offsets[i + 1], device=value.device) for i in image_rows]
+                        )
+                    elif key in (
+                        "pixel_values",
+                        "image_grid_thw",
+                        "image_position_ids",
+                        "pixel_attention_mask",
+                        "spatial_shapes",
+                        "image_sizes",
+                    ):
+                        indices = torch.cat(
+                            [torch.arange(boundaries[i], boundaries[i + 1], device=value.device) for i in image_rows]
+                        )
+                    else:
+                        indices = image_rows
+                    if len(indices):
+                        teacher_multimodal_inputs[key] = value[indices]
+                if not image_rows:
+                    teacher_multimodal_inputs = {}
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
@@ -2284,7 +2329,7 @@ class DistillationTrainer(_BaseTrainer):
                     input_ids[scored],
                     attention_mask[scored],
                     logits_to_keep,
-                    **multimodal_inputs,
+                    **teacher_multimodal_inputs,
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()

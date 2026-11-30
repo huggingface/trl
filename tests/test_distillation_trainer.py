@@ -2775,16 +2775,48 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         assert isinstance(trainer.processing_class, ProcessorMixin)
 
-    def test_image_data_with_several_teachers_raises(self):
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
+                id="idefics3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.12.0"),
+                    reason="Idefics3 was removed in transformers-5.12.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
+            pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
+            pytest.param("trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5", id="lfm2.5-vl"),
+        ],
+    )
+    def test_image_data_with_several_teachers(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
-        with pytest.raises(ValueError, match="Multiple teachers are not supported with vision-language models"):
-            DistillationTrainer(
-                model=model_id,
-                teacher_model={"a": model_id, "b": model_id},
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
-                train_dataset=dataset,
-            )
+        dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
+        args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,
+            max_steps=1,
+            max_completion_length=8,
+            logging_steps=1,
+            shuffle_dataset=False,
+            remove_unused_columns=True,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model={"a": model_id, "b": model_id},
+            args=args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
+        entry = trainer.state.log_history[-2]
+        assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
+        assert entry["teacher/a/jsd"] >= 0 and entry["teacher/b/jsd"] >= 0
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
