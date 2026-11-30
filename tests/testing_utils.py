@@ -88,7 +88,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Idefics3ForConditionalGeneration": "ae70d0c8b17b38347e1f7d15d064efc077048781",
     "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "03440e4f995792e355ee918423da6e1714fa12e5",
     "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "5e761216759d5d040c09f458d5f077b9aaa5ac78",
-    "trl-internal-testing/tiny-InklingForConditionalGeneration": "0e2558582d4c6c8538d178db0c2df065ac5a9ac5",
+    "trl-internal-testing/tiny-InklingForConditionalGeneration": "refs/pr/1",
     "trl-internal-testing/tiny-InternVLForConditionalGeneration": "99c02d42d51fd4f83e12f19850a126627d473109",
     "trl-internal-testing/tiny-LagunaForCausalLM": "5dfdec6ad858de57297e5b94aa0b4a4b225fb155",
     "trl-internal-testing/tiny-Lfm2ForCausalLM": "a8b729ddf80657a21272c71d36a7edc2be1bf6b4",
