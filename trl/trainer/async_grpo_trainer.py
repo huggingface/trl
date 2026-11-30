@@ -2433,8 +2433,6 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 logger.info(f"dropping stale sample (staleness={staleness}, max={self.max_staleness})")
                 self.metrics["sample/dropped_stale_count"].append(1.0)
                 continue  # drop stale, pull next
-            # Counted after the stale check: `step_tokens` sizes the next lookahead, and counting dropped samples would
-            # let generation run further ahead, so that even more samples go stale.
             self.step_tokens += len(sample.input_ids)
 
             # Three different views of the same queue, and they must not be confused with each other:
