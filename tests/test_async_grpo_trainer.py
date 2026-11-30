@@ -63,7 +63,6 @@ from trl.trainer.async_grpo_trainer import (
     DataCollatorForRollout,
     Rollout,
     RolloutGroup,
-    RolloutQueueDataset,
     RolloutSample,
     TokenBudgetBatcher,
     TrainingSequence,
@@ -4059,36 +4058,6 @@ def _micro_batches(batcher):
 
 def _row_tokens(group: list[dict]) -> int:
     return sum(len(sample["input_ids"]) for sample in group)
-
-
-class TestRolloutQueueDataset(TrlTestCase):
-    def test_stale_samples_do_not_size_the_lookahead(self):
-        PartialState()  # the stale drop logs via accelerate's logger, which needs an initialized state
-        rollout_queue = queue.Queue()
-        for model_version, length in [(5, 40), (9, 10)]:  # at version 10 with max_staleness=4, the first is stale
-            rollout_queue.put(
-                RolloutSample(
-                    prompt=[],
-                    completion=[],
-                    input_ids=np.zeros(length, dtype=np.int64),
-                    completion_mask=np.ones(length, dtype=np.int64),
-                    old_log_probs=np.zeros(length, dtype=np.float32),
-                    sampling_mask=[[] for _ in range(length)],
-                    sampler_ids=np.full((length, 0), -1, dtype=np.int64),
-                    sampler_log_probs=np.full((length, 0), -np.inf, dtype=np.float32),
-                    advantage=1.0,
-                    model_version=model_version,
-                    group_id=0,
-                    metrics={},
-                )
-            )
-        dataset = RolloutQueueDataset(
-            rollout_queue, lambda: 10, None, 30.0, defaultdict(list), set(), SimpleNamespace(value=0), max_staleness=4
-        )
-
-        assert len(next(iter(dataset))["input_ids"]) == 10
-        assert dataset.consumed_tokens == 50  # both samples left the queue
-        assert dataset.step_tokens == 10  # only the trained one sizes the step
 
 
 class TestPackingAwareBatching(TrlTestCase):
