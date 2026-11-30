@@ -1257,9 +1257,8 @@ class AsyncRolloutLoop:
                     if starts_group and not self._fits_token_allowance():
                         break
                     group_id, row_index, row = next(work_iter)
-                    if (
-                        row is None
-                    ):  # rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
+                    # rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
+                    if row is None:
                         self._put_in_buffer(group_id)
                         await asyncio.sleep(0)
                         continue
@@ -1648,7 +1647,10 @@ class AsyncRolloutLoop:
                 self._row_index, self._epoch = 0, self._epoch + 1
                 accepted_in_epoch = False
                 row = next(self._dataset_iter)
-            if group_id not in self._consumed_groups and self.filter_prompt(self._row_index, row, self._epoch):
+            if group_id in self._consumed_groups:
+                accepted_in_epoch = True
+                yield group_id, self._row_index, None
+            elif self.filter_prompt(self._row_index, row, self._epoch):
                 accepted_in_epoch = True
                 for _ in range(self.config.num_generations):
                     yield group_id, self._row_index, row

@@ -3777,6 +3777,12 @@ class TestRolloutStateCheckpoint(TrlTestCase):
         assert rows == [(2, True), (2, True), (3, False), (4, False), (5, False), (6, True), (6, True)]
         assert resumed._dropped_groups == {1, 2, 3}
 
+    def test_resume_wraps_an_epoch_consumed_before_the_resume(self):
+        dataset = Dataset.from_dict({"prompt": [[{"role": "user", "content": f"row_{i}"}] for i in range(3)]})
+        loop = _rollout_loop(num_generations=2, dataset=dataset, dataset_start_index=2, consumed_groups=[1, 2, 3])
+        rows = [(row_index, row is not None) for _, row_index, row in itertools.islice(loop._repeat_iterator(), 7)]
+        assert rows == [(2, True), (2, True), (0, False), (1, False), (2, False), (0, True), (0, True)]
+
     def test_inner_training_loop_sets_dataset_start_index_from_file(self):
         checkpoint_dir = os.path.join(self.tmp_dir, "checkpoint-10")
         os.makedirs(checkpoint_dir)
