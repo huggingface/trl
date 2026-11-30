@@ -3914,9 +3914,10 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # is treated as replicated. No-op without DTensors.
                 with implicit_replication():
                     param = _merge_lora(lora_layers[param], param)
+            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
+            if param.is_cpu:
+                param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
-            if full.device != device:
-                full = full.to(device)
             yield name, full
 
     def _sync_weight(self):
