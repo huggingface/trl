@@ -2274,19 +2274,19 @@ class DistillationTrainer(_BaseTrainer):
             scored = rows or [0]
             # Build model inputs
             teacher_multimodal_inputs = multimodal_inputs
-            pixel_values = inputs.get("pixel_values") if self._multi_teacher else None
-            image_grid_thw = inputs.get("image_grid_thw") if self._multi_teacher else None
+            pixel_values = inputs.get("pixel_values")
+            image_grid_thw = inputs.get("image_grid_thw")
             num_images = inputs.get("num_images") if self._multi_teacher else None
-            pixel_attention_mask = inputs.get("pixel_attention_mask") if self._multi_teacher else None
-            spatial_shapes = inputs.get("spatial_shapes") if self._multi_teacher else None
-            num_tiles = inputs.get("num_tiles") if self._multi_teacher else None
-            image_sizes = inputs.get("image_sizes") if self._multi_teacher else None
-            token_type_ids = inputs.get("token_type_ids") if self._multi_teacher else None
-            mm_token_type_ids = inputs.get("mm_token_type_ids") if self._multi_teacher else None
-            image_position_ids = inputs.get("image_position_ids") if self._multi_teacher else None
+            pixel_attention_mask = inputs.get("pixel_attention_mask")
+            spatial_shapes = inputs.get("spatial_shapes")
+            num_tiles = inputs.get("num_tiles")
+            image_sizes = inputs.get("image_sizes")
+            token_type_ids = inputs.get("token_type_ids")
+            mm_token_type_ids = inputs.get("mm_token_type_ids")
+            image_position_ids = inputs.get("image_position_ids")
             if num_images is not None:
                 cum_imgs = torch.tensor([0] + num_images).cumsum(0)
-            for start, end in zip(scored if self._multi_teacher else [], [i + 1 for i in scored], strict=True):
+            for start, end in zip(scored, [i + 1 for i in scored], strict=True):
                 if image_grid_thw is not None and pixel_values is not None:
                     rows_per_image = image_grid_thw.prod(dim=-1)
                     rows_per_sample = torch.split(rows_per_image, num_images)
