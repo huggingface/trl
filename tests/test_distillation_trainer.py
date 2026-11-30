@@ -25,7 +25,13 @@ from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
-from transformers import AutoConfig, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    BitsAndBytesConfig,
+    PreTrainedTokenizerBase,
+    ProcessorMixin,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -2743,6 +2749,40 @@ class TestDistillationTrainerVLM(TrlTestCase):
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 args=training_args,
+                train_dataset=dataset,
+            )
+
+    def test_text_data_uses_the_tokenizer_with_several_teachers(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model={"a": model_id, "b": model_id},
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert isinstance(trainer.processing_class, PreTrainedTokenizerBase)
+        assert set(trainer.teacher_models) == {"a", "b"}
+
+    def test_image_data_uses_the_processor_with_one_teacher(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model=model_id,
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert isinstance(trainer.processing_class, ProcessorMixin)
+
+    def test_image_data_with_several_teachers_raises(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        with pytest.raises(ValueError, match="Multiple teachers are not supported with vision-language models"):
+            DistillationTrainer(
+                model=model_id,
+                teacher_model={"a": model_id, "b": model_id},
+                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
                 train_dataset=dataset,
             )
 

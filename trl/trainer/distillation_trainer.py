@@ -418,9 +418,11 @@ class DistillationTrainer(_BaseTrainer):
             else inspect.signature(model.get_base_model().forward).parameters.keys()
         )
 
-        # Processing class
+        # Processing class. A multimodal checkpoint only needs its processor when the data contains images.
         if processing_class is None:
-            processor_class = AutoProcessor if model_accepts_images(model) else AutoTokenizer
+            dataset_sample = next(iter(train_dataset)) if train_dataset is not None else {}
+            is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
+            processor_class = AutoProcessor if model_accepts_images(model) and is_vision_dataset else AutoTokenizer
             processing_class = processor_class.from_pretrained(
                 model_name_or_path,
                 revision=model_revision,
