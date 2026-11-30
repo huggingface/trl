@@ -465,8 +465,8 @@ class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
     An epoch is counted in distinct prompts actually trained (recorded on the main process once their micro-batch's
-    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here
-    yields exactly one training sample, so a prompt and a group are the same thing. Only the main process collates
+    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here yields exactly
+    one training sample, so a prompt and a group are the same thing. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
     """
 
