@@ -1391,7 +1391,7 @@ class SDPOTrainer(_BaseTrainer):
             teacher_input_ids, teacher_attention_mask, prompt_attention_mask
         )
         # With adapter-only LoRA sync, the trained weights are in the last adapter published, selected by name
-        if self.vllm_generation.lora_sync:
+        if self.use_vllm and self.vllm_generation.lora_sync:
             self.teacher_client.model = self.vllm_generation.lora_name
         result = self.teacher_client.get_sequence_logprobs(
             sequences=sequences,
