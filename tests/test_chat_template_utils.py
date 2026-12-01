@@ -1835,6 +1835,9 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         ),
         pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
         pytest.param(
+            "trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2", marks=require_vision
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3", marks=require_vision
         ),
         pytest.param(
