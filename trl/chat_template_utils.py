@@ -767,6 +767,8 @@ glm5_3_flash_v3_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v3.jinja").
 
 gptoss_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss.jinja").read_text(encoding="utf-8")
 
+idefics2_chat_template = (_CHAT_TEMPLATES_DIR / "idefics2.jinja").read_text(encoding="utf-8")
+
 idefics3_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3.jinja").read_text(encoding="utf-8")
 
 inkling_chat_template = (_CHAT_TEMPLATES_DIR / "inkling.jinja").read_text(encoding="utf-8")
@@ -1451,6 +1453,8 @@ glm5_3_flash_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v3
 
 gptoss_training_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss_training.jinja").read_text(encoding="utf-8")
 
+idefics2_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics2_training.jinja").read_text(encoding="utf-8")
+
 idefics3_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3_training.jinja").read_text(encoding="utf-8")
 
 inkling_training_chat_template = (_CHAT_TEMPLATES_DIR / "inkling_training.jinja").read_text(encoding="utf-8")
@@ -1786,6 +1790,9 @@ def get_training_chat_template(
 
     if chat_template == gptoss_chat_template:
         return gptoss_training_chat_template
+
+    if chat_template == idefics2_chat_template:
+        return idefics2_training_chat_template
 
     if chat_template == idefics3_chat_template:
         return idefics3_training_chat_template
