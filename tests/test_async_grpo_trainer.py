@@ -902,6 +902,18 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+    @pytest.mark.usefixtures("stub_weight_transfer")
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            reward_funcs=str_length_reward,
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -4538,6 +4550,12 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
 )
 
 
+_INKLING2_BEFORE_5_24 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.24.0.dev0"),
+    reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
+)
+
+
 @require_torch_accelerator
 @pytest.mark.usefixtures("stub_weight_transfer")
 @pytest.mark.parametrize(
@@ -4605,37 +4623,19 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
         pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", {}, None, id="gemma4"),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
-            {},
+            # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
+            {"dtype": torch.float32},
             None,
             id="inkling2",
-            marks=[
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.23.0"),
-                    reason="Inkling 2 models were introduced in transformers-5.23.0",
-                ),
-                pytest.mark.xfail(
-                    raises=ValueError,
-                    reason="Tree packing doesn't support Inkling 2's hybrid layers (#8497)",
-                    strict=True,
-                ),
-            ],
+            marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
-            {},
+            # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
+            {"dtype": torch.float32},
             None,
             id="inkling2-loop",
-            marks=[
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.24.0"),
-                    reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-                ),
-                pytest.mark.xfail(
-                    raises=ValueError,
-                    reason="Tree packing doesn't support Inkling 2 Mini's hybrid layers",
-                    strict=True,
-                ),
-            ],
+            marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -4759,6 +4759,10 @@ class TestTreePackingParity(TrlTestCase):
         # The per-sample reference uses the same backend as the tree adapter.
         reference = attn_implementation or _DEFAULT_ATTN_IMPLEMENTATION
         assert trainer.attn_implementation == reference
+        # Inkling 2 uses eager attention for the relative bias and sinks.
+        if model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}:
+            model.activation_checkpointing_enable()
+            reference = "eager"
         packed = collator([[_tree_row(samples)]])
         alone = [DataCollatorForRollout(pad_token_id=0)([[_tree_row([sample])]]) for sample in samples]
         for batch in alone:
@@ -4774,7 +4778,6 @@ class TestTreePackingParity(TrlTestCase):
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        model.set_attn_implementation(TREE_ATTENTION)
         packed_loss, packed_grads = run([packed])
         # Models that refuse Flash Attention take it on their language model (#8400)
         (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
