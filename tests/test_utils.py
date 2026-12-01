@@ -2484,8 +2484,8 @@ class TestComputeFlopsPerToken(TrlTestCase):
                 "trl-internal-testing/tiny-BeamForCausalLM",
                 id="beam",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.24.0"),
-                    reason="Beam models were introduced in transformers-5.24.0",
+                    Version(transformers.__version__) < Version("5.20.1"),
+                    reason="Beam was introduced in transformers-5.20.1",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
