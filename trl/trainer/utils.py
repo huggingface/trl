@@ -1873,7 +1873,7 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     ]
     attended = 0
     for layer_type in layer_types:
-        if layer_type == "full_attention":
+        if layer_type in ("full_attention", "attention"):  # `attention`: Nemotron-H's name before transformers 5.13
             attended += seq_len
         elif layer_type == "sliding_attention":
             attended += min(seq_len, sliding_window)
