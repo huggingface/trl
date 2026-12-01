@@ -4666,7 +4666,8 @@ class TestGRPOTrainerVLM(TrlTestCase):
                         reason="Inkling models were introduced in transformers-5.14.0",
                     ),
                     pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.25.0"),
+                        Version(transformers.__version__) < Version("5.25.0")
+                        and not Version(transformers.__version__).is_devrelease,
                         reason="The SDPA position bias mask overflows under bfloat16 autocast, fixed in "
                         "transformers-5.25.0 (huggingface/transformers#51481)",
                         strict=True,
