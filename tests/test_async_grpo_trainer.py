@@ -4468,6 +4468,7 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
         ),
         pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", {}, id="gemma3"),
         pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", {}, id="gemma4"),
+        pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration-31B", {}, id="gemma4-31b"),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
