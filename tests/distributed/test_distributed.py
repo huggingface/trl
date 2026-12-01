@@ -645,6 +645,9 @@ class TestModelParallel:
         }
         model = AutoModelForCausalLM.from_pretrained(model_id, device_map={"": 0})
         model_split = AutoModelForCausalLM.from_pretrained(model_id, device_map=device_map)
+        # In eval mode, transformers' default Hub kernels may not backpropagate: huggingface/transformers#51592
+        model.train()
+        model_split.train()
         add_fused_lm_head(model, outputs=("log_probs", "entropy"))
         add_fused_lm_head(model_split, outputs=("log_probs", "entropy"))
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=model.device)
