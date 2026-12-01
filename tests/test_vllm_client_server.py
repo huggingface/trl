@@ -169,6 +169,12 @@ class TestMissingServerSettings(TrlTestCase):
             with pytest.raises(RuntimeError, match="--weight-transfer-config"):
                 client.init_communicator()
 
+    def test_load_lora_adapter_without_runtime_lora_updating(self):
+        client = self.make_client()
+        with patch.object(client.session, "post", return_value=self.make_response(404)):
+            with pytest.raises(RuntimeError, match="VLLM_ALLOW_RUNTIME_LORA_UPDATING=1"):
+                client.load_lora_adapter("adapter", "/path/to/adapter")
+
     @require_vision
     def test_image_features_without_scale_out(self):
         from PIL import Image
@@ -1034,6 +1040,66 @@ class TestVLLMClientServerPEFT(TrlTestCase):
             received.update(load_file(path))
         for name, weight in expected.items():
             assert torch.equal(received[name], weight), f"The server holds a {name} that is not the merged weight."
+
+    @classmethod
+    def teardown_class(cls):
+        # vLLM x pytest (or Popen) seems not to handle process termination well. To avoid zombie processes, we need to
+        # kill the server process and its children explicitly.
+        kill_process(cls.server_process)
+
+
+@require_peft
+@require_torch_multi_accelerator
+@require_vllm
+@pytest.mark.xdist_group("vllm_server")
+class TestVLLMClientServerLoRA(TrlTestCase):
+    model_id = "Qwen/Qwen2.5-0.5B-Instruct"
+
+    @classmethod
+    def setup_class(cls):
+        # We want the server to run on accelerator 1, so we set VISIBLE_DEVICES to "1"
+        env = os.environ.copy()
+        VISIBLE_DEVICES = "ZE_AFFINITY_MASK" if torch_device == "xpu" else "CUDA_VISIBLE_DEVICES"
+        env[VISIBLE_DEVICES] = "1"  # Restrict to accelerator 1
+        env["VLLM_SERVER_DEV_MODE"] = "1"
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
+
+        # Start the server process. Each sync loads the new adapter before unloading the previous one, so it holds two.
+        args = ["--enable-lora", "--max-lora-rank", "8", "--max-loras", "2"]
+        cls.server_process = subprocess.Popen(["vllm", "serve", cls.model_id, *VLLM_SERVE_TRL_ARGS, *args], env=env)
+
+    def test_sync_weights_loads_the_adapter(self):
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, dtype=torch.float32, device_map=torch_device)
+        # Non-zero adapters, so that the adapter generates differently from the base model
+        model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"], init_lora_weights=False))
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+
+        # Twice, as two runs against the same server: the second publishes names the first left loaded
+        for _ in range(2):
+            vllm_generation = VLLMGeneration(
+                model,
+                Accelerator(),
+                tokenizer,
+                mode="server",
+                server_host="localhost",
+                lora_sync_output_dir=self.tmp_dir,
+            )
+            assert vllm_generation.lora_sync
+            vllm_generation.sync_weights()
+            vllm_generation.sync_weights()
+
+            served = [entry["id"] for entry in requests.get("http://localhost:8000/v1/models").json()["data"]]
+            assert "trl-policy-v1" not in served
+            assert "trl-policy-v2" in served
+            assert vllm_generation.vllm_client.model == "trl-policy-v2"
+
+        # Requests name the adapter, so they are not served by the base model
+        client = vllm_generation.vllm_client
+        prompts = ["The capital of France is"]
+        with_adapter = client.generate(prompts, temperature=0.0, max_tokens=8)["completion_ids"]
+        client.model = self.model_id
+        without_adapter = client.generate(prompts, temperature=0.0, max_tokens=8)["completion_ids"]
+        assert with_adapter != without_adapter
 
     @classmethod
     def teardown_class(cls):
