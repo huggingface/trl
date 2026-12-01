@@ -54,6 +54,7 @@ from accelerate.logging import get_logger
 from accelerate.utils import broadcast_object_list, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
+from safetensors.torch import load_file, save_file
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
@@ -2830,6 +2831,37 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     return peft_config
 
 
+# transformers renames Inkling 2 Loop's checkpoint on load, while vLLM keeps the checkpoint's own module names and
+# loads a LoRA adapter by them: (transformers, vLLM) name fragments
+_INKLING2_LOOP_VLLM_NAMES = [
+    (".language_model.layers.", ".llm.layers."),
+    (".self_attn.q_proj.linear.", ".attn.wq_du."),
+    (".self_attn.k_proj.linear.", ".attn.wk_dv."),
+    (".self_attn.v_proj.linear.", ".attn.wv_dv."),
+    (".self_attn.o_proj.linear.", ".attn.wo_ud."),
+    (".self_attn.o_proj.gate_proj.", ".attn.gate_attn."),
+    (".self_attn.relative_position_bias.linear.", ".attn.wr_du."),
+    (".self_attn.sink_proj.", ".attn.attn_sink_proj."),
+]
+
+
+def _rename_adapter_for_vllm(adapter_dir: str, renames: list[tuple[str, str]]) -> None:
+    """Rename a saved adapter's tensors to vLLM's module names, and its `target_modules`, which vLLM checks too."""
+    weights_path = os.path.join(adapter_dir, "adapter_model.safetensors")
+    tensors = {}
+    for name, tensor in load_file(weights_path).items():
+        for old, new in renames:
+            name = name.replace(old, new)
+        tensors[name] = tensor
+    save_file(tensors, weights_path)
+    config_path = os.path.join(adapter_dir, "adapter_config.json")
+    with open(config_path, encoding="utf-8") as f:
+        adapter_config = json.load(f)
+    adapter_config["target_modules"] = sorted({name.split(".lora_")[0].rsplit(".", 1)[-1] for name in tensors})
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(adapter_config, f, indent=2)
+
+
 def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name: str, dest_dir: str) -> None:
     """
     Save one PEFT adapter to `dest_dir`, gathering sharded parameters as needed.
@@ -2839,7 +2871,9 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
 
     `dest_dir` is named after the adapter and holds `adapter_config.json` at its root, the layout vLLM's filesystem
     LoRA resolver expects when it serves `<cache_dir>/<adapter_name>`. It is published with an atomic rename, so a
-    server reading it over a shared filesystem never observes a half-flushed adapter.
+    server reading it over a shared filesystem never observes a half-flushed adapter. For a model whose checkpoint
+    transformers renames on load (Inkling 2 Loop), the adapter's tensors are renamed back to the checkpoint's module
+    names, the ones vLLM serves LoRA on.
 
     Args:
         model ([`~peft.PeftModel`]):
@@ -2874,6 +2908,8 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
     # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
     # of the path it is handed.
     saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
+    if model.config.model_type == "inkling2_loop":
+        _rename_adapter_for_vllm(saved_dir, _INKLING2_LOOP_VLLM_NAMES)
     shutil.rmtree(dest_dir, ignore_errors=True)
     os.rename(saved_dir, dest_dir)  # atomic within one filesystem
     shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3458,7 +3494,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Adapter-only vLLM sync is derived from a PEFT model plus a server started with `--enable-lora`, rather
         # than configured. Rank 0 probes and broadcasts the answer below.
         self._lora_sync = False
-        self._lora_name = "trl-policy"
+        self._lora_name = self.args.vllm_lora_name
         # Absolute: the path is resolved by the *server's* process, which has its own working directory and may not
         # be on this machine. vLLM reads a path it cannot resolve as a Hub repo id, failing deep inside the engine.
         self._lora_dir = os.path.abspath(os.path.join(self.args.output_dir, ".vllm_lora"))

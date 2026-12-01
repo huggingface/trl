@@ -167,6 +167,14 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             if correctness is not None:
                 self._rates["rollout/correctness_mean"][0] += correctness
                 self._rates["rollout/correctness_mean"][1] += 1.0
+                # Tool calls and output tokens of solved rollouts only: the cost of a solution, unmixed with failed
+                # attempts
+                if correctness >= 1.0:
+                    self._rates["rollout/solved_tool_calls_mean"][0] += sum(metrics["tool_calls_by_name"].values())
+                    self._rates["rollout/solved_tool_calls_mean"][1] += 1.0
+                    self._rates["rollout/solved_completion_tokens_mean"][0] += metrics["completion_tokens"]
+                    self._rates["rollout/solved_completion_tokens_mean"][1] += 1.0
+            metrics.pop("completion_tokens")
             for name, count in metrics.pop("tool_calls_by_name").items():
                 self._counters[f"tools/{name}/call_count"] += count
             for name, count in metrics.pop("tool_failures_by_name").items():
@@ -308,6 +316,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 tool_calls_by_name=tool_calls_by_name,
                 tool_failures_by_name=tool_failures_by_name,
                 tool_latency=tool_latency,
+                completion_tokens=len(completion_ids),
             )
             if self._rollout_reward_fn is not None and env_reward is not None:
                 metrics["correctness"] = env_reward

@@ -135,6 +135,9 @@ class AsyncGRPOConfig(_BaseConfig):
             flight fit in what the trainer consumes in `max(max_staleness, 1)` steps.
         weight_sync_steps (`int`, *optional*, defaults to `1`):
             Number of training steps between weight synchronizations to the vLLM server.
+        vllm_lora_name (`str`, *optional*, defaults to `"trl-policy"`):
+            Prefix of the adapter names published to the vLLM server under adapter-only sync
+            (`{vllm_lora_name}-v{N}`). Give each trainer its own prefix when several share one server.
         rollout_worker_timeout (`float`, *optional*, defaults to `300.0`):
             Seconds since the rollout worker's last heartbeat after which the trainer treats it as hung and aborts.
 
@@ -378,6 +381,13 @@ class AsyncGRPOConfig(_BaseConfig):
     weight_sync_steps: int = field(
         default=1,
         metadata={"help": "Number of training steps between weight synchronizations to the vLLM server."},
+    )
+    vllm_lora_name: str = field(
+        default="trl-policy",
+        metadata={
+            "help": "Prefix of the adapter names published to the vLLM server under adapter-only sync "
+            "(`{vllm_lora_name}-v{N}`). Give each trainer its own prefix when several share one server."
+        },
     )
     rollout_worker_timeout: float = field(
         default=300.0,

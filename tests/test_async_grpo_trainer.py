@@ -5754,6 +5754,32 @@ class TestSaveLoraAdapter(TrlTestCase):
         )
         assert config["peft_type"] == "LORA"
 
+    def test_inkling2_loop_adapter_is_published_under_vllm_module_names(self):
+        # transformers renames Inkling 2 Loop's checkpoint on load (`language_model.layers.*.self_attn.q_proj.linear`),
+        # while vLLM keeps the checkpoint's names (`llm.layers.*.attn.wq_du`) and maps an adapter onto its modules by
+        # them, `target_modules` included. Published under transformers' names, the adapter maps onto nothing.
+        from peft import LoraConfig, get_peft_model
+        from safetensors.torch import load_file
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration"
+        )
+        target_modules = r".*language_model.*self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear"
+        model = get_peft_model(model, LoraConfig(target_modules=target_modules))
+        accelerator = SimpleNamespace(device=torch.device(torch_device), is_main_process=True)
+        dest = os.path.join(self.tmp_dir, "trl-policy-v1")
+
+        save_lora_adapter(model, accelerator, "default", dest)
+
+        names = list(load_file(os.path.join(dest, "adapter_model.safetensors")))
+        assert names
+        assert all(".llm.layers." in name and ".language_model." not in name for name in names)
+        modules = {name.split(".lora_")[0].rsplit(".", 1)[-1] for name in names}
+        assert modules == {"wq_du", "wk_dv", "wv_dv", "wo_ud"}
+        with open(os.path.join(dest, "adapter_config.json"), encoding="utf-8") as f:
+            assert sorted(json.load(f)["target_modules"]) == sorted(modules)
+
     def test_non_main_processes_write_nothing(self):
         # Non-writing ranks still materialize the adapter: that all-gather is a collective.
         model, accelerator = self._model_and_env(is_main_process=False)
@@ -5963,6 +5989,21 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         assert trainer.rollout_worker._loop_kwargs["lora_name"] == expected
 
     # --- adapter sync, as the server sees it -----------------------------------------------------------------------
+
+    def test_adapter_sync_publishes_under_the_configured_lora_name(self, server):
+        # Two trainers sharing one server would otherwise both publish `trl-policy-v{N}` and overwrite each other.
+        trainer = self._build(
+            server,
+            self._lora_config(),
+            lora_config=SERVER_LORA_CONFIG,
+            vllm_lora_name="policy-a",
+            rollout_worker=AsyncRolloutWorker,
+        )
+        assert trainer.rollout_worker._loop_kwargs["lora_name"] == "policy-a"
+
+        trainer._sync_weight()
+
+        assert list(server.loaded) == ["policy-a-v1"]
 
     def test_adapter_sync_loads_the_adapter_before_bumping_the_version(self, server):
         trainer = self._build(server, self._lora_config(), lora_config=SERVER_LORA_CONFIG)

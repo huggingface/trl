@@ -396,6 +396,27 @@ def test_concurrent_correctness_metrics_stay_on_event_loop(make_loop):
     assert sum(item["rollout/correctness_mean"][1] for item in metrics) == 32
 
 
+def test_solved_rollout_cost_counts_only_solved_rollouts(make_loop):
+    """`rollout/solved_*` average what a solution costs: a failed rollout's tool calls and tokens stay out."""
+    rewards = iter([1.0, 0.0])
+
+    def create(*args, **kwargs):
+        row = captured_entry()
+        row["response"]["choices"][0]["message"]["tool_calls"] = [{"id": "c", "function": {"name": "bash"}}]
+        session = Session(row)
+        reward = next(rewards)
+        session.verify = lambda completion: VerifyResult(env_reward=reward)
+        return session
+
+    loop = make_loop(SimpleNamespace(create=create), rollout_reward_fn=lambda outcome: outcome.env_reward)
+    solved = loop._loop.run_until_complete(loop.generate_one([], [], group_id=0))
+    loop._loop.run_until_complete(loop.generate_one([], [], group_id=1))
+
+    assert loop._rates["rollout/correctness_mean"] == [1.0, 2.0]
+    assert loop._rates["rollout/solved_tool_calls_mean"] == [1.0, 1.0]
+    assert loop._rates["rollout/solved_completion_tokens_mean"] == [float(len(solved.completion_ids)), 1.0]
+
+
 def test_white_box_tool_metrics_reach_the_queue_per_tool(make_loop, monkeypatch):
     """The adapter runs the tools between two model turns; that gap is logged as their latency, by name."""
     call = {"type": "function", "function": {"name": "bash", "arguments": {}}}
