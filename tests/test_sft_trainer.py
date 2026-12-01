@@ -2258,6 +2258,13 @@ class TestSFTTrainer(TrlTestCase):
             {"use_reentrant": False},
             {"selective": True},
             {"selective": False},
+            pytest.param(
+                {"selective": True, "offload": True},
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.17.0"),
+                    reason="Checkpoint offloading was introduced in transformers-5.17.0",
+                ),
+            ),
         ],
     )
     def test_train_with_gradient_checkpointing_kwargs(self, gradient_checkpointing_kwargs):
@@ -2310,11 +2317,19 @@ class TestSFTTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("selective", [False, True])
     @require_torch_accelerator
-    def test_train_with_activation_offloading(self):
+    def test_train_with_activation_offloading(self, selective):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, activation_offloading=True, report_to="none")
+        # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8134)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            checkpointing_args = {"activation_checkpointing_kwargs": {"selective": selective}}
+        else:
+            checkpointing_args = {"gradient_checkpointing_kwargs": {"selective": selective}}
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir, activation_offloading=True, **checkpointing_args, report_to="none"
+        )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
