@@ -2085,9 +2085,7 @@ class GRPOTrainer(_BaseTrainer):
         # calls left generates from an empty list.
         sync_processes = self.use_vllm and (self.vllm_mode == "server" or self.args.vllm_tensor_parallel_size > 1)
 
-        while iteration_num < self.max_tool_calling_iterations:
-            if not idxs_with_tool and not sync_processes:
-                break
+        while (idxs_with_tool or sync_processes) and iteration_num < self.max_tool_calling_iterations:
             prompt_completion_tools = [prompts[i] for i in idxs_with_tool]  # select only prompts that need tool calls
             # Snapshot state so we can rollback tool results that would exceed max_completion_length
             completions_len_before = [len(completions[i]) for i in idxs_with_tool]
@@ -2199,7 +2197,7 @@ class GRPOTrainer(_BaseTrainer):
             prompt_completion_tool_ids = [
                 pct for pct, o in zip(prompt_completion_tool_ids, overlong, strict=True) if not o
             ]
-            # Checked after dropping the overlong tool results, so processes never generate from empty lists only
+            # Checked after dropping the overlong tool results, which can empty every process
             if sync_processes:
                 if not any(gather_object([bool(idxs_with_tool)])):
                     break  # no process has tool calls left
