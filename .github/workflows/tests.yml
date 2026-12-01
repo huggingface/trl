@@ -205,7 +205,7 @@ jobs:
       - name: Install dependencies
         run: |
           source .venv/bin/activate
-          uv pip install ".[test]"
+          uv pip install ".[test]" "transformers!=5.25.0"  # 5.25.0 can't load Hub kernels without einops: huggingface/transformers#51589
 
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
@@ -339,7 +339,7 @@ jobs:
       - name: Install dependencies
         run: |
           source .venv/bin/activate
-          uv pip install ".[dev]"
+          uv pip install ".[dev]" "transformers!=5.25.0"  # 5.25.0 leaves test_fused_lm_head's split model without some gradients
 
       - name: Run distributed tests
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
