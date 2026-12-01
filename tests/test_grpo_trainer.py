@@ -4658,6 +4658,26 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.14.0"),
+                        reason="Inkling models were introduced in transformers-5.14.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.25.0"),
+                        reason="The SDPA position bias mask overflows under bfloat16 autocast, fixed in "
+                        "transformers-5.25.0 (huggingface/transformers#51481)",
+                        strict=True,
+                    ),
+                    pytest.mark.xfail(
+                        reason="The online trainers slice Inkling's per-patch `pixel_values` by sample (#8674)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -5051,6 +5071,14 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.5.0"),
                     reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.14.0"),
+                    reason="Inkling models were introduced in transformers-5.14.0",
                 ),
             ),
             pytest.param(
