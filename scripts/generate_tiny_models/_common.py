@@ -175,11 +175,15 @@ def check_dtype_pattern(reference_id, model):
     `model` can also be the state dict that gets saved, when the script writes the checkpoint itself (quantized weights).
     """
     try:
-        metadata = api.get_safetensors_metadata(reference_id)
+        files_metadata = api.get_safetensors_metadata(reference_id).files_metadata.values()
     except NotASafetensorsRepoError:
-        print(f"[dtype_check] {reference_id}: not a safetensors repo, skipping")
-        return
-    ref_dtypes = {name: info.dtype for fm in metadata.files_metadata.values() for name, info in fm.tensors.items()}
+        # No transformers index: read the headers of the other safetensors files (e.g. Mistral's consolidated format)
+        filenames = [name for name in api.list_repo_files(reference_id) if name.endswith(".safetensors")]
+        if not filenames:
+            print(f"[dtype_check] {reference_id}: not a safetensors repo, skipping")
+            return
+        files_metadata = [api.parse_safetensors_file_metadata(reference_id, name) for name in filenames]
+    ref_dtypes = {name: info.dtype for fm in files_metadata for name, info in fm.tensors.items()}
 
     if isinstance(model, nn.Module):
         tiny_dtypes = {}
@@ -319,8 +323,12 @@ def push_dir_to_hub(
         create_pr=exists and create_pr,
         revision=revision,
     )
+    # The `MODEL_REVISIONS` entry in tests/testing_utils.py that loads what was just pushed
     if commit_info.pr_url:
         print(f"[push_to_hub] PR opened: {commit_info.pr_url}")
+        print(f'[push_to_hub] Test it with: "{repo_id}": "{commit_info.pr_revision}",')
+    elif not exists:
+        print(f'[push_to_hub] Pin it with: "{repo_id}": "{commit_info.oid}",')
 
 
 def init_weights_tiny_model(model):

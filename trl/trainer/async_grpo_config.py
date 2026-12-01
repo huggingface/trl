@@ -15,13 +15,13 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from ...trainer.base_config import _BaseConfig
+from .base_config import _BaseConfig
 
 
 @dataclass
 class AsyncGRPOConfig(_BaseConfig):
     r"""
-    Configuration class for the [`experimental.async_grpo.AsyncGRPOTrainer`].
+    Configuration class for the [`AsyncGRPOTrainer`].
 
     This class includes only the parameters that are specific to asynchronous GRPO training. For a full list of
     training arguments, please refer to the [`~transformers.TrainingArguments`] documentation. Note that default values
@@ -78,7 +78,9 @@ class AsyncGRPOConfig(_BaseConfig):
             Additional keyword arguments to pass to the `apply_chat_template` function when generating completions.
         max_tool_calling_iterations (`int`, *optional*):
             Maximum number of tool-calling turns when training an agent. If `None`, there is no limit and generation
-            stops when the model generates a response turn with no tool calls.
+            stops when the model generates a response turn with no tool calls. When the limit is reached, the tool
+            calls of the last generated turn are not executed and the completion ends with that turn, so a final tool
+            call (for example one that submits an answer) is never executed.
 
         > Parameters that control the vLLM server
 
@@ -151,6 +153,7 @@ class AsyncGRPOConfig(_BaseConfig):
     > - `learning_rate`: Defaults to `1e-6` instead of `5e-5`.
     > - `lr_scheduler_type`: Defaults to `constant` instead of `linear` (see below).
     > - `ignore_data_skip`: Defaults to `True` instead of `False`; the base Trainer's skip-and-replay loop does not apply to the async rollout queue.
+    > - `remove_unused_columns`: Defaults to `False` instead of `True`, and must stay `False`: every dataset column is passed to the reward functions.
 
     > [!NOTE]
     > Training duration and learning rate under message-mode reconciliation:
@@ -233,6 +236,13 @@ class AsyncGRPOConfig(_BaseConfig):
             "rollout queue."
         },
     )
+    remove_unused_columns: bool = field(
+        default=False,
+        metadata={
+            "help": "Must be `False` for AsyncGRPO: every dataset column is passed to the reward functions. Remove the "
+            "columns you don't need from the dataset instead."
+        },
+    )
 
     # Parameters that control generation
     num_generations: int = field(
@@ -279,7 +289,9 @@ class AsyncGRPOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Maximum number of tool-calling turns when training an agent. If `None`, there is no limit and "
-            "generation stops when the model generates a response turn with no tool calls."
+            "generation stops when the model generates a response turn with no tool calls. When the limit is "
+            "reached, the tool calls of the last generated turn are not executed and the completion ends with that "
+            "turn, so a final tool call (for example one that submits an answer) is never executed."
         },
     )
 
@@ -390,6 +402,13 @@ class AsyncGRPOConfig(_BaseConfig):
 
     def __post_init__(self):
         super().__post_init__()
+
+        if self.remove_unused_columns:
+            raise ValueError(
+                "`remove_unused_columns=True` is not supported: AsyncGRPO passes every dataset column to the reward "
+                "functions. Remove the columns you don't need from the dataset before passing it to the trainer, for "
+                "example with `dataset.remove_columns(...)`."
+            )
 
         if self.score_centering and self.num_sampler_logprobs < 1:
             raise ValueError("`score_centering=True` needs `num_sampler_logprobs >= 1`.")
