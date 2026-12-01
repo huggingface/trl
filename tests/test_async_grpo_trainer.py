@@ -3534,17 +3534,17 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         ],
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
-    def test_weight_sync_streams_the_text_tower_only(self, model_id):
+    def test_weight_sync_streams_every_weight(self, model_id):
         # The whole point of loading the full VLM: parameter names must match the vLLM server, which serves the
         # `*ForConditionalGeneration` architecture (`model.language_model.*`), not the text tower alone
-        # (`model.*`). Frozen vision weights never change, so they are not streamed at all.
+        # (`model.*`). The frozen vision weights are streamed too: vLLM's direct reload rejects an update that doesn't
+        # resend every weight it loaded.
         trainer = self._trainer(model_id)
         streamed = dict(trainer._streaming_iter())
 
-        assert streamed
-        assert streamed.keys() == {n for n, p in trainer.model.named_parameters() if p.requires_grad}
+        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()}
         assert any(name.startswith("model.language_model.") for name in streamed)
-        assert not any(".visual." in name or ".vision_tower." in name for name in streamed)
+        assert _vision_parameter_names(trainer.model) <= streamed.keys()
 
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
