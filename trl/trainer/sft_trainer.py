@@ -47,6 +47,7 @@ from transformers.utils import is_peft_available
 
 from ..chat_template_utils import (
     clone_chat_template,
+    get_chat_template_end_of_turn_token_id,
     get_training_chat_template,
     is_chat_template_stop_token_trained,
 )
@@ -844,6 +845,20 @@ class SFTTrainer(_BaseTrainer):
                 "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
                 "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
             )
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
+        # transformers 5.24.0 on, loading them with Flash Attention raises
+        if (
+            self._is_vision_dataset
+            and Version(transformers.__version__) < Version("5.24.0")
+            and model.config.model_type
+            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+            and "flash" in model.config.get_text_config()._attn_implementation
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of "
+                f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
+                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+            )
 
         # PEFT
         if peft_config is not None:
@@ -983,12 +998,14 @@ class SFTTrainer(_BaseTrainer):
             if Version(transformers.__version__) >= Version("5.23.0"):
                 args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
@@ -1002,6 +1019,10 @@ class SFTTrainer(_BaseTrainer):
             for name, param in model.named_parameters():
                 if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
+
+        # cuDNN SDPA (H100, B200) caches a graph per input shape: padding bounds them (#8439)
+        if args.pad_to_multiple_of == "auto":
+            args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
 
         # Data collator
         # Recurrent and convolutional layers (e.g. gated DeltaNet) pass the packed rows as they are to varlen kernels
@@ -1053,6 +1074,19 @@ class SFTTrainer(_BaseTrainer):
                 "or edit the chat template so the end-of-turn token falls inside "
                 "`{% generation %}...{% endgeneration %}`."
             )
+
+        # Stop generation on the chat template's end-of-turn token (#8564)
+        if (is_conversational(dataset_sample) or is_conversational_from_value(dataset_sample)) and (
+            self.chat_template or processing_class.chat_template
+        ):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class, chat_template=self.chat_template)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
         # Decide whether to use completion-only loss: if not specified, then it is set to True if the dataset format
         # is prompt-completion, and False if the dataset format is language modeling.

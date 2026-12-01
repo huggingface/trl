@@ -1039,6 +1039,28 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.11.0"),
+        reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+    )
+    def test_init_raises_when_the_model_does_not_support_flash_attention(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                train_dataset=dataset,
+            )
+
     def _train_one_step_and_save(self, fsdp=False):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -1083,9 +1105,11 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         ("model_id", "instantiated"),
         [
-            ("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False),
-            ("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", True),  # an already instantiated model
-            ("trl-internal-testing/tiny-Qwen3MoeForCausalLM", False),  # MoE: the load-balancing loss is on
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
+            # an already instantiated model
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", True, id="qwen2.5-instantiated"),
+            # MoE: the load-balancing loss is on
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", False, id="qwen3-moe"),
         ],
     )
     def test_train(self, model_id, instantiated):
