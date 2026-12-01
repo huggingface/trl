@@ -402,6 +402,18 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             messages = [
                 prepare_multimodal_messages(example["messages"], images=example["images"]) for example in examples
             ]
+            # `apply_chat_template` renders the whole batch with one set of template arguments
+            tools = examples[0].get("tools")
+            chat_template_kwargs = examples[0].get("chat_template_kwargs", {})
+            if any(
+                example.get("tools") != tools or example.get("chat_template_kwargs", {}) != chat_template_kwargs
+                for example in examples
+            ):
+                raise ValueError(
+                    "Conversational vision-language examples are rendered together, so all the examples of a batch "
+                    "must have the same `tools` and `chat_template_kwargs`."
+                )
+            tools = json.loads(tools) if isinstance(tools, str) else tools
             # transformers 5.4.0 moved processor kwargs to the `processor_kwargs` argument (transformers#44881)
             if Version(transformers.__version__) >= Version("5.4.0"):
                 template_kwargs = {"processor_kwargs": processor_kwargs}
@@ -410,10 +422,12 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             output = self.processor.apply_chat_template(
                 messages,
                 chat_template=self.chat_template,
+                tools=tools,
                 tokenize=True,
                 return_dict=True,
                 return_tensors=self.return_tensors,
                 return_assistant_tokens_mask=self.assistant_only_loss,
+                **chat_template_kwargs,
                 **template_kwargs,
             )
         elif self.dataset_text_field in examples[0]:  # standard case
@@ -444,7 +458,12 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             for example in examples:
                 example["prompt"] = prepare_multimodal_messages(example["prompt"], images=example["images"])
                 example["completion"] = prepare_multimodal_messages(example["completion"])
-            examples = [apply_chat_template(example, self.processor) for example in examples]
+            rendered = []
+            for example in examples:
+                tools = example.get("tools")
+                tools = json.loads(tools) if isinstance(tools, str) else tools
+                rendered.append(apply_chat_template(example, self.processor, tools=tools))
+            examples = rendered
 
         prompts = [example["prompt"] for example in examples]
         completions = [example["completion"] for example in examples]
@@ -1608,7 +1627,15 @@ class SFTTrainer(_BaseTrainer):
         # padding-free), so we override the default signature columns to keep it alongside the model inputs.
         if self._signature_columns is None:
             if self._is_vision_dataset:
-                self._signature_columns = ["messages", "prompt", "completion", "image", "images"]
+                self._signature_columns = [
+                    "messages",
+                    "prompt",
+                    "completion",
+                    "image",
+                    "images",
+                    "tools",
+                    "chat_template_kwargs",
+                ]
             else:
                 self._signature_columns = ["input_ids", "labels", "seq_lengths"]
 
