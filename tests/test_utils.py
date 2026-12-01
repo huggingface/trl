@@ -2488,6 +2488,7 @@ class TestComputeFlopsPerToken(TrlTestCase):
                     reason="Beam was introduced in transformers-5.20.1",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),  # MLA
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
@@ -2507,9 +2508,15 @@ class TestComputeFlopsPerToken(TrlTestCase):
     def test_matches_forward_flops(self, model_id):
         # The estimate is 3 × the FLOPs of the forward pass. Eager attention runs the full `seq_len × seq_len` scores
         # (the non-causal convention), and eager experts only run the routed ones. Eager attention also runs the full
-        # scores on sliding-window layers, so `seq_len` stays within every tiny model's window.
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, attn_implementation="eager", experts_implementation="eager", device_map=torch_device
+        # scores on sliding-window layers, so `seq_len` stays within every tiny model's window. Loaded like the trainers
+        # load models, the FP8 (DeepSeek-V3) and MXFP4 (GPT-OSS) checkpoints are dequantized, in bfloat16 so that every
+        # layer shares a dtype, and run plain matmuls.
+        model = create_model_from_path(
+            model_id,
+            dtype=torch.bfloat16,
+            attn_implementation="eager",
+            experts_implementation="eager",
+            device_map=torch_device,
         )
         seq_len = 4
         input_ids = torch.randint(0, model.config.get_text_config().vocab_size, (1, seq_len), device=torch_device)
