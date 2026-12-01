@@ -103,6 +103,7 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
         self._group_exploiters: dict[int, dict | None] = {}  # per group, its exploiter (None for self-play)
         self._exploiter: dict[int, dict] | None = None  # per seat, the best response to the policy's measured strategy
         self._exploiter_version = -1  # policy version the exploiter was computed against
+        self._first_exploiter = asyncio.Event()  # set once the first exploiter is ready
 
     async def _update_exploiter(self) -> None:
         """Every `exploiter_steps` versions, measure the policy's strategy (its probability of betting or calling at
@@ -132,6 +133,7 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
             legal = [move for move in moves if move in (passive, aggressive)]
             strategy[infoset] = sum(move == aggressive for move in legal) / max(len(legal), 1)  # as in evaluate.py
         self._exploiter = {seat: best_response(strategy, seat) for seat in (0, 1)}
+        self._first_exploiter.set()
 
     def _render(self, messages, add_generation_prompt=True) -> str:
         return self.tokenizer.apply_chat_template(
@@ -172,6 +174,7 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
         self._games_started[group_id] = index + 1
         if self.config.exploiter_frac:
             await self._update_exploiter()
+            await self._first_exploiter.wait()  # the first games wait for the first measure instead of skipping it
         # A share of the groups is played against the exploiter instead of self-play. The draw is made once per group,
         # so all its games face the same opponent, and the policy alternates seats in them. Only its seat is trained.
         if group_id not in self._group_exploiters:  # no await before the assignment: one draw per group
@@ -212,6 +215,7 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
                 reward=result.rewards[seat],
             )
             for seat in seats
+            if turns[seat]  # a seat that never moved (the hand ended on the other seat's first move) isn't scored
         ]
 
     def compute_advantages(self, group):
