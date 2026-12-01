@@ -112,6 +112,8 @@ We're always looking for improvements to the documentation that make it more cle
 
 Before writing code, we strongly advise you to search through the existing PRs or issues to make sure that nobody is already working on the same thing. If you are unsure, it is always a good idea to open an issue to get some feedback.
 
+An issue assigned to someone is being worked on by them, for first-time contributors and maintainers alike. To work on it, ask the assignee in the issue first, and only open a PR that fixes it once they agree. If the assignee does not answer within a week, a maintainer may reassign the issue.
+
 You will need basic `git` proficiency to be able to contribute to TRL. `git` is not the easiest tool to use but it has the greatest manual. Type `git --help` in a shell and enjoy. If you prefer books, [Pro Git](https://git-scm.com/book/en/v2) is a very good reference.
 
 Follow these steps to start contributing:
@@ -393,7 +395,7 @@ Raising the minimum supported version of a dependency is a breaking change for a
     * Hard to keep, many users: keep it, and accept that it takes real work. That is where the effort should go. `transformers` is a core dependency that everyone is on, so it is almost always this case, even when it means a lot of branching.
 * **Never require a release younger than 1 year**, however expensive the old one is to keep. Users on lagging stacks (conda-forge, cluster images, another library's upper bound) cannot move to it yet.
 
-Some dependencies have their own agreed window. `vLLM` is still unstable, moves fast, and is only used by the online trainers, so its window is 5 months: older releases can be dropped freely, and the 1-year minimum does not apply.
+Some dependencies have their own support policy. `vLLM` moves fast and is only used by the online trainers, so the general dependency age limits do not apply. Instead, we test the oldest and newest supported versions daily in CI. The upper bound is `<0.N+1` to allow patch releases within the latest supported minor version. The minimum supported version is raised only when doing so removes a version guard or compatibility workaround, or when the floor CI job fails and maintaining compatibility is no longer practical, and never to drop a release younger than 5 months. There is no fixed schedule for dropping older versions.
 
 Declaring a first floor for a dependency that has none is not covered by the above: it drops support for nothing, it only records what we already test.
 

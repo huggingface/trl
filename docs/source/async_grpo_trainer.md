@@ -4,7 +4,7 @@
 
 ## Overview
 
-[`experimental.async_grpo.AsyncGRPOTrainer`] implements the same [GRPO](grpo_trainer) algorithm but decouples rollout generation from training. A background worker continuously streams completions from a vLLM server while the training loop consumes them, so generation and gradient updates overlap instead of alternating.
+[`AsyncGRPOTrainer`] implements the same [GRPO](grpo_trainer) algorithm but decouples rollout generation from training. A background worker continuously streams completions from a vLLM server while the training loop consumes them, so generation and gradient updates overlap instead of alternating.
 
 This trainer was contributed by [Amine Dirhoussi](https://huggingface.co/aminediroHF) and [Quentin Gallouédec](https://huggingface.co/qgallouedec).
 
@@ -24,7 +24,7 @@ Below is the script to train the model. The trainer needs vLLM and kernels, and 
 ```python
 # train_async_grpo.py
 from datasets import load_dataset
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 from trl.rewards import accuracy_reward
 
 if __name__ == "__main__":  # the rollout worker is a spawned process that re-imports this script
@@ -41,12 +41,14 @@ if __name__ == "__main__":  # the rollout worker is a spawned process that re-im
 Generation runs on a vLLM server, on different GPUs than the trainer. Start it on GPU 0:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B \
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --api-server-count 8 \
     --max-model-len 4096
 ```
+
+With `temperature != 1.0` or top-k/top-p filtering active, the server must use `--logprobs-mode processed_logprobs`. Raw log-probabilities describe the policy before temperature scaling or filtering, so they give incorrect importance ratios and, with score centering, incorrect centering weights. The trainer checks this before collecting rollouts and raises an error if the server uses another mode.
 
 Then execute the script on GPU 1 using the following command:
 
@@ -56,7 +58,7 @@ CUDA_VISIBLE_DEVICES=1 python train_async_grpo.py
 
 ## Compatibility and constraints
 
-Some argument combinations are intentionally restricted in the current [`experimental.async_grpo.AsyncGRPOTrainer`] implementation:
+Some argument combinations are intentionally restricted in the current [`AsyncGRPOTrainer`] implementation:
 
 - Generation always runs on a separate vLLM server, started with `vllm serve`. There is no colocate mode.
 - Prompts from the dataset must be in [conversational](dataset_formats#conversational) format. With an `environment_factory`, the dataset may have no `prompt` column, and `reset()` provides it.
@@ -65,14 +67,15 @@ Some argument combinations are intentionally restricted in the current [`experim
 - Sharded training uses FSDP2. DeepSpeed is not supported, and neither are context and sequence parallelism (`cp_size > 1` or `sp_size > 1` in `parallelism_config`).
 - `use_liger_kernel=True` is not supported.
 - PEFT adapters targeting `lm_head` are not supported.
-- Models with attention sinks are not supported. The only non-attention layers supported are the gated DeltaNet layers of hybrid models (Qwen3.5, Qwen3.6, Qwen3-Next, ...), which need `transformers>=5.15.0`.
+- Models with attention sinks are not supported. The only non-attention layers supported are the gated DeltaNet layers of hybrid models (Qwen3.5, Qwen3.6, Qwen3-Next, ...) and the Mamba2 layers of Nemotron-H hybrids (Nemotron 3), which need `transformers>=5.15.0`, and the short convolutions of LFM2, which need `transformers>=5.22.0`.
+- Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
 - Images are not supported, see [Training Vision Language Models](#training-vision-language-models).
 
 Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn4`](https://huggingface.co/kernels-community/flash-attn4) on NVIDIA Blackwell GPUs and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs or on NVIDIA Blackwell GPUs.
 
 ## Looking deeper into the Asynchronous GRPO method
 
-In [`GRPOTrainer`], generation and training are sequential: generate a batch, compute the loss, update the weights, repeat. Even in [colocate mode](grpo_trainer#option-1-colocate-mode), one phase must finish before the other begins. In [`experimental.async_grpo.AsyncGRPOTrainer`], a rollout worker generates and scores completions in a background process while the training loop computes the loss and updates the model. To understand how it works, it can be broken down into three main steps: **Generating completions**, **computing the advantage**, and **computing the loss**. There is no reference model, so there is no KL divergence term (GRPO's default, `beta=0.0`).
+In [`GRPOTrainer`], generation and training are sequential: generate a batch, compute the loss, update the weights, repeat. Even in [colocate mode](grpo_trainer#option-1-colocate-mode), one phase must finish before the other begins. In [`AsyncGRPOTrainer`], a rollout worker generates and scores completions in a background process while the training loop computes the loss and updates the model. To understand how it works, it can be broken down into three main steps: **Generating completions**, **computing the advantage**, and **computing the loss**. There is no reference model, so there is no KL divergence term (GRPO's default, `beta=0.0`).
 
 ### Generating completions
 
@@ -97,7 +100,7 @@ $$\hat{A}_{i,t} = \frac{r_i - \text{mean}(\mathbf{r})}{\text{std}(\mathbf{r})}$$
 
 There is no `scale_rewards` option: the advantage is always scaled by the group's standard deviation. A completion for which every reward function returned `None` is left out of the group's mean and standard deviation and gets an advantage of zero.
 
-A group whose rewards are all equal is dropped: with the default advantage it is zero everywhere, so training on it would cost a forward and backward pass and move nothing. The fraction of such groups is logged as `frac_reward_zero_std`. The step is filled from the groups that are kept, so many dropped groups means more generation per step. A dropped group still counts toward the epoch, which stays one pass over the prompts.
+A group whose rewards are all equal is dropped: with the default advantage it is zero everywhere, so training on it would cost a forward and backward pass and move nothing. The fraction of such groups is logged as `frac_zero_std_groups`. The step is filled from the groups that are kept, so many dropped groups means more generation per step. A dropped group still counts toward the epoch, which stays one pass over the prompts.
 
 ### Computing the loss
 
@@ -144,11 +147,11 @@ While training, we record the following metrics:
 - `tools/failure_frequency`: The fraction of tool calls that failed (the tool was not found or raised an exception), over every tool call, including the groups that are then dropped. It is NaN in a logging window with no tool call, where GRPO logs `0.0`. Logged only when the trainer has tools.
 - `rewards/{reward_func_name}/mean`: The average reward from a specific reward function, over every completion it scored, including the groups that are then dropped. When an environment owns the reward via `get_reward`, `{reward_func_name}` is the environment's class name.
 - `rewards/{reward_func_name}/group_std`: The standard deviation of the reward from a specific reward function, computed within each group and averaged over the trained samples.
-- `reward`: The overall average reward after summing rewards across functions, over every scored completion, including the groups that are then dropped. It is the policy's reward, so it is the one to track: `reward_kept` leaves out the groups whose rewards are all equal.
+- `reward`: The overall average reward after summing rewards across functions, over every scored completion, including the groups that are then dropped. It is the policy's reward, so it is the one to track: `reward_trained` leaves out the groups whose rewards are all equal.
 - `reward_group_std`: The standard deviation of summed rewards across functions, computed within each group and averaged over the trained samples. It is what the advantage is divided by, unlike GRPO's `reward_std`, which is taken over the whole batch.
-- `reward_kept`: The average reward of the trained samples, which excludes the dropped groups.
-- `reward_dropped`: The average reward of the groups that were dropped, the reward they are stuck at. See [Saturation and duplicates](#saturation-and-duplicates) to read it with `frac_reward_zero_std` and `reward`.
-- `frac_reward_zero_std`: The fraction of groups with a reward std of zero (all answers are correct or incorrect), or with fewer than two scorable completions. These groups are dropped.
+- `reward_trained`: The average reward of the samples the trainer trained on. It leaves out the groups whose rewards are all equal and the samples dropped for exceeding `max_staleness`.
+- `reward_zero_std_groups`: The average reward of the groups whose rewards are all equal, which are dropped: the reward they are stuck at. See [Saturation and duplicates](#saturation-and-duplicates) to read it with `frac_zero_std_groups` and `reward`.
+- `frac_zero_std_groups`: The fraction of groups with a reward std of zero (all answers are correct or incorrect), or with fewer than two scorable completions. These groups are dropped.
 - `sampling/sampling_logp_difference/mean`: The average absolute difference between the log probabilities returned by the sampler (vLLM) and the ones recomputed by the training model, over trained tokens.
 - `sampling/sampling_logp_difference/max`: The largest such absolute difference.
 - `sampling/importance_sampling_ratio/min`: The smallest importance sampling ratio  \\( r_{i,t}(\theta) \\) between the model and the sampler, over trained tokens, before the tokens outside `[vllm_importance_sampling_clip_min, vllm_importance_sampling_clip_max]` are dropped.
@@ -256,7 +259,7 @@ Units:
 The trainer generates with a vLLM server, which it reaches at `vllm_server_base_url` (`http://localhost:8000` by default):
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --api-server-count 8 \
@@ -285,7 +288,7 @@ Three limits decide how many rollouts run at once. The first two adapt on their 
 **Resources.** `max_concurrent_rollouts` (`512` by default) is the upper limit on rollouts running at once. It's the one limit you set yourself, because the trainer can't see what your environments and tools can handle. Each running rollout uses an environment, can run synchronous tool calls on a thread pool of this size, and keeps a connection open to the vLLM server. Set it to what those can handle, for example the number of sessions your environment server accepts:
 
 ```python
-from trl.experimental.async_grpo import AsyncGRPOConfig
+from trl import AsyncGRPOConfig
 
 training_args = AsyncGRPOConfig(
     ...,
@@ -324,14 +327,14 @@ The policy learns from the differences between the rollouts of a group: each adv
 
 | metric | question |
 | --- | --- |
-| `frac_reward_zero_std` | what share of groups carry no signal |
-| `reward_dropped` | where those groups are stuck: their mean reward. With 0/1 rewards it is the share of them in which every rollout passed, so 0.9 means that almost all of them are solved, and 0.1 that almost all of them fail every rollout |
+| `frac_zero_std_groups` | what share of groups carry no signal |
+| `reward_zero_std_groups` | where those groups are stuck: their mean reward. With 0/1 rewards it is the share of them in which every rollout passed, so 0.9 means that almost all of them are solved, and 0.1 that almost all of them fail every rollout |
 | `reward` | how well the policy does over every scored group, dropped ones included |
 | `completions/duplicate_frac` | whether sampling still gives different rollouts for the same prompt |
 
 Read the first three together, against the range of your reward:
 
-| `frac_reward_zero_std` | `reward_dropped` | `reward` | diagnosis | what to do |
+| `frac_zero_std_groups` | `reward_zero_std_groups` | `reward` | diagnosis | what to do |
 | --- | --- | --- | --- | --- |
 | low | any (noisy over few groups) | any | **healthy**: most groups produce a gradient | nothing |
 | climbing | near the top of the range | climbing | **saturating at the top**: the prompts have become too easy for the policy, which is how a successful run usually ends | stop the run, or move to harder prompts |
@@ -339,7 +342,7 @@ Read the first three together, against the range of your reward:
 | climbing | falling | falling | **regression**: groups that used to pass now fail together | check `completions/duplicate_frac` and `entropy` for a collapse |
 | high | in the middle | any | **a mix**: with 0/1 rewards, some prompts are too easy and others too hard. With partial-credit rewards, groups can also be stuck on the same partial score | read the rollouts |
 
-`completions/duplicate_frac` is the share of rollouts that repeat an earlier rollout of their group token for token, across all of their turns. Identical rollouts get identical rewards, so duplicates also push `frac_reward_zero_std` up.
+`completions/duplicate_frac` is the share of rollouts that repeat an earlier rollout of their group token for token, across all of their turns. Identical rollouts get identical rewards, so duplicates also push `frac_zero_std_groups` up.
 
 | `completions/duplicate_frac` | diagnosis |
 | --- | --- |
@@ -347,7 +350,7 @@ Read the first three together, against the range of your reward:
 | jumps towards `(num_generations - 1) / num_generations` | **sampling is no longer random**: every group comes back as copies of one rollout. For example, a temperature of 0, or data-parallel vLLM engines decoding the same text because they share a sampling seed (the worker sends a unique seed with every request to prevent this) |
 | climbs slowly, with `entropy` falling | **collapse**: the policy is converging onto one answer per prompt |
 
-These metrics are recorded when the worker scores a group, not when its samples are trained on, so they run slightly ahead of training and include groups whose samples are later dropped for exceeding `max_staleness`. A group in which no rollout could be scored, because every reward function returned `None`, is dropped and counted in `frac_reward_zero_std`, but it has no reward, so `reward_dropped` leaves it out.
+These metrics are recorded when the worker scores a group, not when its samples are trained on, so they run slightly ahead of training and include groups whose samples are later dropped for exceeding `max_staleness`. A group in which no rollout could be scored, because every reward function returned `None`, is dropped and counted in `frac_zero_std_groups`, but it has no reward, so `reward_zero_std_groups` leaves it out.
 
 ### Tree packing
 
@@ -382,6 +385,9 @@ A few consequences:
 - **Nothing shared is plain packing**: every sample is then its own segment, which is ordinary padding-free packing.
 - **Only K/V is duplicated**: a shared prefix is gathered once per descendant segment, which is about what unpacked training would hold, and small with grouped-query attention.
 - **Gated DeltaNet hybrids are supported** (Qwen3.5, Qwen3.6, Qwen3-Next, ...): their convolution reads each token's own predecessors, and their chunked delta rule starts each segment from its parent's final state.
+- **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
+- **LFM2 is supported**: its short convolutions read each token's own predecessors.
+- **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 
@@ -397,7 +403,7 @@ The batch metrics compose: one step holds `gradient_accumulation_steps × num_pr
 Top-k and top-p renormalize the sampling distribution over a restricted candidate set rather than the whole vocabulary. The server's log-probabilities reflect that (`--logprobs-mode processed_logprobs`), so the trainer has to normalize over the same set, otherwise every importance ratio is biased: a token's probability under the whole vocabulary is lower than under the candidate set it was drawn from ([DeepSeek-V3.2](https://huggingface.co/papers/2512.02556), section 3.1). With `top_p < 1` or `top_k > 0`, the worker asks the server for the candidate set of each sampled token and the trainer renormalizes its log-probabilities over it. This needs two more server flags, and `top_k` has to be set, since vLLM bounds the size of the candidate set with it:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --api-server-count 8 \
@@ -407,7 +413,7 @@ VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
 ```
 
 ```python
-from trl.experimental.async_grpo import AsyncGRPOConfig
+from trl import AsyncGRPOConfig
 
 training_args = AsyncGRPOConfig(
     ...,
@@ -425,7 +431,7 @@ We support tight integration with the 🤗 PEFT library, letting you train adapt
 ```python
 from datasets import load_dataset
 from peft import LoraConfig
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 from trl.rewards import accuracy_reward
 
 if __name__ == "__main__":
@@ -443,10 +449,9 @@ if __name__ == "__main__":
 Every weight sync has to get the updated policy to the server. By default the trainer merges the adapter into the base model and sends the full merged weights, which is around 15 GB for a 7B model on every sync. Start the vLLM server with `--enable-lora` and it sends only the adapter instead, about 160 MB at `r=32`:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve <model_name> \
+VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
-    --api-server-count 8 \
     --max-model-len 4096 \
     --enable-lora \
     --max-lora-rank 32 \
@@ -454,6 +459,8 @@ VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve <model_name
 ```
 
 `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` exposes the endpoint the trainer posts each new adapter to. Keep `--weight-transfer-config` even with `--enable-lora`: the trainer only chooses a sync mode when it starts, by which point the server is already up, and merged sync is the fallback.
+
+vLLM doesn't start when `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` is combined with more than one API server, so leave `--api-server-count 8` out of this command. With a single API server, the top log-probabilities requested by score centering halve generation throughput (see [Configuring the vLLM server](#configuring-the-vllm-server)). To avoid that, train with `score_centering=False` or use merged sync, which works with `--api-server-count 8`.
 
 `--max-lora-rank` must be one of `1, 8, 16, 32, 64, 128, 256, 320, 512`. It sets the highest rank the server can serve rather than the rank it will serve, so an `r=4` adapter works fine under `8`. `--max-loras` must be at least `max_staleness + 2`: the trainer keeps `max_staleness + 1` adapter versions registered so a rollout that started under an older policy can finish under it instead of switching policies mid-generation, and each sync loads the next version before it unloads the oldest. The trainer checks both values when it starts and tells you what to restart the server with.
 
@@ -467,7 +474,7 @@ vLLM loads adapters from disk rather than over the network, so the trainer write
 
 ### Using a custom reward function
 
-The [`experimental.async_grpo.AsyncGRPOTrainer`] supports using custom reward functions. To ensure compatibility, your reward function must satisfy the following requirements:
+The [`AsyncGRPOTrainer`] supports using custom reward functions. To ensure compatibility, your reward function must satisfy the following requirements:
 
 Reward functions can be either synchronous Python callables or asynchronous `async def` coroutines. When you provide multiple reward functions, they run concurrently: asynchronous ones are awaited together and synchronous ones run in threads, so their latency overlaps.
 
@@ -487,6 +494,8 @@ Reward functions can be either synchronous Python callables or asynchronous `asy
 > Reward functions run in the rollout worker, a separate process, so everything passed to it is **pickled**. Each reward function, tool, and `environment_factory` (and anything they close over) must be picklable: use a module-level function, [`functools.partial`](https://docs.python.org/3/library/functools.html#functools.partial), or a **callable class instance**. Lambdas and closures raise a `TypeError` at `trainer.train()`. This is a difference from [`GRPOTrainer`], where reward functions are called in-process and closures work.
 >
 > The rollout process also runs with `CUDA_VISIBLE_DEVICES=""`, so it cannot use the GPU. A GPU-backed reward model (e.g. an `AutoModelForSequenceClassification` scorer) loads without error but silently falls back to the CPU. Keep reward functions lightweight (verifiers like `accuracy_reward`, format or length checks). If you need a GPU reward model, serve it behind its own inference engine (vLLM, TGI, ...) on separate GPUs and have a picklable reward function call it over HTTP.
+>
+> The rollout worker is a daemonic process, so reward functions, tools and environments cannot start child processes with `multiprocessing` (a `Pool` or `ProcessPoolExecutor` fails with `daemonic processes are not allowed to have children`). Use threads, `async` functions or `subprocess` instead.
 
 #### Example 1: Reward longer completions
 
@@ -572,11 +581,11 @@ You can test this function as follows:
 
 #### Example 4: Multi-task reward functions
 
-Below is an example of using multiple reward functions in the [`experimental.async_grpo.AsyncGRPOTrainer`]. In this example, we define two task-specific reward functions: `math_reward_func` and `coding_reward_func`. The `math_reward_func` rewards math problems based on their correctness, while the `coding_reward_func` rewards coding problems based on whether the solution works.
+Below is an example of using multiple reward functions in the [`AsyncGRPOTrainer`]. In this example, we define two task-specific reward functions: `math_reward_func` and `coding_reward_func`. The `math_reward_func` rewards math problems based on their correctness, while the `coding_reward_func` rewards coding problems based on whether the solution works.
 
 ```python
 from datasets import Dataset
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 
 # Define a dataset that contains both math and coding problems
 dataset = Dataset.from_list(
@@ -627,13 +636,13 @@ if __name__ == "__main__":
     trainer.train()
 ```
 
-In this example, the `math_reward_func` and `coding_reward_func` are designed to work with a mixed dataset that contains both math and coding problems. The `task` column in the dataset is used to determine which reward function to apply to each problem. If there is no relevant reward function for a sample in the dataset, the reward function will return `None`, and the [`experimental.async_grpo.AsyncGRPOTrainer`] will continue with the valid functions and tasks. This allows the [`experimental.async_grpo.AsyncGRPOTrainer`] to handle multiple reward functions with different applicability.
+In this example, the `math_reward_func` and `coding_reward_func` are designed to work with a mixed dataset that contains both math and coding problems. The `task` column in the dataset is used to determine which reward function to apply to each problem. If there is no relevant reward function for a sample in the dataset, the reward function will return `None`, and the [`AsyncGRPOTrainer`] will continue with the valid functions and tasks. This allows the [`AsyncGRPOTrainer`] to handle multiple reward functions with different applicability.
 
-Note that the [`experimental.async_grpo.AsyncGRPOTrainer`] will ignore the `None` rewards returned by the reward functions and only consider the rewards returned by the relevant functions. This ensures that the model is trained on the relevant tasks and ignores the tasks for which there is no relevant reward function.
+Note that the [`AsyncGRPOTrainer`] will ignore the `None` rewards returned by the reward functions and only consider the rewards returned by the relevant functions. This ensures that the model is trained on the relevant tasks and ignores the tasks for which there is no relevant reward function.
 
 #### Example 5: Asynchronous reward functions
 
-Custom reward functions can also be defined as `async def` coroutines. This is useful if your reward depends on slow I/O (for example, calling a remote service). When you pass multiple async reward functions, [`experimental.async_grpo.AsyncGRPOTrainer`] executes them concurrently so their latency overlaps.
+Custom reward functions can also be defined as `async def` coroutines. This is useful if your reward depends on slow I/O (for example, calling a remote service). When you pass multiple async reward functions, [`AsyncGRPOTrainer`] executes them concurrently so their latency overlaps.
 
 Below is a minimal example of an async reward function that simulates an I/O-bound operation:
 
@@ -649,10 +658,10 @@ async def async_reward_func(prompts, completions, **kwargs):
 
 #### Passing the reward function to the trainer
 
-To use your custom reward function, pass it to the [`experimental.async_grpo.AsyncGRPOTrainer`] as follows:
+To use your custom reward function, pass it to the [`AsyncGRPOTrainer`] as follows:
 
 ```python
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 
 trainer = AsyncGRPOTrainer(
     reward_funcs=reward_func,
@@ -663,7 +672,7 @@ trainer = AsyncGRPOTrainer(
 You can pass several reward functions as a list; this list may include both synchronous and asynchronous functions:
 
 ```python
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 
 trainer = AsyncGRPOTrainer(
     reward_funcs=[reward_func, async_reward_func1, async_reward_func2],
@@ -675,7 +684,7 @@ and the reward will be computed as the sum of the rewards from each function.
 
 ### Customizing the rollout loop
 
-Generation, rewards, advantages and filtering run in the rollout process, in [`experimental.async_grpo.AsyncRolloutLoop`]. To change one of them, subclass the loop, override the method for that step, and set the subclass as `loop_cls` on a trainer subclass. The trainer's constructor doesn't change.
+Generation, rewards, advantages and filtering run in the rollout process, in [`~trainer.async_grpo_trainer.AsyncRolloutLoop`]. To change one of them, subclass the loop, override the method for that step, and set the subclass as `loop_cls` on a trainer subclass. The trainer's constructor doesn't change.
 
 | Method | Called | Default |
 |---|---|---|
@@ -692,7 +701,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer, AsyncRolloutLoop
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl.trainer.async_grpo_trainer import AsyncRolloutLoop
 
 
 @dataclass
@@ -718,7 +728,9 @@ class CurriculumTrainer(AsyncGRPOTrainer):
     loop_cls = CurriculumRolloutLoop
 ```
 
-Rewards are summed over `reward_funcs`, environments that define `get_reward`, and the `reward` a custom `generate_one` sets on its [`experimental.async_grpo.Rollout`]: to score with a judge, pass an async reward function, or score inside `generate_one`. `compute_advantages` runs for every group, including one that is then dropped because all its scored rewards are equal; the drop looks at the rewards, not at the advantages. The loop is built in a spawned process, so define the subclass at module level and keep the training code under `if __name__ == "__main__":`. Create clients in `setup`, which runs on the loop's event loop, rather than overriding `__init__`. A prompt that `filter_prompt` rejects is skipped for that epoch and counts toward it, like a dropped group. If it rejects every prompt of an epoch, the loop raises.
+For a larger example, [`async_grpo_s3_aggregation`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_s3_aggregation) trains a multi-agent team: its `generate_one` runs a whole team episode (several agents sampling through `generate_one_turn` and messaging each other) as one rollout, and its `compute_advantages` and `compute_loss` make every team count equally in the loss.
+
+Rewards are summed over `reward_funcs`, environments that define `get_reward`, and the `reward` a custom `generate_one` sets on its [`~trainer.async_grpo_trainer.Rollout`]: to score with a judge, pass an async reward function, or score inside `generate_one`. `compute_advantages` runs for every group, including one that is then dropped because all its scored rewards are equal; the drop looks at the rewards, not at the advantages. The loop is built in a spawned process, so define the subclass at module level and keep the training code under `if __name__ == "__main__":`. Create clients in `setup`, which runs on the loop's event loop, rather than overriding `__init__`. A prompt that `filter_prompt` rejects is skipped for that epoch and counts toward it, like a dropped group. If it rejects every prompt of an epoch, the loop raises.
 
 ### Resuming from a checkpoint
 
@@ -738,7 +750,7 @@ They compose — you can pass standalone `tools` alongside an `environment_facto
 The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent:
 
 ```python
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 
 trainer = AsyncGRPOTrainer(
     tools=[tool1, tool2],
@@ -754,12 +766,12 @@ The model calls a tool by its name, so each tool is registered under its `__name
 > [!TIP]
 > The tool call loop requires the chat template to be *prefix-preserving* (appending a tool message must not change how earlier messages are rendered). For known model families (e.g. Qwen3, DeepSeek-V3), TRL automatically swaps in a patched training template when tools are enabled. See [Chat Templates](chat_templates#training-templates) for the full list.
 
-Use `max_tool_calling_iterations` in the [`experimental.async_grpo.AsyncGRPOConfig`] to cap the number of tool-calling turns. By default there is no limit, and generation stops when the model produces a response turn with no tool calls.
+Use `max_tool_calling_iterations` in the [`AsyncGRPOConfig`] to cap the number of tool-calling turns. By default there is no limit, and generation stops when the model produces a response turn with no tool calls.
 
 Example:
 
 ```python
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 
 def multiply(a: int, b: int) -> int:
     """
@@ -795,14 +807,17 @@ trainer = AsyncGRPOTrainer(
 
 ### Environments
 
-You can also provide tools through `environment_factory`. In this mode, [`experimental.async_grpo.AsyncGRPOTrainer`] creates one environment instance per rollout and exposes the environment's public methods as tools.
+You can also provide tools through `environment_factory`. In this mode, [`AsyncGRPOTrainer`] creates one environment instance per rollout and exposes the environment's public methods as tools.
+
+> [!NOTE]
+> The trainer keeps one environment instance per running rollout, reused between rollouts, so up to `max_concurrent_rollouts` instances exist at once. If each instance opens a session on a remote environment server (as with [OpenEnv](openenv)), that server must accept that many concurrent sessions. See [Server concurrency](openenv#server-concurrency).
 
 When you use an `environment_factory`, the environment owns the data: there is no external `train_dataset`. On each rollout, `reset()` produces the task — self-sampling from a corpus the environment holds, or generating a state procedurally — and returns the prompt. `max_steps` sets the training length. The following is a minimal example of an environment that self-samples a target and exposes an `increment` method (exposed as a tool).
 
 ```python
 import random
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 
 class IncrementEnv:
     # Reserved methods
@@ -853,7 +868,7 @@ Instead of letting the environment self-sample, you can provide an external `tra
 
 ```python
 from datasets import Dataset
-from trl.experimental.async_grpo import AsyncGRPOTrainer
+from trl import AsyncGRPOTrainer
 
 # Each row carries the prompt and the task data (here, the counter target to reach).
 dataset = Dataset.from_dict(
@@ -908,7 +923,7 @@ To train on a mix of tasks in a single run (e.g. a coding task and a game), pass
 import random
 
 from datasets import Dataset
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 
 
 class CodingEnv:
@@ -979,18 +994,18 @@ Vision-language models (Qwen3.5, Qwen3.6, Qwen3-VL, ...) can be trained on **tex
 
 ## AsyncGRPOTrainer
 
-[[autodoc]] trl.experimental.async_grpo.AsyncGRPOTrainer
+[[autodoc]] AsyncGRPOTrainer
     - train
     - save_model
     - push_to_hub
 
 ## AsyncGRPOConfig
 
-[[autodoc]] trl.experimental.async_grpo.AsyncGRPOConfig
+[[autodoc]] AsyncGRPOConfig
 
 ## AsyncRolloutLoop
 
-[[autodoc]] trl.experimental.async_grpo.AsyncRolloutLoop
+[[autodoc]] trl.trainer.async_grpo_trainer.AsyncRolloutLoop
     - filter_prompt
     - generate_one
     - generate_one_turn
@@ -1000,13 +1015,13 @@ Vision-language models (Qwen3.5, Qwen3.6, Qwen3-VL, ...) can be trained on **tex
 
 ## Rollout
 
-[[autodoc]] trl.experimental.async_grpo.Rollout
+[[autodoc]] trl.trainer.async_grpo_trainer.Rollout
 
 ## TurnRecord
 
-[[autodoc]] trl.experimental.async_grpo.async_grpo_trainer.TurnRecord
+[[autodoc]] trl.trainer.async_grpo_trainer.TurnRecord
 
 ## RolloutGroup
 
-[[autodoc]] trl.experimental.async_grpo.async_grpo_trainer.RolloutGroup
+[[autodoc]] trl.trainer.async_grpo_trainer.RolloutGroup
 

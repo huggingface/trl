@@ -15,13 +15,13 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from ...trainer.base_config import _BaseConfig
+from .base_config import _BaseConfig
 
 
 @dataclass
 class AsyncGRPOConfig(_BaseConfig):
     r"""
-    Configuration class for the [`experimental.async_grpo.AsyncGRPOTrainer`].
+    Configuration class for the [`AsyncGRPOTrainer`].
 
     This class includes only the parameters that are specific to asynchronous GRPO training. For a full list of
     training arguments, please refer to the [`~transformers.TrainingArguments`] documentation. Note that default values
@@ -78,7 +78,9 @@ class AsyncGRPOConfig(_BaseConfig):
             Additional keyword arguments to pass to the `apply_chat_template` function when generating completions.
         max_tool_calling_iterations (`int`, *optional*):
             Maximum number of tool-calling turns when training an agent. If `None`, there is no limit and generation
-            stops when the model generates a response turn with no tool calls.
+            stops when the model generates a response turn with no tool calls. When the limit is reached, the tool
+            calls of the last generated turn are not executed and the completion ends with that turn, so a final tool
+            call (for example one that submits an answer) is never executed.
 
         > Parameters that control the vLLM server
 
@@ -287,7 +289,9 @@ class AsyncGRPOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Maximum number of tool-calling turns when training an agent. If `None`, there is no limit and "
-            "generation stops when the model generates a response turn with no tool calls."
+            "generation stops when the model generates a response turn with no tool calls. When the limit is "
+            "reached, the tool calls of the last generated turn are not executed and the completion ends with that "
+            "turn, so a final tool call (for example one that submits an answer) is never executed."
         },
     )
 

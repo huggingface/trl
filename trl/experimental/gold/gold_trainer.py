@@ -881,8 +881,14 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         row_sums.scatter_add_(0, indices[0], vals)
         vals = vals / row_sums[indices[0]].clamp_min(torch.finfo(vals.dtype).eps)
 
+    # Indices are bounds-filtered above, so skip torch's invariant checks (see #8384)
     sparse = torch.sparse_coo_tensor(
-        indices, vals, (student_vocab_size, teacher_vocab_size), device=device, dtype=torch.float32
+        indices,
+        vals,
+        (student_vocab_size, teacher_vocab_size),
+        device=device,
+        dtype=torch.float32,
+        check_invariants=False,
     ).coalesce()
     _SPARSE_PROJ_CACHE[key] = sparse
     return sparse
@@ -1065,6 +1071,7 @@ class XTokenLoss(nn.Module):
                     projection.values()[keep],
                     (self.student_vocab_size, top_idx.numel()),
                     device=device,
+                    check_invariants=False,
                 ).coalesce()
 
         kd_terms = []
@@ -1471,6 +1478,22 @@ class GOLDTrainer(SFTTrainer):
             if args.xtoken_loss_type != "none"
             else None
         )
+
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
+        # transformers 5.24.0 on, loading them with Flash Attention raises
+        if (
+            self._is_vision_dataset
+            and Version(transformers.__version__) < Version("5.24.0")
+            and teacher_model.config.model_type
+            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+            and "flash" in teacher_model.config.get_text_config()._attn_implementation
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
+                "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                "`teacher_model_init_kwargs` instead."
+            )
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
