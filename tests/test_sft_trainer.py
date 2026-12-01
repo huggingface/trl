@@ -2793,6 +2793,32 @@ class TestSFTTrainer(TrlTestCase):
         assert "<|im_start|>USER" in processor.decode(batch["input_ids"][0])
 
     @pytest.mark.parametrize(
+        "dataset_config", ["conversational_language_modeling", "conversational_prompt_completion"]
+    )
+    @require_vision
+    def test_vlm_with_tools(self, dataset_config):
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_config, split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        dataset = dataset.add_column("tools", [json.dumps([tool])] * len(dataset))
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
+
+    @pytest.mark.parametrize(
         "model_id",
         [
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
