@@ -1049,6 +1049,18 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         assert trainer.eos_token_ids == [1, 107]
         assert trainer.model.generation_config.eos_token_id == [1, 107]
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.11.0"),
+        reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+    )
+    def test_init_raises_when_the_model_does_not_support_flash_attention(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                train_dataset=dataset,
+            )
+
     def _train_one_step_and_save(self, fsdp=False):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
