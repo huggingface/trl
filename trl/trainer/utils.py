@@ -1840,6 +1840,10 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     config = model.config.get_text_config()
     if config.model_type not in _FLOPS_PER_TOKEN_MODEL_TYPES:
         return None
+    # Before transformers 5.0, each MoE model lays out its experts its own way (one module per expert, or GraniteMoE's
+    # `input_linear`), so the routed experts below can't be told apart
+    if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
+        return None
 
     # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
     # first dimension, and a token only goes through `num_experts_per_tok` of them.
@@ -1849,8 +1853,6 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
         if param is embedding or param.ndim < 2 or name.endswith("bias"):
             continue
         if ".experts." in name:
-            if param.ndim != 3:  # one module per expert, as before transformers 5.0
-                return None
             weight_flops += 2 * param.numel() * config.num_experts_per_tok // param.shape[0]
         else:
             weight_flops += 2 * param.numel()
