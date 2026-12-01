@@ -18,7 +18,7 @@
 #     "trackio",
 #     "datasets",
 #     "peft",
-#     "openenv==0.7.0",
+#     "openenv==0.15.0",
 # ]
 # ///
 
