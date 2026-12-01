@@ -1225,6 +1225,20 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         )
         assert isinstance(trainer.model, transformers.Qwen3VLForConditionalGeneration)
 
+    def test_init_vlm_with_per_sub_config_attn_implementation(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        attn_implementation = "kernels-community/flash-attn3"
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        assert trainer.model.config.get_text_config()._attn_implementation == attn_implementation
+
     def test_router_aux_loss_coef_on_a_dense_model_raises(self):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
