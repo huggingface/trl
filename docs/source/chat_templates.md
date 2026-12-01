@@ -196,7 +196,7 @@ Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so
 
 Patched Idefics2 template. Diff vs `idefics2.jinja`:
 
-Split the assistant message into its own branch so the `&#123;% generation %&#125;` / `&#123;% endgeneration %&#125;` markers wrap the assistant content. This enables `return_assistant_tokens_mask=True` to produce correct masks for SFT assistant-only loss.
+Split the assistant message into its own branch so the `{% generation %}` / `{% endgeneration %}` markers wrap the assistant content. This enables `return_assistant_tokens_mask=True` to produce correct masks for SFT assistant-only loss.
 
 ### `idefics3_training.jinja`
 
