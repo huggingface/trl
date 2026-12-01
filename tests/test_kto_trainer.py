@@ -407,8 +407,8 @@ class TestKTOTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.17.0"),
-                    reason="Qwen4-Exp models were introduced in transformers-5.17.0",
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
             ),
         ],
@@ -1675,8 +1675,8 @@ class TestKTOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.17.0"),
-                    reason="Qwen4-Exp models were introduced in transformers-5.17.0",
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
             ),
             pytest.param(
