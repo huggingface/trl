@@ -801,6 +801,8 @@ llama3_chat_template = (_CHAT_TEMPLATES_DIR / "llama3.jinja").read_text(encoding
 
 llama3_1_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1.jinja").read_text(encoding="utf-8")
 
+llama3_1_v2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2.jinja").read_text(encoding="utf-8")
+
 llama3_2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2.jinja").read_text(encoding="utf-8")
 
 llava_next_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next.jinja").read_text(encoding="utf-8")
@@ -1473,6 +1475,8 @@ llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
 
+llama3_1_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2_training.jinja").read_text(encoding="utf-8")
+
 llama3_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2_training.jinja").read_text(encoding="utf-8")
 
 llava_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next_training.jinja").read_text(encoding="utf-8")
@@ -1819,6 +1823,9 @@ def get_training_chat_template(
 
     if chat_template == llama3_1_chat_template:
         return llama3_1_training_chat_template
+
+    if chat_template == llama3_1_v2_chat_template:
+        return llama3_1_v2_training_chat_template
 
     if chat_template == llama3_2_chat_template:
         return llama3_2_training_chat_template
