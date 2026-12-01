@@ -339,7 +339,7 @@ jobs:
       - name: Install dependencies
         run: |
           source .venv/bin/activate
-          uv pip install ".[dev]" "transformers!=5.25.0"  # 5.25.0 leaves test_fused_lm_head's split model without some gradients
+          uv pip install ".[dev]"
 
       - name: Run distributed tests
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
@@ -479,7 +479,7 @@ jobs:
         run: |
           source .venv/bin/activate
           uv pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.2
-          uv pip install ".[dev]" "transformers!=5.25.0"  # 5.25.0 leaves test_fused_lm_head's split model without some gradients
+          uv pip install ".[dev]"
 
       - name: Check the ROCm build of torch
         run: |
