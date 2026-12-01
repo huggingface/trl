@@ -1225,6 +1225,10 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         )
         assert isinstance(trainer.model, transformers.Qwen3VLForConditionalGeneration)
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
     def test_init_vlm_with_per_sub_config_attn_implementation(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         attn_implementation = "kernels-community/flash-attn3"
