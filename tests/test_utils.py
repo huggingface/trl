@@ -2440,17 +2440,38 @@ class TestComputeFlopsPerToken(TrlTestCase):
         ("model_id", "num_full_attention_layers"),
         [
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", 1, id="gemma2"),  # alternating `layer_types`
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM-2.5", 1, id="lfm2.5"),  # convolution layers
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", 0, id="mistral0.1"),  # window everywhere
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-nano",  # Mamba layers
+                1,
+                id="nemotron3-nano",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.13.0"),
+                    reason="Nemotron-H layers are named `full_attention` and `linear_attention` from transformers-5.13.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",  # linear attention layers
+                1,
+                id="qwen3.5-nothink",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
         ],
     )
-    def test_sliding_window_caps_attention(self, model_id, num_full_attention_layers):
-        # Beyond the window, only the full-attention layers keep growing with `seq_len`.
+    def test_only_attention_layers_grow_with_seq_len(self, model_id, num_full_attention_layers):
+        # Past every window, only the full-attention layers keep growing with `seq_len`: sliding-window layers are
+        # capped, and linear attention, Mamba and convolution layers have no attention score.
         model = AutoModelForCausalLM.from_pretrained(model_id)
-        cfg = model.config
-        f_lo = compute_flops_per_token(model, cfg.sliding_window)
-        f_hi = compute_flops_per_token(model, 2 * cfg.sliding_window)
+        cfg = model.config.get_text_config()
+        seq_len = 32768
+        f_lo = compute_flops_per_token(model, seq_len)
+        f_hi = compute_flops_per_token(model, 2 * seq_len)
         attn_per_position = 2 * 2 * cfg.num_attention_heads * cfg.head_dim
-        assert f_hi - f_lo == 3 * attn_per_position * cfg.sliding_window * num_full_attention_layers
+        assert f_hi - f_lo == 3 * attn_per_position * seq_len * num_full_attention_layers
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
@@ -2500,11 +2521,11 @@ class TestComputeFlopsPerToken(TrlTestCase):
         "model_id",
         [
             pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",  # linear attention, shared experts
-                id="qwen3.6-moe",
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",  # per-layer `head_dim`
+                id="gemma4",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
                 ),
             ),
         ],
