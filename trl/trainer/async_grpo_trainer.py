@@ -1257,7 +1257,7 @@ class AsyncRolloutLoop:
                     if starts_group and not self._fits_token_allowance():
                         break
                     group_id, row_index, row = next(work_iter)
-                    # rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
+                    # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
                     if row is None:
                         self._put_in_buffer(group_id)
                         await asyncio.sleep(0)
