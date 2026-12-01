@@ -479,7 +479,7 @@ jobs:
         run: |
           source .venv/bin/activate
           uv pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.2
-          uv pip install ".[dev]"
+          uv pip install ".[dev]" "transformers!=5.25.0"  # 5.25.0 leaves test_fused_lm_head's split model without some gradients
 
       - name: Check the ROCm build of torch
         run: |
