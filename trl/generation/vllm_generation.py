@@ -17,6 +17,7 @@
 import logging
 import math
 import os
+import shutil
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.tensor import DTensor
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, ProcessorMixin, is_bitsandbytes_available
 from transformers.utils import (
     is_peft_available,
@@ -143,6 +145,224 @@ if is_bitsandbytes_available():
     import bitsandbytes as bnb
 
 
+VLLM_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
+
+
+def round_lora_rank(adapter_rank: int) -> int:
+    """
+    Round a LoRA rank up to the smallest `max_lora_rank` vLLM accepts.
+
+    `max_lora_rank` is a capacity bound rather than the served rank, so an `r=4` adapter is served correctly under `8`.
+
+    Args:
+        adapter_rank (`int`):
+            Rank of the adapter to serve.
+
+    Returns:
+        `int`:
+            Smallest value in `VLLM_LORA_RANKS` greater than or equal to `adapter_rank`.
+
+    Examples:
+
+    ```python
+    >>> round_lora_rank(4)
+    8
+    ```
+    """
+    for rank in VLLM_LORA_RANKS:
+        if rank >= adapter_rank:
+            return rank
+    raise ValueError(
+        f"LoRA rank {adapter_rank} is larger than the largest rank vLLM can serve ({VLLM_LORA_RANKS[-1]}). Lower `r` "
+        f"(and `rank_pattern`) to sync the adapter to vLLM, or sync merged weights instead."
+    )
+
+
+def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
+    """
+    Return the active adapter's config, checking it can be served as a plain vLLM LoRA adapter.
+
+    vLLM's LoRA manager only knows about `lora_A` / `lora_B` deltas on a fixed set of linear layers. Anything else a
+    PEFT config can express — fully-trained modules, DoRA magnitudes, trained biases, fused-MoE parameter LoRA — has no
+    home in the adapter checkpoint vLLM loads, and is silently ignored (or worse, misread) at serving time. Every such
+    config is rejected here so the caller can fall back to syncing merged weights, which handles all of them.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model whose active adapter is checked.
+
+    Returns:
+        [`~peft.LoraConfig`]:
+            Config of the single active adapter.
+    """
+    if len(model.active_adapters) != 1:
+        raise ValueError(
+            f"Adapter-only vLLM sync serves a single adapter, but {len(model.active_adapters)} are active "
+            f"({model.active_adapters}). Activate one adapter, or sync merged weights instead."
+        )
+    peft_config = model.peft_config[model.active_adapters[0]]
+    if not isinstance(peft_config, LoraConfig):
+        raise ValueError(
+            f"Adapter-only vLLM sync supports LoRA adapters only, got `{type(peft_config).__name__}`. Sync merged "
+            f"weights instead."
+        )
+    if peft_config.modules_to_save:
+        raise ValueError(
+            f"`modules_to_save={peft_config.modules_to_save}` cannot ride in a LoRA adapter: those modules are "
+            f"fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. Sync "
+            f"merged weights instead."
+        )
+    if peft_config.use_dora:
+        raise ValueError(
+            "DoRA adapters are not servable by vLLM: the magnitude vector has no slot in the adapter format. Sync "
+            "merged weights instead."
+        )
+    if peft_config.bias != "none":
+        raise ValueError(
+            f"`bias='{peft_config.bias}'` trains bias terms, which are not part of a LoRA adapter and would be "
+            f"dropped on the way to vLLM. Use `bias='none'`, or sync merged weights instead."
+        )
+    if peft_config.target_parameters:
+        raise ValueError(
+            f"`target_parameters={peft_config.target_parameters}` (fused-MoE parameter LoRA) needs the adapter to be "
+            f"declared with `is_3d_lora_weight=True` against a server started with "
+            f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
+            f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
+        )
+    target_modules = peft_config.target_modules or []
+    if isinstance(target_modules, str):  # a regex matching module names, rather than a collection of them
+        target_modules = [target_modules]
+    if any("lm_head" in module or "embed_tokens" in module for module in target_modules):
+        raise ValueError(
+            f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
+            f"on those layers and drops the head delta from `prompt_logprobs` entirely "
+            f"(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
+            f"every logprob. Sync merged weights instead."
+        )
+    return peft_config
+
+
+def save_lora_adapter(model: "PeftModel", accelerator: "Accelerator", adapter_name: str, dest_dir: str) -> None:
+    """
+    Save one PEFT adapter to `dest_dir`, gathering sharded parameters as needed.
+
+    This is a collective: every process must call it, not only the main one, because materializing a sharded parameter
+    all-gathers across ranks.
+
+    `dest_dir` is named after the adapter and holds `adapter_config.json` at its root, the layout vLLM's filesystem
+    LoRA resolver expects when it serves `<cache_dir>/<adapter_name>`. It is published with an atomic rename, so a
+    server reading it over a shared filesystem never observes a half-flushed adapter.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model holding the adapter.
+        accelerator ([`~accelerate.Accelerator`]):
+            Accelerator whose device sharded parameters are gathered on.
+        adapter_name (`str`):
+            Name of the adapter to save.
+        dest_dir (`str`):
+            Directory the adapter is published to. Replaced if it already exists.
+    """
+    state_dict = {
+        name: param for name, param in model.state_dict().items() if "lora_" in name and f".{adapter_name}." in name
+    }
+    materialized = {}
+    for name, param in state_dict.items():
+        # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
+        if param.is_cpu:
+            param = param.to(accelerator.device)
+        if isinstance(param, DTensor):  # FSDP2
+            param = param.full_tensor()
+        materialized[name] = param.detach().cpu()
+
+    if not accelerator.is_main_process:
+        return
+    # Staged under a dot-prefixed name: `dest_dir`'s parent is an adapter namespace, so a plain `<name>.tmp` sibling
+    # would be a half-written adapter sitting in it, and a crash mid-save would leak one there permanently.
+    tmp_dir = os.path.join(os.path.dirname(dest_dir), f".{os.path.basename(dest_dir)}.tmp")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    os.makedirs(tmp_dir, exist_ok=True)
+    model.save_pretrained(tmp_dir, selected_adapters=[adapter_name], state_dict=materialized, safe_serialization=True)
+    # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
+    # of the path it is handed.
+    saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
+    shutil.rmtree(dest_dir, ignore_errors=True)
+    os.rename(saved_dir, dest_dir)  # atomic within one filesystem
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def select_adapter_sync(server_info: dict, model: "PeftModel", max_staleness: int) -> bool:
+    """
+    Decide whether weight syncs push the adapter alone instead of merged base weights.
+
+    A pure function of what the server reported and what is about to be trained, so it can be tested with the dict
+    `/server_info` returns rather than with a server. Anything vLLM's adapter format cannot express falls back to the
+    merged path with a warning. A server that is merely misconfigured — too low a rank, too few adapter slots — raises
+    instead, rather than silently syncing 100x the bytes its launch line asked for.
+
+    Args:
+        server_info (`dict`):
+            The server's resolved `vllm_config`, as returned by [`VLLMClient.get_server_info`]. Only `lora_config` and
+            `parallel_config.data_parallel_size` are read.
+        model ([`~peft.PeftModel`]):
+            The PEFT-wrapped model about to be trained.
+        max_staleness (`int`):
+            How many policy versions back a request may still name, which sets how many adapters the server must
+            hold at once.
+
+    Returns:
+        `bool`:
+            Whether syncs should push only the adapter.
+    """
+    # `lora_config` is `None` unless the server was started with `--enable-lora`, making it the capability probe.
+    server_lora_config = server_info["lora_config"]
+    if server_lora_config is None:
+        logger.warning(
+            "Training a PEFT model against a vLLM server started without `--enable-lora`: every weight sync has "
+            "to merge the adapter into the base model and push the full weights. Restart the server with "
+            "`--enable-lora --max-lora-rank <r>` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` in its environment to "
+            "push only the adapter instead (~1% of the bytes)."
+        )
+        return False
+
+    # `/v1/load_lora_adapter` reaches only the data-parallel replica that answered it, leaving the others on
+    # the base model. The merged path has no such problem, so hand data-parallel servers to it.
+    if server_info["parallel_config"]["data_parallel_size"] > 1:
+        logger.warning(
+            "Falling back to merged-weight vLLM sync: the server runs with `--data-parallel-size > 1`, where a "
+            "loaded adapter reaches only the replica that received the request."
+        )
+        return False
+
+    try:
+        peft_config = validate_lora_for_vllm_sync(model)
+    except ValueError as error:
+        logger.warning(f"Falling back to merged-weight vLLM sync. {error}")
+        return False
+
+    # `rank_pattern` can lift individual modules above the base `r`.
+    adapter_rank = max([peft_config.r, *peft_config.rank_pattern.values()])
+    if server_lora_config["max_lora_rank"] < adapter_rank:
+        raise ValueError(
+            f"The adapter has rank {adapter_rank}, but the vLLM server was started with `--max-lora-rank "
+            f"{server_lora_config['max_lora_rank']}`. Restart it with `--max-lora-rank "
+            f"{round_lora_rank(adapter_rank)}`."
+        )
+    # `max_staleness` bounds how many policies back a sample may still be consumed from, so `max_staleness + 1`
+    # adapters can be named by in-flight requests at once. Each sync loads the new version before unloading the one
+    # that just fell out of that window, so the server briefly holds one more — and vLLM does not reject the extra
+    # load, it silently evicts the oldest still-servable adapter.
+    min_loras = max_staleness + 2
+    if server_lora_config["max_loras"] < min_loras:
+        raise ValueError(
+            f"The vLLM server was started with `--max-loras {server_lora_config['max_loras']}`, but "
+            f"`max_staleness={max_staleness}` lets requests still name {min_loras - 1} distinct policy "
+            f"versions, and each sync loads the next one before unloading the oldest. Restart the server with "
+            f"`--max-loras {min_loras}`, or lower `max_staleness`."
+        )
+    return True
+
+
 class VLLMGeneration:
     """Handles vLLM-based generation for trainers.
 
@@ -185,6 +405,9 @@ class VLLMGeneration:
         group_port (`int`, *optional*, defaults to `51216`):
             Port number for the weight update group. This is used to communicate with the vLLM server. Unless the port
             is occupied, there is no need to change it.
+        lora_sync_output_dir (`str`, *optional*, defaults to `"."`):
+            Directory under which the LoRA adapter is saved for the vLLM server to load, when the server was started
+            with `--enable-lora` and only the adapter is synced. The server must be able to read it.
 
         > Parameters for "colocate" vLLM mode:
 
@@ -266,6 +489,7 @@ class VLLMGeneration:
         server_port: int = 8000,
         server_timeout: float = 240.0,
         group_port: int = 51216,
+        lora_sync_output_dir: str = ".",
         # Colocate mode configuration
         tensor_parallel_size: int = 1,
         gpu_memory_utilization: float = 0.9,
@@ -300,6 +524,18 @@ class VLLMGeneration:
         self.server_port = server_port
         self.group_port = group_port
         self.server_timeout = server_timeout
+        # Adapter-only vLLM sync is derived from a PEFT model plus a server started with `--enable-lora`, rather
+        # than configured. Rank 0 probes and broadcasts the answer in `_init_vllm`.
+        self.lora_sync = False
+        # Absolute: the path is resolved by the *server's* process, which has its own working directory and may not
+        # be on this machine. vLLM reads a path it cannot resolve as a Hub repo id, failing deep inside the engine.
+        self._lora_dir = os.path.abspath(os.path.join(lora_sync_output_dir, ".vllm_lora"))
+        # Captured once, so a trainer that later activates another adapter does not ship that one as the policy.
+        self._adapter_name = model.active_adapters[0] if is_peft_model(model) else None
+        # Each sync loads the adapter under a new name, `trl-policy-v{N}`. `lora_name` is the one last loaded, which
+        # generation requests name as their model.
+        self.lora_name = None
+        self._lora_version = 0
 
         # Colocate mode configuration
         self.tensor_parallel_size = tensor_parallel_size
@@ -383,6 +619,28 @@ class VLLMGeneration:
                 self.vllm_client = VLLMClient(
                     base_url=base_url, group_port=self.group_port, connection_timeout=self.server_timeout
                 )
+            # Rank 0 probes the server for the sync mode, which every rank must agree on: one arm runs a collective
+            # adapter save, the other a collective parameter gather, and a split decision hangs both. A failed probe is
+            # broadcast in its place and raised on every rank before rank 0 builds anything else, since raising on
+            # rank 0 alone would leave the others waiting in this collective.
+            if is_peft_model(model):
+                lora_sync = None
+                if accelerator.is_main_process:
+                    try:
+                        # Generation and syncs alternate, so no request names an older adapter: `max_staleness=0`
+                        lora_sync = select_adapter_sync(self.vllm_client.get_server_info(), model, max_staleness=0)
+                    except Exception as error:
+                        lora_sync = error
+                lora_sync = broadcast_object_list([lora_sync], from_process=0)[0]
+                if isinstance(lora_sync, Exception):
+                    raise lora_sync
+                self.lora_sync = lora_sync
+                if lora_sync:
+                    logger.info(
+                        f"Adapter-only vLLM sync enabled: syncs publish the '{self._adapter_name}' adapter as "
+                        f"'trl-policy-v{{N}}' from {self._lora_dir}, which the vLLM server must be able to read."
+                    )
+            if accelerator.is_main_process and not self.lora_sync:
                 self.vllm_client.init_communicator(device=accelerator.device)
 
         elif self.mode == "colocate":
@@ -585,6 +843,35 @@ class VLLMGeneration:
             self._llm_weights_sleeping = False
 
         accelerator = self.accelerator
+
+        if self.lora_sync:
+            version = self._lora_version + 1
+            lora_name = f"trl-policy-v{version}"
+            adapter_dir = os.path.join(self._lora_dir, lora_name)
+            # Every rank calls this, not just rank 0: materializing a sharded adapter parameter is a collective, even
+            # though only the main process writes the files. ZeRO-3 shards are gathered here, FSDP2 ones inside.
+            with self._dist.gather_params([param for param in self.model.parameters() if param.requires_grad]):
+                save_lora_adapter(self.model, accelerator, self._adapter_name, adapter_dir)
+            accelerator.wait_for_everyone()
+            if accelerator.is_main_process:
+                # A previous run against this server may have left an adapter loaded under this name, and loading
+                # over it fails. Missing names are not an error.
+                self.vllm_client.unload_lora_adapter(lora_name)
+                self.vllm_client.load_lora_adapter(lora_name, adapter_dir)
+                # In vLLM's API an adapter is a model name: requests that name it are served with it
+                self.vllm_client.model = lora_name
+                stale_version = version - 1
+                if stale_version > 0:
+                    self.vllm_client.unload_lora_adapter(f"trl-policy-v{stale_version}")
+                # The files outlive the unload by one sync: vLLM resolves `lora_path` lazily inside the engine, where
+                # a missing directory is not a 404 but a fatal `HFValidationError`.
+                if stale_version > 1:
+                    stale_dir = f"trl-policy-v{stale_version - 1}"
+                    shutil.rmtree(os.path.join(self._lora_dir, stale_dir), ignore_errors=True)
+            self._lora_version = version
+            self.lora_name = lora_name
+            # A new adapter name is a new prefix cache namespace, so the cache needs no reset
+            return
 
         if self.mode == "server":
             # The server must know every tensor it is about to receive before the first one is broadcast, so the
