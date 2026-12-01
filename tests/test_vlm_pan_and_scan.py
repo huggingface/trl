@@ -3,15 +3,19 @@ import copy
 import pytest
 import torch
 from datasets import Dataset
-from PIL import Image
 from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
 from trl import DistillationConfig, DistillationTrainer, RLOOConfig, RLOOTrainer
 
+from .testing_utils import require_vision
 
+
+@require_vision
 @pytest.mark.parametrize("pan_and_scan", [False, True])
 @pytest.mark.parametrize("trainer_kind", ["rloo", "distillation"])
 def test_train_gemma_pan_and_scan(tmp_path, pan_and_scan, trainer_kind):
+    from PIL import Image
+
     model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
     processor = AutoProcessor.from_pretrained(
         model_id,
