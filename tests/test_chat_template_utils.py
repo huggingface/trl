@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import transformers
+from huggingface_hub import snapshot_download
 from packaging.version import Version
 from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoProcessor, AutoTokenizer
 
@@ -36,6 +37,8 @@ from trl.chat_template_utils import (
     deepseekv3_v4_chat_template,
     deepseekv3_v5_chat_template,
     deepseekv3_v6_chat_template,
+    deepseekv4_1_flash_1017_chat_template,
+    deepseekv4_1_flash_chat_template,
     gemma4_v2_chat_template,
     gemma4_v3_chat_template,
     gemma4_v4_chat_template,
@@ -62,6 +65,7 @@ from trl.chat_template_utils import (
     laguna_v2_chat_template,
     laguna_v3_chat_template,
     laguna_v4_chat_template,
+    lfm2_2_5_chat_template,
     lfm2_2_5_v2_chat_template,
     lfm2_2_5_v4_chat_template,
     lfm2_2_5_vl_v2_chat_template,
@@ -74,6 +78,9 @@ from trl.chat_template_utils import (
     muse_glimmer_v2_chat_template,
     muse_spark_v2_chat_template,
     muse_spark_v3_chat_template,
+    olmo3_instruct_chat_template,
+    olmo3_instruct_v2_chat_template,
+    olmo3_instruct_v3_chat_template,
     olmo3_think_chat_template,
     olmo3_think_v2_chat_template,
     olmo3_think_v3_chat_template,
@@ -86,19 +93,18 @@ from trl.chat_template_utils import (
     qwen3_6_v2_chat_template,
     qwen3_8_chat_template,
     qwen3_8_v2_chat_template,
-    qwen3_coder_chat_template,
-    qwen3_coder_next_chat_template,
     qwen3_coder_v2_chat_template,
     qwen3_instruct_2507_v2_chat_template,
+    qwen3_template,
     qwen3_thinking_2507_chat_template,
     qwen3_v2_chat_template,
     smollm2_chat_template,
-    smolvlm_v2_chat_template,
+    smolvlm_chat_template,
     supports_tool_calling,
 )
 from trl.data_utils import prepare_multimodal_messages
 
-from .testing_utils import TrlTestCase, require_response_parsing, require_vision
+from .testing_utils import MODEL_REVISIONS, TrlTestCase, require_response_parsing, require_vision
 
 
 def multiply(a: int, b: int) -> int:
@@ -142,10 +148,10 @@ def get_weather(zip_code: str, days: int, threshold: float, metric: bool, fields
 _GLM_TOKENIZER_NAMES = (
     "trl-internal-testing/tiny-Glm4MoeForCausalLM",
     ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template),
-    ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_chat_template),
-    ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_1_chat_template),
-    ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_2_chat_template),
-    ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_3_chat_template),
+    ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_chat_template),
+    ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_1_chat_template),
+    ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_2_chat_template),
+    ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_3_chat_template),
     "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
 )
 
@@ -341,6 +347,15 @@ class TestAddResponseSchema:
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+                lfm2_2_5_chat_template,
+                id="lfm2-2.5-v1",
+                marks=pytest.mark.skipif(
+                    not _SUPPORTS_RESPONSE_TEMPLATE,
+                    reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 lfm2_2_5_v2_chat_template,
                 id="lfm2.5-v2",
                 marks=pytest.mark.skipif(
@@ -510,11 +525,51 @@ class TestAddResponseSchema:
         "tokenizer_name, chat_template",
         [
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template, id="glm4.7"),
-            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_chat_template, id="glm5"),
-            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_1_chat_template, id="glm5.1"),
-            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_2_chat_template, id="glm5.2"),
-            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_3_chat_template, id="glm5.3"),
-            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_3_v2_chat_template, id="glm5.3-v2"),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_chat_template,
+                id="glm5",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_1_chat_template,
+                id="glm5.1",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_2_chat_template,
+                id="glm5.2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_3_chat_template,
+                id="glm5.3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_3_v2_chat_template,
+                id="glm5.3-v2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Glm5NextForConditionalGeneration", None, id="glm5.3-flash"),
             pytest.param(
                 "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
@@ -582,8 +637,7 @@ class TestAddResponseSchema:
         reason="Laguna only gets a new-style response template, which requires transformers>=5.13",
     )
     def test_add_response_schema_laguna(self, chat_template, enable_thinking):
-        # No tiny Laguna model yet: parsing only depends on the rendered text, so borrow a tokenizer
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LagunaForCausalLM")
         tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
         tool_calls = [
@@ -1266,8 +1320,8 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
             pytest.param(
-                ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_v2_chat_template),
-                id="smolvlm-v2",
+                ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
+                id="smolvlm-v1",
             ),
             # Silently drops both tool_calls and tool messages
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
@@ -1613,6 +1667,14 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv3_v6_chat_template), id="deepseek-v3-v6"
         ),
         pytest.param(
+            ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv4_1_flash_chat_template),
+            id="deepseek-v4.1-flash",
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv4_1_flash_1017_chat_template),
+            id="deepseek-v4.1-flash-1017",
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-DiffusionGemmaForBlockDiffusion",
             id="diffusion-gemma",
             marks=[
@@ -1731,35 +1793,35 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ),
         ),
         pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_chat_template),
+            ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_chat_template),
             id="glm5",
             marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
             ),
         ),
         pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_1_chat_template),
+            ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_1_chat_template),
             id="glm5.1",
             marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
             ),
         ),
         pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_2_chat_template),
+            ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_2_chat_template),
             id="glm5.2",
             marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
             ),
         ),
         pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm5_3_chat_template),
+            ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_3_chat_template),
             id="glm5.3",
             marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
             ),
         ),
         pytest.param(
@@ -1787,6 +1849,38 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                     reason="Inkling was introduced in transformers-5.14.0",
                 ),
             ],
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-LagunaForCausalLM", laguna_v2_chat_template),
+            id="laguna-v2",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-LagunaForCausalLM", laguna_v3_chat_template),
+            id="laguna-v3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-LagunaForCausalLM", laguna_v4_chat_template),
+            id="laguna-v4",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
         ),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
         pytest.param(("trl-internal-testing/tiny-Lfm2ForCausalLM", lfm2_chat_template), id="lfm2-v1"),
@@ -1909,6 +2003,30 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ),
         ),
         pytest.param(
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            id="olmo3-instruct",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Olmo 3 was introduced in transformers>=4.57.0",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v2_chat_template),
+            id="olmo3-instruct-v2",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Olmo 3 was introduced in transformers>=4.57.0",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v3_chat_template),
+            id="olmo3-instruct-v3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Olmo 3 was introduced in transformers>=4.57.0",
+            ),
+        ),
+        pytest.param(
             ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_think_chat_template),
             id="olmo3-think",
             marks=pytest.mark.skipif(
@@ -1961,10 +2079,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ("trl-internal-testing/tiny-Qwen3MoeForCausalLM", qwen3_thinking_2507_chat_template),
             id="qwen3-thinking-2507",
         ),
-        pytest.param(("trl-internal-testing/tiny-Qwen3MoeForCausalLM", qwen3_coder_chat_template), id="qwen3-coder"),
-        pytest.param(
-            ("trl-internal-testing/tiny-Qwen3MoeForCausalLM", qwen3_coder_next_chat_template), id="qwen3-coder-next"
-        ),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
+        pytest.param("trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next", id="qwen3-coder-next"),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
             id="qwen3-vl",
@@ -2058,8 +2174,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", smollm2_chat_template), id="smollm2"),
         pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm", marks=require_vision),
         pytest.param(
-            ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_v2_chat_template),
-            id="smolvlm-v2",
+            ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
+            id="smolvlm-v1",
             marks=require_vision,
         ),
         pytest.param(
@@ -2179,6 +2295,14 @@ class TestGetTrainingChatTemplate:
             # These Gemma 4 revisions pre-fill an empty thought channel in the generation prompt when thinking is off.
             # The training template renders it in the final model turn too, so that the turn continues the prompt.
             assert after == before.replace("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")
+        elif tokenizer_name in (
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v2_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v3_chat_template),
+        ):
+            # OLMo 3 Instruct closes the last assistant turn with the EOS token instead of `<|im_end|>`. The training
+            # template closes every assistant turn with `<|im_end|>\n`, so that it is prefix-preserving.
+            assert after == before.removesuffix("<|endoftext|>") + "<|im_end|>\n"
         else:
             assert before == after
 
@@ -2209,6 +2333,13 @@ class TestGetTrainingChatTemplate:
         elif tokenizer_name in _GEMMA4_EMPTY_THOUGHT:
             # Same empty thought channel as in test_behavior_unchanged_single_user_and_final_assistant_plain_content
             assert after == before.replace("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")
+        elif tokenizer_name in (
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v2_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v3_chat_template),
+        ):
+            # Same terminator as in test_behavior_unchanged_single_user_and_final_assistant_plain_content
+            assert after == before.removesuffix("<|endoftext|>") + "<|im_end|>\n"
         else:
             assert before == after
 
@@ -2237,6 +2368,14 @@ class TestGetTrainingChatTemplate:
             # Same empty thought channel as in test_behavior_unchanged_single_user_and_final_assistant_plain_content.
             # gemma4_v10 renders the reasoning of the final model turn instead, so it has none.
             assert after == before.replace("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")
+        elif tokenizer_name in (
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v2_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v3_chat_template),
+        ):
+            # OLMo 3 Instruct closes the last assistant turn with the EOS token instead of `<|im_end|>`. The training
+            # template closes every assistant turn with `<|im_end|>\n`, so that it is prefix-preserving.
+            assert after == before.removesuffix("<|endoftext|>") + "<|im_end|>\n"
         else:
             assert before == after
 
@@ -2280,6 +2419,14 @@ class TestGetTrainingChatTemplate:
         elif tokenizer_name in _GEMMA4_EMPTY_THOUGHT:
             # Same empty thought channel as in test_behavior_unchanged_single_user_and_final_assistant_plain_content
             assert after == before.replace("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")
+        elif tokenizer_name in (
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v2_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v3_chat_template),
+        ):
+            # OLMo 3 Instruct closes the last assistant turn with the EOS token instead of `<|im_end|>`. The training
+            # template closes every assistant turn with `<|im_end|>\n`, so that it is prefix-preserving.
+            assert after == before.removesuffix("<|endoftext|>") + "<|im_end|>\n"
         else:
             assert before == after
 
@@ -2316,6 +2463,14 @@ class TestGetTrainingChatTemplate:
         elif tokenizer_name in _GEMMA4_EMPTY_THOUGHT:
             # Same empty thought channel as in test_behavior_unchanged_single_user_and_final_assistant_plain_content
             assert after == before.replace("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")
+        elif tokenizer_name in (
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v2_chat_template),
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_v3_chat_template),
+        ):
+            # OLMo 3 Instruct closes the last assistant turn with the EOS token instead of `<|im_end|>`. The training
+            # template closes every assistant turn with `<|im_end|>\n`, so that it is prefix-preserving.
+            assert after == before.removesuffix("<|endoftext|>") + "<|im_end|>\n"
         else:
             assert before == after
 
@@ -2704,19 +2859,51 @@ class TestGlm4MoeTrainingChatTemplate:
         assert trained.startswith("\n<think></think>\n<tool_call>multiply")
 
     @pytest.mark.parametrize(
-        "chat_template",
+        "tokenizer_name, chat_template",
         [
-            pytest.param(glm4_7_chat_template, id="glm4.7"),
-            pytest.param(glm5_chat_template, id="glm5"),
-            pytest.param(glm5_1_chat_template, id="glm5.1"),
-            pytest.param(glm5_2_chat_template, id="glm5.2"),
-            pytest.param(glm5_3_chat_template, id="glm5.3"),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template, id="glm4.7"),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_chat_template,
+                id="glm5",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_1_chat_template,
+                id="glm5.1",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_2_chat_template,
+                id="glm5.2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_3_chat_template,
+                id="glm5.3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
         ],
     )
-    def test_later_templates_assistant_masks_tool_call_without_content(self, chat_template):
+    def test_later_templates_assistant_masks_tool_call_without_content(self, tokenizer_name, chat_template):
         # Same as above for the later GLM templates, whose generation prompt pre-fills `<think>`: the trained turn
         # starts after it, and the tool-call turn is closed by `<|observation|>`
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Glm4MoeForCausalLM")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
         tokenizer.chat_template = chat_template
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
         messages = [
@@ -2740,19 +2927,43 @@ class TestGlm4MoeTrainingChatTemplate:
         assert "<|observation|>" in trained
 
     @pytest.mark.parametrize(
-        "chat_template",
+        "tokenizer_name, chat_template",
         [
-            pytest.param(None, id="glm4-moe"),
-            pytest.param(glm4_7_chat_template, id="glm4.7"),
-            pytest.param(glm5_chat_template, id="glm5"),
-            pytest.param(glm5_1_chat_template, id="glm5.1"),
-            pytest.param(glm5_2_chat_template, id="glm5.2"),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", None, id="glm4-moe"),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template, id="glm4.7"),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_chat_template,
+                id="glm5",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_1_chat_template,
+                id="glm5.1",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                glm5_2_chat_template,
+                id="glm5.2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.11.0"),
+                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+                ),
+            ),
         ],
     )
-    def test_assistant_masks_reasoning_with_thinking_disabled(self, chat_template):
+    def test_assistant_masks_reasoning_with_thinking_disabled(self, tokenizer_name, chat_template):
         # With thinking off, the generation prompt already ends after `</think>`, so the model never generates the
         # thinking block: it stays out of the trained tokens even when the turn has reasoning
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Glm4MoeForCausalLM")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
         if chat_template is not None:
             tokenizer.chat_template = chat_template
         messages = [
@@ -2771,6 +2982,40 @@ class TestGlm4MoeTrainingChatTemplate:
             [t for t, m in zip(result["input_ids"], result["assistant_masks"], strict=True) if m]
         )
         assert trained.strip() == "It is blue.<|user|>"
+
+
+@require_vision
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.11.0"),
+    reason="DiffusionGemma was introduced in transformers 5.11.0",
+)
+class TestDiffusionGemmaTrainingChatTemplate:
+    @pytest.mark.parametrize("with_tool_response", [False, True])
+    def test_assistant_masks_tool_call_trains_stop_token(self, with_tool_response):
+        # The model ends a tool call with `<|tool_response>`, a stop token of the checkpoint: it must be trained (#8567)
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-DiffusionGemmaForBlockDiffusion")
+        tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
+        messages = [
+            {"role": "user", "content": "Multiply 3 by 4."},
+            {"role": "assistant", "tool_calls": tool_calls},
+        ]
+        if with_tool_response:
+            messages += [
+                {"role": "tool", "name": "multiply", "content": "12"},
+                {"role": "assistant", "content": "It is 12."},
+            ]
+        result = tokenizer.apply_chat_template(
+            messages,
+            chat_template=get_training_chat_template(tokenizer),
+            return_assistant_tokens_mask=True,
+            return_dict=True,
+            tokenize=True,
+        )
+        trained = tokenizer.decode(
+            [t for t, m in zip(result["input_ids"], result["assistant_masks"], strict=True) if m]
+        )
+        assert trained.startswith("<|tool_call>call:multiply{a:3,b:4}<tool_call|><|tool_response>")
+        assert "response:multiply" not in trained
 
 
 class TestNamedChatTemplateVariants:
@@ -3267,6 +3512,34 @@ class TestParseResponse:
         for end in range(1, len(response)):
             parse_response(tokenizer, response[:end], prefix=prefix)
 
+    @pytest.mark.skipif(not _SUPPORTS_RESPONSE_TEMPLATE, reason="Requires the response_template parser (>= 5.13)")
+    @pytest.mark.parametrize("content", ["Let's call the tool.", "Let's call the tool.\n", "Let's call the tool.\n\n"])
+    def test_parse_response_qwen3_keeps_newlines_before_tool_call(self, model_name, content):
+        processing_class = self._load(model_name)
+        tokenizer = processing_class.tokenizer if self.is_vlm else processing_class
+        if tokenizer.response_template != qwen3_template:
+            pytest.skip("Only the templates that `qwen3_template` parses add a newline before the first tool call.")
+        # The Qwen3 template adds one newline between the content and the first tool call. Parsing must keep the
+        # newlines the model wrote beyond that one, so that re-rendering the parsed message gives back the same tokens.
+        tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
+        messages = [
+            {"role": "user", "content": "What is 3*4?"},
+            {"role": "assistant", "content": content, "tool_calls": tool_calls},
+        ]
+        messages = prepare_multimodal_messages(messages) if self.is_vlm else messages
+        prefix = processing_class.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True
+        ).input_ids
+        text = processing_class.apply_chat_template(messages, tokenize=True, return_dict=True).input_ids
+        if self.is_vlm:  # VLM processors return batched output
+            prefix = prefix[0]
+            text = text[0]
+        parsed = parse_response(tokenizer, text[len(prefix) :], prefix=prefix)
+        assert parsed["content"] == content
+        rendered = [messages[0], prepare_multimodal_messages([parsed])[0] if self.is_vlm else parsed]
+        rerendered = processing_class.apply_chat_template(rendered, tokenize=True, return_dict=True).input_ids
+        assert (rerendered[0] if self.is_vlm else rerendered) == text
+
 
 class TestChatTemplatesDocumentation:
     def _documented(self, path):
@@ -3285,3 +3558,23 @@ class TestChatTemplatesDocumentation:
             path.name for path in _CHAT_TEMPLATES_DIR.glob("*_training.jinja") if path.name not in documented
         )
         assert missing == []
+
+
+class TestChatTemplatesCoverage:
+    def test_every_stored_template_is_tested(self):
+        # Regenerating a tiny model silently drops the coverage of its earlier template (#7492)
+        source = Path(__file__).read_text(encoding="utf-8")
+        tested = set(re.findall(r"\b(\w+)_chat_template\b", source))
+        shipped = set()
+        for model_id in set(re.findall(r'"(trl-internal-testing/[\w.-]+)"', source)):
+            path = Path(snapshot_download(model_id, revision=MODEL_REVISIONS[model_id], allow_patterns="*.jinja"))
+            if (path / "chat_template.jinja").exists():
+                shipped.add((path / "chat_template.jinja").read_text(encoding="utf-8").removesuffix("\n"))
+        untested = sorted(
+            path.name
+            for path in _CHAT_TEMPLATES_DIR.glob("*.jinja")
+            if not path.name.endswith("_training.jinja")
+            and path.stem not in tested
+            and path.read_text(encoding="utf-8").removesuffix("\n") not in shipped
+        )
+        assert untested == []

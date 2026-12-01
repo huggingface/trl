@@ -345,7 +345,7 @@ qwen3_template = {
             "content": "text",
         },
         "tool_calls": {
-            "open": "<tool_call>",
+            "open_pattern": r"\n?<tool_call>",
             "close_pattern": r"</tool_call>\s*",
             "repeats": True,
             "content": "json",
@@ -354,6 +354,7 @@ qwen3_template = {
         "content": {
             "close_pattern": r"<\|im_end\|>\s*",
             "content": "text",
+            "content_args": {"strip": False},
         },
     },
 }
@@ -743,6 +744,12 @@ deepseekv3_v5_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v5.jinja").read
 
 deepseekv3_v6_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v6.jinja").read_text(encoding="utf-8")
 
+deepseekv4_1_flash_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv4_1_flash.jinja").read_text(encoding="utf-8")
+
+deepseekv4_1_flash_1017_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv4_1_flash_1017.jinja").read_text(
+    encoding="utf-8"
+)
+
 diffusion_gemma_chat_template = (_CHAT_TEMPLATES_DIR / "diffusion_gemma.jinja").read_text(encoding="utf-8")
 
 gemma_chat_template = (_CHAT_TEMPLATES_DIR / "gemma.jinja").read_text(encoding="utf-8")
@@ -856,6 +863,12 @@ nemotron_3_ultra_chat_template = (_CHAT_TEMPLATES_DIR / "nemotron_3_ultra.jinja"
 nemotron_3_5_lightning_chat_template = (_CHAT_TEMPLATES_DIR / "nemotron_3_5_lightning.jinja").read_text(
     encoding="utf-8"
 )
+
+olmo3_instruct_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct.jinja").read_text(encoding="utf-8")
+
+olmo3_instruct_v2_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v2.jinja").read_text(encoding="utf-8")
+
+olmo3_instruct_v3_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v3.jinja").read_text(encoding="utf-8")
 
 olmo3_think_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think.jinja").read_text(encoding="utf-8")
 
@@ -1021,9 +1034,13 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         schema, template = gptoss_schema, gptoss_template
     elif chat_template in [
         laguna_chat_template,
+        laguna_training_chat_template,
         laguna_v2_chat_template,
+        laguna_v2_training_chat_template,
         laguna_v3_chat_template,
+        laguna_v3_training_chat_template,
         laguna_v4_chat_template,
+        laguna_v4_training_chat_template,
     ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
@@ -1416,6 +1433,14 @@ deepseekv3_v6_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v6_tra
     encoding="utf-8"
 )
 
+deepseekv4_1_flash_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv4_1_flash_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv4_1_flash_1017_training_chat_template = (
+    _CHAT_TEMPLATES_DIR / "deepseekv4_1_flash_1017_training.jinja"
+).read_text(encoding="utf-8")
+
 diffusion_gemma_training_chat_template = (_CHAT_TEMPLATES_DIR / "diffusion_gemma_training.jinja").read_text(
     encoding="utf-8"
 )
@@ -1459,6 +1484,14 @@ gptoss_training_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss_training.jinja").
 idefics3_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3_training.jinja").read_text(encoding="utf-8")
 
 inkling_training_chat_template = (_CHAT_TEMPLATES_DIR / "inkling_training.jinja").read_text(encoding="utf-8")
+
+laguna_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_training.jinja").read_text(encoding="utf-8")
+
+laguna_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v2_training.jinja").read_text(encoding="utf-8")
+
+laguna_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v3_training.jinja").read_text(encoding="utf-8")
+
+laguna_v4_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v4_training.jinja").read_text(encoding="utf-8")
 
 lfm2_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_training.jinja").read_text(encoding="utf-8")
 
@@ -1509,6 +1542,18 @@ nemotron_3_ultra_training_chat_template = (_CHAT_TEMPLATES_DIR / "nemotron_3_ult
 nemotron_3_5_lightning_training_chat_template = (
     _CHAT_TEMPLATES_DIR / "nemotron_3_5_lightning_training.jinja"
 ).read_text(encoding="utf-8")
+
+olmo3_instruct_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+olmo3_instruct_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+olmo3_instruct_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
 
 olmo3_think_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think_training.jinja").read_text(encoding="utf-8")
 
@@ -1696,6 +1741,12 @@ def get_training_chat_template(
     if chat_template == deepseekv3_v6_chat_template:
         return deepseekv3_v6_training_chat_template
 
+    if chat_template == deepseekv4_1_flash_chat_template:
+        return deepseekv4_1_flash_training_chat_template
+
+    if chat_template == deepseekv4_1_flash_1017_chat_template:
+        return deepseekv4_1_flash_1017_training_chat_template
+
     if chat_template == diffusion_gemma_chat_template:
         return diffusion_gemma_training_chat_template
 
@@ -1759,6 +1810,18 @@ def get_training_chat_template(
     if chat_template == inkling_chat_template:
         return inkling_training_chat_template
 
+    if chat_template == laguna_chat_template:
+        return laguna_training_chat_template
+
+    if chat_template == laguna_v2_chat_template:
+        return laguna_v2_training_chat_template
+
+    if chat_template == laguna_v3_chat_template:
+        return laguna_v3_training_chat_template
+
+    if chat_template == laguna_v4_chat_template:
+        return laguna_v4_training_chat_template
+
     if chat_template == lfm2_chat_template:
         return lfm2_training_chat_template
 
@@ -1813,6 +1876,15 @@ def get_training_chat_template(
 
     if chat_template == nemotron_3_5_lightning_chat_template:
         return nemotron_3_5_lightning_training_chat_template
+
+    if chat_template == olmo3_instruct_chat_template:
+        return olmo3_instruct_training_chat_template
+
+    if chat_template == olmo3_instruct_v2_chat_template:
+        return olmo3_instruct_v2_training_chat_template
+
+    if chat_template == olmo3_instruct_v3_chat_template:
+        return olmo3_instruct_v3_training_chat_template
 
     if chat_template == olmo3_think_chat_template:
         return olmo3_think_training_chat_template

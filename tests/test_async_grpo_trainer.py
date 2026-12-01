@@ -886,6 +886,18 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+    @pytest.mark.usefixtures("stub_weight_transfer")
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            reward_funcs=str_length_reward,
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -2896,16 +2908,17 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             assert torch.equal(module.get_base_layer().weight.full_tensor(), base_weights[name]), name
 
     @pytest.mark.parametrize(
-        ("temperature", "logprobs_mode", "top_k"),
+        ("temperature", "logprobs_mode", "top_k", "score_centering"),
         [
-            (0.7, "processed_logprobs", 0),
-            (0.7, "raw_logprobs", 0),
-            (1.0, "raw_logprobs", 0),
-            (1.0, "processed_logprobs", 3),
-            (1.0, "raw_logprobs", 3),
+            (0.7, "processed_logprobs", 0, True),
+            (0.7, "raw_logprobs", 0, True),
+            (1.0, "raw_logprobs", 0, True),
+            (1.0, "processed_logprobs", 3, True),
+            (1.0, "raw_logprobs", 3, True),
+            (0.7, "raw_logprobs", 0, False),  # the importance sampling ratio needs them too (#8555)
         ],
     )
-    def test_score_centering_checks_sampler_logprobs(self, temperature, logprobs_mode, top_k, make_vllm_server):
+    def test_checks_sampler_logprobs(self, temperature, logprobs_mode, top_k, score_centering, make_vllm_server):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         server = make_vllm_server(model_id, logprobs_mode=logprobs_mode)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -2917,6 +2930,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                 dtype="bfloat16",
                 temperature=temperature,
                 top_k=top_k,
+                score_centering=score_centering,
                 num_generations=2,
                 max_concurrent_rollouts=2,
                 max_completion_length=8,
@@ -4393,6 +4407,12 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
 )
 
 
+_INKLING2_BEFORE_5_24 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.24.0.dev0"),
+    reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
+)
+
+
 @require_torch_accelerator
 @pytest.mark.usefixtures("stub_weight_transfer")
 @pytest.mark.parametrize(
@@ -4450,35 +4470,17 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
         pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", {}, id="gemma4"),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
-            {},
+            # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
+            {"dtype": torch.float32},
             id="inkling2",
-            marks=[
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.23.0"),
-                    reason="Inkling 2 models were introduced in transformers-5.23.0",
-                ),
-                pytest.mark.xfail(
-                    raises=ValueError,
-                    reason="Tree packing doesn't support Inkling 2's hybrid layers (#8497)",
-                    strict=True,
-                ),
-            ],
+            marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
-            {},
+            # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
+            {"dtype": torch.float32},
             id="inkling2-loop",
-            marks=[
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.24.0"),
-                    reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-                ),
-                pytest.mark.xfail(
-                    raises=ValueError,
-                    reason="Tree packing doesn't support Inkling 2 Mini's hybrid layers",
-                    strict=True,
-                ),
-            ],
+            marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -4551,8 +4553,13 @@ class TestTreePackingParity(TrlTestCase):
                 param.data.fill_(-4.0)
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
-        # The per-sample reference uses the kernel that tree attention picks for this device
-        if torch.version.hip:
+        # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
+        # attention for the relative bias and sinks.
+        inkling2 = model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}
+        if inkling2:
+            model.activation_checkpointing_enable()
+            reference = "eager"
+        elif torch.version.hip:
             reference = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
             reference = "kernels-community/flash-attn4"
@@ -4573,7 +4580,6 @@ class TestTreePackingParity(TrlTestCase):
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        model.set_attn_implementation(TREE_ATTENTION)
         packed_loss, packed_grads = run([packed])
         # Models that refuse Flash Attention take it on their language model (#8400)
         (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
@@ -5087,7 +5093,7 @@ class TestGenerateOneTurn(TrlTestCase):
                 if url.endswith("/version"):
                     body = {"version": version}
                 elif url.endswith("/server_info"):
-                    body = {"vllm_config": {"model_config": model_config}}
+                    body = {"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs", **model_config}}}
                 else:
                     body = {"paths": paths}
 

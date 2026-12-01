@@ -67,11 +67,13 @@ from transformers.utils import is_peft_available
 from ..chat_template_utils import (
     _SUPPORTS_RESPONSE_TEMPLATE,
     add_response_schema,
+    get_chat_template_end_of_turn_token_id,
     get_training_chat_template,
     is_chat_template_prefix_preserving,
     parse_response,
     supports_tool_calling,
 )
+from ..data_utils import is_conversational
 from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
@@ -1070,24 +1072,23 @@ class AsyncRolloutLoop:
     async def _check_sampling_replay(self) -> None:
         """Check that the server reports the sampling distribution and supports candidate-set replay.
 
-        With temperature scaling or top-k/top-p filtering, score centering needs processed log-probabilities: raw
-        log-probabilities describe the unmodified policy, so they give the wrong importance ratios and centering
-        weights.
+        With temperature scaling or top-k/top-p filtering, the importance sampling ratio and score centering need
+        processed log-probabilities: raw log-probabilities describe the unmodified policy, so they give the wrong
+        importance ratios and centering weights.
 
         With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config) and
         `--enable-scale-out` (the endpoint that returns the set). Checked once up front: without them the first rollout
         would fail on a route that does not exist, after retrying it for minutes. An older vLLM cannot return the set
         at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
         """
-        if self.config.score_centering and (self.config.temperature != 1.0 or self.sampling_replay):
+        if self.config.temperature != 1.0 or self.sampling_replay:
             async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
                 r.raise_for_status()
                 model_config = (await r.json())["vllm_config"]["model_config"]
             if model_config["logprobs_mode"] != "processed_logprobs":
                 raise RuntimeError(
-                    "Score centering with temperature scaling or top-k/top-p filtering requires sampler "
-                    "log-probabilities after those transformations. Start the vLLM server with "
-                    "`--logprobs-mode processed_logprobs`."
+                    "Temperature scaling or top-k/top-p filtering requires sampler log-probabilities after those "
+                    "transformations. Start the vLLM server with `--logprobs-mode processed_logprobs`."
                 )
         if not self.sampling_replay:
             return
@@ -1793,6 +1794,8 @@ class AsyncRolloutLoop:
             "repetition_penalty": 1.0,
             "n": 1,
             "logprobs": self.num_sampler_logprobs,
+            # vLLM stops on the checkpoint's own eos only (#8566)
+            "stop_token_ids": list(self.eos_token_ids),
             # Unseeded requests draw their sampling seed from an RNG that every data-parallel vLLM engine seeds
             # identically, so samples of the same prompt spread across engines can decode the same text. A unique seed
             # per request keeps them independent.
@@ -3151,11 +3154,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
             "mlp",
         }
         # Check tree attention compat
-        if layer_types not in (set(), {"linear_attention"}, {"conv"}):
+        if layer_types not in (set(), {"linear_attention"}, {"conv"}, {"hybrid", "hybrid_sliding"}):
             raise ValueError(
                 f"{type(model).__name__} has {sorted(layer_types)} layers. Tree packing routes attention, "
-                "transformers' gated DeltaNet and Mamba2 layers and LFM2's short convolutions along each sample's own "
-                "path; any other recurrent or convolutional layer would scan across samples."
+                "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions and Inkling 2's hybrid "
+                "layers along each sample's own path; any other recurrent or convolutional layer would scan across "
+                "samples."
             )
         if layer_types == {"linear_attention"} and Version(transformers.__version__) < Version("5.15.0"):
             raise ValueError(
@@ -3169,7 +3173,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
-        if layer_types and not patch_tree_recurrent(model, *layer_types):
+        if layer_types == {"hybrid", "hybrid_sliding"}:
+            from ..kernels.tree_inkling2 import patch_tree_inkling2
+
+            if not patch_tree_inkling2(model):
+                raise ValueError(
+                    f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
+                    "hybrid layers tree packing routes along each sample's own path."
+                )
+        elif layer_types and not patch_tree_recurrent(model, *layer_types):
             raise ValueError(
                 f"{type(model).__name__}'s {sorted(layer_types)} layers don't run through the functions tree packing "
                 "patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan across "
@@ -3223,16 +3235,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         model.config.get_text_config().pad_token_id = processing_class.pad_token_id
         model.generation_config.pad_token_id = processing_class.pad_token_id
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
-        eos_token_ids = model.generation_config.eos_token_id
-        if eos_token_ids is None:
-            eos_token_ids = []
-        elif isinstance(eos_token_ids, int):
-            eos_token_ids = [eos_token_ids]
-        if processing_class.eos_token_id not in eos_token_ids:
-            eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
-        self.eos_token_ids = eos_token_ids
-
         # PEFT. Placed after `add_fused_lm_head`, which reads the bare `lm_head` and would otherwise have to
         # traverse `base_model.model` to find it.
         if peft_config is not None:
@@ -3280,12 +3282,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "from `target_modules`."
                 )
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
@@ -3349,6 +3353,27 @@ class AsyncGRPOTrainer(_BaseTrainer):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
             )
+
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
+        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        eos_token_ids = model.generation_config.eos_token_id
+        if eos_token_ids is None:
+            eos_token_ids = []
+        elif isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if processing_class.eos_token_id not in eos_token_ids:
+            eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
+        self.eos_token_ids = eos_token_ids
 
         # Vision dataset detection
         dataset_sample = next(iter(train_dataset))
@@ -3891,9 +3916,10 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # is treated as replicated. No-op without DTensors.
                 with implicit_replication():
                     param = _merge_lora(lora_layers[param], param)
+            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
+            if param.is_cpu:
+                param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
-            if full.device != device:
-                full = full.to(device)
             yield name, full
 
     def _sync_weight(self):
