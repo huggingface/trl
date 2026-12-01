@@ -1243,7 +1243,12 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_init_vlm_with_per_sub_config_attn_implementation(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        attn_implementation = "kernels-community/flash-attn3"
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
             args=AsyncDistillationConfig(
