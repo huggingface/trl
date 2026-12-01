@@ -165,6 +165,8 @@ exploit, and ends at 0.42 to 0.57, worse than the base model and close to a rand
 every card in both seats, another bluffs with the jack every time after a check, and none ever calls a bet with the
 queen. The base model mixes, too much (it bluffs with the jack about 70% of the time and calls with the queen about
 40%, where the equilibrium does both a third of the time), and training pushes each decision to always or never.
+
+![How often player 2 bluffs with the jack after a check and calls a bet with the queen, for the base model, each run after 80 steps of plain self-play, and the equilibrium. Two of the 12 decisions, exploitability counts all of them.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/strategy.png)
 Each seat learns to beat the other seat as it currently plays, which in a game whose equilibrium mixes makes the pair
 chase each other between pure strategies.
 
@@ -182,6 +184,8 @@ measured every 5 steps:
 
 Exploitability stays at or below 0.30 throughout, and two seeds end at 0.167, below the base model, by never
 betting first and calling only with the king. That strategy is still pure, so it isn't an equilibrium.
+
+![Exploitability during training, plain self-play and with the exploiter, three seeds each (mean and range). Left, each checkpoint on its own. Right, a checkpoint drawn at random among those so far at the start of each hand, the average strategy that `--history` measures.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/exploitability.png)
 
 The average of the checkpoints is the least exploitable strategy around step 30 in every run, 0.14 to 0.19. In plain
 self-play it gets worse later, since the later checkpoints are worse.
