@@ -2484,8 +2484,8 @@ class TestComputeFlopsPerToken(TrlTestCase):
         ],
     )
     def test_unsupported_model_type(self, model_id):
-        cfg = AutoConfig.from_pretrained(model_id).get_text_config()
-        assert compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384) is None
+        model = AutoModelForCausalLM.from_pretrained(model_id)
+        assert compute_flops_per_token(model, 16384) is None
 
 
 class TestGetPeakFlops:
