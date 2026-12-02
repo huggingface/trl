@@ -118,6 +118,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Phi3ForCausalLM-3": "e82e6bc7a65dc695e68b5c80fc92df026948b290",
     "trl-internal-testing/tiny-Phi3ForCausalLM-3.5": "52f76be6ee990d030045d3eba2e84cd355e02f11",
     "trl-internal-testing/tiny-PhimoeForCausalLM": "0cef461bfb86d74930dc206ffe11f97d4bb8671a",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM": "dd5ab240989845a18dc176c6116b02bd74c19a5a",
     "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5": "edca82771e1fad8f0b7ce110ffe770c682043fec",
     "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill": "8b7f1eaa6e327610d36ea8f8a677e26f3e3c2e4d",
     "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5": "58b5b1655194e908b2af57189fccd4254b894f20",
