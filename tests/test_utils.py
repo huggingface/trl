@@ -2045,6 +2045,7 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
                 "(huggingface/transformers#51050)",
                 strict=False,  # the backward check stays within tolerance on some GPUs (L40S)
             ),
+            xfail_mamba_ssm_without_einops,
         ],
     ),
     pytest.param(
