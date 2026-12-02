@@ -406,7 +406,7 @@ class GRPOConfig(_BaseConfig):
 
             <Deprecated version="1.2.0">
 
-            Parameter `use_transformers_paged` is deprecated and will be removed in version v2.0.0. Use
+            Parameter `use_transformers_paged` is deprecated and will be removed in v2.0.0. Use
             `use_transformers_continuous_batching` instead.
 
             </Deprecated>
@@ -415,7 +415,7 @@ class GRPOConfig(_BaseConfig):
 
             <Deprecated version="1.6.0">
 
-            Parameter `vllm_importance_sampling_cap` is deprecated and will be removed in version v2.0.0. Use
+            Parameter `vllm_importance_sampling_cap` is deprecated and will be removed in v2.0.0. Use
             `vllm_importance_sampling_clip_max` instead.
 
             </Deprecated>
@@ -1209,7 +1209,7 @@ class GRPOConfig(_BaseConfig):
 
         if self.vllm_importance_sampling_cap is not None:
             warnings.warn(
-                "The `vllm_importance_sampling_cap` argument is deprecated and will be removed in v2.0.0. "
+                "`vllm_importance_sampling_cap` is deprecated and will be removed in v2.0.0. "
                 "Use `vllm_importance_sampling_clip_max` instead.",
                 FutureWarning,
                 stacklevel=2,

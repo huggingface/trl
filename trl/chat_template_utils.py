@@ -1671,7 +1671,7 @@ def get_training_chat_template(
                 "Pass only `processing_class`; `tokenizer` is a deprecated alias for backward compatibility."
             )
         warnings.warn(
-            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in TRL 2.0. "
+            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in v2.0.0. "
             "Use `processing_class` instead.",
             FutureWarning,
             stacklevel=2,
