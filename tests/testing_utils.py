@@ -78,6 +78,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "82a229b52bdddb50c4d1d79d723e48579a9b79f7",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "0dc1746b7f9f623b748e735ed5a4302eb4baf346",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "dc158b424cdfd51c8ac42fef90e81cf47cd47b7d",
+    "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "e6819c4484603f2eaa6922e16c051f2b4fceea25",
     "trl-internal-testing/tiny-GemmaForCausalLM": "08058fb469384b006af92d452849b0371f593a9a",
     "trl-internal-testing/tiny-Glm4MoeForCausalLM": "9c73ba05132e99afd6e5bc13468e1f72c10c7c1a",
     "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "9339c1e41517bf775383d28e286be70bcaef8334",
