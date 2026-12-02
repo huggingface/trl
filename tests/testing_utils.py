@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import functools
-import importlib.util
 import signal
 import warnings
 from collections.abc import Callable
@@ -21,8 +20,6 @@ from collections.abc import Callable
 import psutil
 import pytest
 import torch
-import transformers
-from packaging.version import Version
 from transformers import is_bitsandbytes_available, is_comet_available, is_wandb_available
 from transformers.testing_utils import backend_device_count, torch_device
 from transformers.utils import (
@@ -186,14 +183,6 @@ require_no_cudnn_sdpa = pytest.mark.skipif(
 require_3_accelerators = pytest.mark.skipif(
     not (getattr(torch, torch_device, torch.cuda).device_count() >= 3),
     reason=f"test requires at least 3 {torch_device}s",
-)
-# Strict, so a release whose mamba-ssm kernel no longer needs einops fails loudly (#8721)
-xfail_mamba_ssm_without_einops = pytest.mark.xfail(
-    Version(transformers.__version__) >= Version("5.25.0")
-    and not Version(transformers.__version__).is_devrelease
-    and importlib.util.find_spec("einops") is None,
-    reason="transformers>=5.25.0 needs einops to load the mamba-ssm Hub kernel (huggingface/transformers#51587)",
-    strict=True,
 )
 
 
