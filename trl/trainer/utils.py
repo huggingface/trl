@@ -1108,7 +1108,26 @@ def shuffle_sequence_dict(seq_dict: dict[str, Sequence | None]) -> dict[str, Seq
     """
     # Determine batch size from the first non-None sequence
     batch_size = len(next(v for v in seq_dict.values() if v is not None))
-    permutation = torch.randperm(batch_size)
+    return permute_sequence_dict(seq_dict, torch.randperm(batch_size))
+
+
+def permute_sequence_dict(
+    seq_dict: dict[str, Sequence | None], permutation: torch.Tensor
+) -> dict[str, Sequence | None]:
+    """
+    Reorders all sequence-like values in a dictionary along the first dimension in unison, by `permutation`.
+
+    Example:
+    ```python
+    >>> x = torch.arange(6).reshape(3, 2)
+    >>> y = ["a", "b", "c"]
+    >>> permute_sequence_dict({"x": x, "y": y}, torch.tensor([2, 0, 1]))
+    {'x': tensor([[4, 5],
+                  [0, 1],
+                  [2, 3]]),
+     'y': ['c', 'a', 'b']}
+    ```
+    """
 
     def permute(v: Sequence | None) -> Sequence | None:
         if v is None:
