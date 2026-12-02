@@ -665,7 +665,17 @@ class TestDistillationTrainer(TrlTestCase):
                     reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
+            pytest.param(
+                "trl-internal-testing/tiny-GptOssForCausalLM",
+                id="gpt-oss",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.3.0"),
+                    raises=RuntimeError,
+                    reason="The trainer runs its forward without the bf16 autocast, so before transformers 5.3 the bf16 "
+                    "experts of the dequantized MXFP4 checkpoint get fp32 inputs",
+                    strict=True,
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
@@ -680,7 +690,17 @@ class TestDistillationTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param(
+                "trl-internal-testing/tiny-PhimoeForCausalLM",
+                id="phimoe",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    raises=TypeError,
+                    reason="The trainer passes `logits_to_keep` to the backbone, whose `forward` takes no `**kwargs` "
+                    "before transformers 5.0",
+                    strict=True,
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
             pytest.param(
