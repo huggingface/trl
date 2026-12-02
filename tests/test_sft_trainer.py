@@ -2734,6 +2734,7 @@ class TestSFTTrainer(TrlTestCase):
                 train_dataset=dataset,
             )
 
+    @require_vision
     def test_train_vlm_with_set_chat_template_from_model(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
 
