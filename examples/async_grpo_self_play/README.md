@@ -140,6 +140,11 @@ Qwen3.5-4B with a rank-32 LoRA adapter on two H200 (one for vLLM, one for the tr
 learning rate of 1e-5, `--micro-batches 8` and 8 games per group, with the commands above. A run trains in 65 to 75
 minutes. Each checkpoint plays 256 games against each opponent, half from each seat, at temperature 1.
 
+The adapters, evaluations and Trackio logs of the six Kuhn poker runs below are on the Hub, one branch per run, in
+[trl-lib/Qwen3.5-4B-SelfPlay-Kuhn](https://huggingface.co/trl-lib/Qwen3.5-4B-SelfPlay-Kuhn) (`main` is
+`exploiter-seed1`), and their training curves in
+[trl-lib/self-play-kuhn-trackio](https://huggingface.co/spaces/trl-lib/self-play-kuhn-trackio).
+
 ### Kuhn poker
 
 768 tokens per reply. Exploitability is measured from 64 replies at each information set, over the legal ones. "vs
