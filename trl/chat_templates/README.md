@@ -333,6 +333,14 @@ Original Phi-4-mini chat template (`microsoft/Phi-4-mini-instruct`, `microsoft/P
 
 Original Phi-4-mini-reasoning chat template (`microsoft/Phi-4-mini-reasoning`). Same format as `phi4_mini.jinja`, with a fixed system prompt that any system message is appended to.
 
+### `qwen2.jinja`
+
+Original Qwen2 chat template, shipped by the Qwen2 and Qwen2-Math instruct checkpoints (`Qwen/Qwen2-7B-Instruct`, ...) and by the Qwen1.5 chat checkpoints (`Qwen/Qwen1.5-7B-Chat`, ...). Adds a default system prompt (`You are a helpful assistant.`) and does not support tool calling.
+
+### `qwen2_base.jinja`
+
+Qwen2 chat template shipped by the base checkpoints (`Qwen/Qwen2-7B`, `Qwen/Qwen1.5-7B`, `Qwen/Qwen2-Math-7B`, ...). Same as `qwen2.jinja`, except for the default system prompt (`You are a helpful assistant`, without the period).
+
 ### `qwen2_5.jinja`
 
 Original Qwen2.5 chat template.
@@ -735,6 +743,16 @@ Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so
 Patched Phi-4-mini-reasoning template. Diff vs `phi4_mini_reasoning.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `qwen2_training.jinja`
+
+Patched Qwen2 template. Diff vs `qwen2.jinja`:
+
+Split the assistant message into its own branch and wrap its content and `<|im_end|>` with `{% generation %}` / `{% endgeneration %}`, so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss. The `\n` after `<|im_start|>assistant` stays outside the markers, since the generation prompt already ends with it.
+
+### `qwen2_base_training.jinja`
+
+Patched Qwen2 base template. Same diff as `qwen2_training.jinja`, applied to `qwen2_base.jinja`.
 
 ### `qwen2_5_training.jinja`
 

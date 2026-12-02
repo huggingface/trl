@@ -89,6 +89,7 @@ from trl.chat_template_utils import (
     phi4_mini_reasoning_chat_template,
     qwen2_5_base_chat_template,
     qwen2_5_v2_chat_template,
+    qwen2_base_chat_template,
     qwen3_6_chat_template,
     qwen3_6_v2_chat_template,
     qwen3_8_chat_template,
@@ -2068,6 +2069,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ("trl-internal-testing/tiny-Phi3ForCausalLM-3", phi4_mini_reasoning_chat_template),
             id="phi4-mini-reasoning",
         ),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
+        pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM", qwen2_base_chat_template), id="qwen2-base"),
         pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl", marks=require_vision),
         pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
         pytest.param(
