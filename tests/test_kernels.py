@@ -163,6 +163,27 @@ class TestChunkedLogProbFunction:
 
         torch.testing.assert_close(hidden.grad, expected_grad)
 
+    def test_torch_compile_token_chunks(self):
+        # Several token chunks, and a last vocabulary tile narrower than the others (128 = 48 + 48 + 32)
+        torch.manual_seed(42)
+        hidden = torch.randn(self.N, self.H, device=torch_device, requires_grad=True)
+        weight = torch.randn(self.V, self.H, device=torch_device)
+        labels = torch.randint(0, self.V, (self.N,), device=torch_device)
+
+        def loss(hidden):
+            logprobs, entropy, *_ = ChunkedLogProbFunction.apply(hidden, weight, None, labels, 0.7, 48)
+            return logprobs.sum() + entropy.sum()
+
+        with patch("trl.kernels.chunked_logprob.TOKEN_CHUNK_SIZE", 17):
+            expected = loss(hidden)
+            expected.backward()
+            expected_grad, hidden.grad = hidden.grad, None
+            actual = torch.compile(loss)(hidden)
+            actual.backward()
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(hidden.grad, expected_grad)
+
     def _reference_logprobs_and_entropy(
         self, hidden, weight, labels, temperature, bias=None, logit_scale=1.0, final_logit_softcapping=None
     ):
@@ -677,6 +698,33 @@ class TestChunkedDivergenceFunction:
         expected_grad, student_hidden.grad = student_hidden.grad, None
         torch.compile(loss)(student_hidden).backward()
 
+        torch.testing.assert_close(student_hidden.grad, expected_grad)
+
+    def test_torch_compile_token_chunks(self):
+        # Several token chunks and several vocabulary tiles
+        torch.manual_seed(42)
+        student_hidden = torch.randn(64, 32, device=torch_device, requires_grad=True)
+        student_weight = torch.randn(128, 32, device=torch_device)
+        teacher_hidden = torch.randn(64, 48, device=torch_device)
+        teacher_weight = torch.randn(128, 48, device=torch_device)
+
+        def loss(student_hidden):
+            divergence, _ = ChunkedDivergenceFunction.apply(
+                student_hidden, student_weight, None, teacher_hidden, teacher_weight, None, 0.7
+            )
+            return divergence.sum()
+
+        with (
+            patch("trl.kernels.chunked_divergence.TOKEN_CHUNK_SIZE", 17),
+            patch("trl.kernels.chunked_divergence.VOCAB_CHUNK_SIZE", 32),
+        ):
+            expected = loss(student_hidden)
+            expected.backward()
+            expected_grad, student_hidden.grad = student_hidden.grad, None
+            actual = torch.compile(loss)(student_hidden)
+            actual.backward()
+
+        torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(student_hidden.grad, expected_grad)
 
 

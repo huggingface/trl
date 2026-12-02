@@ -663,7 +663,12 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                    fold = partial(_stats_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _stats_tile
+                    # Launch outside torch.compile, which corrupts the views a kernel writes to
+                    fold = (
+                        torch.compiler.disable(partial(_stats_kernel[(n,)], enable_fp_fusion=False))
+                        if _use_triton(device)
+                        else _stats_tile
+                    )
                     fold(
                         s_tile,
                         s_tile.stride(0),
@@ -694,7 +699,12 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                         _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                    fold = partial(_ratio_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _ratio_tile
+                    # Launch outside torch.compile, which corrupts the views a kernel writes to
+                    fold = (
+                        torch.compiler.disable(partial(_ratio_kernel[(n,)], enable_fp_fusion=False))
+                        if _use_triton(device)
+                        else _ratio_tile
+                    )
                     fold(
                         s_tile,
                         s_tile.stride(0),
@@ -728,7 +738,12 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                             _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                             _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                        fold = partial(_jsd_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _jsd_tile
+                        # Launch outside torch.compile, which corrupts the views a kernel writes to
+                        fold = (
+                            torch.compiler.disable(partial(_jsd_kernel[(n,)], enable_fp_fusion=False))
+                            if _use_triton(device)
+                            else _jsd_tile
+                        )
                         fold(
                             s_tile,
                             s_tile.stride(0),
@@ -836,8 +851,13 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
+                    # Launch outside torch.compile, which corrupts the views a kernel writes to
                     fold = (
-                        partial(_backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False)
+                        torch.compiler.disable(
+                            partial(
+                                _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False
+                            )
+                        )
                         if _use_triton(student_hidden.device)
                         else _backward_tile
                     )
