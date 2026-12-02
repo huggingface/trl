@@ -54,6 +54,7 @@ from .testing_utils import (
     require_torch_accelerator,
     require_vision,
     require_vllm,
+    xfail_mamba_ssm_without_einops,
 )
 
 
@@ -107,6 +108,19 @@ def lookup_tool(query: str) -> list:
         The matching items, as text content blocks.
     """
     return [{"type": "text", "text": "crate"}]
+
+
+def read_env_tool(name: str) -> str:
+    """
+    Reads an environment variable.
+
+    Args:
+        name: Name of the variable.
+
+    Returns:
+        The value of the variable.
+    """
+    return os.environ.get(name, "")
 
 
 def screenshot_tool() -> str:
@@ -543,7 +557,19 @@ class TestGRPOTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
-            pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                id="granite-moe-hybrid",
+                marks=xfail_mamba_ssm_without_einops,
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
@@ -558,10 +584,13 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
                 id="nemotron3-nano",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.7.0"),
+                        reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
@@ -599,6 +628,9 @@ class TestGRPOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -2137,7 +2169,14 @@ class TestGRPOTrainer(TrlTestCase):
         def record_loss(model, inputs):
             loss = original_compute_loss(model, inputs)
             losses.append(loss)
-            for key in ["sampling/sampling_logp_difference/mean", "sampling/sampling_logp_difference/max"]:
+            for key in [
+                "sampling/sampling_logp_difference/mean",
+                "sampling/sampling_logp_difference/max",
+                "sampling/raw_importance_sampling_ratio/min",
+                "sampling/raw_importance_sampling_ratio/mean",
+                "sampling/raw_importance_sampling_ratio/max",
+                "sampling/frac_modified_importance_sampling_ratio",
+            ]:
                 recorded_metrics.extend((key, value) for value in trainer._metrics["train"][key])
             return loss
 
@@ -2197,13 +2236,15 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
     @pytest.mark.parametrize("use_bias_correction_kl", [True, False])
-    def test_train_bias_correction_kl(self, use_bias_correction_kl):
+    def test_train_bias_correction_kl(self, use_bias_correction_kl, importance_sampling_level):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,  # set beta to non-zero value to test the case where the reference model is used
             use_bias_correction_kl=use_bias_correction_kl,
+            importance_sampling_level=importance_sampling_level,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
@@ -3801,6 +3842,46 @@ class TestGRPOTrainer(TrlTestCase):
         assert completions.num_rows == 3
         tool_messages = [message for row in completions["completion"] for message in row if message["role"] == "tool"]
         assert [message["content"] for message in tool_messages] == [[{"type": "text", "text": "crate"}]] * 2
+
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+        strict=True,
+    )
+    @require_response_parsing
+    def test_train_with_tools_log_completions_redacts_secrets(self, monkeypatch):
+        # A tool returns a credential from the environment: the logged completions must not contain it
+        monkeypatch.setenv("MY_SERVICE_API_KEY", "fake-secret-value")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            max_steps=1,
+            logging_steps=1,
+            log_completions=True,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[read_env_tool],
+        )
+
+        tool_call = '<tool_call>\n{"name": "read_env_tool", "arguments": {"name": "MY_SERVICE_API_KEY"}}\n</tool_call>'
+        script = ScriptedTurns(trainer.processing_class, first_turns=[tool_call + "<|im_end|>"])
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        completions = Dataset.from_parquet(os.path.join(self.tmp_dir, "completions", "completions_00001.parquet"))
+        tool_messages = [message for row in completions["completion"] for message in row if message["role"] == "tool"]
+        assert tool_messages
+        assert all(message["content"] == "<REDACTED>" for message in tool_messages)
+        assert "fake-secret-value" not in str(completions.to_list())
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),

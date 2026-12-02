@@ -46,6 +46,7 @@ from .testing_utils import (
     require_peft,
     require_torch_accelerator,
     require_vision,
+    xfail_mamba_ssm_without_einops,
 )
 
 
@@ -341,7 +342,11 @@ class TestSFTTrainer(TrlTestCase):
         "model_id",
         [
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
-            pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
+            pytest.param(
+                "trl-internal-testing/tiny-FalconMambaForCausalLM",
+                id="falcon-mamba",
+                marks=xfail_mamba_ssm_without_einops,
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
                 id="glm4-moe",
@@ -360,7 +365,19 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
-            pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                id="granite-moe-hybrid",
+                marks=xfail_mamba_ssm_without_einops,
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
@@ -376,10 +393,13 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
                 id="nemotron3-nano",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.7.0"),
+                        reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Olmo3ForCausalLM",
@@ -389,22 +409,28 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Olmo 3 requires transformers>=4.57.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2", marks=xfail_mamba_ssm_without_einops),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 id="lfm2.5",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2.5 tokenizer requires transformers>=5.0.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
                 id="lfm2.5-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2-MoE requires transformers>=5.0.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="LFM2-MoE requires transformers>=5.0.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
@@ -430,6 +456,9 @@ class TestSFTTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -521,26 +550,35 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
                 id="qwen3.5-nothink",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
                 id="qwen3.6-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.16.0"),
-                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.16.0"),
+                        reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
@@ -2271,6 +2309,13 @@ class TestSFTTrainer(TrlTestCase):
             {"use_reentrant": False},
             {"selective": True},
             {"selective": False},
+            pytest.param(
+                {"selective": True, "offload": True},
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.17.0"),
+                    reason="Checkpoint offloading was introduced in transformers-5.17.0",
+                ),
+            ),
         ],
     )
     def test_train_with_gradient_checkpointing_kwargs(self, gradient_checkpointing_kwargs):
@@ -2323,11 +2368,19 @@ class TestSFTTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("selective", [False, True])
     @require_torch_accelerator
-    def test_train_with_activation_offloading(self):
+    def test_train_with_activation_offloading(self, selective):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, activation_offloading=True, report_to="none")
+        # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8134)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            checkpointing_args = {"activation_checkpointing_kwargs": {"selective": selective}}
+        else:
+            checkpointing_args = {"gradient_checkpointing_kwargs": {"selective": selective}}
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir, activation_offloading=True, **checkpointing_args, report_to="none"
+        )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2557,13 +2610,10 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
                 id="qwen3.5-nothink",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.2.0"),
-                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                    ),
-                    _HEAD_SIZE_NOT_MULTIPLE_OF_8,
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
