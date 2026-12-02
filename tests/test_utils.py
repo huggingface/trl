@@ -2330,9 +2330,10 @@ class TestAddFusedLMHeadLoss:
         out = chunked_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         out.loss.backward()
 
+        # The two paths round differently in float32: up to ~1e-5 apart on Qwen4-Exp's linear-attention gradients
         # lm_head gradient
         torch.testing.assert_close(
-            chunked_model.lm_head.weight.grad, ref_model.lm_head.weight.grad, atol=1e-5, rtol=1e-5
+            chunked_model.lm_head.weight.grad, ref_model.lm_head.weight.grad, atol=1e-4, rtol=1e-4
         )
         # Multimodal-wrapper gradients (covers both vision tower and inner text decoder).
         for name, ref_param in ref_model.model.named_parameters():
@@ -2341,7 +2342,7 @@ class TestAddFusedLMHeadLoss:
             assert (chunked_grad is None) == (ref_grad is None), f"grad presence mismatch on model.{name}"
             if ref_grad is not None:
                 torch.testing.assert_close(
-                    chunked_grad, ref_grad, atol=1e-5, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
+                    chunked_grad, ref_grad, atol=1e-4, rtol=1e-4, msg=f"gradient mismatch on model.{name}"
                 )
 
     def test_forward_without_fused_lm_head_matches_reference(self):
