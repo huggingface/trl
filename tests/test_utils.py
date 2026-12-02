@@ -1816,9 +1816,7 @@ class TestAddFusedLMHead:
     )
     @pytest.mark.parametrize("temperature", [1.0, 0.7])
     def test_forward(self, model_id, temperature):
-        # Loaded like the trainers load it, so it gets the same Hub kernels (#8723)
-        model = create_model_from_path(model_id, architecture=AutoModelForCausalLM, dtype=torch.bfloat16)
-        model = model.to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=torch_device)
         model.eval()
 
         B, S = 2, 8
