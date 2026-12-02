@@ -691,7 +691,7 @@ class Rollout:
 class RolloutGroup:
     """
     The rollouts of one prompt, scored together. Each list has one entry per rollout: `num_generations` entries, or
-    more when [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`] returns several rollouts per call.
+    more (or fewer) when [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`] returns a list of rollouts.
 
     Args:
         prompts (`list[list[dict[str, Any]]]`):
@@ -860,8 +860,8 @@ class AsyncRolloutLoop:
     subclass as the trainer's `loop_cls`. Each prompt goes through, in order:
 
     - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.filter_prompt`]: whether to generate for the prompt at all.
-    - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`]: one full rollout, which calls
-      [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one_turn`] for each sampling request.
+    - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`]: one full rollout (or a list of them, one per
+      agent), which calls [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one_turn`] for each sampling request.
     - The group (the entries of a prompt's `num_generations` `generate_one` calls) is scored: its rewards are the sum
       of the trainer's `reward_funcs`, of environments that define `get_reward`, and of
       [`~trainer.async_grpo_trainer.Rollout`]`.reward`. Then
@@ -1680,7 +1680,8 @@ class AsyncRolloutLoop:
         sample from the policy, such as the two players of a self-play game. Each rollout holds the turns of one agent
         and is its own entry of the group, with its own reward and advantage, so the group of a prompt can hold more
         (or fewer) entries than `num_generations`. The reward functions score each entry, and an environment's
-        `get_reward` is given to every rollout of the episode.
+        `get_reward` is given to every rollout of the episode. Every entry gets the dataset prompt as its `prompts`
+        value, the one reward functions and `log_completions` see, not the messages each agent was shown.
 
         Args:
             prompt (`list[dict[str, Any]]`):

@@ -78,7 +78,7 @@ as `[check]`, while in a game it is its whole reply. The same holds for every ch
 ## Setup
 
 ```sh
-pip install -e ".[vllm,kernels,peft]" flash-linear-attention
+pip install -e ".[vllm,kernels,peft]" flash-linear-attention trackio
 ```
 
 `flash-linear-attention` gives Qwen3.5's linear attention layers fast kernels in training, without it they fall back to
