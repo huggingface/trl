@@ -150,21 +150,23 @@ noise of the measurement):
 
 | Checkpoint | Exploitability ↓ (seeds 42 / 1 / 2) | Average strategy so far ↓ | Illegal replies ↓ | vs Nash ↑ |
 | --- | --- | --- | --- | --- |
-| base | 0.246 / 0.278 / 0.278 | same | 57% | -1.23 |
-| step 10 | 0.272 / 0.269 / 0.251 | 0.253 / 0.273 / 0.262 | 5% | -0.15 |
-| step 20 | 0.259 / 0.250 / 0.246 | 0.176 / 0.183 / 0.176 | 1% | 0.03 |
-| step 40 | 0.336 / 0.424 / 0.615 | 0.186 / 0.188 / 0.268 | 0% | -0.05 |
-| step 60 | 0.398 / 0.557 / 0.417 | 0.226 / 0.292 / 0.335 | 0% | -0.05 |
-| step 80 | 0.417 / 0.573 / 0.417 | 0.260 / 0.356 / 0.334 | 0% | -0.06 |
+| base | 0.283 / 0.278 / 0.283 | same | 57% | -1.30 |
+| step 10 | 0.254 / 0.244 / 0.258 | 0.268 / 0.261 / 0.271 | 4% | -0.23 |
+| step 20 | 0.266 / 0.268 / 0.297 | 0.180 / 0.171 / 0.187 | 1% | 0.05 |
+| step 40 | 0.417 / 0.706 / 0.737 | 0.259 / 0.280 / 0.336 | 0% | -0.03 |
+| step 60 | 0.417 / 0.418 / 0.417 | 0.304 / 0.295 / 0.340 | 0% | -0.07 |
+| step 80 | 0.417 / 0.417 / 0.417 | 0.329 / 0.322 / 0.357 | 0% | -0.10 |
 
 The policy learns the game first. The base model often reasons until it runs out of tokens, and more than half of
 its replies don't end with a legal move. By step 20 almost none do, and it stops losing to the Nash player.
 
-Its strategy then gets worse. After step 20, each seed moves from one pure strategy to another, each easier to
-exploit, and ends at 0.42 to 0.57, worse than the base model and close to a random player (0.46). One seed bets with
-every card in both seats, another bluffs with the jack every time after a check, and none ever calls a bet with the
-queen. The base model mixes, too much (it bluffs with the jack about 70% of the time and calls with the queen about
-40%, where the equilibrium does both a third of the time), and training pushes each decision to always or never.
+Its strategy then gets worse. After step 20, each seed jumps between pure strategies, two of them through 0.7 at
+step 40, and all three end on the same one: bet with every card in both seats, and call a bet only with the king. A
+best response beats it by 0.42 chip per hand, worse than the base model and close to a random player (0.46). The base
+model mixes, but not in the right amounts (it bluffs with the jack about three times out of four and calls with the
+queen about 45% of the time, where the equilibrium does both a third of the time), and training pushes each decision
+to always or never. Exact numbers move from run to run, since a pure strategy's exploitability only takes a few
+values, and an earlier batch of the same runs ended at 0.42 to 0.57.
 
 ![How often player 2 bluffs with the jack after a check and calls a bet with the queen, for the base model, each run after 80 steps of plain self-play, and the equilibrium. Two of the 12 decisions, exploitability counts all of them.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/strategy.png)
 Each seat learns to beat the other seat as it currently plays, which in a game whose equilibrium mixes makes the pair
@@ -175,20 +177,21 @@ measured every 5 steps:
 
 | Checkpoint | Exploitability ↓ (seeds 42 / 1 / 2) | Average strategy so far ↓ | Illegal replies ↓ | vs Nash ↑ |
 | --- | --- | --- | --- | --- |
-| base | 0.278 / 0.283 / 0.283 | same | 57% | -1.36 |
-| step 10 | 0.265 / 0.300 / 0.239 | 0.271 / 0.267 / 0.253 | 4% | -0.29 |
-| step 20 | 0.291 / 0.262 / 0.253 | 0.188 / 0.172 / 0.161 | 1% | -0.01 |
-| step 40 | 0.250 / 0.254 / 0.254 | 0.170 / 0.141 / 0.166 | 0% | 0.06 |
-| step 60 | 0.171 / 0.169 / 0.250 | 0.176 / 0.155 / 0.190 | 0% | -0.04 |
-| step 80 | 0.167 / 0.167 / 0.250 | 0.174 / 0.158 / 0.203 | 0% | -0.03 |
+| base | 0.276 / 0.278 / 0.283 | same | 57% | -1.22 |
+| step 10 | 0.244 / 0.250 / 0.253 | 0.260 / 0.264 / 0.268 | 4% | -0.18 |
+| step 20 | 0.275 / 0.249 / 0.264 | 0.165 / 0.173 / 0.175 | 1% | -0.06 |
+| step 40 | 0.243 / 0.173 / 0.258 | 0.160 / 0.145 / 0.161 | 0% | -0.01 |
+| step 60 | 0.167 / 0.167 / 0.246 | 0.157 / 0.151 / 0.186 | 0% | -0.07 |
+| step 80 | 0.167 / 0.167 / 0.396 | 0.159 / 0.154 / 0.195 | 0% | -0.05 |
 
-Exploitability stays at or below 0.30 throughout, and two seeds end at 0.167, below the base model, by never
-betting first and calling only with the king. That strategy is still pure, so it isn't an equilibrium.
+Two seeds end at 0.167, below the base model, by never betting first and calling only with the king. That strategy is
+still pure, so it isn't an equilibrium. The third holds at 0.25 until step 60, then its second seat starts betting
+after almost every check and it ends at 0.40. The exploiter keeps the strategy in check in most runs, not in all.
 
 ![Exploitability during training, plain self-play and with the exploiter, three seeds each (mean and range). Left, each checkpoint on its own. Right, a checkpoint drawn at random among those so far at the start of each hand, the average strategy that `--history` measures.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/exploitability.png)
 
-The average of the checkpoints is the least exploitable strategy around step 30 in every run, 0.14 to 0.19. In plain
-self-play it gets worse later, since the later checkpoints are worse.
+The average of the checkpoints reaches 0.14 to 0.19 between steps 20 and 40 in every run, lower than the
+checkpoints around it. In plain self-play it gets worse later, since the later checkpoints are worse.
 
 ### Tic-tac-toe
 
