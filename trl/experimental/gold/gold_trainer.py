@@ -120,7 +120,7 @@ def print_prompt_completions_sample_uld(
             List of completions corresponding to the prompts.
         step (`int`):
             Current training step number, used in the output title.
-        num_samples (`int` or `None`, *optional*, defaults to `None`):
+        num_samples (`int`, *optional*):
             Number of random samples to display. If `None` (default), all items will be displayed.
 
     Example:

@@ -785,7 +785,7 @@ class VLLMClient:
         Initializes the weight update group in a distributed setup for model synchronization.
 
         Args:
-            device (`torch.device`, `str`, or `int`, *optional*, defaults to `0`):
+            device (`torch.device`, `str` or `int`, *optional*, defaults to `0`):
                 Device of trainer main process. It's the device that will be used for the weights synchronization. Can
                 be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
         """
