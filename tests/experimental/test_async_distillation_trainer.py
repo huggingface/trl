@@ -1416,6 +1416,27 @@ class TestRolloutStateCheckpoint(TrlTestCase):
 
         assert written_before_super == [True]
 
+    def test_resume_skips_prompts_trained_after_the_cursor(self):
+        # Rollouts finish out of order: prompt 2 was still generating while 3 and 4 trained. The resume restarts at
+        # prompt 2, so the worker must skip 3 and 4 instead of generating and training them again.
+        trainer = self._trainer_at_step_5({0, 1, 3, 4})
+        with patch.object(_BaseTrainer, "_save_checkpoint"):
+            trainer._save_checkpoint(trainer.model, None)
+
+        resumed = _checkpoint_trainer(self.tmp_dir)
+        with patch.object(_BaseTrainer, "_inner_training_loop", return_value=None):
+            resumed._inner_training_loop(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-5"))
+
+        loop_kwargs = resumed.rollout_worker._loop_kwargs
+        loop = _rollout_loop(
+            dataset=Dataset.from_dict({"prompt": [f"row_{i}" for i in range(10)]}),
+            dataset_start_index=loop_kwargs["dataset_start_index"],
+            trained_prompts=loop_kwargs["trained_prompts"],
+        )
+        rows = [row["prompt"] for _, row in itertools.islice(loop._repeat_iterator(), 3)]
+        assert rows == ["row_2", "row_5", "row_6"]
+        assert resumed._trained_prompts == {1, 2}
+
     def test_inner_training_loop_sets_dataset_start_index_from_file(self):
         checkpoint_dir = os.path.join(self.tmp_dir, "checkpoint-10")
         os.makedirs(checkpoint_dir)

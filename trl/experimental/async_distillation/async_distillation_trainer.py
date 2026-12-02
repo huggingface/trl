@@ -2101,9 +2101,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
             trained = self._trained_prompts
             first_untrained = next(p for p in itertools.count() if p not in trained)
             prompt_index = self.rollout_worker._loop_kwargs["dataset_start_index"] + first_untrained
+            trained_prompts = sorted(p - first_untrained for p in trained if p > first_untrained)
             # `model_version` rides along so adapter names keep counting across a resume: restarting at v1 would
             # republish a different adapter under a name a still-running server already holds.
-            rollout_state = {"prompt_index": prompt_index, "model_version": self.model_version}
+            rollout_state = {
+                "prompt_index": prompt_index,
+                "trained_prompts": trained_prompts,
+                "model_version": self.model_version,
+            }
             with open(os.path.join(checkpoint_dir, "rollout_state.json"), "w", encoding="utf-8") as f:
                 json.dump(rollout_state, f)
         super()._save_checkpoint(model, trial)
@@ -2117,6 +2122,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self._trained_prompts.clear()
         if self.accelerator.is_main_process:
             self.rollout_worker._loop_kwargs["dataset_start_index"] = 0
+            self.rollout_worker._loop_kwargs["trained_prompts"] = []
             self._prompts_before_resume = 0
             resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
             if resume_from_checkpoint is not None:
@@ -2133,6 +2139,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)
                     self.rollout_worker._loop_kwargs["dataset_start_index"] = rollout_state["prompt_index"]
+                    self.rollout_worker._loop_kwargs["trained_prompts"] = rollout_state.get("trained_prompts", [])
+                    self._trained_prompts.update(rollout_state.get("trained_prompts", []))
                     self._prompts_before_resume = rollout_state["prompt_index"]
                     # Older checkpoints predate this field; resuming from one restarts numbering at v1, which is
                     # only safe against a freshly started server.
