@@ -83,8 +83,8 @@ class RewardConfig(_BaseConfig):
 
             <Deprecated version="1.1.0">
 
-            Parameter `pad_token` is deprecated and will be removed in v2.0.0. Set `tokenizer.pad_token` directly and
-            pass it as `processing_class` to the trainer instead.
+            Parameter `pad_token` is deprecated and will be removed in version v2.0.0. Set `tokenizer.pad_token`
+            directly and pass it as `processing_class` to the trainer instead.
 
             </Deprecated>
 

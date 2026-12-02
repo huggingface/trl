@@ -233,7 +233,7 @@ class RLOOConfig(_BaseConfig):
 
             <Deprecated version="1.2.0">
 
-            Parameter `use_transformers_paged` is deprecated and will be removed in v2.0.0. Use
+            Parameter `use_transformers_paged` is deprecated and will be removed in version v2.0.0. Use
             `use_transformers_continuous_batching` instead.
 
             </Deprecated>
