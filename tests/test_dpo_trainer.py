@@ -36,6 +36,7 @@ from .testing_utils import (
     require_peft,
     require_torch_accelerator,
     require_vision,
+    xfail_mamba_ssm_without_einops,
 )
 
 
@@ -193,7 +194,11 @@ class TestDPOTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
-            pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                id="granite-moe-hybrid",
+                marks=xfail_mamba_ssm_without_einops,
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-LagunaForCausalLM",
                 id="laguna",
@@ -216,10 +221,13 @@ class TestDPOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
                 id="nemotron3-nano",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.7.0"),
+                        reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Olmo3ForCausalLM",
@@ -229,22 +237,28 @@ class TestDPOTrainer(TrlTestCase):
                     reason="Olmo 3 requires transformers>=4.57.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2", marks=xfail_mamba_ssm_without_einops),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 id="lfm2.5",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2.5 tokenizer requires transformers>=5.0.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
                 id="lfm2.5-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2-MoE requires transformers>=5.0.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="LFM2-MoE requires transformers>=5.0.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
@@ -498,18 +512,35 @@ class TestDPOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
                 id="qwen3.5-nothink",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
                 id="qwen3.6-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.16.0"),
+                        reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
@@ -534,7 +565,12 @@ class TestDPOTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            # Qwen4-Exp: the QSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
+            # Assert it stays frozen.
+            if model_id == "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "loss_type",
@@ -1841,6 +1877,14 @@ class TestDPOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
                 id="muse-spark",
                 marks=pytest.mark.skipif(
@@ -1881,8 +1925,42 @@ class TestDPOTrainerVLM(TrlTestCase):
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+            # Qwen4-Exp: the QSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
+            # Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.24.0"),
+        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_train_vlm_flash_attention_image_mask_raises(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
+        training_args = DPOConfig(
+            output_dir=self.tmp_dir,
+            model_init_kwargs={"attn_implementation": attn_implementation},
+            report_to="none",
+        )
+        with pytest.raises(ValueError, match="Flash Attention"):
+            DPOTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
 
     @pytest.mark.parametrize(
         "model_id",

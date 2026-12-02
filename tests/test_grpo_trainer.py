@@ -48,11 +48,13 @@ from .testing_utils import (
     is_bf16_supported,
     require_bitsandbytes,
     require_cudnn_sdpa,
+    require_kernels,
     require_peft,
     require_response_parsing,
     require_torch_accelerator,
     require_vision,
     require_vllm,
+    xfail_mamba_ssm_without_einops,
 )
 
 
@@ -542,7 +544,11 @@ class TestGRPOTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
-            pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                id="granite-moe-hybrid",
+                marks=xfail_mamba_ssm_without_einops,
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-LagunaForCausalLM",
                 id="laguna",
@@ -565,10 +571,13 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
                 id="nemotron3-nano",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.7.0"),
+                        reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
@@ -2125,19 +2134,6 @@ class TestGRPOTrainer(TrlTestCase):
 
         trainer._generate = generate_with_one_unscorable_token
 
-        # Snapshot the divergence metric as soon as it is produced. Reading `_metrics` after training is useless,
-        # because the dict is cleared on every log.
-        original_score = trainer._generate_and_score_completions
-        recorded_metrics = []
-
-        def record_metrics(inputs):
-            outputs = original_score(inputs)
-            for key in ["sampling/sampling_logp_difference/mean", "sampling/sampling_logp_difference/max"]:
-                recorded_metrics.extend((key, value) for value in trainer._metrics["train"][key])
-            return outputs
-
-        trainer._generate_and_score_completions = record_metrics
-
         # Capture the off-policy mask, the third consumer of the sampling logprobs.
         original_off_policy_mask = trainer.get_off_policy_mask
         off_policy_masks = []
@@ -2150,13 +2146,25 @@ class TestGRPOTrainer(TrlTestCase):
         trainer.get_off_policy_mask = record_off_policy_mask
 
         # Assert on every loss the trainer actually returns. The aggregate reported in `log_history` is not a
-        # reliable witness here, since it can stay finite while an individual step's loss carries NaN.
+        # reliable witness here, since it can stay finite while an individual step's loss carries NaN. Snapshot the
+        # divergence metric at the same time: reading `_metrics` after training is useless, because the dict is
+        # cleared on every log.
         original_compute_loss = trainer._compute_loss
         losses = []
+        recorded_metrics = []
 
         def record_loss(model, inputs):
             loss = original_compute_loss(model, inputs)
             losses.append(loss)
+            for key in [
+                "sampling/sampling_logp_difference/mean",
+                "sampling/sampling_logp_difference/max",
+                "sampling/raw_importance_sampling_ratio/min",
+                "sampling/raw_importance_sampling_ratio/mean",
+                "sampling/raw_importance_sampling_ratio/max",
+                "sampling/frac_modified_importance_sampling_ratio",
+            ]:
+                recorded_metrics.extend((key, value) for value in trainer._metrics["train"][key])
             return loss
 
         trainer._compute_loss = record_loss
@@ -2215,13 +2223,15 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
     @pytest.mark.parametrize("use_bias_correction_kl", [True, False])
-    def test_train_bias_correction_kl(self, use_bias_correction_kl):
+    def test_train_bias_correction_kl(self, use_bias_correction_kl, importance_sampling_level):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,  # set beta to non-zero value to test the case where the reference model is used
             use_bias_correction_kl=use_bias_correction_kl,
+            importance_sampling_level=importance_sampling_level,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
@@ -4719,6 +4729,14 @@ class TestGRPOTrainerVLM(TrlTestCase):
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
             # "trl-internal-testing/tiny-SmolVLMForConditionalGeneration", seems not to support bf16 properly
         ],
     )
@@ -4758,8 +4776,43 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+            # Qwen4-Exp: the QSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
+            # Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.24.0"),
+        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_train_vlm_flash_attention_image_mask_raises(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            model_init_kwargs={"attn_implementation": attn_implementation},
+            report_to="none",
+        )
+        with pytest.raises(ValueError, match="Flash Attention"):
+            GRPOTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+            )
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's

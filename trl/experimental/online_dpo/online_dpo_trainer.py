@@ -699,8 +699,10 @@ class OnlineDPOTrainer(_BaseTrainer):
         else:
             checkpointed_model.gradient_checkpointing_enable()
 
-        # transformers enables input gradients itself from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
-        if Version(transformers.__version__) < Version("5.0.0"):
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if Version(transformers.__version__) < Version("5.0.0") or (args.gradient_checkpointing_kwargs or {}).get(
+            "use_reentrant"
+        ):
             model.enable_input_require_grads()
         return model
 
@@ -1097,6 +1099,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 self.accelerator,
                 gather_deepspeed3_params=self.args.ds3_gather_for_generation,
                 generation_kwargs=self.generation_kwargs,  # Override model.generation_config with generation_kwargs to fix transformers#42762
+                gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
             ) as unwrapped_model,
             torch.no_grad(),
             FSDP.summon_full_params(self.model_wrapped, recurse=False) if self.is_fsdp_enabled else nullcontext(),

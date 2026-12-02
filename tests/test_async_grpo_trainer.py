@@ -4421,6 +4421,12 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
 )
 
 
+_INKLING2_BEFORE_5_24 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.24.0.dev0"),
+    reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
+)
+
+
 @require_torch_accelerator
 @pytest.mark.usefixtures("stub_weight_transfer")
 @pytest.mark.parametrize(
@@ -4478,35 +4484,17 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
         pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", {}, id="gemma4"),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
-            {},
+            # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
+            {"dtype": torch.float32},
             id="inkling2",
-            marks=[
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.23.0"),
-                    reason="Inkling 2 models were introduced in transformers-5.23.0",
-                ),
-                pytest.mark.xfail(
-                    raises=ValueError,
-                    reason="Tree packing doesn't support Inkling 2's hybrid layers (#8497)",
-                    strict=True,
-                ),
-            ],
+            marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
-            {},
+            # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
+            {"dtype": torch.float32},
             id="inkling2-loop",
-            marks=[
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.24.0"),
-                    reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-                ),
-                pytest.mark.xfail(
-                    raises=ValueError,
-                    reason="Tree packing doesn't support Inkling 2 Mini's hybrid layers",
-                    strict=True,
-                ),
-            ],
+            marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -4579,8 +4567,13 @@ class TestTreePackingParity(TrlTestCase):
                 param.data.fill_(-4.0)
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
-        # The per-sample reference uses the kernel that tree attention picks for this device
-        if torch.version.hip:
+        # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
+        # attention for the relative bias and sinks.
+        inkling2 = model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}
+        if inkling2:
+            model.activation_checkpointing_enable()
+            reference = "eager"
+        elif torch.version.hip:
             reference = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
             reference = "kernels-community/flash-attn4"
@@ -4601,7 +4594,6 @@ class TestTreePackingParity(TrlTestCase):
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        model.set_attn_implementation(TREE_ATTENTION)
         packed_loss, packed_grads = run([packed])
         # Models that refuse Flash Attention take it on their language model (#8400)
         (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
@@ -4652,6 +4644,25 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
         with patch("transformers.__version__", "5.14.0"), pytest.raises(ValueError, match="transformers>=5.15.0"):
             AsyncGRPOTrainer(
                 model=model_id,
+                reward_funcs=str_length_reward,
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.18.0"),
+        reason="The head dim check requires transformers>=5.18.0",
+    )
+    def test_init_raises_on_head_dim_above_256(self):
+        # Like released Gemma 4 checkpoints, whose full-attention layers have a head dim of 512
+        config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
+        config_dict = config.to_dict()
+        config_dict["text_config"]["per_layer_config"]["1"]["head_dim"] = 512  # layer 1 is the full-attention layer
+        model = AutoModelForImageTextToText.from_config(type(config).from_dict(config_dict))
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="head dim of 512"):
+            AsyncGRPOTrainer(
+                model=model,
                 reward_funcs=str_length_reward,
                 args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
                 train_dataset=dataset,

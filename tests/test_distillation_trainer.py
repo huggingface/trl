@@ -35,8 +35,10 @@ from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from .testing_utils import (
     TrlTestCase,
+    is_ampere_or_newer,
     require_bitsandbytes,
     require_cudnn_sdpa,
+    require_kernels,
     require_peft,
     require_response_parsing,
     require_torch_accelerator,
@@ -1867,7 +1869,7 @@ class TestDistillationTrainer(TrlTestCase):
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model={
-                "a": "trl-internal-testing/small-Qwen3ForCausalLM",
+                "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder",
                 "b": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
             },
             args=training_args,
@@ -1903,7 +1905,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
-            teacher_model={"a": "trl-internal-testing/small-Qwen3ForCausalLM"},
+            teacher_model={"a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM"},
             args=training_args,
             train_dataset=dataset,
         )
@@ -1916,7 +1918,7 @@ class TestDistillationTrainer(TrlTestCase):
         # every completion token weighs the same in the loss, whatever its teacher.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
-        teacher = "trl-internal-testing/small-Qwen3ForCausalLM"
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
 
         trainers, eval_losses = [], []
         for teacher_model in [teacher, {"a": teacher, "b": teacher}]:
@@ -1962,8 +1964,8 @@ class TestDistillationTrainer(TrlTestCase):
     def test_per_teacher_init_kwargs(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         teacher_model = {
-            "a": "trl-internal-testing/small-Qwen3ForCausalLM",
-            "b": "trl-internal-testing/small-Qwen3ForCausalLM",
+            "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            "b": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
         }
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1994,7 +1996,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model={
-                    "a": "trl-internal-testing/small-Qwen3ForCausalLM",
+                    "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
                     "b": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
                 },
                 args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
@@ -2006,7 +2008,7 @@ class TestDistillationTrainer(TrlTestCase):
         # Each rank holds different teacher IDs, so a teacher may have no rows on a rank. With the same teacher under
         # both IDs, this must match a single ID.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        teacher = "trl-internal-testing/small-Qwen3ForCausalLM"
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
 
         trainers = []
         for teacher_model, teacher_ids in [
@@ -2653,6 +2655,14 @@ class TestDistillationTrainerVLM(TrlTestCase):
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
             # "trl-internal-testing/tiny-SmolVLMForConditionalGeneration", seems not to support bf16 properly
         ],
     )
@@ -2681,6 +2691,68 @@ class TestDistillationTrainerVLM(TrlTestCase):
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.24.0"),
+        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_train_vlm_flash_attention_image_mask_raises(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            model_init_kwargs={"attn_implementation": attn_implementation},
+            report_to="none",
+        )
+        with pytest.raises(ValueError, match="Flash Attention"):
+            DistillationTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.24.0"),
+        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_train_vlm_flash_attention_teacher_image_mask_raises(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            teacher_model_init_kwargs={"attn_implementation": attn_implementation},
+            report_to="none",
+        )
+        with pytest.raises(ValueError, match="Flash Attention"):
+            DistillationTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's

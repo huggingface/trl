@@ -450,6 +450,21 @@ class DistillationTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
+        # transformers 5.24.0 on, loading them with Flash Attention raises
+        if (
+            self._is_vlm
+            and Version(transformers.__version__) < Version("5.24.0")
+            and model.config.model_type
+            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+            and "flash" in model.config.get_text_config()._attn_implementation
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of "
+                f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
+                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+            )
+
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
 
@@ -717,12 +732,14 @@ class DistillationTrainer(_BaseTrainer):
             if Version(transformers.__version__) >= Version("5.23.0"):
                 args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
@@ -910,6 +927,21 @@ class DistillationTrainer(_BaseTrainer):
                     f"{'' if teacher_id is None else f'{teacher_id!r} '}has vocab_size {teacher_vocab_size}. "
                     f"Distillation compares the teacher's full next-token distribution, which requires a shared "
                     f"vocabulary. Use a teacher with the same vocab_size, or GOLD for cross-tokenizer distillation."
+                )
+            # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
+            # transformers 5.24.0 on, loading them with Flash Attention raises
+            if (
+                self._is_vlm
+                and Version(transformers.__version__) < Version("5.24.0")
+                and teacher.config.model_type
+                in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                and "flash" in teacher.config.get_text_config()._attn_implementation
+            ):
+                raise ValueError(
+                    "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                    f"{teacher.__class__.__name__}, so the teacher would score image tokens with causal attention. "
+                    "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                    "`teacher_model_init_kwargs` instead."
                 )
             if self.is_deepspeed_enabled:
                 self.teacher_models[teacher_id] = prepare_deepspeed(teacher, self.accelerator)
@@ -1421,8 +1453,12 @@ class DistillationTrainer(_BaseTrainer):
         tool_call_count = 0
         tool_failure_count = 0
         iteration_num = 0
+        # In vLLM server mode, and in colocate mode with tensor parallelism, generation gathers the prompts of several
+        # processes, so every process stays in the loop until no process has tool calls left. A process with no tool
+        # calls left generates from an empty list.
+        sync_processes = self.use_vllm and (self.vllm_mode == "server" or self.args.vllm_tensor_parallel_size > 1)
 
-        while idxs_with_tool and iteration_num < self.max_tool_calling_iterations:
+        while (idxs_with_tool or sync_processes) and iteration_num < self.max_tool_calling_iterations:
             prompt_completion_tools = [prompts[i] for i in idxs_with_tool]  # select only prompts that need tool calls
             # Snapshot state so we can rollback tool results that would exceed max_completion_length
             completions_len_before = [len(completions[i]) for i in idxs_with_tool]
@@ -1512,7 +1548,11 @@ class DistillationTrainer(_BaseTrainer):
             prompt_completion_tool_ids = [
                 pct for pct, o in zip(prompt_completion_tool_ids, overlong, strict=True) if not o
             ]
-            if not idxs_with_tool:
+            # Checked after dropping the overlong tool results, which can empty every process
+            if sync_processes:
+                if not any(gather_object([bool(idxs_with_tool)])):
+                    break  # no process has tool calls left
+            elif not idxs_with_tool:
                 break  # all overlong, exit tool loop
 
             # Filter images and multimodal fields to match the current subset (index into full batch).
@@ -1534,7 +1574,7 @@ class DistillationTrainer(_BaseTrainer):
                     loop_multimodal_fields = dict(image_inputs)
                 else:
                     loop_multimodal_fields = {}
-            elif multimodal_fields:
+            elif multimodal_fields and idxs_with_tool:
                 if "num_images" not in multimodal_fields and images is not None:
                     multimodal_fields = {
                         **multimodal_fields,

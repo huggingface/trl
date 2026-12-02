@@ -6,11 +6,12 @@ logprobs, and loss masks, then updates the same vLLM instance.
 ## Local setup
 
 Use Python 3.12 and this TRL checkout. The typed capture API was merged in
-[OpenEnv #1280](https://github.com/openenv/OpenEnv/pull/1280) and released in OpenEnv 0.7.0. Install that release:
+[OpenEnv #1280](https://github.com/openenv/OpenEnv/pull/1280) and released in OpenEnv 0.7.0. Install OpenEnv 0.15.0,
+the first release that can be installed with vLLM 0.30.0 or newer:
 
 ```sh
-git clone --depth 1 --branch v0.7.0 https://github.com/openenv/OpenEnv.git OpenEnv
-pip install -e ".[peft,vllm]" trackio datasets "openenv[harbor]==0.7.0" kernels
+git clone --depth 1 --branch v0.15.0 https://github.com/openenv/OpenEnv.git OpenEnv
+pip install -e ".[peft,vllm]" trackio datasets "openenv[harbor]==0.15.0" kernels
 export PYTHONPATH="$PWD/OpenEnv/envs${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -18,7 +19,7 @@ The source path is required because the OpenEnv wheel does not package `harbor_e
 Keep the checkout on the same tag as the installed package.
 
 Run the OpenEnv server with its sandbox credentials, then start vLLM and the trainer using the commands
-in [async_grpo_harbor.py](async_grpo_harbor.py). The server additionally needs `pip install "openenv[harbor]==0.7.0"`;
+in [async_grpo_harbor.py](async_grpo_harbor.py). The server additionally needs `pip install "openenv[harbor]==0.15.0"`;
 the trainer can use an existing server. Use the same model and vLLM endpoint for rollouts and weight updates.
 Set the server's `MAX_CONCURRENT_ENVS` to at least `--max-concurrent-rollouts + 1` (9 for the defaults); the factory
 keeps one connection for task metadata. The Jobs launcher sets this capacity automatically.
@@ -30,7 +31,9 @@ tokenizer in the output directory on successful completion, including runs short
 
 [launcher.py](launcher.py) starts the server, vLLM, and trainer on one two-GPU job. It installs the pinned
 OpenEnv runtime and checks out the matching harness source. Pass `HF_TOKEN` and the sandbox credential
-as job secrets. A bucket mounted at `/data` preserves checkpoints and logs.
+as job secrets. To preserve checkpoints and logs, add `-v hf://buckets/ORG/BUCKET:/training-outputs`
+to the Jobs options and `--data-root /training-outputs` to the launcher arguments. When running a
+local script, `hf jobs uv run` reserves `/data` for staged script files.
 
 Use `--train-script-url` with the raw URL of the TRL revision being tested before the example is merged.
 Use `--tunnel-check-s 0` to disable tunnel supervision. A server restart interrupts existing sessions;
