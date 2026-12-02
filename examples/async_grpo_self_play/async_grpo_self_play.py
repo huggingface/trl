@@ -14,7 +14,8 @@
 
 # /// script
 # dependencies = [
-#     "trl[vllm,peft]",
+#     "trl[vllm,peft,kernels]",
+#     "flash-linear-attention",
 #     "trackio",
 # ]
 # ///
@@ -202,14 +203,9 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
         if exploiter is not None:
             metrics["game/reward_vs_exploiter"] = result.rewards[seats[0]]
         self._push_metrics(metrics)
-        # `compute_advantages` reads the seat, and whether the game was against the exploiter, from the completion's
-        # `name`
-        name = "seat_{}_vs_exploiter" if exploiter is not None else "seat_{}"
         return [
             Rollout(
-                completion=[
-                    {"role": "assistant", "name": name.format(seat), "content": "\n".join(result.moves[seat])}
-                ],
+                completion=[{"role": "assistant", "name": f"seat_{seat}", "content": "\n".join(result.moves[seat])}],
                 completion_ids=[token for turn in turns[seat] for token in turn.output_ids],
                 turns=turns[seat],
                 reward=result.rewards[seat],

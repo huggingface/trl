@@ -862,8 +862,9 @@ class AsyncRolloutLoop:
     - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.filter_prompt`]: whether to generate for the prompt at all.
     - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`]: one full rollout, which calls
       [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one_turn`] for each sampling request.
-    - The group of `num_generations` rollouts is scored: its rewards are the sum of the trainer's `reward_funcs`, of
-      environments that define `get_reward`, and of [`~trainer.async_grpo_trainer.Rollout`]`.reward`. Then
+    - The group (the entries of a prompt's `num_generations` `generate_one` calls) is scored: its rewards are the sum
+      of the trainer's `reward_funcs`, of environments that define `get_reward`, and of
+      [`~trainer.async_grpo_trainer.Rollout`]`.reward`. Then
       [`~trainer.async_grpo_trainer.AsyncRolloutLoop.compute_advantages`] runs once per group.
 
     [`~trainer.async_grpo_trainer.AsyncRolloutLoop.setup`] and [`~trainer.async_grpo_trainer.AsyncRolloutLoop.close`]
@@ -1421,7 +1422,7 @@ class AsyncRolloutLoop:
                     pending_completed[group_id] += 1
 
                     if pending_completed[group_id] == self.config.num_generations:
-                        # One reward kwarg per entry of the group, which can hold more than `num_generations` entries
+                        # One reward kwarg per entry of the group, which can differ from `num_generations` entries
                         # when `generate_one` returns several rollouts.
                         group.reward_kwargs = {
                             key: values[:1] * len(group.completions) for key, values in group.reward_kwargs.items()
@@ -1677,9 +1678,9 @@ class AsyncRolloutLoop:
 
         An override can also return a list of rollouts, for an episode in which several agents with different rewards
         sample from the policy, such as the two players of a self-play game. Each rollout holds the turns of one agent
-        and is its own entry of the group, with its own reward and advantage, so the group of a prompt then holds more
-        than `num_generations` entries. The reward functions score each entry, and an environment's `get_reward` is
-        given to every rollout of the episode.
+        and is its own entry of the group, with its own reward and advantage, so the group of a prompt can hold more
+        (or fewer) entries than `num_generations`. The reward functions score each entry, and an environment's
+        `get_reward` is given to every rollout of the episode.
 
         Args:
             prompt (`list[dict[str, Any]]`):

@@ -1,10 +1,11 @@
 # Self-play on two-player games with AsyncGRPO
 
-One policy plays both seats of a two-player game and learns from both. The main game is
-[Kuhn poker](https://en.wikipedia.org/wiki/Kuhn_poker), a poker game with three cards (jack, queen, king), one per
-player, and one round of betting. It's a game of imperfect information whose equilibrium mixes its actions (bluffing
-included), so it can't be learned by settling on one line of play, and whose strategies can be measured exactly. Tic-tac-toe, a game of perfect information, is there as
-a check, since a minimax player shows how far the policy is from perfect play.
+One policy plays both seats of a two-player game and learns from both. The main game is [Kuhn
+poker](https://en.wikipedia.org/wiki/Kuhn_poker), a poker game with three cards (jack, queen, king), one per player,
+and one round of betting. It's a game of imperfect information whose equilibrium mixes its actions (bluffing
+included), so it can't be learned by settling on one line of play, and whose strategies can be measured exactly.
+Tic-tac-toe, a game of perfect information, is there as a check, since a minimax player shows how far the policy is
+from perfect play.
 
 In a two-player game both seats play the same episode, and each seat gets its own reward. So the rollout loop's
 `generate_one` plays one game and returns **one rollout per seat**, each with the turns that seat sampled and its own
@@ -58,13 +59,13 @@ flowchart LR
 
 ## Measuring Kuhn poker
 
-Kuhn poker is small enough to measure a strategy exactly. At each of its 12 information sets (a seat, its card and
-the actions so far), `evaluate.py` samples the model's reply `--samples` times to estimate its probability of betting
-or calling, with the sampling settings of training. The **exploitability** of that strategy, a game theory measure of how
+Kuhn poker is small enough to measure a strategy exactly. At each of its 12 information sets (a seat, its card and the
+actions so far), `evaluate.py` samples the model's reply `--samples` times to estimate its probability of betting or
+calling, with the sampling settings of training. The **exploitability** of that strategy, a game theory measure of how
 easy it is to beat, is what an opponent who knows it exactly wins against it, in chips per hand, averaged over both
-seats: 0 for a Nash equilibrium, 0.46 for a player that picks
-its actions at random, 0.25 for one that bets and calls only with the king. The evaluation also plays the model against
-a Nash player, against which the first seat loses 1/18 chip per hand at best.
+seats: 0 for a Nash equilibrium, 0.46 for a player that picks its actions at random, 0.25 for one that bets and calls
+only with the king. The evaluation also plays the model against a Nash player, against which the first seat loses 1/18
+chip per hand at best.
 
 With `--history FILE`, `evaluate.py` also reports the exploitability of the **average strategy** of every checkpoint
 written to that file so far: the strategy that picks one of the checkpoints at random at the start of each hand and
@@ -129,9 +130,9 @@ python examples/async_grpo_self_play/evaluate.py --game kuhn_poker --model check
     --history strategies.jsonl
 ```
 
-For tic-tac-toe, pass `--game tictactoe --max-move-tokens 1536`, as in training. Evaluate the checkpoints in order with the same `--history` file (the base model first) to get the exploitability of
-their average. `--opponent-url` and `--opponent-model` add another served model, such as the base model, as an
-opponent.
+For tic-tac-toe, pass `--game tictactoe --max-move-tokens 1536`, as in training. Evaluate the checkpoints in order
+with the same `--history` file (the base model first) to get the exploitability of their average. `--opponent-url` and
+`--opponent-model` add another served model, such as the base model, as an opponent.
 
 ## Results
 
@@ -145,8 +146,8 @@ minutes. Each checkpoint plays 256 games against each opponent, half from each s
 Nash" is the average chips per hand against a Nash player over 256 hands (standard error about 0.08), whose best
 possible average for any player is 0.
 
-Plain self-play (the two tables measure the same base model, so the gap between their base rows, up to 0.03, is the
-noise of the measurement):
+Plain self-play (the two tables measure the same base model, so the gap between their base rows, up to 0.007 in
+exploitability and 0.08 against Nash, is the noise of the measurement):
 
 | Checkpoint | Exploitability ↓ (seeds 42 / 1 / 2) | Average strategy so far ↓ | Illegal replies ↓ | vs Nash ↑ |
 | --- | --- | --- | --- | --- |

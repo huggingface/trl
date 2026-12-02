@@ -5342,6 +5342,21 @@ class TestCustomRolloutLoop(TrlTestCase):
         assert {sample.metrics["reward_trained"] for sample in samples} == {2.0, -1.0}  # funcs + Rollout.reward
         assert seen[0]["prompts"] == seen[0]["level"] == 4  # one entry per rollout, not per call
 
+    def test_environment_reward_goes_to_each_rollout_of_a_multi_rollout_call(self):
+        class FiveRewardEnvironment(IncrementEnvironment):
+            def get_reward(self) -> float:
+                return 5.0
+
+        loop = _rollout_loop(
+            _TwoPlayerLoop,
+            environment_factory=FiveRewardEnvironment,
+            num_generations=2,
+            reward_funcs=[],
+            vllm_server_base_url="http://127.0.0.1:9",
+        )
+        samples = [item for item in self._run(loop, 4) if isinstance(item, RolloutSample)]
+        assert {sample.metrics["reward_trained"] for sample in samples} == {6.0, 4.0}  # 5.0 + each Rollout.reward
+
     def test_setup_runs_before_generation_and_close_after(self):
         loop = _rollout_loop(
             _LifecycleLoop, num_generations=2, reward_funcs=[two_reward], vllm_server_base_url="http://127.0.0.1:9"

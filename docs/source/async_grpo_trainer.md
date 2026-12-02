@@ -729,7 +729,7 @@ class CurriculumTrainer(AsyncGRPOTrainer):
 
 For a larger example, [`async_grpo_s3_aggregation`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_s3_aggregation) trains a multi-agent team: its `generate_one` runs a whole team episode (several agents sampling through `generate_one_turn` and messaging each other) as one rollout, and its `compute_advantages` and `compute_loss` make every team count equally in the loss.
 
-When several agents with different rewards share an episode, such as the two players of a self-play game, `generate_one` can return a list of [`~trainer.async_grpo_trainer.Rollout`]s, one per agent, each with the turns that agent sampled and its own `reward`. Each rollout is its own entry of the group, so it gets its own advantage, and the group of a prompt holds more than `num_generations` entries. [`async_grpo_self_play`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_self_play) trains a policy on tic-tac-toe and Kuhn poker this way, playing both seats:
+When several agents with different rewards share an episode, such as the two players of a self-play game, `generate_one` can return a list of [`~trainer.async_grpo_trainer.Rollout`]s, one per agent, each with the turns that agent sampled and its own `reward`. Each rollout is its own entry of the group, so it gets its own advantage, and the group of a prompt can hold more (or fewer) entries than `num_generations`. [`async_grpo_self_play`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_self_play) trains a policy on tic-tac-toe and Kuhn poker this way, playing both seats:
 
 ```python
 class SelfPlayRolloutLoop(AsyncRolloutLoop):
