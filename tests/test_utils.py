@@ -24,6 +24,7 @@ import torch.nn.functional as F
 import transformers
 from datasets import IterableDataset
 from packaging.version import Version
+from torch.utils.flop_counter import FlopCounterMode
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, Qwen2Config
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -2498,30 +2499,34 @@ class TestComputeFlopsPerToken(TrlTestCase):
         # Attention-score FLOPs per token scale linearly with seq_len; everything else
         # is seq-len-independent. Doubling seq_len should double the seq-dependent delta,
         # which differences cancel out from. `F(32k) - F(16k) == 2 * (F(16k) - F(8k))`.
-        cfg = AutoConfig.from_pretrained(self.DENSE_MODEL_ID)
-        f_8k = compute_flops_per_token(cfg, 8192)
-        f_16k = compute_flops_per_token(cfg, 16384)
-        f_32k = compute_flops_per_token(cfg, 32768)
+        model = AutoModelForCausalLM.from_pretrained(self.DENSE_MODEL_ID)
+        f_8k = compute_flops_per_token(model, 8192)
+        f_16k = compute_flops_per_token(model, 16384)
+        f_32k = compute_flops_per_token(model, 32768)
         assert f_32k - f_16k == 2 * (f_16k - f_8k)
 
     def test_tied_vs_untied_lm_head(self):
         # Tying shares weights, not compute: lm_head is still a 2*V*h matmul.
         cfg = AutoConfig.from_pretrained(self.DENSE_MODEL_ID)
         cfg.tie_word_embeddings = True
-        f_tied = compute_flops_per_token(cfg, 16384)
+        f_tied = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         cfg.tie_word_embeddings = False
-        f_untied = compute_flops_per_token(cfg, 16384)
+        f_untied = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         assert f_tied == f_untied
 
     def test_vocab_size_scaling(self):
         # Only the lm_head scales with vocab: 3 * 2 * ΔV * h (fwd + bwd).
         cfg = AutoConfig.from_pretrained(self.DENSE_MODEL_ID)
         cfg.tie_word_embeddings = False
-        f_lo = compute_flops_per_token(cfg, 16384)
+        f_lo = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         cfg.vocab_size += 1000
-        f_hi = compute_flops_per_token(cfg, 16384)
+        f_hi = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         assert f_hi - f_lo == 3 * 2 * 1000 * cfg.hidden_size
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"),
+        reason="Routed experts are stacked in one module from transformers 5.0.0",
+    )
     def test_moe_active_vs_total_experts(self):
         # Doubling `num_experts_per_tok` (active experts) changes FLOPs by exactly the
         # routed-experts contribution: `num_experts_per_tok × 3 matmuls × 2 × h × moe_intermediate`
@@ -2529,9 +2534,9 @@ class TestComputeFlopsPerToken(TrlTestCase):
         # router term so the delta is purely the active-expert math.
         cfg = AutoConfig.from_pretrained(self.MOE_MODEL_ID)
         cfg.num_experts_per_tok = 1
-        f_lo = compute_flops_per_token(cfg, 16384)
+        f_lo = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         cfg.num_experts_per_tok = 2
-        f_hi = compute_flops_per_token(cfg, 16384)
+        f_hi = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         moe_layers = sum(1 for i in range(cfg.num_hidden_layers) if i % cfg.decoder_sparse_step == 0)
         per_expert_per_layer = 2 * 3 * cfg.hidden_size * cfg.moe_intermediate_size
         expected_delta = 3 * moe_layers * (2 - 1) * per_expert_per_layer
@@ -2541,9 +2546,39 @@ class TestComputeFlopsPerToken(TrlTestCase):
         # `head_dim` is optional on configs: Qwen2 doesn't declare it. Falling back to `hidden_size //
         # num_attention_heads` must give the same result as setting it explicitly.
         cfg = Qwen2Config(hidden_size=8, num_attention_heads=4, num_key_value_heads=2)
-        derived = compute_flops_per_token(cfg, 16384)
+        derived = compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384)
         cfg.head_dim = cfg.hidden_size // cfg.num_attention_heads
-        assert compute_flops_per_token(cfg, 16384) == derived
+        assert compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384) == derived
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"),
+        reason="`experts_implementation` was introduced in transformers 5.0.0",
+    )
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+            pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
+            pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        ],
+    )
+    def test_matches_forward_flops(self, model_id):
+        # The estimate is 3 × the FLOPs of the forward pass. Eager attention runs the full `seq_len × seq_len` scores
+        # (the non-causal convention), and eager experts only run the routed ones.
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, attn_implementation="eager", experts_implementation="eager", device_map=torch_device
+        )
+        seq_len = 64
+        input_ids = torch.randint(0, model.config.vocab_size, (1, seq_len), device=torch_device)
+        with torch.no_grad(), FlopCounterMode(display=False) as flop_counter:
+            model(input_ids=input_ids)
+        assert compute_flops_per_token(model, seq_len) == 3 * flop_counter.get_total_flops() // seq_len
 
     @pytest.mark.parametrize(
         "model_id",
@@ -2563,8 +2598,8 @@ class TestComputeFlopsPerToken(TrlTestCase):
         ],
     )
     def test_unsupported_model_type(self, model_id):
-        cfg = AutoConfig.from_pretrained(model_id).get_text_config()
-        assert compute_flops_per_token(cfg, 16384) is None
+        model = AutoModelForCausalLM.from_pretrained(model_id)
+        assert compute_flops_per_token(model, 16384) is None
 
 
 class TestGetPeakFlops:
