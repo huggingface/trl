@@ -93,6 +93,7 @@ from .utils import (
     nanstd,
     pad,
     print_prompt_completions_sample,
+    redact_secrets,
     repeat_iterable_dataset,
     shuffle_sequence_dict,
     shutdown_event_loop_in_daemon,
@@ -594,13 +595,14 @@ class GRPOTrainer(_BaseTrainer):
         ):
             model.enable_input_require_grads()
 
-        # When using QLoRA, the PEFT adapter weights are converted to bf16 to follow the recommendations from the
-        # original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be done by
-        # passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
         # quantized models. See: https://github.com/huggingface/peft/issues/2889
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
         # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
         # represent, silently freezing it, see #7268.
-        if _is_quantized_model:
+        if _is_quantized_model and args.bf16:
             for name, param in model.named_parameters():
                 if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
@@ -2987,8 +2989,8 @@ class GRPOTrainer(_BaseTrainer):
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
 
         # Log prompts and completions
-        self._logs["prompt"].extend(gather_object(prompts))
-        self._logs["completion"].extend(gather_object(completions))
+        self._logs["prompt"].extend(gather_object(redact_secrets(prompts)))
+        self._logs["completion"].extend(gather_object(redact_secrets(completions)))
         for i, name in enumerate(self.reward_func_names):
             self._logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
         self._logs["advantages"].extend(all_process_advantages.tolist())
@@ -2998,7 +3000,7 @@ class GRPOTrainer(_BaseTrainer):
         # get mis-attributed across columns (dict insertion order may differ between processes).
         for column in sorted(set(gather_object(list(self._pending_extra_logs)))):
             values = self._pending_extra_logs.get(column, [None] * len(prompts))
-            self._logs["extra"][column].extend(gather_object(values))
+            self._logs["extra"][column].extend(gather_object(redact_secrets(values)))
         self._pending_extra_logs.clear()
 
         # Flush user-logged metrics (from log_metric), averaging across processes.
@@ -3199,34 +3201,36 @@ class GRPOTrainer(_BaseTrainer):
             else:
                 logps_diff = per_token_logps_diff
 
-            vllm_importance_sampling_ratio = torch.exp(logps_diff)
+            raw_vllm_importance_sampling_ratio = torch.exp(logps_diff)
 
             # vllm_importance_sampling_ratio.shape:
             #   token_* modes:     (B, T)  (per-token ratio)
             #   sequence_* modes:  (B, 1)  (per-sequence ratio)
 
+            min_val = (
+                self.vllm_importance_sampling_clip_min
+                if self.vllm_importance_sampling_clip_min is not None
+                else -math.inf
+            )
+            max_val = (
+                self.vllm_importance_sampling_clip_max
+                if self.vllm_importance_sampling_clip_max is not None
+                else math.inf
+            )
+
+            # Ratios outside [C_min, C_max], which are clipped (truncate modes) or masked (mask modes)
+            invalid_mis_mask = (raw_vllm_importance_sampling_ratio < min_val) | (
+                raw_vllm_importance_sampling_ratio > max_val
+            )
+
             if self.vllm_importance_sampling_mode in ["sequence_truncate", "token_truncate"]:
                 vllm_importance_sampling_ratio = torch.clamp(
-                    vllm_importance_sampling_ratio,
+                    raw_vllm_importance_sampling_ratio,
                     min=self.vllm_importance_sampling_clip_min,
                     max=self.vllm_importance_sampling_clip_max,
                 )
             elif self.vllm_importance_sampling_mode in ["sequence_mask", "token_mask"]:
-                min_val = (
-                    self.vllm_importance_sampling_clip_min
-                    if self.vllm_importance_sampling_clip_min is not None
-                    else -math.inf
-                )
-                max_val = (
-                    self.vllm_importance_sampling_clip_max
-                    if self.vllm_importance_sampling_clip_max is not None
-                    else math.inf
-                )
-
-                invalid_mis_mask = (vllm_importance_sampling_ratio < min_val) | (
-                    vllm_importance_sampling_ratio > max_val
-                )
-                vllm_importance_sampling_ratio = vllm_importance_sampling_ratio.masked_fill(
+                vllm_importance_sampling_ratio = raw_vllm_importance_sampling_ratio.masked_fill(
                     invalid_mis_mask, value=0.0
                 )
             else:
@@ -3269,9 +3273,10 @@ class GRPOTrainer(_BaseTrainer):
             per_token_kl = (
                 torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
             )
-            # Importance sampling correction for the KL divergence
+            # Importance sampling correction for the KL divergence. The KL is per-token, so it is weighted by the
+            # per-token ratio whatever `importance_sampling_level` is.
             if self.args.use_bias_correction_kl:
-                per_token_kl = per_token_kl * coef_1
+                per_token_kl = per_token_kl * torch.exp(log_ratio)
 
         # From here, log_importance_weights (and all subsequent tensors, coef_1, coef_2, etc.) shape depends on
         # importance_sampling_level: "token" level: (B, T); "sequence" level: (B, 1)
@@ -3476,9 +3481,14 @@ class GRPOTrainer(_BaseTrainer):
             )
             if sequence_level_is:
                 flat_is_ratio = vllm_importance_sampling_ratio.flatten()
+                raw_flat_is_ratio = raw_vllm_importance_sampling_ratio.flatten()
+                flat_invalid_mis_mask = invalid_mis_mask.flatten()
             else:
                 flat_is_ratio = vllm_importance_sampling_ratio[mask.bool()]
+                raw_flat_is_ratio = raw_vllm_importance_sampling_ratio[mask.bool()]
+                flat_invalid_mis_mask = invalid_mis_mask[mask.bool()]
 
+            # Stats related to importance sampling ratio after masking/truncation
             min_importance_sampling_ratio = (
                 torch.min(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
             )
@@ -3496,6 +3506,31 @@ class GRPOTrainer(_BaseTrainer):
             )
             self._metrics[mode]["sampling/importance_sampling_ratio/max"].append(
                 nanmax(self.accelerator.gather(max_importance_sampling_ratio)).item()
+            )
+
+            # Stats related to importance sampling ratio before masking/truncation
+            min_raw_importance_sampling_ratio = (
+                torch.min(raw_flat_is_ratio) if raw_flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            mean_raw_importance_sampling_ratio = (
+                torch.mean(raw_flat_is_ratio) if raw_flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            max_raw_importance_sampling_ratio = (
+                torch.max(raw_flat_is_ratio) if raw_flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            self._metrics[mode]["sampling/raw_importance_sampling_ratio/min"].append(
+                nanmin(self.accelerator.gather(min_raw_importance_sampling_ratio)).item()
+            )
+            self._metrics[mode]["sampling/raw_importance_sampling_ratio/mean"].append(
+                self.accelerator.gather(mean_raw_importance_sampling_ratio).nanmean().item()
+            )
+            self._metrics[mode]["sampling/raw_importance_sampling_ratio/max"].append(
+                nanmax(self.accelerator.gather(max_raw_importance_sampling_ratio)).item()
+            )
+            num_modified_is_ratios = self.accelerator.gather(flat_invalid_mis_mask.sum()).sum().item()
+            num_is_ratios = self.accelerator.gather(torch.tensor(flat_is_ratio.numel(), device=device)).sum().item()
+            self._metrics[mode]["sampling/frac_modified_importance_sampling_ratio"].append(
+                num_modified_is_ratios / num_is_ratios if num_is_ratios > 0 else 0.0
             )
 
         return loss
