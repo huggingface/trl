@@ -1924,7 +1924,12 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
         "sliding_attention" if sliding_window else "full_attention"
     ]
-    attended = sum(min(seq_len, sliding_window) if t == "sliding_attention" else seq_len for t in layer_types)
+    attended = 0
+    for layer_type in layer_types:
+        if layer_type == "full_attention":
+            attended += seq_len
+        elif layer_type == "sliding_attention":
+            attended += min(seq_len, sliding_window)
     attn_score_flops = 2 * 2 * config.num_attention_heads * head_dim * attended
 
     forward_flops = weight_flops + attn_score_flops

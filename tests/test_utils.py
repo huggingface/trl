@@ -2557,14 +2557,16 @@ class TestComputeFlopsPerToken(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", 0, id="mistral0.1"),  # window everywhere
         ],
     )
-    def test_sliding_window_caps_attention(self, model_id, num_full_attention_layers):
-        # Beyond the window, only the full-attention layers keep growing with `seq_len`.
+    def test_only_attention_layers_grow_with_seq_len(self, model_id, num_full_attention_layers):
+        # Past every window, only the full-attention layers keep growing with `seq_len`: sliding-window layers are
+        # capped.
         model = AutoModelForCausalLM.from_pretrained(model_id)
-        cfg = model.config
-        f_lo = compute_flops_per_token(model, cfg.sliding_window)
-        f_hi = compute_flops_per_token(model, 2 * cfg.sliding_window)
+        cfg = model.config.get_text_config()
+        seq_len = 32768
+        f_lo = compute_flops_per_token(model, seq_len)
+        f_hi = compute_flops_per_token(model, 2 * seq_len)
         attn_per_position = 2 * 2 * cfg.num_attention_heads * cfg.head_dim
-        assert f_hi - f_lo == 3 * attn_per_position * cfg.sliding_window * num_full_attention_layers
+        assert f_hi - f_lo == 3 * attn_per_position * seq_len * num_full_attention_layers
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
