@@ -38,6 +38,7 @@ from .testing_utils import (
     require_peft,
     require_torch_accelerator,
     require_vision,
+    xfail_mamba_ssm_without_einops,
 )
 
 
@@ -390,26 +391,35 @@ class TestKTOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
                 id="qwen3.5-nothink",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
                 id="qwen3.6-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.16.0"),
-                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.16.0"),
+                        reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                    ),
+                    xfail_mamba_ssm_without_einops,
+                ],
             ),
         ],
     )
