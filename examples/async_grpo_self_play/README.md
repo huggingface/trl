@@ -189,7 +189,7 @@ Two seeds end at 0.167, below the base model, by never betting first and calling
 still pure, so it isn't an equilibrium. The third holds at 0.25 until step 60, then its second seat starts betting
 after almost every check and it ends at 0.40. The exploiter keeps the strategy in check in most runs, not in all.
 
-![Exploitability during training, plain self-play and with the exploiter, three seeds each (mean and range). Left, each checkpoint on its own. Right, a checkpoint drawn at random among those so far at the start of each hand, the average strategy that `--history` measures.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/kuhn_exploitability.png)
+![Exploitability during training, plain self-play and with the exploiter, three seeds each (mean and range). Left, each checkpoint on its own. Right, a checkpoint drawn at random among those so far at the start of each hand, the average strategy that `--history` measures.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/kuhn_exploitability_by_step.png)
 
 The average of the checkpoints reaches 0.14 to 0.19 between steps 20 and 40 in every run, lower than the
 checkpoints around it. In plain self-play it gets worse later, since the later checkpoints are worse.
