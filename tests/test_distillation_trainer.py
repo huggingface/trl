@@ -1023,8 +1023,6 @@ class TestDistillationTrainer(TrlTestCase):
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
 
     def test_logps_use_mixed_precision(self):
-        # Scoring runs outside `compute_loss`, so it has to enter autocast itself. Without that the backbone would
-        # silently run in fp32 under bf16 training.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,

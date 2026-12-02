@@ -1832,8 +1832,6 @@ class DistillationTrainer(_BaseTrainer):
             backbone = unwrapped_model.model
         else:
             backbone = unwrapped_model.base_model
-        # Calling the backbone directly bypasses the mixed-precision autocast that Accelerate attaches to the outer
-        # model's `forward`, so it is re-applied here (a no-op if bf16/fp16 aren't enabled)
         with self.accelerator.autocast():
             last_hidden_state = backbone(**model_inputs).last_hidden_state
         # Exclude the last value: it corresponds to the next token pred
