@@ -59,14 +59,7 @@ from trl.trainer.utils import (
     use_adapter,
 )
 
-from .testing_utils import (
-    TrlTestCase,
-    require_kernels,
-    require_peft,
-    require_rich,
-    require_torch_accelerator,
-    xfail_mamba_ssm_without_einops,
-)
+from .testing_utils import TrlTestCase, require_kernels, require_peft, require_rich, require_torch_accelerator
 
 
 if is_peft_available():
@@ -1903,16 +1896,7 @@ class TestAddFusedLMHead:
         ],
     )
     @pytest.mark.parametrize("temperature", [1.0, 0.7])
-    def test_backward(self, model_id, temperature, request):
-        # Unlike test_forward, loads on GPU, so it gets the Hub kernels (#8721)
-        if model_id in (
-            "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
-            "trl-internal-testing/tiny-Lfm2ForCausalLM",
-            "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
-            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
-            "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
-        ):
-            request.node.add_marker(xfail_mamba_ssm_without_einops)
+    def test_backward(self, model_id, temperature):
         # Run in float32, not bfloat16. For models that tie their embeddings, `lm_head.weight.grad` is the sum of the
         # LM-head projection and the input-embedding lookup, so its absolute error is set by the larger of the two
         # rather than by the element's own value. In bfloat16 that error (~1 ULP at the gradient's scale) swamps the
@@ -2002,11 +1986,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
         ),
     ),
     pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
-    pytest.param(
-        "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
-        id="granite-moe-hybrid",
-        marks=xfail_mamba_ssm_without_einops,
-    ),
+    pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
     pytest.param(
         "trl-internal-testing/tiny-LagunaForCausalLM",
         id="laguna",
@@ -2015,28 +1995,22 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
             reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
         ),
     ),
-    pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2", marks=xfail_mamba_ssm_without_einops),
+    pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
     pytest.param(
         "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
         id="lfm2.5",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="LFM2.5 tokenizer requires transformers>=5.0.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.0.0"),
+            reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+        ),
     ),
     pytest.param(
         "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
         id="lfm2.5-moe",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="LFM2-MoE requires transformers>=5.0.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.0.0"),
+            reason="LFM2-MoE requires transformers>=5.0.0",
+        ),
     ),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
@@ -2046,13 +2020,10 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.3.0"),
-                reason="Nemotron 3 was introduced in transformers>=5.3.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.3.0"),
+            reason="Nemotron 3 was introduced in transformers>=5.3.0",
+        ),
     ),
     pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
     pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
@@ -2094,24 +2065,18 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
     pytest.param(
         "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
         id="inkling2-loop",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.24.0"),
-                reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.24.0"),
+            reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
+        ),
     ),
     pytest.param(
         "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
         id="lfm2.5-vl",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="LFM2.5-VL requires transformers>=5.0.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.0.0"),
+            reason="LFM2.5-VL requires transformers>=5.0.0",
+        ),
     ),
     pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
     pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
@@ -2136,35 +2101,26 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
     pytest.param(
         "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
         id="qwen3.5-nothink",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.2.0"),
-                reason="Qwen3.5 models were introduced in transformers-5.2.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.2.0"),
+            reason="Qwen3.5 models were introduced in transformers-5.2.0",
+        ),
     ),
     pytest.param(
         "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
         id="qwen3.6-moe",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.2.0"),
-                reason="Qwen3.5 models were introduced in transformers-5.2.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.2.0"),
+            reason="Qwen3.5 models were introduced in transformers-5.2.0",
+        ),
     ),
     pytest.param(
         "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
         id="qwen4-exp",
-        marks=[
-            pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.16.0"),
-                reason="Qwen4-Exp models were introduced in transformers-5.16.0",
-            ),
-            xfail_mamba_ssm_without_einops,
-        ],
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.16.0"),
+            reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+        ),
     ),
     pytest.param(
         "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
@@ -2320,24 +2276,18 @@ class TestAddFusedLMHeadLoss:
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
                 id="qwen3.6-moe",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.2.0"),
-                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                    ),
-                    xfail_mamba_ssm_without_einops,
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.16.0"),
-                        reason="Qwen4-Exp models were introduced in transformers-5.16.0",
-                    ),
-                    xfail_mamba_ssm_without_einops,
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
             ),
         ],
     )
