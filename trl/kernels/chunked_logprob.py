@@ -488,6 +488,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @torch.compiler.disable
     def forward(
         ctx,
         hidden: torch.Tensor,  # [N, H]
@@ -562,12 +563,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     chunk = score_logit[token_start:token_end]
                     chunk.copy_(torch.where(in_tile, z, chunk))
                 # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                # Launch outside torch.compile, which corrupts the views a kernel writes to
-                fold = (
-                    torch.compiler.disable(partial(_forward_kernel[(n,)], enable_fp_fusion=False))
-                    if _use_triton(device)
-                    else _forward_tile
-                )
+                fold = partial(_forward_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _forward_tile
                 fold(
                     tile,
                     tile.stride(0),
@@ -637,6 +633,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         return logprobs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
 
     @staticmethod
+    @torch.compiler.disable
     def backward(ctx, grad_logprobs, grad_entropy, _grad_sq, _grad_mean, _grad_top1, grad_score):  # type: ignore
         # `trl.trainer.utils` imports this module, so import from it at call time
         from ..trainer.utils import maybe_gather_lm_head_ctx
@@ -703,13 +700,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                             chain = chain * (1 - torch.tanh(y / ctx.softcap) ** 2)
                         sparse_grad = grad_score[token_start:token_end] * chain * in_tile
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                    # Launch outside torch.compile, which corrupts the views a kernel writes to
                     fold = (
-                        torch.compiler.disable(
-                            partial(
-                                _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False
-                            )
-                        )
+                        partial(_backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False)
                         if _use_triton(hidden.device)
                         else _backward_tile
                     )

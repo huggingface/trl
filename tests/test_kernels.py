@@ -145,25 +145,6 @@ class TestChunkedLogProbFunction:
     CHUNK_SIZE = 32
 
     def test_torch_compile(self):
-        # Inductor passes the float arguments (temperature, logit scale, softcapping) as fp64
-        torch.manual_seed(42)
-        hidden = torch.randn(self.N, self.H, device=torch_device, requires_grad=True)
-        weight = torch.randn(self.V, self.H, device=torch_device)
-        labels = torch.randint(0, self.V, (self.N,), device=torch_device)
-
-        def loss(hidden):
-            logprobs, entropy, *_ = ChunkedLogProbFunction.apply(
-                hidden, weight, None, labels, 0.7, self.CHUNK_SIZE, 30.0, 0.5
-            )
-            return logprobs.sum() + entropy.sum()
-
-        loss(hidden).backward()
-        expected_grad, hidden.grad = hidden.grad, None
-        torch.compile(loss)(hidden).backward()
-
-        torch.testing.assert_close(hidden.grad, expected_grad)
-
-    def test_torch_compile_token_chunks(self):
         # Several token chunks, and a last vocabulary tile narrower than the others (128 = 48 + 48 + 32)
         torch.manual_seed(42)
         hidden = torch.randn(self.N, self.H, device=torch_device, requires_grad=True)
@@ -171,7 +152,7 @@ class TestChunkedLogProbFunction:
         labels = torch.randint(0, self.V, (self.N,), device=torch_device)
 
         def loss(hidden):
-            logprobs, entropy, *_ = ChunkedLogProbFunction.apply(hidden, weight, None, labels, 0.7, 48)
+            logprobs, entropy, *_ = ChunkedLogProbFunction.apply(hidden, weight, None, labels, 0.7, 48, 30.0, 0.5)
             return logprobs.sum() + entropy.sum()
 
         with patch("trl.kernels.chunked_logprob.TOKEN_CHUNK_SIZE", 17):
@@ -701,8 +682,9 @@ class TestChunkedDivergenceFunction:
         torch.testing.assert_close(student_hidden.grad, expected_grad)
 
     def test_torch_compile_token_chunks(self):
-        # Several token chunks and several vocabulary tiles
+        # Compiled, the function only went wrong with both several token chunks and several vocabulary tiles
         torch.manual_seed(42)
+        beta = 0.7
         student_hidden = torch.randn(64, 32, device=torch_device, requires_grad=True)
         student_weight = torch.randn(128, 32, device=torch_device)
         teacher_hidden = torch.randn(64, 48, device=torch_device)
@@ -710,7 +692,7 @@ class TestChunkedDivergenceFunction:
 
         def loss(student_hidden):
             divergence, _ = ChunkedDivergenceFunction.apply(
-                student_hidden, student_weight, None, teacher_hidden, teacher_weight, None, 0.7
+                student_hidden, student_weight, None, teacher_hidden, teacher_weight, None, beta
             )
             return divergence.sum()
 
