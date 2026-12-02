@@ -3624,6 +3624,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             )
         )
 
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        batch_samples, _ = super().get_batch_samples(epoch_iterator, num_batches, device)
+        # The trained tokens of the whole accumulation window, across processes: the loss is normalized by it, so every
+        # token of an optimizer step weighs the same. Each micro-batch carries its own count, repeated per rank, so
+        # every rank sums the same total without communicating.
+        num_items_in_batch = sum((batch["global_n_tokens"][0] for batch in batch_samples), torch.tensor(0.0))
+        return batch_samples, num_items_in_batch.to(device)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         mask_bool = inputs["attention_mask"].bool()
         selected = inputs["token_index"] >= 0
@@ -3691,14 +3699,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
             per_token_loss2 = coef_2 * advantages
             per_token_loss = -torch.min(per_token_loss1, per_token_loss2) * ~is_masked
 
-        # DDP/FSDP averages gradients across ranks (world_size). To get correct per-token normalization we scale by
-        # 1/tokens_per_rank = world_size / global_n_tokens, so after DDP averaging the effective scale is 1/global_n_tokens.
-        loss = per_token_loss.sum()
-        global_n_tokens = inputs["global_n_tokens"][0]
-        world_size = self.accelerator.num_processes
-        tokens_per_rank = (global_n_tokens / world_size).clamp(min=1.0)
-        loss = loss / tokens_per_rank.to(torch.float32)
-        loss = loss / self.current_gradient_accumulation_steps
+        # `num_items_in_batch` counts the trained tokens of the whole accumulation window across processes (a direct
+        # call on one micro-batch is its own window), and DDP/FSDP averages gradients across processes, so every token
+        # of the step weighs 1/num_items_in_batch
+        if num_items_in_batch is None:
+            num_items_in_batch = inputs["global_n_tokens"][0]
+        normalizer = num_items_in_batch.clamp(min=1.0) / self.accelerator.num_processes
+        loss = per_token_loss.sum() / normalizer
 
         # The policy loss above is scaled for gradient accumulation (HF auto-scaling is off here), so scale aux too
         if self.aux_loss_enabled:
@@ -3787,7 +3794,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
             if self.aux_loss_enabled:
                 gathered_aux = self.accelerator.reduce(aux_loss.detach().to(torch.float32), reduction="sum")
-                self._metrics["train"]["aux_loss"].append((gathered_aux / world_size).item())
+                self._metrics["train"]["aux_loss"].append((gathered_aux / self.accelerator.num_processes).item())
 
         # Per-step accounting, accumulated across the micro-batches of one optimizer step and flushed in
         # `training_step`. The counts are batch-wide (the collator broadcasts one value per rank), so they are read off
@@ -3796,7 +3803,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         n_forward_tokens = float(inputs["global_n_forward_tokens"][0])
         mean_seq_len = float(inputs["mean_seq_len"][0])
         self._step_forward_tokens += n_forward_tokens
-        self._step_trained_tokens += float(global_n_tokens)
+        self._step_trained_tokens += float(inputs["global_n_tokens"][0])
         self._step_seq_len_weighted += mean_seq_len * n_forward_tokens
         self._step_samples += n_forward_tokens / mean_seq_len
         self._step_forward_s += self._last_forward_time_s

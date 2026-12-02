@@ -128,7 +128,7 @@ $$
 
 where  \\( \epsilon_{\text{low}} \\) is `epsilon` and  \\( \epsilon_{\text{high}} \\) is `epsilon_high`.
 
-In both cases, the loss is normalized by the number of trained tokens in the micro-batch, counted across all processes, and averaged over the `gradient_accumulation_steps` micro-batches of a step.
+In both cases, the loss is normalized by the number of trained tokens in the whole optimizer step, counted across all processes and all its `gradient_accumulation_steps` micro-batches, so every trained token of a step weighs the same.
 
 ## Logged metrics
 
