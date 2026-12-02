@@ -137,7 +137,7 @@ with the same `--history` file (the base model first) to get the exploitability 
 ## Results
 
 Qwen3.5-4B with a rank-32 LoRA adapter on two H200 (one for vLLM, one for the trainer), 80 steps at a constant
-learning rate of 1e-5, `--micro-batches 8` and 8 games per group, with the commands above. A run trains in about 50
+learning rate of 1e-5, `--micro-batches 8` and 8 games per group, with the commands above. A run trains in about 75
 minutes. Each checkpoint plays 256 games against each opponent, half from each seat, at temperature 1.
 
 ### Kuhn poker
