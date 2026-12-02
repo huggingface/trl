@@ -132,7 +132,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "cf43fb018811873615cdc72180554037caf861dc",
     "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration": "de6ab9a29f6abaf816cf177b647ca89793c4aa98",
     "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": "52295e61bfae772c5db32892715bef185a953db1",
-    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "refs/pr/1",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "cea8b0bc1c755a5c7761acbb0d4b4ca820216643",
     "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": "20cf58a2b8a86f2e27d13d7d7db797b259f20dc4",
     "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "258c6174e4f85abfbbc6a81b54466d8a1b15cd5c",
     "trl-internal-testing/tiny-RemoteForCausalLM": "e857b87273d2b5db9c3ee15a0229d715a2e307ce",
