@@ -2022,9 +2022,12 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
                 Version(transformers.__version__) < Version("5.23.0"),
                 reason="Inkling 2 models were introduced in transformers-5.23.0",
             ),
-            pytest.mark.skip(
-                reason="The FP8 kernel accesses memory out of bounds on the tiny expert dims "
-                "(huggingface/kernels-community#1372)"
+            pytest.mark.xfail(
+                Version(transformers.__version__) < Version("5.24.0"),
+                raises=AssertionError,
+                reason="Inkling 2's head keeps the padded vocabulary rows, fixed in transformers-5.24.0 "
+                "(huggingface/transformers#51050)",
+                strict=False,  # the backward check stays within tolerance on some GPUs (L40S)
             ),
         ],
     ),
