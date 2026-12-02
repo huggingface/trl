@@ -2792,6 +2792,10 @@ class TestSFTTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         "dataset_config", ["conversational_language_modeling", "conversational_prompt_completion"]
     )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
     @require_vision
     def test_vlm_with_tools(self, dataset_config):
         dataset = load_dataset("trl-internal-testing/zen-image", dataset_config, split="train")
