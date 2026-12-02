@@ -3803,8 +3803,8 @@ class TestGRPOTrainer(TrlTestCase):
         ],
     )
     @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.11.0"),
-        reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="GLM-5 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
     )
     @require_response_parsing
     def test_train_with_tools_glm5(self, chat_template):
