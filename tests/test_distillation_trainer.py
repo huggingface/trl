@@ -685,17 +685,7 @@ class TestDistillationTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-PhimoeForCausalLM",
-                id="phimoe",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=TypeError,
-                    reason="The trainer passes `logits_to_keep` to the backbone, whose `forward` takes no `**kwargs` "
-                    "before transformers 5.0",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
