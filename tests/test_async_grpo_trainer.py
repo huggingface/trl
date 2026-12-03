@@ -4461,7 +4461,8 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
         ),
         pytest.param(
             "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
-            {},
+            # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
+            {"dtype": torch.float32},
             id="qwen4-exp",
             marks=_QWEN4_EXP_BEFORE_5_25,
         ),
