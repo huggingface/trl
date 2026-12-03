@@ -1887,7 +1887,10 @@ class TestAddFusedLMHead:
                         reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
                     ),
                     pytest.mark.xfail(
-                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
                     ),
                 ],
             ),
@@ -1900,7 +1903,10 @@ class TestAddFusedLMHead:
                         reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
                     ),
                     pytest.mark.xfail(
-                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
                     ),
                 ],
             ),
@@ -1960,7 +1966,10 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
                 reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
             ),
             pytest.mark.xfail(
-                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                Version(transformers.__version__) < Version("5.24.0"),
+                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                "transformers-5.24.0 (huggingface/transformers#50595)",
+                strict=True,
             ),
         ],
     ),
@@ -1973,7 +1982,10 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
                 reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
             ),
             pytest.mark.xfail(
-                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                Version(transformers.__version__) < Version("5.24.0"),
+                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                "transformers-5.24.0 (huggingface/transformers#50595)",
+                strict=True,
             ),
         ],
     ),
