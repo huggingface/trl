@@ -1077,10 +1077,10 @@ class AsyncRolloutLoop:
         processed log-probabilities: raw log-probabilities describe the unmodified policy, so they give the wrong
         importance ratios and centering weights.
 
-        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config) and
-        `--enable-scale-out` (the endpoint that returns the set). Checked once up front: without them the first rollout
-        would fail on a route that does not exist, after retrying it for minutes. An older vLLM cannot return the set
-        at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
+        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config),
+        plus `--enable-scale-out` from vLLM 0.30 (the endpoint that returns the set). Checked once up front: without
+        them the first rollout would fail on a route that does not exist, after retrying it for minutes. An older vLLM
+        cannot return the set at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
         """
         if self.config.temperature != 1.0 or self.sampling_replay:
             async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
@@ -1113,8 +1113,8 @@ class AsyncRolloutLoop:
         if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
-                "its log-probabilities over. Start the vLLM server (>= 0.28) with "
-                "`--return-sampling-mask --enable-scale-out`."
+                "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
+                "`--enable-scale-out` from vLLM 0.30)."
             )
 
     async def setup(self) -> None:

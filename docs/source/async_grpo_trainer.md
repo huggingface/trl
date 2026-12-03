@@ -413,7 +413,7 @@ VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> 
     --api-server-count 8 \
     --max-model-len 4096 \
     --return-sampling-mask \
-    --enable-scale-out
+    --enable-scale-out  # vLLM 0.30.0 and later, drop on earlier versions
 ```
 
 ```python
@@ -426,7 +426,7 @@ training_args = AsyncGRPOConfig(
 )
 ```
 
-`--return-sampling-mask` makes vLLM record the candidate set (vLLM 0.28 or later, on its V2 model runner: `VLLM_USE_V2_MODEL_RUNNER=1` if the server refuses the flag), and `--enable-scale-out` exposes the token-in-token-out endpoint that returns it. The worker checks both on the server when it starts. An older vLLM cannot return the set, so the trainer keeps normalizing over the whole vocabulary and warns about the biased ratio.
+`--return-sampling-mask` makes vLLM record the candidate set (vLLM 0.28 or later, on its V2 model runner: `VLLM_USE_V2_MODEL_RUNNER=1` if the server refuses the flag), and `--enable-scale-out` exposes the token-in-token-out endpoint that returns it (vLLM 0.30 or later: earlier versions serve it without the flag and reject it). The worker checks both on the server when it starts. An older vLLM cannot return the set, so the trainer keeps normalizing over the whole vocabulary and warns about the biased ratio.
 
 ### Train adapters with PEFT
 
