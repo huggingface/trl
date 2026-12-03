@@ -163,6 +163,8 @@ def _chunked_divergence_loss(
     student_final_logit_softcapping: float | None = None,
     teacher_final_logit_softcapping: float | None = None,
     temperature: float = 1.0,
+    student_effective_vocab: int | None = None,
+    teacher_effective_vocab: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Memory-efficient generalized JSD over student/teacher hidden states and their `lm_head` weights.
@@ -201,6 +203,10 @@ def _chunked_divergence_loss(
             If set, applies `softcap * tanh(logits / softcap)` to the teacher's logits, after the scale.
         temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature applied to both distributions before the divergence, after any scale/softcapping.
+        student_effective_vocab / teacher_effective_vocab (`int`, *optional*):
+            Number of `lm_head` rows the model's own forward actually uses, when fewer than the padded vocabulary.
+            The truncation is applied inside the kernel's ZeRO-3 gather context so the original `Parameter`s stay
+            intact; see [`~kernels.chunked_divergence.ChunkedDivergenceFunction`].
 
     Returns:
         `tuple[torch.Tensor, torch.Tensor, torch.Tensor]`: scalar loss, sum of per-token student entropy (in nats), and
@@ -246,6 +252,8 @@ def _chunked_divergence_loss(
         student_final_logit_softcapping,
         teacher_logit_scale,
         teacher_final_logit_softcapping,
+        student_effective_vocab,
+        teacher_effective_vocab,
     )
     if not compact:
         per_token_divergence = per_token_divergence.masked_fill(~valid, 0)
@@ -2333,42 +2341,24 @@ class DistillationTrainer(_BaseTrainer):
             teacher_config = unwrapped_teacher.config.get_text_config()
             teacher_logit_scale = _get_logit_scale(teacher_config)
             # Some models (e.g. Inkling) allocate a padded `lm_head` but discard the extra rows in their own forward.
-            # The chunked loss must do the same, otherwise the pad rows change the softmax normalization and receive
-            # gradients even though the model never uses them.
+            # Pass the effective row count to the kernel, which truncates *inside* the ZeRO-3 gather context: slicing
+            # the `Parameter` here would replace it with a plain tensor and break `maybe_gather_lm_head_ctx`.
             student_vocab_size = _effective_vocab_size(student_config)
             teacher_vocab_size = _effective_vocab_size(teacher_config)
-            student_head_weight = (
-                student_lm_head.weight[:student_vocab_size]
-                if student_vocab_size is not None
-                else student_lm_head.weight
-            )
-            student_head_bias = (
-                student_lm_head.bias[:student_vocab_size]
-                if student_vocab_size is not None and student_lm_head.bias is not None
-                else student_lm_head.bias
-            )
-            teacher_head_weight = (
-                teacher_lm_head.weight[:teacher_vocab_size]
-                if teacher_vocab_size is not None
-                else teacher_lm_head.weight
-            )
-            teacher_head_bias = (
-                teacher_lm_head.bias[:teacher_vocab_size]
-                if teacher_vocab_size is not None and teacher_lm_head.bias is not None
-                else teacher_lm_head.bias
-            )
             teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
                 student_hidden_states[scored],
                 teacher_hidden_states,
-                student_head_weight,
-                teacher_head_weight,
+                student_lm_head.weight,
+                teacher_lm_head.weight,
                 teacher_loss_mask,
                 self.beta,
                 num_items_in_batch=denominator,
-                student_lm_head_bias=student_head_bias,
-                teacher_lm_head_bias=teacher_head_bias,
+                student_lm_head_bias=student_lm_head.bias,
+                teacher_lm_head_bias=teacher_lm_head.bias,
                 student_logit_scale=student_logit_scale,
                 teacher_logit_scale=teacher_logit_scale,
+                student_effective_vocab=student_vocab_size,
+                teacher_effective_vocab=teacher_vocab_size,
                 student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
                 teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
                 temperature=self.temperature,
