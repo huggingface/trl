@@ -40,7 +40,7 @@ dependencies = [
     "pyarrow>=21.0.0",
     "pyyaml>=6.0.1",
     "torch>=2.6.0",  # torch.accelerator, and the public FSDP2 API
-    "transformers>=4.56.2",
+    "transformers>=4.56.2,!=5.25.0",  # see transformers#51589 and transformers#51592
 ]
 dynamic = ["version"]
 

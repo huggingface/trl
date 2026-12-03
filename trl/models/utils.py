@@ -172,7 +172,7 @@ def _override_model_generation_config(model, generation_kwargs=None):
     Args:
         model ([`~transformers.PreTrainedModel`]):
             The model (typically unwrapped_model) whose generation_config to temporarily override.
-        generation_kwargs (`dict`):
+        generation_kwargs (`dict`, *optional*):
             Generation kwargs to be used to override model's generation config.
     """
     if (
