@@ -476,6 +476,9 @@ vLLM loads adapters from disk rather than over the network, so the trainer write
 > [!TIP]
 > Adapter sync is not always faster. vLLM generates roughly 1.33 to 1.39x slower per token when it serves a LoRA adapter than when it serves merged weights, and generation is usually what dominates wall-clock time in RL. What you get in return is a much shorter pause at each sync and about 1% of the sync bandwidth. If generation throughput is your bottleneck, merged sync is often still the better choice.
 
+> [!NOTE]
+> Merged sync rounds the merged weights to bf16, which drops part of the adapter's update, so vLLM samples a slightly different policy than the adapter being trained. Importance sampling corrects for it during training, but if you plan to use the adapter on its own afterwards, prefer adapter sync.
+
 ### Using a custom reward function
 
 The [`AsyncGRPOTrainer`] supports using custom reward functions. To ensure compatibility, your reward function must satisfy the following requirements:
