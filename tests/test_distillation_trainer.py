@@ -623,6 +623,34 @@ class TestChunkedDivergenceLoss(TrlTestCase):
         assert torch.count_nonzero(sw.grad) == 0
         assert torch.count_nonzero(s_bias.grad) == 0
 
+    def test_effective_vocab_truncation_keeps_full_parameter_and_zero_pad_grad(self):
+        # ZeRO-3 gathers `lm_head` via `maybe_gather_lm_head_ctx`, which reads `Parameter.ds_status`. The effective
+        # vocab truncation must therefore happen *inside* the kernel's gather context, not by slicing the Parameter
+        # in the caller: a sliced tensor has no `ds_status` and would break the gather. Passing the row count as an
+        # integer keeps the full Parameter intact, and the padded rows must receive no gradient (#7894 follow-up).
+        sh, th, sw, tw, mask = self._inputs()
+        eff = sw.size(0) - 2
+        sw = sw.clone().requires_grad_(True)
+        tw = tw.clone().requires_grad_(False)
+        loss, _, _ = _chunked_divergence_loss(
+            sh,
+            th,
+            sw,
+            tw,
+            mask,
+            beta=0.5,
+            student_effective_vocab=eff,
+            teacher_effective_vocab=eff,
+        )
+        # Truncation happens in the kernel: the loss matches an explicitly truncated reference, and the caller's
+        # weight tensor is still the full (unshaped) Parameter it handed in.
+        expected = _reference_chunked_divergence(sh, th, sw[:eff], tw[:eff], mask, beta=0.5)
+        torch.testing.assert_close(loss, expected)
+        loss.backward()
+        assert sw.grad is not None
+        assert sw.grad.shape == sw.shape  # full shape, so ZeRO-3 can reduce it back to the shards
+        assert torch.count_nonzero(sw.grad[eff:]) == 0  # discarded pad rows get no gradient
+
 
 class TestDistillationTrainer(TrlTestCase):
     def test_init_minimal(self):
@@ -1953,11 +1981,14 @@ class TestDistillationTrainer(TrlTestCase):
     def test_get_logit_scale_precedence(self):
         # Inkling's muP divisor is a division before the head, i.e. a reciprocal multiplier on the logits. It must
         # not be mistaken for the direct multipliers used by other model families, and models with no scale stay 1.0.
-        from types import SimpleNamespace
+        # Use real config objects (not a stand-in) so the test keeps tracking `_get_logit_scale`'s real inputs.
+        from transformers import InklingTextConfig, MistralConfig
 
-        assert _get_logit_scale(SimpleNamespace(logits_mup_width_multiplier=24.0)) == pytest.approx(1 / 24)
-        assert _get_logit_scale(SimpleNamespace(logit_scale=0.7, logits_mup_width_multiplier=24.0)) == 0.7
-        assert _get_logit_scale(SimpleNamespace()) == 1.0
+        assert _get_logit_scale(InklingTextConfig(logits_mup_width_multiplier=24.0)) == pytest.approx(1 / 24)
+        scaled = InklingTextConfig(logits_mup_width_multiplier=24.0)
+        scaled.logit_scale = 0.7
+        assert _get_logit_scale(scaled) == 0.7
+        assert _get_logit_scale(MistralConfig()) == 1.0
 
     def test_pad_token_id_synced_with_model_config(self):
         # This model's tokenizer has no pad token, so the trainer falls back to the eos token. The model configs must
