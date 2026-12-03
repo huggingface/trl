@@ -233,6 +233,10 @@ Original Llama 3 chat template.
 
 Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
 
+### `llama3_1_v2.jinja`
+
+Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedbcc3](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/bedbcc3b91b656331bf7569fa6661dad0cec360f) until [b2a4d0f](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/b2a4d0f33b41fcd59a6d31662cc63b8d53367e1e) (`meta-llama/Llama-3.1-70B-Instruct` and `meta-llama/Llama-3.1-405B-Instruct` went through the same revisions), and still by its re-uploads (e.g. `NousResearch/Meta-Llama-3.1-8B-Instruct`). Same as `llama3.jinja`, except that it always appends the generation prompt, whatever `add_generation_prompt` is. It renders no tools.
+
 ### `llava_next.jinja`
 
 Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b-hf`). Renders multimodal `content` blocks in the LLaVA / Mistral `[INST] ... [/INST]` format. Does not support tool calling.
@@ -621,6 +625,10 @@ Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so
 ### `llama3_1_training.jinja`
 
 Patched Llama 3.1 template. Diff vs `llama3_1.jinja`: wrap the assistant output with `{% generation %}` / `{% endgeneration %}`, in both the plain-content branch and the tool-call branch, so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss. The `<|start_header_id|>assistant<|end_header_id|>\n\n` prompt cue stays outside the generation block, while the content or the tool call and its `<|eot_id|>` / `<|eom_id|>` sit inside. The rendered text is unchanged.
+
+### `llama3_1_v2_training.jinja`
+
+Patched launch Llama 3.1 template. Same diff as `llama3_training.jinja`, applied to `llama3_1_v2.jinja`. The generation prompt it always appends stays outside the generation block.
 
 ### `llama3_2_training.jinja`
 
