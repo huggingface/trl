@@ -65,8 +65,9 @@ class AsyncGRPOConfig(_BaseConfig):
         top_p (`float`, *optional*, defaults to `1.0`):
             Float that controls the cumulative probability of the top tokens to consider. Must be in (0, 1]. Set to 1.0
             to consider all tokens. Below `1.0`, `top_k` must be set too, and the vLLM server (>= 0.28) started with
-            `--return-sampling-mask --enable-scale-out`: the trainer renormalizes its log-probabilities over the
-            candidate set each token was sampled from, as the server does. An older vLLM keeps the whole vocabulary.
+            `--return-sampling-mask` (plus `--enable-scale-out` from vLLM 0.30): the trainer renormalizes its
+            log-probabilities over the candidate set each token was sampled from, as the server does. An older vLLM
+            keeps the whole vocabulary.
         top_k (`int`, *optional*, defaults to `0`):
             Number of highest probability vocabulary tokens to keep for top-k-filtering. If `0`, top-k-filtering is
             disabled and all tokens are considered. Any other value needs the server flags described under `top_p`.
@@ -268,9 +269,9 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Float that controls the cumulative probability of the top tokens to consider. Must be in (0, 1]. "
             "Set to 1.0 to consider all tokens. Below `1.0`, `top_k` must be set too, and the vLLM server (>= 0.28) "
-            "started with `--return-sampling-mask --enable-scale-out`: the trainer renormalizes its log-probabilities "
-            "over the candidate set each token was sampled from, as the server does. An older vLLM keeps the whole "
-            "vocabulary."
+            "started with `--return-sampling-mask` (plus `--enable-scale-out` from vLLM 0.30): the trainer "
+            "renormalizes its log-probabilities over the candidate set each token was sampled from, as the server "
+            "does. An older vLLM keeps the whole vocabulary."
         },
     )
     top_k: int = field(
