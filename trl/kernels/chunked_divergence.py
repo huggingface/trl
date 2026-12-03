@@ -615,6 +615,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         student_final_logit_softcapping: float | None = None,
         teacher_logit_scale: float = 1.0,
         teacher_final_logit_softcapping: float | None = None,
+        student_effective_vocab: int | None = None,
+        teacher_effective_vocab: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
         device = student_hidden.device
@@ -650,7 +652,24 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
             maybe_gather_lm_head_ctx(student_weight, student_bias),
             maybe_gather_lm_head_ctx(teacher_weight, teacher_bias),
         ):
-            vocab = student_weight.shape[0]
+            # Some models (e.g. Inkling) allocate a padded `lm_head` but discard the extra rows in their own
+            # forward. Slice to the effective vocabulary here, *inside* the gather context: the context needs the
+            # original `Parameter`s (it reads `ds_status` and all-gathers them), so pre-slicing in the caller would
+            # replace them with plain tensor views and break ZeRO-3. `grad_weight` below keeps the full shape, so
+            # the discarded rows simply receive no gradient.
+            sw = student_weight[:student_effective_vocab] if student_effective_vocab is not None else student_weight
+            sb = (
+                student_bias[:student_effective_vocab]
+                if student_effective_vocab is not None and student_bias is not None
+                else student_bias
+            )
+            tw = teacher_weight[:teacher_effective_vocab] if teacher_effective_vocab is not None else teacher_weight
+            tb = (
+                teacher_bias[:teacher_effective_vocab]
+                if teacher_effective_vocab is not None and teacher_bias is not None
+                else teacher_bias
+            )
+            vocab = sw.shape[0]
             for token_start in range(0, N, TOKEN_CHUNK_SIZE):
                 token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
                 n = token_end - token_start
@@ -660,8 +679,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                 for start in range(0, vocab, VOCAB_CHUNK_SIZE):
                     end = min(start + VOCAB_CHUNK_SIZE, vocab)
                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
-                    _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
-                    _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+                    _project(s_tile, h_s, sw, sb, start, end, s_dtype)
+                    _project(t_tile, h_t, tw, tb, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = partial(_stats_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _stats_tile
                     fold(
@@ -782,6 +801,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         ctx.log_betas = log_beta, log1m_beta
         ctx.mode = 0 if beta == 0.0 else 1 if beta == 1.0 else 2
         ctx.kernel_args = kernel_args
+        ctx.effective_vocabs = student_effective_vocab, teacher_effective_vocab
         ctx.mark_non_differentiable(entropy)
         return divergence, entropy
 
@@ -807,19 +827,34 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         N = student_hidden.shape[0]
         grad_hidden = grad_weight = grad_bias = None
         if grad_divergence is None:
-            return (None,) * 12
+            return (None,) * 14
         grad_divergence = grad_divergence.float().contiguous()
+        student_effective_vocab, teacher_effective_vocab = ctx.effective_vocabs
         with (
             maybe_gather_lm_head_ctx(student_weight, student_bias),
             maybe_gather_lm_head_ctx(teacher_weight, teacher_bias),
         ):
-            vocab = student_weight.shape[0]
+            # Gradients keep the full (padded) parameter shape; only the effective rows are filled below, so the
+            # discarded rows stay at zero. See the forward for why slicing happens inside the gather context.
+            sw = student_weight[:student_effective_vocab] if student_effective_vocab is not None else student_weight
+            sb = (
+                student_bias[:student_effective_vocab]
+                if student_effective_vocab is not None and student_bias is not None
+                else student_bias
+            )
+            tw = teacher_weight[:teacher_effective_vocab] if teacher_effective_vocab is not None else teacher_weight
+            tb = (
+                teacher_bias[:teacher_effective_vocab]
+                if teacher_effective_vocab is not None and teacher_bias is not None
+                else teacher_bias
+            )
+            vocab = sw.shape[0]
             # Always accumulate in fp32, even when the inputs are not
             if needs_hidden_grad:
                 grad_hidden = torch.zeros(student_hidden.shape, device=student_hidden.device, dtype=torch.float32)
             if needs_weight_grad:
                 grad_weight = torch.zeros(student_weight.shape, device=student_weight.device, dtype=torch.float32)
-            if needs_bias_grad:
+            if needs_bias_grad and student_bias is not None:
                 grad_bias = torch.zeros(student_bias.shape, device=student_bias.device, dtype=torch.float32)
             rows = min(N, TOKEN_CHUNK_SIZE)
             s_buf = torch.empty((rows, VOCAB_CHUNK_SIZE), device=student_hidden.device, dtype=torch.float32)
@@ -833,8 +868,8 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                 for start in range(0, vocab, VOCAB_CHUNK_SIZE):
                     end = min(start + VOCAB_CHUNK_SIZE, vocab)
                     s_tile, t_tile = s_buf[:n, : end - start], t_buf[:n, : end - start]
-                    _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
-                    _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
+                    _project(s_tile, h_s, sw, sb, start, end, s_dtype)
+                    _project(t_tile, h_t, tw, tb, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = (
                         partial(_backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False)
@@ -862,7 +897,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     )
                     grad_tile = s_tile.to(s_dtype)
                     if grad_hidden is not None:
-                        _addmm_fp32(grad_hidden[sl], grad_tile, student_weight[start:end].to(s_dtype))
+                        _addmm_fp32(grad_hidden[sl], grad_tile, sw[start:end].to(s_dtype))
                     if grad_weight is not None:
                         _addmm_fp32(grad_weight[start:end], grad_tile.t(), h_s)
                     if grad_bias is not None:
@@ -872,5 +907,5 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
             grad_hidden.to(student_hidden.dtype) if grad_hidden is not None else None,
             grad_weight.to(student_weight.dtype) if grad_weight is not None else None,
             grad_bias.to(student_bias.dtype) if grad_bias is not None else None,
-            *(None,) * 9,
+            *(None,) * 11,
         )
