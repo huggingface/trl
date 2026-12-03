@@ -4596,8 +4596,8 @@ class TestTreePackingParity(TrlTestCase):
             return loss.detach().float(), grads
 
         packed_loss, packed_grads = run([packed])
-        # Models that refuse Flash Attention take it on their language model (#8400)
-        (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
+        # Text-only inputs: Flash Attention goes on the language model, even if the full model refuses it (#8763)
+        model.get_decoder().set_attn_implementation(reference)
         with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
             alone_loss, alone_grads = run(alone)
 

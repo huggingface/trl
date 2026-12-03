@@ -1217,8 +1217,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
         if not isinstance(attn_implementation, dict):
-            # Models that refuse FlashAttention take it on their language model (#8400)
-            attn_model = model if model._supports_flash_attn else model.get_decoder()
+            # Text-only training: FlashAttention goes on the language model, even if the full model refuses it (#8763)
+            attn_model = model.get_decoder()
             # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
             if (
                 Version(transformers.__version__) < Version("5.24.0")
