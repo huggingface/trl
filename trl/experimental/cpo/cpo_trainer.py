@@ -86,7 +86,7 @@ class CPOTrainer(_BaseTrainer):
     Args:
         model ([`~transformers.PreTrainedModel`]):
             The model to train, preferably an [`~transformers.AutoModelForSequenceClassification`].
-        args ([`experimental.cpo.CPOConfig`], *optional*):
+        args ([`experimental.cpo.CPOConfig`]):
             The CPO config arguments to use for training.
         data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator

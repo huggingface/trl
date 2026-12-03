@@ -151,7 +151,7 @@ class OnlineDPOTrainer(_BaseTrainer):
             - A single reward function: Can be a string (path to model), a [`~transformers.PreTrainedModel`], or a
               custom callable function.
             - A list of reward functions: Must all be of compatible types.
-        args ([`experimental.online_dpo.OnlineDPOConfig`], *optional*):
+        args ([`experimental.online_dpo.OnlineDPOConfig`]):
             The online DPO config arguments to use for training.
         data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator

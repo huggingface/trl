@@ -98,7 +98,7 @@ class ORPOTrainer(_BaseTrainer):
     Args:
         model ([`~transformers.PreTrainedModel`]):
             The model to train, preferably an [`~transformers.AutoModelForSequenceClassification`].
-        args ([`experimental.orpo.ORPOConfig`], *optional*):
+        args ([`experimental.orpo.ORPOConfig`]):
             The ORPO config arguments to use for training.
         data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator
