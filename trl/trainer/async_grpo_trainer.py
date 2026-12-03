@@ -93,6 +93,7 @@ from .utils import (
     nanmin,
     pad,
     print_prompt_completions_sample,
+    redact_secrets,
 )
 
 
@@ -1076,10 +1077,10 @@ class AsyncRolloutLoop:
         processed log-probabilities: raw log-probabilities describe the unmodified policy, so they give the wrong
         importance ratios and centering weights.
 
-        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config) and
-        `--enable-scale-out` (the endpoint that returns the set). Checked once up front: without them the first rollout
-        would fail on a route that does not exist, after retrying it for minutes. An older vLLM cannot return the set
-        at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
+        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config),
+        plus `--enable-scale-out` from vLLM 0.30 (the endpoint that returns the set). Checked once up front: without
+        them the first rollout would fail on a route that does not exist, after retrying it for minutes. An older vLLM
+        cannot return the set at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
         """
         if self.config.temperature != 1.0 or self.sampling_replay:
             async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
@@ -1112,8 +1113,8 @@ class AsyncRolloutLoop:
         if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
-                "its log-probabilities over. Start the vLLM server (>= 0.28) with "
-                "`--return-sampling-mask --enable-scale-out`."
+                "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
+                "`--enable-scale-out` from vLLM 0.30)."
             )
 
     async def setup(self) -> None:
@@ -1486,8 +1487,8 @@ class AsyncRolloutLoop:
 
             if self.config.log_completions and samples:
                 print_prompt_completions_sample(
-                    prompts=[s.prompt for s in samples],
-                    completions=[s.completion for s in samples],
+                    prompts=redact_secrets([s.prompt for s in samples]),
+                    completions=redact_secrets([s.completion for s in samples]),
                     rewards={"reward": [s.metrics["reward_trained"] for s in samples]},
                     advantages=[s.advantage for s in samples],
                     step=self._total_groups_scored,
@@ -3851,7 +3852,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:

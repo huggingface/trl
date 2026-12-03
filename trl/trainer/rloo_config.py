@@ -305,8 +305,8 @@ class RLOOConfig(_BaseConfig):
     num_generations: int | None = field(
         default=2,
         metadata={
-            "help": "Number of generations to sample. The effective batch size (num_processes * per_device_batch_size "
-            "* gradient_accumulation_steps) must be evenly divisible by this value."
+            "help": "Number of generations per prompt to sample. The effective batch size (num_processes * "
+            "per_device_batch_size * gradient_accumulation_steps) must be evenly divisible by this value."
         },
     )
     num_generations_eval: int | None = field(
@@ -348,12 +348,16 @@ class RLOOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Batch size to use for generation. If `None`, it defaults to the effective training batch size: "
-            "`per_device_train_batch_size * num_processes * steps_per_generation`."
+            "`per_device_train_batch_size * num_processes * steps_per_generation`. In other words, there is one "
+            "generation batch processed per optimization step. Mutually exclusive with `steps_per_generation`."
         },
     )
     steps_per_generation: int | None = field(
         default=None,
-        metadata={"help": "Number of steps per generation. If `None`, it defaults to `gradient_accumulation_steps`."},
+        metadata={
+            "help": "Number of steps per generation. If `None`, it defaults to `gradient_accumulation_steps`. "
+            "Mutually exclusive with `generation_batch_size`."
+        },
     )
     temperature: float = field(
         default=1.0,
@@ -556,7 +560,8 @@ class RLOOConfig(_BaseConfig):
         default=False,
         metadata={
             "help": "Whether to synchronize the reference model with the active model every `ref_model_sync_steps` "
-            "steps, using the `ref_model_mixup_alpha` parameter."
+            "steps, using the `ref_model_mixup_alpha` parameter. This synchronization originates from the "
+            "[TR-DPO](https://huggingface.co/papers/2404.09656) paper."
         },
     )
     ref_model_mixup_alpha: float = field(
@@ -580,7 +585,8 @@ class RLOOConfig(_BaseConfig):
         default=False,
         metadata={
             "help": "Whether to log a sample of (prompt, completion) pairs every `logging_steps` steps. If `rich` is "
-            "installed, it prints the sample. If `wandb` logging is enabled, it logs it to `wandb`."
+            "installed, it prints the sample. If `wandb` and/or `trackio` logging is enabled, it logs it to `wandb` "
+            "and/or `trackio`."
         },
     )
     log_multimodal: bool = field(
