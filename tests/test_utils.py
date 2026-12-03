@@ -2381,6 +2381,19 @@ class TestAddFusedLMHeadLoss:
         torch.testing.assert_close(out.logits, ref_out.logits, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
 
+    def test_forward_matches_reference_with_offloaded_lm_head(self):
+        """An LM head offloaded to the CPU, whose weights stay on meta outside its forward, scores like one on device."""
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        ref_model, _, input_ids, labels, num_items = self._setup(model_id)
+        offloaded_model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=torch.float32, device_map={"model": torch_device, "lm_head": "cpu"}
+        )
+        add_fused_lm_head(offloaded_model)
+        with torch.no_grad():
+            ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+            out = offloaded_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+
     @require_peft
     @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
     @pytest.mark.parametrize(
