@@ -718,7 +718,7 @@ They compose — you can pass standalone `tools` alongside an `environment_facto
 
 ### Tools
 
-The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent:
+The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent. The async tool calls of all the completions run concurrently, so a slow tool (a remote API, for example) costs its latency once per turn rather than once per completion:
 
 ```python
 from trl import GRPOTrainer

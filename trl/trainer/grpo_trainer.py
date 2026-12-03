@@ -2127,17 +2127,15 @@ class GRPOTrainer(_BaseTrainer):
             tool_images_len_before = [len(tool_images[i]) for i in idxs_with_tool]
             prompts_len_before = [len(prompts[i]) for i in idxs_with_tool]
 
-            # Call the tools, and build the new prompt for generation
+            # Call the tools. The sync tools run one after the other, and the async tools of every sample run together.
+            tool_call_results = []
+            async_coros = []
             for idx in range(len(idxs_with_tool)):
                 idx_with_tool = idxs_with_tool[idx]
                 tool_call_list = tool_calls[idx]
-                prompt_completion_tool = prompt_completion_tools[idx]
                 sync_tool_dict = self._sync_tool_dicts[idx_with_tool]
                 async_tool_dict = self._async_tool_dicts[idx_with_tool]
-                # Append the last assistant message (which triggered tool_calls) to the prompt
-                prompt_completion_tool.append(completions[idx_with_tool][-1])
-                async_coros = []
-                tool_call_results = []
+                tool_call_results.append([])
                 for tool_call in tool_call_list:
                     tool_call_count += 1
                     if tool_call["type"] == "function":
@@ -2145,39 +2143,46 @@ class GRPOTrainer(_BaseTrainer):
                         name = function["name"]
                         try:
                             if name in sync_tool_dict:
-                                tool_call_results.append((name, sync_tool_dict[name](**function["arguments"])))
+                                tool_call_results[idx].append((name, sync_tool_dict[name](**function["arguments"])))
                             elif name in async_tool_dict:
-                                async_coros.append((name, async_tool_dict[name](**function["arguments"])))
+                                async_coros.append((idx, name, async_tool_dict[name](**function["arguments"])))
                             else:
                                 raise ValueError(f"Tool {name} not found.")
                         except Exception as e:
                             tool_failure_count += 1
                             result = {"error": str(e)}
-                            tool_call_results.append((name, result))
+                            tool_call_results[idx].append((name, result))
                     else:
                         tool_failure_count += 1
                         name = tool_call.get("name", "unknown")
-                        tool_call_results.append((name, {"error": f"Unsupported tool call type: {tool_call['type']}"}))
+                        tool_call_results[idx].append(
+                            (name, {"error": f"Unsupported tool call type: {tool_call['type']}"})
+                        )
 
-                if async_coros:
+            if async_coros:
 
-                    async def _run_async_tools(async_coros):
-                        coros = [coro for _, coro in async_coros]
-                        results = await asyncio.gather(*coros, return_exceptions=True)
-                        return [(name, result) for (name, _), result in zip(async_coros, results, strict=False)]
+                async def _run_async_tools(async_coros):
+                    coros = [coro for _, _, coro in async_coros]
+                    return await asyncio.gather(*coros, return_exceptions=True)
 
-                    async_results = asyncio.run_coroutine_threadsafe(
-                        _run_async_tools(async_coros), self.async_loop
-                    ).result()
+                async_results = asyncio.run_coroutine_threadsafe(
+                    _run_async_tools(async_coros), self.async_loop
+                ).result()
 
-                    for name, result in async_results:
-                        if isinstance(result, Exception):
-                            tool_failure_count += 1
-                            tool_call_results.append((name, {"error": str(result)}))
-                        else:
-                            tool_call_results.append((name, result))
+                for (idx, name, _), result in zip(async_coros, async_results, strict=True):
+                    if isinstance(result, Exception):
+                        tool_failure_count += 1
+                        tool_call_results[idx].append((name, {"error": str(result)}))
+                    else:
+                        tool_call_results[idx].append((name, result))
 
-                for name, result in tool_call_results:
+            # Build the new prompt for generation
+            for idx in range(len(idxs_with_tool)):
+                idx_with_tool = idxs_with_tool[idx]
+                prompt_completion_tool = prompt_completion_tools[idx]
+                # Append the last assistant message (which triggered tool_calls) to the prompt
+                prompt_completion_tool.append(completions[idx_with_tool][-1])
+                for name, result in tool_call_results[idx]:
                     # Support multimodal tool responses: if the tool returns a list of content blocks
                     # (e.g., [{"type": "image", "image": ...}, {"type": "text", "text": "..."}]),
                     # pass them through directly so _tokenize_prompts can extract images for VLMs.
