@@ -1634,6 +1634,10 @@ def get_training_chat_template(
         `str` or `None`:
             Training-compatible chat template, or `None` if no patching is needed.
 
+    Raises:
+        `TypeError`: If both `processing_class` and `tokenizer` are provided, or neither is provided.
+        `ValueError`: If the template is not training-compatible and no stored training template is available.
+
     Example:
 
     ```python
