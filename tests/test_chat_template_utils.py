@@ -71,6 +71,7 @@ from trl.chat_template_utils import (
     lfm2_chat_template,
     lfm2_v2_chat_template,
     lfm2_v3_chat_template,
+    llama3_1_v2_chat_template,
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_v2_chat_template,
     muse_glimmer_chat_template,
@@ -1324,6 +1325,10 @@ class TestSupportsToolCalling:
             ),
             # Renders tool message content as plain text but drops assistant tool_calls
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+            # So does the launch Llama 3.1 revision, a copy of the Llama 3 template
+            pytest.param(
+                ("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"
+            ),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             # The earlier LFM2 revision renders `tools` into the system prompt and wraps tool message content in
@@ -1898,6 +1903,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(("trl-internal-testing/tiny-Lfm2ForCausalLM", lfm2_v3_chat_template), id="lfm2-v3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
+        pytest.param(("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
