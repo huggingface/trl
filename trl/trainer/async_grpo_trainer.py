@@ -3228,6 +3228,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
         # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
         self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
+        if self.explicit_attention_mask:
+            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
+            torch.backends.cuda.enable_cudnn_sdp(False)
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
