@@ -41,7 +41,7 @@ if __name__ == "__main__":  # the rollout worker is a spawned process that re-im
 Generation runs on a vLLM server, on different GPUs than the trainer. Start it on GPU 0:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --api-server-count 8 \
@@ -259,7 +259,7 @@ Units:
 The trainer generates with a vLLM server, which it reaches at `vllm_server_base_url` (`http://localhost:8000` by default):
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --api-server-count 8 \
@@ -268,7 +268,8 @@ VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
 
 - `VLLM_SERVER_DEV_MODE=1` and `--weight-transfer-config` expose the endpoints the trainer sends its weights through.
 - `--logprobs-mode processed_logprobs` makes the server return the log-probabilities of the distribution it sampled from, after temperature and top-k/top-p, which is what the importance ratio compares against.
-- `--api-server-count 8` keeps the top log-probabilities that score centering requests cheap to serve (see the warning below).
+- `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1` keeps an API server answering new requests while it processes generation outputs, so the pause that starts each weight sync doesn't wait behind them (see the warnings below).
+- `--api-server-count 8` keeps the top log-probabilities that score centering requests cheap to serve (see the warnings below).
 - `--max-model-len` is the maximum total sequence length (prompt and completion) you expect. A lower value reduces GPU memory usage on the server, freeing more memory for the KV cache and increasing throughput. A good starting point is the prompt length plus `max_completion_length` from your config. With tools, every turn adds up to `max_completion_length` tokens plus the tool results, so set it to the longest conversation you expect. If a turn's prompt plus `max_completion_length` is longer than `--max-model-len`, the server rejects the request and the run stops with the server's error. With `top_k` or `top_p`, the server instead stops that turn when it reaches `--max-model-len`, and only rejects a prompt that is already that long. It is also the default `token_budget`.
 
 > [!WARNING]
@@ -276,6 +277,9 @@ VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
 
 > [!WARNING]
 > Serializing the top log-probabilities is CPU work in vLLM's API server, and with its default single API server `num_sampler_logprobs=8` halves generation throughput. Start the server with `--api-server-count 8` on vLLM 0.32 or later: measured on one H100 with 1.5B to 7B models, the top-8 log-probabilities then cost under 3% of generation throughput. On vLLM 0.31 the same flag still leaves a 20 to 40% loss, fixed upstream by [vllm-project/vllm#58181](https://github.com/vllm-project/vllm/pull/58181).
+
+> [!WARNING]
+> An API server that receives more log-probability output than it can process stops answering new requests for seconds: vLLM lets other requests in only between chunks of `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE` outputs, 128 by default. The trainer then waits on the pause that starts each weight sync (`perf/weight_sync_pause_s`) while the server keeps generating with the old weights. Measured with vLLM 0.34 on a 1.5B model generating 57k tokens per second with 8 API servers and `num_sampler_logprobs=8`: 7 of 61 pauses took over 5 s and the longest took 24.5 s. With `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1` every pause took under 0.2 s. [vllm-project/vllm#69166](https://github.com/vllm-project/vllm/pull/69166) removes the need for it upstream. One API server saturates at around 7,000 generated tokens per second, so raise `--api-server-count` as well when the server generates more than that per API server.
 
 ### Concurrency
 
@@ -403,13 +407,13 @@ The batch metrics compose: one step holds `gradient_accumulation_steps × num_pr
 Top-k and top-p renormalize the sampling distribution over a restricted candidate set rather than the whole vocabulary. The server's log-probabilities reflect that (`--logprobs-mode processed_logprobs`), so the trainer has to normalize over the same set, otherwise every importance ratio is biased: a token's probability under the whole vocabulary is lower than under the candidate set it was drawn from ([DeepSeek-V3.2](https://huggingface.co/papers/2512.02556), section 3.1). With `top_p < 1` or `top_k > 0`, the worker asks the server for the candidate set of each sampled token and the trainer renormalizes its log-probabilities over it. This needs two more server flags, and `top_k` has to be set, since vLLM bounds the size of the candidate set with it:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --api-server-count 8 \
     --max-model-len 4096 \
     --return-sampling-mask \
-    --enable-scale-out
+    --enable-scale-out  # vLLM 0.30.0 and later, drop on earlier versions
 ```
 
 ```python
@@ -422,7 +426,7 @@ training_args = AsyncGRPOConfig(
 )
 ```
 
-`--return-sampling-mask` makes vLLM record the candidate set (vLLM 0.28 or later, on its V2 model runner: `VLLM_USE_V2_MODEL_RUNNER=1` if the server refuses the flag), and `--enable-scale-out` exposes the token-in-token-out endpoint that returns it. The worker checks both on the server when it starts. An older vLLM cannot return the set, so the trainer keeps normalizing over the whole vocabulary and warns about the biased ratio.
+`--return-sampling-mask` makes vLLM record the candidate set (vLLM 0.28 or later, on its V2 model runner: `VLLM_USE_V2_MODEL_RUNNER=1` if the server refuses the flag), and `--enable-scale-out` exposes the token-in-token-out endpoint that returns it (vLLM 0.30 or later: earlier versions serve it without the flag and reject it). The worker checks both on the server when it starts. An older vLLM cannot return the set, so the trainer keeps normalizing over the whole vocabulary and warns about the biased ratio.
 
 ### Train adapters with PEFT
 
@@ -449,7 +453,7 @@ if __name__ == "__main__":
 Every weight sync has to get the updated policy to the server. By default the trainer merges the adapter into the base model and sends the full merged weights, which is around 15 GB for a 7B model on every sync. Start the vLLM server with `--enable-lora` and it sends only the adapter instead, about 160 MB at `r=32`:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --max-model-len 4096 \
@@ -471,6 +475,9 @@ vLLM loads adapters from disk rather than over the network, so the trainer write
 
 > [!TIP]
 > Adapter sync is not always faster. vLLM generates roughly 1.33 to 1.39x slower per token when it serves a LoRA adapter than when it serves merged weights, and generation is usually what dominates wall-clock time in RL. What you get in return is a much shorter pause at each sync and about 1% of the sync bandwidth. If generation throughput is your bottleneck, merged sync is often still the better choice.
+
+> [!NOTE]
+> Merged sync rounds the merged weights to bf16, which drops part of the adapter's update, so vLLM samples a slightly different policy than the adapter being trained. Importance sampling corrects for it during training, but if you plan to use the adapter on its own afterwards, prefer adapter sync.
 
 ### Using a custom reward function
 

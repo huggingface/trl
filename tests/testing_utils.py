@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import functools
-import importlib.util
 import signal
 import warnings
 from collections.abc import Callable
@@ -21,8 +20,6 @@ from collections.abc import Callable
 import psutil
 import pytest
 import torch
-import transformers
-from packaging.version import Version
 from transformers import is_bitsandbytes_available, is_comet_available, is_wandb_available
 from transformers.testing_utils import backend_device_count, torch_device
 from transformers.utils import (
@@ -80,6 +77,8 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Gemma2ForCausalLM": "5b25f835b5ed059c0c282e79f7227f4a929ab235",
     "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "82a229b52bdddb50c4d1d79d723e48579a9b79f7",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "0dc1746b7f9f623b748e735ed5a4302eb4baf346",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "dc158b424cdfd51c8ac42fef90e81cf47cd47b7d",
+    "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "e6819c4484603f2eaa6922e16c051f2b4fceea25",
     "trl-internal-testing/tiny-GemmaForCausalLM": "08058fb469384b006af92d452849b0371f593a9a",
     "trl-internal-testing/tiny-Glm4MoeForCausalLM": "9c73ba05132e99afd6e5bc13468e1f72c10c7c1a",
     "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "9339c1e41517bf775383d28e286be70bcaef8334",
@@ -121,6 +120,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Phi3ForCausalLM-3": "e82e6bc7a65dc695e68b5c80fc92df026948b290",
     "trl-internal-testing/tiny-Phi3ForCausalLM-3.5": "52f76be6ee990d030045d3eba2e84cd355e02f11",
     "trl-internal-testing/tiny-PhimoeForCausalLM": "0cef461bfb86d74930dc206ffe11f97d4bb8671a",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM": "dd5ab240989845a18dc176c6116b02bd74c19a5a",
     "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5": "edca82771e1fad8f0b7ce110ffe770c682043fec",
     "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill": "8b7f1eaa6e327610d36ea8f8a677e26f3e3c2e4d",
     "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5": "58b5b1655194e908b2af57189fccd4254b894f20",
@@ -135,7 +135,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "cf43fb018811873615cdc72180554037caf861dc",
     "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration": "de6ab9a29f6abaf816cf177b647ca89793c4aa98",
     "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": "52295e61bfae772c5db32892715bef185a953db1",
-    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "c21e64ab01a61fe5675253768d359262f6a19ab6",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "cea8b0bc1c755a5c7761acbb0d4b4ca820216643",
     "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": "20cf58a2b8a86f2e27d13d7d7db797b259f20dc4",
     "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "258c6174e4f85abfbbc6a81b54466d8a1b15cd5c",
     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": "158f7b462396e4e241e33fbc16f32ea47c253fe3",
@@ -185,14 +185,6 @@ require_no_cudnn_sdpa = pytest.mark.skipif(
 require_3_accelerators = pytest.mark.skipif(
     not (getattr(torch, torch_device, torch.cuda).device_count() >= 3),
     reason=f"test requires at least 3 {torch_device}s",
-)
-# Strict, so a release whose mamba-ssm kernel no longer needs einops fails loudly (#8721)
-xfail_mamba_ssm_without_einops = pytest.mark.xfail(
-    Version(transformers.__version__) >= Version("5.25.0")
-    and not Version(transformers.__version__).is_devrelease
-    and importlib.util.find_spec("einops") is None,
-    reason="transformers>=5.25.0 needs einops to load the mamba-ssm Hub kernel (huggingface/transformers#51587)",
-    strict=True,
 )
 
 

@@ -1203,7 +1203,10 @@ class AsyncDistillationTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
-            attn_implementation = model_init_kwargs.pop("attn_implementation", attn_implementation)
+            attn_implementation = model_init_kwargs.get("attn_implementation", attn_implementation)
+            # A per-sub-config dict loads with the model: `set_attn_implementation` rejects or drops it (#8695)
+            if not isinstance(attn_implementation, dict):
+                model_init_kwargs.pop("attn_implementation", None)
             model_revision = model_init_kwargs.get("revision")
             model = create_model_from_path(model, device_map=None, **model_init_kwargs)
         else:
@@ -1213,19 +1216,20 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "You passed `model_init_kwargs` to the `AsyncDistillationConfig`, but your model is already "
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
-        # Models that refuse FlashAttention take it on their language model (#8400)
-        attn_model = model if model._supports_flash_attn else model.get_decoder()
-        # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
-        if (
-            Version(transformers.__version__) < Version("5.24.0")
-            and "flash" in attn_implementation
-            and not attn_model._supports_flash_attn
-        ):
-            raise ValueError(
-                f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
-                f"`{attn_implementation}` kernel."
-            )
-        attn_model.set_attn_implementation(attn_implementation)
+        if not isinstance(attn_implementation, dict):
+            # Models that refuse FlashAttention take it on their language model (#8400)
+            attn_model = model if model._supports_flash_attn else model.get_decoder()
+            # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
+            if (
+                Version(transformers.__version__) < Version("5.24.0")
+                and "flash" in attn_implementation
+                and not attn_model._supports_flash_attn
+            ):
+                raise ValueError(
+                    f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
+                    f"`{attn_implementation}` kernel."
+                )
+            attn_model.set_attn_implementation(attn_implementation)
 
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
@@ -1881,7 +1885,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:
