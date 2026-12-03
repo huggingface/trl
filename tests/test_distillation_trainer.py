@@ -35,7 +35,10 @@ from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from .testing_utils import (
     TrlTestCase,
+    is_ampere_or_newer,
     require_bitsandbytes,
+    require_cudnn_sdpa,
+    require_kernels,
     require_peft,
     require_response_parsing,
     require_torch_accelerator,
@@ -662,6 +665,23 @@ class TestDistillationTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @require_cudnn_sdpa
+    @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
+        """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model_init_kwargs = {"attn_implementation": attn_implementation}
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none"
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        assert trainer.args.pad_to_multiple_of == expected
+
     def test_saved_model_keeps_its_router_config(self):
         # Regression test for https://github.com/huggingface/trl/issues/8102
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -853,6 +873,37 @@ class TestDistillationTrainer(TrlTestCase):
             trainer.train()
 
         # Completions are cut after `<|end|>` and count as terminated, not clipped
+        assert trainer.state.log_history[-1]["completions/mean_length"] == 2.0
+        assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
+
+    def test_train_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            teacher_model="trl-internal-testing/tiny-GemmaForCausalLM",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        assert trainer.generation_config.eos_token_id == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
+        def fake_generate(input_ids, **kwargs):
+            # 'Blue<end_of_turn>and green': the turn ends on `<end_of_turn>`, and generation goes on after it
+            completion_ids = torch.tensor([[10716, 107, 639, 4433]] * input_ids.shape[0], device=input_ids.device)
+            return torch.cat([input_ids, completion_ids], dim=-1)
+
+        with patch.object(trainer.model, "generate", side_effect=fake_generate):
+            trainer.train()
+
+        # Completions are cut after `<end_of_turn>` and count as terminated, not clipped
         assert trainer.state.log_history[-1]["completions/mean_length"] == 2.0
         assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
 
@@ -1419,9 +1470,16 @@ class TestDistillationTrainer(TrlTestCase):
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize(
+        ("compute_dtype", "adapter_dtype"),
+        [
+            pytest.param(torch.bfloat16, torch.bfloat16, id="bf16"),
+            pytest.param(torch.float16, torch.float32, id="fp16"),
+        ],
+    )
     @require_peft
     @require_bitsandbytes
-    def test_train_peft_and_quantization(self):
+    def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = DistillationConfig(
@@ -1429,13 +1487,14 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            fp16=compute_dtype == torch.float16,
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",  # identifier, so that the trainer quantizes it
@@ -1455,13 +1514,13 @@ class TestDistillationTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-        # Check that the peft params have changed, and that they are cast to bfloat16, as recommended by the QLoRA
-        # paper. The base model params are not checked: bitsandbytes casts the biases of a Linear4bit in-place during
-        # the forward pass, so some of them change in a way that is unrelated to training.
+        # Check that the peft params have changed, and that they are in bfloat16 in bf16, as recommended by the QLoRA
+        # paper, and in float32 in fp16. The base model params are not checked: bitsandbytes casts the biases of a
+        # Linear4bit in-place during the forward pass, so some of them change in a way that is unrelated to training.
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if "lora" in n:  # We expect the peft params to be different
-                assert param.dtype == torch.bfloat16, f"Parameter {n} is not in bfloat16."
+                assert param.dtype == adapter_dtype, f"Parameter {n} is not in {adapter_dtype}."
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
@@ -1818,7 +1877,7 @@ class TestDistillationTrainer(TrlTestCase):
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model={
-                "a": "trl-internal-testing/small-Qwen3ForCausalLM",
+                "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder",
                 "b": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
             },
             args=training_args,
@@ -1854,7 +1913,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
-            teacher_model={"a": "trl-internal-testing/small-Qwen3ForCausalLM"},
+            teacher_model={"a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM"},
             args=training_args,
             train_dataset=dataset,
         )
@@ -1867,7 +1926,7 @@ class TestDistillationTrainer(TrlTestCase):
         # every completion token weighs the same in the loss, whatever its teacher.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
-        teacher = "trl-internal-testing/small-Qwen3ForCausalLM"
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
 
         trainers, eval_losses = [], []
         for teacher_model in [teacher, {"a": teacher, "b": teacher}]:
@@ -1913,8 +1972,8 @@ class TestDistillationTrainer(TrlTestCase):
     def test_per_teacher_init_kwargs(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         teacher_model = {
-            "a": "trl-internal-testing/small-Qwen3ForCausalLM",
-            "b": "trl-internal-testing/small-Qwen3ForCausalLM",
+            "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            "b": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
         }
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1945,7 +2004,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model={
-                    "a": "trl-internal-testing/small-Qwen3ForCausalLM",
+                    "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
                     "b": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
                 },
                 args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
@@ -1957,7 +2016,7 @@ class TestDistillationTrainer(TrlTestCase):
         # Each rank holds different teacher IDs, so a teacher may have no rows on a rank. With the same teacher under
         # both IDs, this must match a single ID.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        teacher = "trl-internal-testing/small-Qwen3ForCausalLM"
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
 
         trainers = []
         for teacher_model, teacher_ids in [
@@ -2604,6 +2663,14 @@ class TestDistillationTrainerVLM(TrlTestCase):
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
             # "trl-internal-testing/tiny-SmolVLMForConditionalGeneration", seems not to support bf16 properly
         ],
     )
@@ -2632,6 +2699,68 @@ class TestDistillationTrainerVLM(TrlTestCase):
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.24.0"),
+        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_train_vlm_flash_attention_image_mask_raises(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            model_init_kwargs={"attn_implementation": attn_implementation},
+            report_to="none",
+        )
+        with pytest.raises(ValueError, match="Flash Attention"):
+            DistillationTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.24.0"),
+        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_train_vlm_flash_attention_teacher_image_mask_raises(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            teacher_model_init_kwargs={"attn_implementation": attn_implementation},
+            report_to="none",
+        )
+        with pytest.raises(ValueError, match="Flash Attention"):
+            DistillationTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's

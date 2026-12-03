@@ -117,6 +117,20 @@ class TestOnlineDPOTrainer(TrlTestCase):
         assert trainer.eos_token_ids == [32007, 32001, 32000]
         assert trainer.generation_config.eos_token_id == trainer.eos_token_ids
 
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = OnlineDPOTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            reward_funcs=self.reward_model,
+            args=OnlineDPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+            reward_processing_classes=self.reward_tokenizer,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.generation_config.eos_token_id == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
     @pytest.mark.parametrize("eval_dataset_type", ["dataset", "dataset_dict", "dict_of_dataset", "none"])
     def test_init_with_eval_dataset(self, eval_dataset_type):
         # Streaming datasets are not yet supported in OnlineDPO
@@ -533,6 +547,46 @@ class TestOnlineDPOTrainer(TrlTestCase):
         assert trainer.reward_weights is not None
         assert round(abs(trainer.reward_weights[0].item() - 0.7), 5) == 0
         assert round(abs(trainer.reward_weights[1].item() - 0.3), 5) == 0
+
+    @pytest.mark.parametrize("use_reentrant", [True, False])
+    def test_train_keeps_gradient_checkpointing_kwargs(self, use_reentrant):
+        def str_length_reward(completions, **kwargs):
+            return [float(len(completion)) for completion in completions]
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8134)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            checkpointing_args = {
+                "activation_checkpointing": True,
+                "activation_checkpointing_kwargs": {"use_reentrant": use_reentrant},
+            }
+        else:
+            checkpointing_args = {
+                "gradient_checkpointing": True,
+                "gradient_checkpointing_kwargs": {"use_reentrant": use_reentrant},
+            }
+        training_args = OnlineDPOConfig(
+            output_dir=self.tmp_dir, per_device_train_batch_size=2, max_steps=1, **checkpointing_args, report_to="none"
+        )
+        trainer = OnlineDPOTrainer(
+            model=self.model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=self.tokenizer,
+        )
+        trainer.train()
+
+        # Generation turns checkpointing off and back on: it must come back with the training kwargs (#8662)
+        input_ids = torch.randint(0, self.model.config.vocab_size, (1, 8), device=trainer.model.device)
+        loss = trainer.model(input_ids=input_ids, labels=input_ids).loss
+        # Only non-reentrant checkpointing supports `torch.autograd.grad`, so this tells which one is enabled
+        if use_reentrant:
+            with pytest.raises(RuntimeError, match=r"\.grad\(\)"):
+                torch.autograd.grad(loss, list(trainer.model.parameters()))
+        else:
+            torch.autograd.grad(loss, list(trainer.model.parameters()))
 
     def test_pad_token_id_synced_with_model_config(self):
         # This model's tokenizer has no pad token, so the trainer falls back to the eos token. The model configs must
