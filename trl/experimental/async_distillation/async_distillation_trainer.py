@@ -1203,7 +1203,10 @@ class AsyncDistillationTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
-            attn_implementation = model_init_kwargs.pop("attn_implementation", attn_implementation)
+            attn_implementation = model_init_kwargs.get("attn_implementation", attn_implementation)
+            # A per-sub-config dict loads with the model: `set_attn_implementation` rejects or drops it (#8695)
+            if not isinstance(attn_implementation, dict):
+                model_init_kwargs.pop("attn_implementation", None)
             model_revision = model_init_kwargs.get("revision")
             model = create_model_from_path(model, device_map=None, **model_init_kwargs)
         else:
@@ -1213,19 +1216,20 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "You passed `model_init_kwargs` to the `AsyncDistillationConfig`, but your model is already "
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
-        # Models that refuse FlashAttention take it on their language model (#8400)
-        attn_model = model if model._supports_flash_attn else model.get_decoder()
-        # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
-        if (
-            Version(transformers.__version__) < Version("5.24.0")
-            and "flash" in attn_implementation
-            and not attn_model._supports_flash_attn
-        ):
-            raise ValueError(
-                f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
-                f"`{attn_implementation}` kernel."
-            )
-        attn_model.set_attn_implementation(attn_implementation)
+        if not isinstance(attn_implementation, dict):
+            # Models that refuse FlashAttention take it on their language model (#8400)
+            attn_model = model if model._supports_flash_attn else model.get_decoder()
+            # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
+            if (
+                Version(transformers.__version__) < Version("5.24.0")
+                and "flash" in attn_implementation
+                and not attn_model._supports_flash_attn
+            ):
+                raise ValueError(
+                    f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
+                    f"`{attn_implementation}` kernel."
+                )
+            attn_model.set_attn_implementation(attn_implementation)
 
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
@@ -1881,7 +1885,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:
@@ -2101,9 +2105,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
             trained = self._trained_prompts
             first_untrained = next(p for p in itertools.count() if p not in trained)
             prompt_index = self.rollout_worker._loop_kwargs["dataset_start_index"] + first_untrained
+            trained_prompts = sorted(p - first_untrained for p in trained if p > first_untrained)
             # `model_version` rides along so adapter names keep counting across a resume: restarting at v1 would
             # republish a different adapter under a name a still-running server already holds.
-            rollout_state = {"prompt_index": prompt_index, "model_version": self.model_version}
+            rollout_state = {
+                "prompt_index": prompt_index,
+                "trained_prompts": trained_prompts,
+                "model_version": self.model_version,
+            }
             with open(os.path.join(checkpoint_dir, "rollout_state.json"), "w", encoding="utf-8") as f:
                 json.dump(rollout_state, f)
         super()._save_checkpoint(model, trial)
@@ -2117,6 +2126,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self._trained_prompts.clear()
         if self.accelerator.is_main_process:
             self.rollout_worker._loop_kwargs["dataset_start_index"] = 0
+            self.rollout_worker._loop_kwargs["trained_prompts"] = []
             self._prompts_before_resume = 0
             resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
             if resume_from_checkpoint is not None:
@@ -2133,6 +2143,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)
                     self.rollout_worker._loop_kwargs["dataset_start_index"] = rollout_state["prompt_index"]
+                    self.rollout_worker._loop_kwargs["trained_prompts"] = rollout_state.get("trained_prompts", [])
+                    self._trained_prompts.update(rollout_state.get("trained_prompts", []))
                     self._prompts_before_resume = rollout_state["prompt_index"]
                     # Older checkpoints predate this field; resuming from one restarts numbering at v1, which is
                     # only safe against a freshly started server.
