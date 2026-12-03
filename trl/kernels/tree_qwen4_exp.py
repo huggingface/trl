@@ -84,9 +84,9 @@ class Qwen4ExpTree:
 
     def qsa_select_tokens(self, q, raw_keys, full_cos, full_sin, k_layernorm, block_topk, compress_ratio):
         """
-        The model's `_select_tokens` along paths, as a bool mask `(1, 1, n, n)`: each query keeps the `block_topk`
-        best blocks of `compress_ratio` consecutive depths on its path, and the tail after its last full block. A block
-        is named by its last token, which fixes its path, so a block shared by several paths is scored once.
+        The model's `_select_tokens` along paths, as a bool mask `(1, 1, n, n)`: each query keeps the `block_topk` best
+        blocks of `compress_ratio` consecutive depths on its path, and the tail after its last full block. A block is
+        named by its last token, which fixes its path, so a block shared by several paths is scored once.
         """
         from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
