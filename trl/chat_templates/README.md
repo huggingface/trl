@@ -237,6 +237,14 @@ Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare
 
 Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b-hf`). Renders multimodal `content` blocks in the LLaVA / Mistral `[INST] ... [/INST]` format. Does not support tool calling.
 
+### `mistral.jinja`
+
+Original Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mistralai/Mistral-7B-Instruct-v0.2` and `mistralai/Mixtral-8x7B-Instruct-v0.1` from July 2025 until [f34bdf2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/f34bdf28eac2f42ef39caa783a0790ca99ba9bc8)). Renders the `[INST] ... [/INST]` format, with the system message prepended to the first user turn, and requires the roles to alternate between user and assistant. Does not support tool calling.
+
+### `mistral_v2.jinja`
+
+Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mistralai/Mistral-7B-Instruct-v0.2` and `mistralai/Mixtral-8x7B-Instruct-v0.1` since [f34bdf2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/f34bdf28eac2f42ef39caa783a0790ca99ba9bc8)). Same format as `mistral.jinja`, plus every system or `developer` message merged into the system prompt, consecutive messages of the same role merged, content given as a list of text parts, an empty user message added before a conversation that starts with an assistant message, and an empty conversation, a single message other than a user or system one, or an empty assistant message rejected. It ships its own `{% generation %}` markers and `response_template`, so `get_training_chat_template` uses it as is.
+
 ### `mistral_large_4.jinja`
 
 Original Mistral Large 4 chat template (as shipped by `mistralai/Mistral-Large-4-1T-A52B` before [6c0166e](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/commit/6c0166e17ab8a3d504ff1553804abec9fb0993dc)). Same format as `mistral_medium_3_5.jinja`, without the default system prompt, with `reasoning_effort` set to `low`, `medium` or `high` (defaults to `high`), and with `response_format` (JSON object or JSON schema) written into the `[MODEL_SETTINGS]` block.
@@ -631,6 +639,10 @@ Patched Llama 3.2 template. Same diff as `llama3_1_training.jinja`, applied to `
 Patched Llava-Next template. Diff vs `llava_next.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `mistral_training.jinja`
+
+Patched Mistral template. Diff vs `mistral.jinja`: wraps the assistant turn (the space after `[/INST]`, the content and `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_large_4_training.jinja`
 
