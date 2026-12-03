@@ -3045,6 +3045,14 @@ class TestNamedChatTemplateVariants:
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
         pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
         pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                not _SUPPORTS_RESPONSE_TEMPLATE,
+                reason="Laguna only gets a new-style response template, which requires transformers>=5.13",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
             id="lfm2.5",
             marks=pytest.mark.skipif(
