@@ -339,8 +339,6 @@ def main() -> None:
         project=args.project,
         trackio_space_id=args.trackio_space_id,
         run_name=run_name,
-        log_completions=True,
-        num_completions_to_print=2,
         logging_steps=1,
         disable_tqdm=non_interactive,
         seed=0,
