@@ -13,11 +13,10 @@
 # limitations under the License.
 
 import logging
-from collections import defaultdict
-from types import SimpleNamespace
 
 import pytest
 import torch
+from accelerate import Accelerator
 from datasets import Dataset
 from transformers import AutoModelForCausalLM, TrainerControl, TrainerState, TrainingArguments
 from transformers.utils import is_peft_available
@@ -29,6 +28,7 @@ from trl.experimental.sdft.loss_utils import (
     compute_sampled_token_self_distillation_loss,
     compute_topk_self_distillation_loss,
 )
+from trl.experimental.sdft.sdft_trainer import DistillationLogits
 from trl.experimental.sdft.teacher_sync import PEFTAdapterEMACallback
 
 from ..testing_utils import TrlTestCase
@@ -39,9 +39,7 @@ if is_peft_available():
 
 
 class TestSelfDistillationTrainerBehavior(TrlTestCase):
-    @staticmethod
-    def _make_loss_test_trainer(**args_overrides):
-        trainer = object.__new__(SDFTTrainer)
+    def _make_loss_test_trainer(self, **args_overrides):
         args = {
             "distillation_mode": "sampled_token",
             "distillation_topk": None,
@@ -50,13 +48,12 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
             "distillation_is_clip": None,
         }
         args.update(args_overrides)
-        trainer.args = SimpleNamespace(**args)
-        trainer.accelerator = SimpleNamespace(gather=lambda tensor: tensor)
-        trainer._metrics = {
-            "train": defaultdict(list),
-            "eval": defaultdict(list),
-        }
-        trainer._name = "SDFT"
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=SDFTConfig(output_dir=self.tmp_dir, report_to="none", **args),
+            train_dataset=Dataset.from_dict({"prompt": ["Solve 2+2."]}),
+        )
+        trainer.model.train()  # the loss is logged under the mode of the model it is computed for
         return trainer
 
     def test_full_logit_loss_matches_forward_kl(self):
@@ -212,13 +209,14 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
         )
 
         update_rate = 0.5
+        args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         callback = PEFTAdapterEMACallback(
             model=model,
             teacher_adapter_name="teacher",
             update_rate=update_rate,
             sync_steps=1,
+            accelerator=Accelerator(),
         )
-        args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         state = TrainerState(global_step=0)
         control = TrainerControl()
 
@@ -278,11 +276,11 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
             distillation_mode="full_logits",
             distillation_alpha=0.0,
         )
-        model = SimpleNamespace(training=True)
+        model = trainer.model
 
         student_probs = torch.tensor([[[0.8, 0.2], [0.01, 0.99]]], dtype=torch.float32)
         teacher_probs = torch.tensor([[[0.5, 0.5], [0.99, 0.01]]], dtype=torch.float32)
-        distillation_logits = SimpleNamespace(
+        distillation_logits = DistillationLogits(
             completion_ids=torch.tensor([[0, 1]], dtype=torch.long),
             loss_mask=torch.tensor([[1, 0]], dtype=torch.long),
             student_logits=student_probs.log(),
@@ -302,14 +300,14 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
 
     def test_compute_self_distillation_loss_applies_importance_sampling_clip(self):
         trainer = self._make_loss_test_trainer(distillation_is_clip=2.0)
-        model = SimpleNamespace(training=True)
+        model = trainer.model
 
         student_token_probs = torch.tensor([[0.2, 0.4]], dtype=torch.float32)
         teacher_token_probs = torch.tensor([[0.5, 0.5]], dtype=torch.float32)
         old_token_probs = torch.tensor([[0.05, 0.4]], dtype=torch.float32)
         clip_coeff = trainer.args.distillation_is_clip
 
-        distillation_logits = SimpleNamespace(
+        distillation_logits = DistillationLogits(
             completion_ids=torch.tensor([[0, 1]], dtype=torch.long),
             loss_mask=torch.tensor([[1, 1]], dtype=torch.long),
             student_logits=torch.log(torch.tensor([[[0.2, 0.8], [0.6, 0.4]]], dtype=torch.float32)),

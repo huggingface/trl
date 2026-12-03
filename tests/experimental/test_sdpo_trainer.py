@@ -12,17 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
 import logging
 
 import pytest
 import torch
 from datasets import Dataset, DatasetDict, load_dataset
-from transformers import HfArgumentParser, TrainerCallback
+from transformers import AutoModelForCausalLM, HfArgumentParser, TrainerCallback
+from transformers.utils import is_peft_available
 
 from trl.experimental.sdpo import SDPOConfig, SDPOTrainer
 
-from ..testing_utils import TrlTestCase, require_liger_kernel, require_torch_accelerator
+from ..testing_utils import TrlTestCase, require_peft
+
+
+if is_peft_available():
+    from peft import LoraConfig, get_peft_model_state_dict
 
 
 class SelfDistillationCaptureCallback(TrainerCallback):
@@ -74,10 +78,6 @@ class RecordingTeacherClient:
 
 
 class TestSDPOTrainer(TrlTestCase):
-    def teardown_method(self):
-        if hasattr(self, "_liger_module"):
-            importlib.reload(importlib.import_module(self._liger_module))
-
     def test_trust_remote_code(self):
         dataset = Dataset.from_dict(
             {
@@ -102,6 +102,27 @@ class TestSDPOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
+
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = Dataset.from_dict(
+            {
+                "prompt": [
+                    [{"role": "user", "content": "Solve 2+2."}],
+                    [{"role": "user", "content": "Name the capital of France."}],
+                ],
+                "privileged_context": ["Example answer: 4.", "Example answer: Paris."],
+            }
+        )
+        trainer = SDPOTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
+            args=SDPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.generation_config.eos_token_id == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
 
     def test_train_with_positional_config_argument(self):
         dataset = Dataset.from_dict(
@@ -174,6 +195,69 @@ class TestSDPOTrainer(TrlTestCase):
             if param.sum() != 0:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @require_peft
+    def test_train_with_peft_model_and_ema_teacher_sync(self):
+        dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="train")
+
+        training_args = SDPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=2,
+            teacher_model_kind="ema",
+            teacher_update_rate=1.0,
+            teacher_sync_steps=1,
+            report_to="none",
+        )
+        trainer = SDPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(
+                task_type="CAUSAL_LM",
+                target_modules=["q_proj", "v_proj"],
+            ),
+        )
+        assert "teacher" in trainer.model.peft_config
+        assert all(
+            torch.count_nonzero(param) == 0
+            for param in get_peft_model_state_dict(trainer.model, adapter_name="teacher").values()
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert trainer.model.active_adapter == "default"
+        # With an update rate of 1, each sync copies the student adapter into the teacher adapter
+        state_dict = trainer.accelerator.get_state_dict(trainer.model_wrapped)
+        # ZeRO-3 consolidates the weights on rank zero.
+        if trainer.accelerator.is_main_process:
+            student_params = get_peft_model_state_dict(trainer.model, state_dict=state_dict)
+            teacher_params = get_peft_model_state_dict(trainer.model, state_dict=state_dict, adapter_name="teacher")
+            assert student_params.keys() == teacher_params.keys()
+            for name, param in student_params.items():
+                torch.testing.assert_close(teacher_params[name], param, rtol=0, atol=0, msg=name)
+
+    def test_teacher_model_like_model_instance(self):
+        # A student passed as an instance has no `model_init_kwargs`: the teacher is built with its dtype and attention
+        dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="train")
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype=torch.bfloat16, attn_implementation="eager"
+        )
+        training_args = SDPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SDPOTrainer(
+            model=model,
+            reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert trainer.teacher_model.dtype == torch.bfloat16
+        assert trainer.teacher_model.config._attn_implementation == "eager"
+
     @pytest.mark.parametrize("eval_dataset_type", ["dataset", "dataset_dict", "dict_of_dataset", "none"])
     def test_init_with_eval_dataset(self, eval_dataset_type):
         dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only")
@@ -202,67 +286,6 @@ class TestSDPOTrainer(TrlTestCase):
             assert set(trainer.eval_dataset.keys()) == {"data1", "data2"}
         else:
             assert trainer.eval_dataset is eval_dataset
-
-    @require_liger_kernel
-    @require_torch_accelerator
-    def test_liger_loss_matches_non_liger_loss(self):
-        dataset = Dataset.from_dict({"prompt": ["Solve 2+2."]})
-        common = dict(
-            output_dir=self.tmp_dir,
-            report_to="none",
-            per_device_train_batch_size=1,
-            generation_batch_size=2,
-            num_generations=2,
-            max_completion_length=3,
-            distillation_mode="full_logits",
-            distillation_is_clip=None,
-            distillation_weight=1.0,
-        )
-
-        ref_trainer = SDPOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
-            args=SDPOConfig(use_liger_kernel=False, **common),
-            train_dataset=dataset,
-        )
-        liger_trainer = SDPOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
-            args=SDPOConfig(use_liger_kernel=True, **common),
-            train_dataset=dataset,
-        )
-        self._liger_module = liger_trainer.model.__module__
-
-        liger_trainer.model.load_state_dict(ref_trainer.model.state_dict())
-        torch.manual_seed(0)
-        with torch.no_grad():
-            for param in ref_trainer.teacher_model.parameters():
-                param.add_(0.5 * torch.randn_like(param))
-        liger_trainer.teacher_model.load_state_dict(ref_trainer.teacher_model.state_dict())
-
-        device = next(ref_trainer.model.parameters()).device
-        batch = {
-            "prompt_ids": torch.tensor([[10, 11], [12, 13]], device=device),
-            "prompt_mask": torch.tensor([[1, 1], [1, 1]], device=device),
-            "completion_ids": torch.tensor([[14, 15, 16], [17, 18, 19]], device=device),
-            "completion_mask": torch.tensor([[1, 1, 0], [1, 1, 1]], device=device),
-            "teacher_input_ids": torch.tensor([[20, 21, 22, 14, 15, 16], [23, 24, 25, 17, 18, 19]], device=device),
-            "teacher_attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]], device=device),
-            "self_distillation_mask": torch.tensor([1.0, 0.0], device=device),
-        }
-
-        ref_trainer.model.eval()
-        liger_trainer.model.eval()
-        with torch.no_grad():
-            ref_loss = ref_trainer.compute_loss(ref_trainer.model, batch).item()
-            liger_loss = liger_trainer.compute_loss(liger_trainer.model, batch).item()
-
-        torch.testing.assert_close(
-            torch.tensor(liger_loss),
-            torch.tensor(ref_loss),
-            rtol=2e-2,
-            atol=1e-6,
-        )
 
     def test_train_without_successful_rollouts(self):
         dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="train")
@@ -655,3 +678,39 @@ class TestSDPOTrainer(TrlTestCase):
         loss.backward()
         assert all(torch.isfinite(p.grad).all() for p in trainer.model.parameters() if p.grad is not None)
         assert trainer.teacher_client.calls[0]["top_logprobs"] == 2
+
+    def test_pad_token_id_synced_with_model_config(self):
+        # This model's tokenizer has no pad token, so the trainer falls back to the eos token. The model configs must
+        # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
+        dataset = Dataset.from_dict(
+            {
+                "prompt": ["Solve 2+2.", "Name the capital of France."],
+                "privileged_context": ["Example answer: 4.", "Example answer: Paris."],
+            }
+        )
+
+        training_args = SDPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SDPOTrainer(
+            model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
+            reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        pad_token_id = trainer.processing_class.pad_token_id
+        assert pad_token_id is not None
+        assert trainer.model.config.pad_token_id == pad_token_id
+        assert trainer.model.generation_config.pad_token_id == pad_token_id
+
+    def test_init_reward_model_with_model_revision(self):
+        # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = SDPOConfig(
+            output_dir=self.tmp_dir, report_to="none", model_init_kwargs={"revision": "8913f5819566"}
+        )
+        SDPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )

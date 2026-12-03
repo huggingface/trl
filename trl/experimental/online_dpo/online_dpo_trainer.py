@@ -26,7 +26,7 @@ import torch.nn.functional as F
 import torch.utils.data
 import transformers
 from accelerate.logging import get_logger
-from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
+from accelerate.utils import broadcast_object_list, gather_object, is_peft_model, set_seed
 from datasets import Dataset
 from packaging.version import Version
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -34,6 +34,7 @@ from torch.utils.data import IterableDataset
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
+    AutoProcessor,
     AutoTokenizer,
     DataCollator,
     GenerationConfig,
@@ -46,8 +47,9 @@ from transformers import (
 from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
 from transformers.trainer_utils import EvalPrediction
 from transformers.training_args import OptimizerNames
-from transformers.utils import is_peft_available, is_sagemaker_mp_enabled
+from transformers.utils import is_peft_available
 
+from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import (
     apply_chat_template,
     is_conversational,
@@ -59,7 +61,13 @@ from ...generation.vllm_client import VLLMClient
 from ...import_utils import is_vllm_available
 from ...models.utils import prepare_deepspeed, prepare_fsdp, unwrap_model_for_generation
 from ...trainer.base_trainer import _BaseTrainer
-from ...trainer.utils import disable_dropout_in_model, ensure_master_addr_port, get_callable_name, get_config_model_id
+from ...trainer.utils import (
+    disable_dropout_in_model,
+    ensure_master_addr_port,
+    get_callable_name,
+    get_config_model_id,
+    model_accepts_images,
+)
 from ..utils import DPODataCollatorWithPadding, create_reference_model, empty_cache, prepare_peft_model, truncate_right
 from .online_dpo_config import OnlineDPOConfig
 
@@ -73,16 +81,8 @@ if is_bitsandbytes_available():
 
 
 if is_peft_available():
-    from peft import PeftConfig
-
-
-if is_sagemaker_mp_enabled():
-    from smdistributed.modelparallel import __version__ as SMP_VERSION
-
-    IS_SAGEMAKER_MP_POST_1_10 = Version(SMP_VERSION) >= Version("1.10")
-
-else:
-    IS_SAGEMAKER_MP_POST_1_10 = False
+    from peft import LoraConfig, PeftConfig
+    from peft.tuners.lora import LoraLayer, ParamWrapper
 
 
 if is_vllm_available():
@@ -91,6 +91,33 @@ if is_vllm_available():
 
 
 logger = get_logger(__name__)
+
+
+@torch.no_grad()
+def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
+    """
+    Merge the active adapters of a LoRA layer into the weight it adapts, out of place.
+
+    The training model is left untouched: merging into it and unmerging after the sync leaves rounding errors in the
+    frozen weight (#7423), and the unmerge can land before vLLM has read the merged weight (#8003).
+
+    Args:
+        module ([`~peft.tuners.lora.LoraLayer`]):
+            LoRA layer whose active adapters are merged.
+        weight (`torch.Tensor`):
+            Weight adapted by `module`, dequantized if it is quantized.
+
+    Returns:
+        `torch.Tensor`:
+            Merged weight, in the dtype of `weight`.
+    """
+    merged = weight
+    for adapter in module.active_adapters:
+        if adapter in module.lora_variant:  # e.g. DoRA
+            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
+        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
+            merged = merged + module.get_delta_weight(adapter)
+    return merged.to(weight.dtype)
 
 
 # A reward function can be a string, interpreted as a model ID and loaded as a pretrained model, a pretrained model, or
@@ -114,7 +141,7 @@ class OnlineDPOTrainer(_BaseTrainer):
               using [`~transformers.AutoModelForCausalLM.from_pretrained`] with the keyword arguments in
               `args.model_init_kwargs`.
             - A [`~transformers.PreTrainedModel`] object. Only causal language models are supported.
-        ref_model ([`~transformers.PreTrainedModel`] or `torch.nn.Module` or `None`):
+        ref_model ([`~transformers.PreTrainedModel`] or `torch.nn.Module`, *optional*):
             The reference model to use for training. If None is specified, the reference model will be created from the
             model.
         reward_funcs (`RewardFunc | list[RewardFunc]`):
@@ -126,18 +153,19 @@ class OnlineDPOTrainer(_BaseTrainer):
             - A list of reward functions: Must all be of compatible types.
         args ([`experimental.online_dpo.OnlineDPOConfig`]):
             The online DPO config arguments to use for training.
-        data_collator ([`~transformers.DataCollator`]):
+        data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator
             ([`experimental.utils.DPODataCollatorWithPadding`]) will be used which will pad the sequences to the
             maximum length of the sequences in the batch, given a dataset of paired sequences.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
             The dataset to use for training.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             The dataset to use for evaluation.
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. If provided, will be used to automatically process the inputs
             for the model, and it will be saved along the model to make it easier to rerun an interrupted training or
-            reuse the fine-tuned model.
+            reuse the fine-tuned model. If `None`, the processing class is loaded from the model's name with
+            [`~transformers.AutoProcessor.from_pretrained`].
         reward_processing_classes ([`~transformers.PreTrainedTokenizerBase`] or `list[PreTrainedTokenizerBase]`, *optional*):
             Processing classes corresponding to the reward functions specified in `reward_funcs`. Can be either:
 
@@ -151,11 +179,11 @@ class OnlineDPOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function to use to compute the metrics. Must take a `EvalPrediction` and return a dictionary string to
             metric values.
-        callbacks (`list[transformers.TrainerCallback]`):
+        callbacks (`list[transformers.TrainerCallback]`, *optional*):
             The callbacks to use for training.
-        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`):
+        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`, *optional*, defaults to `(None, None)`):
             The optimizer and scheduler to use for training.
-        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`):
+        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`, *optional*):
             The function to use to preprocess the logits before computing the metrics.
     """
 
@@ -216,8 +244,10 @@ class OnlineDPOTrainer(_BaseTrainer):
         for i, reward_func in enumerate(reward_funcs):
             if isinstance(reward_func, str):
                 # Load model from string path
+                # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
+                reward_model_init_kwargs = {k: v for k, v in model_init_kwargs.items() if k != "revision"}
                 reward_funcs[i] = AutoModelForSequenceClassification.from_pretrained(
-                    reward_func, num_labels=1, **model_init_kwargs
+                    reward_func, num_labels=1, **reward_model_init_kwargs
                 )
             if isinstance(reward_funcs[i], nn.Module):
                 self.reward_func_names.append(get_config_model_id(reward_funcs[i].config).split("/")[-1])
@@ -239,12 +269,13 @@ class OnlineDPOTrainer(_BaseTrainer):
             if isinstance(reward_func, PreTrainedModel):
                 if reward_processing_class_i is None:
                     reward_processing_class_i = AutoTokenizer.from_pretrained(
-                        reward_func.config._name_or_path, trust_remote_code=args.trust_remote_code
+                        reward_func.config._name_or_path,
+                        trust_remote_code=args.trust_remote_code,
                     )
                 if reward_processing_class_i.pad_token_id is None:
                     reward_processing_class_i.pad_token = reward_processing_class_i.eos_token
                 # Set pad token ID on reward model config
-                reward_func.config.pad_token_id = reward_processing_class_i.pad_token_id
+                reward_func.config.get_text_config().pad_token_id = reward_processing_class_i.pad_token_id
             self.reward_processing_classes.append(reward_processing_class_i)
 
         # Handle reward_weights
@@ -261,10 +292,9 @@ class OnlineDPOTrainer(_BaseTrainer):
         if args is None:
             raise ValueError("`args` must be provided.")
 
-        # Check that the processing_class is provided
-        if processing_class is None:
-            raise ValueError("`processing_class` must be provided.")
-
+        # PEFT initializes the adapter weights randomly, so set_seed must be done before creating the model to ensure
+        # reproducibility.
+        set_seed(args.seed)
         model_init_kwargs = args.model_init_kwargs or {}
         if isinstance(model, str):
             model_id = model
@@ -283,9 +313,11 @@ class OnlineDPOTrainer(_BaseTrainer):
                 )
             model_init_kwargs["device_map"] = model_init_kwargs.get("device_map", "auto")
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
+            model_revision = model_init_kwargs.get("revision")
 
             model = AutoModelForCausalLM.from_pretrained(model_id, **model_init_kwargs)
         else:
+            model_revision = None
             if args.model_init_kwargs is not None:
                 raise ValueError(
                     "You passed `model_init_kwargs` to the `OnlineDPOConfig`, but your model is already instantiated. "
@@ -293,6 +325,17 @@ class OnlineDPOTrainer(_BaseTrainer):
                 )
         self.is_encoder_decoder = model.config.is_encoder_decoder
         self.is_vision_model = model.config.model_type in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES.keys()
+
+        # Processing class
+        if processing_class is None:
+            processor_class = AutoProcessor if model_accepts_images(model) else AutoTokenizer
+            processing_class = processor_class.from_pretrained(
+                get_config_model_id(model.config),
+                revision=model_revision,
+                truncation_side="left",
+                padding_side="left",
+                trust_remote_code=args.trust_remote_code,
+            )
 
         # PEFT
         if peft_config is not None:
@@ -381,6 +424,31 @@ class OnlineDPOTrainer(_BaseTrainer):
 
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
+        # The model must agree with the tokenizer on the pad token from construction, so mirror it onto the model
+        # configs.
+        model.config.get_text_config().pad_token_id = self._tokenizer.pad_token_id
+        model.generation_config.pad_token_id = self._tokenizer.pad_token_id
+
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
+        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        eos_token_ids = model.generation_config.eos_token_id
+        if eos_token_ids is None:
+            eos_token_ids = []
+        elif isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if self._tokenizer.eos_token_id not in eos_token_ids:
+            eos_token_ids = [self._tokenizer.eos_token_id, *eos_token_ids]
+        self.eos_token_ids = eos_token_ids
 
         # Vision tokens for VLM support
         self.image_token_id = getattr(processing_class, "image_token_id", None)
@@ -430,6 +498,16 @@ class OnlineDPOTrainer(_BaseTrainer):
                     "`pip install trl[vllm]` to use it."
                 )
 
+            # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
+            # LoRA biases don't fit
+            if is_peft_model(model) and any(
+                not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()
+            ):
+                raise ValueError(
+                    "vLLM generation with a PEFT model supports LoRA adapters without `lora_bias` only: the weight "
+                    "sync sends vLLM the base weights with the LoRA deltas merged in."
+                )
+
             if self.vllm_mode == "server":
                 if self.accelerator.is_main_process:
                     if args.vllm_server_base_url is not None:
@@ -453,13 +531,9 @@ class OnlineDPOTrainer(_BaseTrainer):
                 # after the first optimizer step and remain in GPU memory throughout training. So we must reserve enough
                 # space for them.
                 # Configure vLLM parameters
-                vllm_quantization = None
                 if is_bitsandbytes_available():
                     for _, module in model.named_modules():
-                        if isinstance(module, bnb.nn.Linear4bit):
-                            vllm_quantization = "bitsandbytes"
-                            break
-                        elif isinstance(module, bnb.nn.Linear8bitLt):
+                        if isinstance(module, bnb.nn.Linear8bitLt):
                             raise ValueError("vLLM does not support in-flight 8-bit quantization.")
                 vllm_kwargs = {
                     "model": model.name_or_path,
@@ -472,10 +546,19 @@ class OnlineDPOTrainer(_BaseTrainer):
                     # Feed identical seed for tp groups to ensure sampling results are the same across workers
                     "seed": self.accelerator.process_index // self.vllm_tensor_parallel_size,
                     # Latest vLLM v1 memory profiler is misled by the high default value (i.e., 32768)
-                    "max_num_batched_tokens": 4096,
+                    # vLLM < 0.35 crashes at warmup if this exceeds max_num_seqs * max_model_len (#8601)
+                    "max_num_batched_tokens": min(
+                        4096,
+                        self.args.per_device_train_batch_size
+                        * self.vllm_tensor_parallel_size
+                        * (args.max_length + args.max_new_tokens),
+                    ),
                     "enable_sleep_mode": self.args.vllm_enable_sleep_mode,
-                    "quantization": vllm_quantization,
                 }
+                # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
+                # while asleep, so the colocated trainer could not use the memory that sleep frees.
+                if is_vllm_available(min_version="0.34.0"):
+                    vllm_kwargs["enable_extensible_kv_cache"] = False
 
                 # vLLM requires the environment variables to be set for distributed training.
                 os.environ["RANK"] = str(self.accelerator.process_index)
@@ -503,6 +586,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 "min_p": 0.0 if self.min_p is None else self.min_p,
                 "max_tokens": args.max_new_tokens,
                 "detokenize": False,  # to avoid vllm to decode (we don't need it)
+                "stop_token_ids": self.eos_token_ids,
             }
             if args.generation_kwargs is not None:
                 generation_kwargs.update(args.generation_kwargs)
@@ -528,7 +612,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 "do_sample": True,
                 "pad_token_id": self._tokenizer.pad_token_id,
                 "bos_token_id": self._tokenizer.bos_token_id,
-                "eos_token_id": self._tokenizer.eos_token_id,
+                "eos_token_id": self.eos_token_ids,
                 "temperature": self.temperature,
                 "top_k": self.top_k,
                 "top_p": self.top_p,
@@ -538,6 +622,20 @@ class OnlineDPOTrainer(_BaseTrainer):
             # Add min_p if supported
             if self.min_p is not None:
                 generation_kwargs["min_p"] = self.min_p
+            if isinstance(processing_class, ProcessorMixin):
+                # A sampled image token would mismatch the image features
+                generation_kwargs["suppress_tokens"] = [model.config.image_token_id]
+                # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
+                if Version(transformers.__version__) < Version("5.3.0") and model.config.model_type in (
+                    "qwen2_vl",
+                    "qwen2_5_vl",
+                    "qwen3_vl",
+                    "qwen3_vl_moe",
+                    "qwen3_5",
+                    "qwen3_5_moe",
+                    "paddleocr_vl",
+                ):
+                    generation_kwargs["suppress_tokens"].append(model.config.vision_start_token_id)
             if args.generation_kwargs is not None:
                 generation_kwargs.update(args.generation_kwargs)
             # Remove None values
@@ -593,18 +691,22 @@ class OnlineDPOTrainer(_BaseTrainer):
         # Ensure use_cache is disabled
         model.config.use_cache = False
 
-        # Enable gradient checkpointing on the base model for PEFT
-        if is_peft_model(model):
-            model.base_model.gradient_checkpointing_enable()
-        # Enable gradient checkpointing for non-PEFT models
+        # Enable gradient checkpointing on the base model for PEFT, and on the model itself otherwise
+        checkpointed_model = model.base_model if is_peft_model(model) else model
+        # transformers 5.23 renamed `gradient_checkpointing_enable` to `activation_checkpointing_enable` (see #8135)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            checkpointed_model.activation_checkpointing_enable()
         else:
-            model.gradient_checkpointing_enable()
+            checkpointed_model.gradient_checkpointing_enable()
 
-        model.enable_input_require_grads()
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if Version(transformers.__version__) < Version("5.0.0") or (args.gradient_checkpointing_kwargs or {}).get(
+            "use_reentrant"
+        ):
+            model.enable_input_require_grads()
         return model
 
     def _generate_vllm(self, prompts, images=None):
-        eos_token_id = self._tokenizer.eos_token_id
         pad_token_id = self._tokenizer.pad_token_id
 
         # Generate completion_ids and prompt_ids based on mode
@@ -620,7 +722,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         max_tokens = self.generation_config.max_tokens
         completion_mask = [[1] * len(ids) + [0] * (max_tokens - len(ids)) for ids in completion_ids]
         completion_ids = [
-            ids + [eos_token_id] if ids[-1] != eos_token_id and len(ids) < max_tokens else ids
+            ids + [self.eos_token_ids[0]] if ids[-1] not in self.eos_token_ids and len(ids) < max_tokens else ids
             for ids in completion_ids
         ]
         completion_ids = [ids + [pad_token_id] * (max_tokens - len(ids)) for ids in completion_ids]
@@ -673,7 +775,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 "structured_outputs_regex": self.structured_outputs_regex
                 if hasattr(self, "structured_outputs_regex")
                 else None,
-                "generation_kwargs": self.args.generation_kwargs,
+                "generation_kwargs": {"stop_token_ids": self.eos_token_ids, **(self.args.generation_kwargs or {})},
             }
             if has_images:
                 completion_ids = self.vllm_client.chat(messages=all_messages, **sampling_kwargs)["completion_ids"]
@@ -711,7 +813,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         """Generate completions using vLLM colocate mode"""
         if self.args.vllm_enable_sleep_mode:
             # wake up colocated vLLM instances if needed
-            torch.cuda.empty_cache()  # required to avoid OOM in some cases
+            empty_cache()  # required to avoid OOM in some cases
             self.llm.wake_up(tags=["weights"])
 
         # Update model weights if needed - only after gradient accumulation completes
@@ -748,19 +850,22 @@ class OnlineDPOTrainer(_BaseTrainer):
 
         return completion_ids, prompt_ids
 
-    def _sync_fsdp2_params_to_vllm(self, module: nn.Module):
-        # For FSDP2, module.state_dict() already covers all parameters, so no need for recursion
-        for name, param in module.state_dict().items():
+    def _sync_fsdp2_params_to_vllm(self, module: nn.Module, lora_layers: dict):
+        # For FSDP2, module.named_parameters() covers all parameters and yields tied weights once, as vLLM requires
+        for name, param in module.named_parameters():
             # When using PEFT, we need to recover the original parameter name
             name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-            # Skip PEFT layers: they don’t exist in vLLM, and they are merged already.
+            # Skip PEFT layers: they don’t exist in vLLM, and they are merged into the weights they adapt.
             if is_peft_model(module) and module.prefix in name:
                 continue
             # When module to save, remove its prefix and discard the original module
-            if "original_module" in name:
+            # and the other adapters' copies (e.g. a "ref" adapter)
+            if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
                 continue
             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
 
+            if param in lora_layers:
+                param = _merge_lora(lora_layers[param], param)
             if param.is_cpu:
                 param = param.to(self.accelerator.device)
             param = param.full_tensor()
@@ -799,12 +904,15 @@ class OnlineDPOTrainer(_BaseTrainer):
             gather_if_zero3 = nullcontext
 
         if is_peft_model(self.model):
-            # With PEFT and FSDP/DeepSpeed ZeRO Stage 3, we must gather the full model at once before merging, as
-            # merging adapters in a sharded manner is not supported.
-            # TODO: does this work with FSDP?
+            # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
+            lora_layers = {
+                module.get_param() if isinstance(module, ParamWrapper) else module.get_base_layer().weight: module
+                for module in self.model.modules()
+                if isinstance(module, LoraLayer)
+            }
+            # With DeepSpeed ZeRO Stage 3, the full model is gathered at once, so that the adapters of each LoRA layer
+            # are gathered along with the weight they adapt.
             with gather_if_zero3(list(self.model.parameters())):
-                self.model.merge_adapter()
-
                 # Update vLLM weights while parameters are gathered
                 if self.is_fsdp_enabled:  # note if using FSDP, gather_if_zero3 is nullcontext
                     # Update vLLM weights while parameters are gathered
@@ -816,27 +924,34 @@ class OnlineDPOTrainer(_BaseTrainer):
                             self.model
                         )  # use memory-efficient post-order traversal for FSDP
                     elif fsdp_version == 2:
-                        self._sync_fsdp2_params_to_vllm(self.model)
+                        self._sync_fsdp2_params_to_vllm(self.model, lora_layers)
                 else:
                     # DeepSpeed ZeRO-3 with PEFT
                     for name, param in self.model.named_parameters():
                         # When using PEFT, we need to recover the original parameter name
                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-                        # Skip PEFT layers: they don’t exist in vLLM, and they are merged already.
+                        # Skip PEFT layers: they don’t exist in vLLM, and they are merged into the weights they adapt.
                         if self.model.prefix in name:
                             continue
                         # When module to save, remove its prefix and discard the original module
-                        if "original_module" in name:
+                        # and the other adapters' copies (e.g. a "ref" adapter)
+                        if "original_module" in name or (
+                            "modules_to_save." in name and "modules_to_save.default." not in name
+                        ):
                             continue
                         name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
 
+                        weight = param.data
+                        # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
+                        if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
+                            weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
+                        if param in lora_layers:
+                            weight = _merge_lora(lora_layers[param], weight)
                         if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                            self.vllm_client.update_named_param(name, param.data)
+                            self.vllm_client.update_named_param(name, weight)
                         elif self.vllm_mode == "colocate":
                             llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                            llm_model.load_weights([(name, param.data)])
-                # Unmerge adapters while parameters are still gathered
-                self.model.unmerge_adapter()
+                            llm_model.load_weights([(name, weight)])
                 # Parameters will automatically be repartitioned when exiting the context
         else:
             # For non-PEFT models, simply gather (if needed) and update each parameter individually.
@@ -846,7 +961,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 if fsdp_version == 1:
                     self._sync_fsdp1_params_to_vllm(self.model)  # use memory-efficient post-order traversal for FSDP
                 elif fsdp_version == 2:
-                    self._sync_fsdp2_params_to_vllm(self.model)
+                    self._sync_fsdp2_params_to_vllm(self.model, {})
             else:
                 for name, param in self.model.named_parameters():
                     name = self._fix_param_name_to_vllm(name)
@@ -892,37 +1007,9 @@ class OnlineDPOTrainer(_BaseTrainer):
             name = name.replace(prefix, "")
         return name
 
-    def process_vision_row(
-        self, features: dict[str, list | torch.Tensor], processing_class=None
-    ) -> dict[str, list[int]]:
-        """
-        Process a vision row for VLM models (adapted from DPO trainer)
-        """
-        processor = processing_class or self.processing_class
-        processed_features = processor(images=[features["image"]], text=features["prompt"], add_special_tokens=False)
-
-        prompt_input_ids = processed_features["input_ids"][0]
-
-        # Create the output dict with required fields
-        output = {
-            "prompt_input_ids": prompt_input_ids,
-            "prompt_attention_mask": processed_features["attention_mask"][0],
-        }
-
-        # Add vision-specific fields
-        if "pixel_values" in processed_features:
-            output["pixel_values"] = processed_features["pixel_values"][0]
-        if "pixel_attention_mask" in processed_features:
-            output["pixel_attention_mask"] = processed_features["pixel_attention_mask"][0]
-        if "image_sizes" in processed_features:
-            output["image_sizes"] = processed_features["image_sizes"][0]
-
-        return output
-
     def _generate(self, model, prompts, images=None):
         """Generate completions using the model"""
         device = next(model.parameters()).device
-        eos_token_id = self._tokenizer.eos_token_id
         pad_token_id = self._tokenizer.pad_token_id
 
         # Apply chat template and tokenize the input
@@ -989,17 +1076,21 @@ class OnlineDPOTrainer(_BaseTrainer):
         prompt_ids = prompt_inputs["input_ids"].repeat(2, 1)
         prompt_mask = prompt_inputs["attention_mask"].repeat(2, 1)
 
-        # Prepare vision inputs if available
+        # Prepare vision inputs if available, concatenated as their number of dimensions varies (5D for Idefics2)
         vision_generation_kwargs = {}
         if self.is_vision_model and images is not None:
             if "pixel_values" in prompt_inputs:
-                vision_generation_kwargs["pixel_values"] = prompt_inputs["pixel_values"].repeat(2, 1, 1, 1)
+                vision_generation_kwargs["pixel_values"] = torch.cat([prompt_inputs["pixel_values"]] * 2)
             if "pixel_attention_mask" in prompt_inputs:
-                vision_generation_kwargs["pixel_attention_mask"] = prompt_inputs["pixel_attention_mask"].repeat(2, 1)
+                vision_generation_kwargs["pixel_attention_mask"] = torch.cat(
+                    [prompt_inputs["pixel_attention_mask"]] * 2
+                )
             if "image_sizes" in prompt_inputs:
-                vision_generation_kwargs["image_sizes"] = prompt_inputs["image_sizes"].repeat(2, 1)
+                vision_generation_kwargs["image_sizes"] = torch.cat([prompt_inputs["image_sizes"]] * 2)
             if "image_grid_thw" in prompt_inputs:
-                vision_generation_kwargs["image_grid_thw"] = prompt_inputs["image_grid_thw"].repeat(2, 1)
+                vision_generation_kwargs["image_grid_thw"] = torch.cat([prompt_inputs["image_grid_thw"]] * 2)
+            if "mm_token_type_ids" in prompt_inputs:
+                vision_generation_kwargs["mm_token_type_ids"] = prompt_inputs["mm_token_type_ids"].repeat(2, 1)
 
         with (
             profiling_context(self, "transformers.generate"),
@@ -1008,6 +1099,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 self.accelerator,
                 gather_deepspeed3_params=self.args.ds3_gather_for_generation,
                 generation_kwargs=self.generation_kwargs,  # Override model.generation_config with generation_kwargs to fix transformers#42762
+                gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
             ) as unwrapped_model,
             torch.no_grad(),
             FSDP.summon_full_params(self.model_wrapped, recurse=False) if self.is_fsdp_enabled else nullcontext(),
@@ -1025,9 +1117,9 @@ class OnlineDPOTrainer(_BaseTrainer):
             )
 
         completion_ids = output[:, prompt_ids.size(1) :]
-        completion_ids, completion_mask = truncate_right(completion_ids, eos_token_id, pad_token_id)
+        completion_ids, completion_mask = truncate_right(completion_ids, self.eos_token_ids, pad_token_id)
 
-        return prompt_ids, prompt_mask, completion_ids, completion_mask
+        return prompt_ids, prompt_mask, completion_ids, completion_mask, vision_generation_kwargs or None
 
     def _calculate_rewards_from_functions(self, prompts, completions, completion_ids_list, **reward_kwargs):
         """
@@ -1076,12 +1168,11 @@ class OnlineDPOTrainer(_BaseTrainer):
         return total_rewards
 
     def _forward(self, model, prompt_ids, prompt_mask, completion_ids, completion_mask, vision_inputs=None):
-        # Get the number of tokens to truncate from prompt
-        num_tokens_to_truncate = max(prompt_ids.size(1) + completion_ids.size(1) - self.max_length, 0)
-
-        # Truncate left to avoid oom
-        prompt_ids = prompt_ids[:, num_tokens_to_truncate:]
-        prompt_mask = prompt_mask[:, num_tokens_to_truncate:]
+        # Truncate left to avoid oom, except with images, as it would drop image tokens
+        if vision_inputs is None:
+            num_tokens_to_truncate = max(prompt_ids.size(1) + completion_ids.size(1) - self.max_length, 0)
+            prompt_ids = prompt_ids[:, num_tokens_to_truncate:]
+            prompt_mask = prompt_mask[:, num_tokens_to_truncate:]
 
         # Concat the prompt and completion
         prompt_completion_ids = torch.cat((prompt_ids, completion_ids), dim=1)
@@ -1098,6 +1189,12 @@ class OnlineDPOTrainer(_BaseTrainer):
                 model_kwargs["image_sizes"] = vision_inputs["image_sizes"]
             if "image_grid_thw" in vision_inputs:
                 model_kwargs["image_grid_thw"] = vision_inputs["image_grid_thw"]
+            if "mm_token_type_ids" in vision_inputs:
+                # Completion tokens are text tokens (see #7858)
+                mm_token_type_ids = vision_inputs["mm_token_type_ids"]
+                model_kwargs["mm_token_type_ids"] = torch.cat(
+                    [mm_token_type_ids, mm_token_type_ids.new_zeros(completion_ids.shape)], dim=1
+                )
 
         # Get the logprobs of the completions from the model
         output = model(prompt_completion_ids, **model_kwargs)
@@ -1140,43 +1237,17 @@ class OnlineDPOTrainer(_BaseTrainer):
                             elif role == "system":
                                 message["content"] = [{"type": "text", "text": content}]
 
+        vision_inputs = None
         if self.args.use_vllm:
             prompt_ids, prompt_mask, completion_ids, completion_mask = self._generate_vllm(prompts, images)
         else:
-            prompt_ids, prompt_mask, completion_ids, completion_mask = self._generate(model, prompts, images)
-
-        contain_eos_token = torch.any(completion_ids == self._tokenizer.eos_token_id, dim=-1)
-
-        # Extract vision inputs if available for VLM support
-        vision_inputs = None
-        if has_images and self.is_vision_model and not self.args.use_vllm:
-            # For vision models with transformers generation, we need to prepare vision inputs
-            # Process the images to get vision inputs that can be passed through the forward pass
-            vision_inputs = {}
-            kwargs = {"images": [[img] for img in images]}
-            processed = self.processing_class(
-                text=[""] * len(images),  # Dummy text for vision processing
-                return_tensors="pt",
-                **kwargs,
+            prompt_ids, prompt_mask, completion_ids, completion_mask, vision_inputs = self._generate(
+                model, prompts, images
             )
-            # Handle DataParallel wrapped models
-            model_device = getattr(model, "device", None)
-            model_dtype = getattr(model, "dtype", None)
-            if model_device is None and hasattr(model, "module"):
-                model_device = model.module.device
-                model_dtype = model.module.dtype
-            # Move vision tensors to device and convert to model dtype
-            # Need to duplicate for 2 completions per prompt
-            if "pixel_values" in processed:
-                vision_inputs["pixel_values"] = (
-                    processed["pixel_values"].to(model_device, dtype=model_dtype).repeat(2, 1, 1, 1)
-                )
-            if "pixel_attention_mask" in processed:
-                vision_inputs["pixel_attention_mask"] = processed["pixel_attention_mask"].to(model_device).repeat(2, 1)
-            if "image_sizes" in processed:
-                vision_inputs["image_sizes"] = processed["image_sizes"].to(model_device).repeat(2, 1)
-            if "image_grid_thw" in processed:
-                vision_inputs["image_grid_thw"] = processed["image_grid_thw"].to(model_device).repeat(2, 1)
+
+        contain_eos_token = torch.any(
+            torch.isin(completion_ids, torch.tensor(self.eos_token_ids, device=completion_ids.device)), dim=-1
+        )
 
         logprobs = self._forward(model, prompt_ids, prompt_mask, completion_ids, completion_mask, vision_inputs)
         with torch.no_grad():

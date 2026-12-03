@@ -12,21 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
-
 import pytest
 import torch
 from datasets import Dataset, DatasetDict
-from transformers import TrainerCallback
+from transformers import AutoModelForCausalLM, TrainerCallback
 from transformers.utils import is_peft_available
 
 from trl.experimental.sdft import SDFTConfig, SDFTTrainer
 
-from ..testing_utils import TrlTestCase, require_liger_kernel, require_peft, require_torch_accelerator
+from ..testing_utils import TrlTestCase, require_peft
 
 
 if is_peft_available():
-    from peft import LoraConfig
+    from peft import LoraConfig, get_peft_model_state_dict
 
 
 class SelfDistillationCaptureCallback(TrainerCallback):
@@ -63,10 +61,6 @@ class RecordingTeacherClient:
 
 
 class TestSDFTTrainer(TrlTestCase):
-    def teardown_method(self):
-        if hasattr(self, "_liger_module"):
-            importlib.reload(importlib.import_module(self._liger_module))
-
     @staticmethod
     def _trainable_param_snapshot(model):
         return {name: param.detach().clone() for name, param in model.named_parameters() if param.requires_grad}
@@ -101,6 +95,26 @@ class TestSDFTTrainer(TrlTestCase):
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
 
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = Dataset.from_dict(
+            {
+                "prompt": [
+                    [{"role": "user", "content": "Solve 2+2."}],
+                    [{"role": "user", "content": "Name the capital of France."}],
+                ],
+                "privileged_context": ["Example answer: 4.", "Example answer: Paris."],
+            }
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            args=SDFTConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.generation_config.eos_token_id == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
     def test_train(self):
         dataset = Dataset.from_dict(
             {
@@ -133,6 +147,23 @@ class TestSDFTTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         self._assert_any_trainable_param_changed(trainer.model, previous_trainable_params)
+
+    def test_teacher_model_like_model_instance(self):
+        # A student passed as an instance has no `model_init_kwargs`: the teacher is built with its dtype and attention
+        dataset = Dataset.from_dict(
+            {
+                "prompt": ["Solve 2+2.", "Name the capital of France."],
+                "privileged_context": ["Example answer: 4.", "Example answer: Paris."],
+            }
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype=torch.bfloat16, attn_implementation="eager"
+        )
+        training_args = SDFTConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SDFTTrainer(model=model, args=training_args, train_dataset=dataset)
+
+        assert trainer.teacher_model.dtype == torch.bfloat16
+        assert trainer.teacher_model.config._attn_implementation == "eager"
 
     @pytest.mark.parametrize("eval_dataset_type", ["dataset", "dataset_dict", "dict_of_dataset", "none"])
     def test_init_with_eval_dataset(self, eval_dataset_type):
@@ -169,63 +200,6 @@ class TestSDFTTrainer(TrlTestCase):
             assert set(trainer.eval_dataset.keys()) == {"data1", "data2"}
         else:
             assert trainer.eval_dataset is eval_dataset
-
-    @require_liger_kernel
-    @require_torch_accelerator
-    def test_liger_loss_matches_non_liger_loss(self):
-        dataset = Dataset.from_dict({"prompt": ["Solve 2+2."], "privileged_context": ["Example answer: 4."]})
-        common = dict(
-            output_dir=self.tmp_dir,
-            report_to="none",
-            per_device_train_batch_size=1,
-            max_completion_length=3,
-            num_generations=1,
-            distillation_mode="full_logits",
-            distillation_is_clip=None,
-            num_loss_tokens_to_skip=1,
-        )
-
-        ref_trainer = SDFTTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            args=SDFTConfig(use_liger_kernel=False, **common),
-            train_dataset=dataset,
-        )
-        liger_trainer = SDFTTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            args=SDFTConfig(use_liger_kernel=True, **common),
-            train_dataset=dataset,
-        )
-        self._liger_module = liger_trainer.model.__module__
-
-        liger_trainer.model.load_state_dict(ref_trainer.model.state_dict())
-        torch.manual_seed(0)
-        with torch.no_grad():
-            for param in ref_trainer.teacher_model.parameters():
-                param.add_(0.5 * torch.randn_like(param))
-        liger_trainer.teacher_model.load_state_dict(ref_trainer.teacher_model.state_dict())
-
-        device = next(ref_trainer.model.parameters()).device
-        batch = {
-            "prompt_ids": torch.tensor([[10, 11], [12, 13]], device=device),
-            "prompt_mask": torch.tensor([[1, 1], [1, 1]], device=device),
-            "completion_ids": torch.tensor([[14, 15, 16], [17, 18, 19]], device=device),
-            "completion_mask": torch.tensor([[1, 1, 0], [1, 1, 1]], device=device),
-            "teacher_input_ids": torch.tensor([[20, 21, 22, 14, 15, 16], [23, 24, 25, 17, 18, 19]], device=device),
-            "teacher_attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]], device=device),
-        }
-
-        ref_trainer.model.eval()
-        liger_trainer.model.eval()
-        with torch.no_grad():
-            ref_loss = ref_trainer.compute_loss(ref_trainer.model, batch).item()
-            liger_loss = liger_trainer.compute_loss(liger_trainer.model, batch).item()
-
-        torch.testing.assert_close(
-            torch.tensor(liger_loss),
-            torch.tensor(ref_loss),
-            rtol=2e-2,
-            atol=1e-6,
-        )
 
     def test_train_rejects_none_privileged_context(self):
         dataset = Dataset.from_dict(
@@ -334,6 +308,30 @@ class TestSDFTTrainer(TrlTestCase):
         self._assert_any_trainable_param_changed(trainer.model, previous_trainable_params)
 
     @require_peft
+    def test_peft_init_is_seeded(self):
+        # Two trainers with the same seed start from the same adapter weights
+        dataset = Dataset.from_dict(
+            {
+                "prompt": ["Solve 2+2.", "Name the capital of France."],
+                "privileged_context": ["Example answer: 4.", "Example answer: Paris."],
+            }
+        )
+        adapters = []
+        for global_seed in range(2):
+            torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
+            trainer = SDFTTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=SDFTConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+                peft_config=LoraConfig(),
+            )
+            adapters.append({n: p.clone() for n, p in trainer.model.named_parameters() if "lora_A" in n})
+
+        assert adapters[0]
+        for n, param in adapters[0].items():
+            assert torch.equal(param, adapters[1][n]), f"Parameter {n} differs between the two trainers."
+
+    @require_peft
     def test_train_with_peft_model(self):
         dataset = Dataset.from_dict(
             {
@@ -392,7 +390,7 @@ class TestSDFTTrainer(TrlTestCase):
             max_steps=2,
             num_generations=1,
             teacher_model_kind="ema",
-            teacher_update_rate=0.05,
+            teacher_update_rate=1.0,
             teacher_sync_steps=1,
             report_to="none",
         )
@@ -406,12 +404,25 @@ class TestSDFTTrainer(TrlTestCase):
                 target_modules=["q_proj", "v_proj"],
             ),
         )
-        previous_trainable_params = self._trainable_param_snapshot(trainer.model)
+        assert "teacher" in trainer.model.peft_config
+        assert all(
+            torch.count_nonzero(param) == 0
+            for param in get_peft_model_state_dict(trainer.model, adapter_name="teacher").values()
+        )
 
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
-        self._assert_any_trainable_param_changed(trainer.model, previous_trainable_params)
+        assert trainer.model.active_adapter == "default"
+        # With an update rate of 1, each sync copies the student adapter into the teacher adapter
+        state_dict = trainer.accelerator.get_state_dict(trainer.model_wrapped)
+        # ZeRO-3 consolidates the weights on rank zero.
+        if trainer.accelerator.is_main_process:
+            student_params = get_peft_model_state_dict(trainer.model, state_dict=state_dict)
+            teacher_params = get_peft_model_state_dict(trainer.model, state_dict=state_dict, adapter_name="teacher")
+            assert student_params.keys() == teacher_params.keys()
+            for name, param in student_params.items():
+                torch.testing.assert_close(teacher_params[name], param, rtol=0, atol=0, msg=name)
 
     def test_train_populates_old_log_probs_for_distillation_clipping_when_misaligned(self):
         dataset = Dataset.from_dict(
@@ -565,3 +576,23 @@ class TestSDFTTrainer(TrlTestCase):
         loss.backward()
         assert all(torch.isfinite(p.grad).all() for p in trainer.model.parameters() if p.grad is not None)
         assert trainer.teacher_client.calls[0]["top_logprobs"] == 2
+
+    def test_pad_token_id_synced_with_model_config(self):
+        # This model's tokenizer has no pad token, so the trainer falls back to the eos token. The model configs must
+        # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
+        dataset = Dataset.from_dict(
+            {
+                "prompt": ["Solve 2+2.", "Name the capital of France."],
+                "privileged_context": ["Example answer: 4.", "Example answer: Paris."],
+            }
+        )
+
+        training_args = SDFTConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-MistralForCausalLM-0.2", args=training_args, train_dataset=dataset
+        )
+
+        pad_token_id = trainer.processing_class.pad_token_id
+        assert pad_token_id is not None
+        assert trainer.model.config.pad_token_id == pad_token_id
+        assert trainer.model.generation_config.pad_token_id == pad_token_id

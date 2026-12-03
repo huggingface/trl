@@ -21,11 +21,14 @@ from .._common import (
     init_weights_tiny_model,
     print_config_diff,
     push_to_hub,
+    set_seed,
     smoke_test,
 )
 
 
 check_transformers_version()
+
+set_seed()
 
 MODEL_ID = "EleutherAI/pythia-14m"
 
@@ -34,9 +37,8 @@ generation_config = GenerationConfig.from_pretrained(MODEL_ID)
 config = AutoConfig.from_pretrained(
     MODEL_ID,
     num_labels=1,
-    hidden_size=16,
+    hidden_size=32,  # head size 32 // 4 = 8, as Flash Attention requires
     num_attention_heads=4,
-    num_key_value_heads=2,
     num_hidden_layers=2,
     intermediate_size=32,
 )

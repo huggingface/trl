@@ -21,11 +21,14 @@ from .._common import (
     init_weights_tiny_model,
     print_config_diff,
     push_to_hub,
+    set_seed,
     smoke_test,
 )
 
 
 check_transformers_version()
+
+set_seed()
 
 MODEL_ID = "Qwen/Qwen3-30B-A3B"
 
@@ -46,7 +49,7 @@ config = Qwen3MoeConfig(
     bos_token_id=151643,
     eos_token_id=151645,
     # Forwarded via kwargs (not Qwen3MoeConfig fields, but PretrainedConfig accepts arbitrary kwargs):
-    head_dim=128,
+    head_dim=16,  # at least 16, as vLLM requires
     max_window_layers=48,
 )
 model = Qwen3MoeForCausalLM(config).to(dtype=torch.bfloat16)

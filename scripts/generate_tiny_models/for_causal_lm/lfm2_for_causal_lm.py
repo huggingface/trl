@@ -21,11 +21,14 @@ from .._common import (
     init_weights_tiny_model,
     print_config_diff,
     push_to_hub,
+    set_seed,
     smoke_test,
 )
 
 
 check_transformers_version()
+
+set_seed()
 
 MODEL_ID = "LiquidAI/LFM2-1.2B"
 
@@ -36,6 +39,7 @@ config = Lfm2Config(
     hidden_size=8,
     num_attention_heads=4,
     num_key_value_heads=2,
+    head_dim=8,  # a multiple of 8, as Flash Attention requires
     num_hidden_layers=2,
     intermediate_size=32,
     # LFM2 interleaves short convolution layers with full attention layers; `full_attn_idxs` selects which layers get
@@ -58,7 +62,23 @@ config = Lfm2Config(
     # The reference tokenizer's EOS is <|im_end|> (7), not <|endoftext|> (2) which `Lfm2Config` defaults to.
     eos_token_id=7,
     pad_token_id=0,
-    use_cache=False,
+    use_cache=True,
+    # Reference-only keys: `Lfm2Config` does not model any of these.
+    block_mlp_init_scale=1.0,
+    block_norm_eps=1e-05,
+    block_out_init_scale=1.0,
+    block_use_swiglu=True,
+    block_use_xavier_init=True,
+    conv_use_xavier_init=True,
+    use_pos_enc=True,
+    # Aliases the reference carries for size fields, so they take the scaled-down value: `block_dim`,
+    # `conv_dim` and `conv_dim_out` alias `hidden_size`, `block_ff_dim` aliases `intermediate_size`, and
+    # `num_heads` aliases `num_attention_heads`.
+    block_dim=8,
+    block_ff_dim=32,
+    conv_dim=8,
+    conv_dim_out=8,
+    num_heads=4,
 )
 model = Lfm2ForCausalLM(config).to(dtype=torch.bfloat16)
 init_weights_tiny_model(model)
