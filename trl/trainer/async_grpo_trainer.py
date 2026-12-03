@@ -511,7 +511,7 @@ def tree_qsa_select_tokens(q, raw_keys, full_cos, full_sin, k_layernorm, block_t
     return selected[:, :n].contiguous().view(1, 1, n, n)
 
 
-_QWEN4_PATCHED = set()
+_QWEN4_EXP_PATCHED = set()
 
 
 def patch_tree_qwen4_exp(model) -> bool:
@@ -528,7 +528,7 @@ def patch_tree_qwen4_exp(model) -> bool:
         modeling.Qwen4ExpTextPLELayer,
         modeling.Qwen4ExpTextQSAIndexer,
     )
-    if modeling in _QWEN4_PATCHED:
+    if modeling in _QWEN4_EXP_PATCHED:
         return True
     shift_right, short_conv, select_tokens = ngram._shift_right_ignore_eos, ple._short_conv, indexer._select_tokens
 
@@ -552,7 +552,7 @@ def patch_tree_qwen4_exp(model) -> bool:
     ngram._shift_right_ignore_eos = _shift_right_ignore_eos
     ple._short_conv = _short_conv
     indexer._select_tokens = _select_tokens
-    _QWEN4_PATCHED.add(modeling)
+    _QWEN4_EXP_PATCHED.add(modeling)
     return True
 
 
