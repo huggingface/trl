@@ -372,9 +372,9 @@ def tree_attn_implementation(config) -> str:
     return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
 
-# (the last row's `tree_cu_seqlens_q`, its maps): every layer asks for the maps of the same row, and building them
-# costs a host sync
-_MAPS = None
+# The current row's maps, by its `tree_cu_seqlens_q`: every layer asks for the maps of the same row, and building
+# them costs a host sync. Cleared after each forward, so the n x n `visible` doesn't outlive the step.
+_MAPS = {}
 
 
 def tree_maps(tree):
@@ -387,9 +387,8 @@ def tree_maps(tree):
     Example: segments `[0, 1]` (a root), `[2, 3]` and `[4]` (children of the first) give `prev = [-1, 0, 1, 2, 1]`.
     Position 4 sees positions 0, 1 and 4, so its depth is 2.
     """
-    global _MAPS
-    if _MAPS is not None and _MAPS[0] is tree["tree_cu_seqlens_q"]:
-        return _MAPS[1]
+    if _MAPS.get("key") is tree["tree_cu_seqlens_q"]:
+        return _MAPS["maps"]
     from ..kernels.tree_paths import tree_path_sources
 
     cu_seqlens_q = tree["tree_cu_seqlens_q"].long()
@@ -405,8 +404,8 @@ def tree_maps(tree):
         visible[start:end, path] = path <= positions[:, None]
     depth = visible.sum(dim=1) - 1  # a position sees itself and the `depth` positions before it on its path
 
-    _MAPS = (tree["tree_cu_seqlens_q"], {"prev": prev, "visible": visible, "depth": depth})
-    return _MAPS[1]
+    _MAPS.update(key=tree["tree_cu_seqlens_q"], maps={"prev": prev, "visible": visible, "depth": depth})
+    return _MAPS["maps"]
 
 
 def _step_back(prev: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -518,17 +517,17 @@ _QWEN4_PATCHED = set()
 def patch_tree_qwen4_exp(model) -> bool:
     """
     Wrap Qwen4-Exp's `_shift_right_ignore_eos`, `_short_conv` and `_select_tokens`: given the tree of [`TreeRow.pack`]
-    in their kwargs they follow it, otherwise they run unchanged. Returns whether they exist.
+    in their kwargs they follow it, otherwise they run unchanged. Returns whether the model is a Qwen4-Exp model.
     """
+    if model.config.get_text_config().model_type != "qwen4_exp_text":
+        return False
     # The modeling file; unlike type(model).__module__, also right when FSDP2 swaps the class
     modeling = sys.modules[type(model).forward.__module__]
-    names = ("Qwen4ExpTextNGramEmbedding", "Qwen4ExpTextPLELayer", "Qwen4ExpTextQSAIndexer")
-    ngram, ple, indexer = (vars(modeling).get(name) for name in names)
-    if not all(
-        hasattr(cls, name)
-        for cls, name in ((ngram, "_shift_right_ignore_eos"), (ple, "_short_conv"), (indexer, "_select_tokens"))
-    ):
-        return False
+    ngram, ple, indexer = (
+        modeling.Qwen4ExpTextNGramEmbedding,
+        modeling.Qwen4ExpTextPLELayer,
+        modeling.Qwen4ExpTextQSAIndexer,
+    )
     if modeling in _QWEN4_PATCHED:
         return True
     shift_right, short_conv, select_tokens = ngram._shift_right_ignore_eos, ple._short_conv, indexer._select_tokens
@@ -3382,9 +3381,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
-        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.25.0.dev0"):
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.25.0"):
             raise ValueError(
-                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.25.0.dev0: "
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.25.0: "
                 "before it, Qwen4-Exp lacks the `_select_tokens`, `_shift_right_ignore_eos` and `_short_conv` methods "
                 "tree packing patches, so these steps would read across samples."
             )
@@ -3405,8 +3404,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             )
         if "indexed_attention" in layer_types and not patch_tree_qwen4_exp(model):
             raise ValueError(
-                f"Tree packing of {type(model).__name__} patches its `_select_tokens`, `_shift_right_ignore_eos` "
-                "and `_short_conv` methods, which its modeling module lacks."
+                f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's, the only indexed attention "
+                "layers tree packing routes along each sample's own path."
             )
         # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
         # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
@@ -3887,6 +3886,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             **mask_kwargs,
             **unpad_tree(inputs),
         )
+        _MAPS.clear()
         log_probs = outputs.log_probs.flatten()[token_index]
         entropy = outputs.entropy.flatten()[token_index]
         self._last_forward_time_s = time.time() - forward_start

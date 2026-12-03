@@ -4421,8 +4421,8 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
 )
 _QWEN4_EXP_BEFORE_5_25 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.25.0.dev0"),
-    reason="Tree packing of Qwen4-Exp requires transformers>=5.25.0.dev0",
+    Version(transformers.__version__) < Version("5.25.0"),
+    reason="Tree packing of Qwen4-Exp requires transformers>=5.25.0",
 )
 
 
