@@ -664,17 +664,7 @@ class TestDistillationTrainer(TrlTestCase):
                     reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-GptOssForCausalLM",
-                id="gpt-oss",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.3.0"),
-                    raises=RuntimeError,
-                    reason="The trainer runs its forward without the bf16 autocast, so before transformers 5.3 the bf16 "
-                    "experts of the dequantized MXFP4 checkpoint get fp32 inputs",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
@@ -1024,6 +1014,35 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
+
+    def test_logps_use_mixed_precision(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            bf16=True,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            teacher_model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        projection = next(module for name, module in trainer.model.named_modules() if name.endswith("q_proj"))
+        projection_dtypes = []
+
+        def record_projection_dtype(_module, _args, output):
+            projection_dtypes.append(output.dtype)
+
+        with projection.register_forward_hook(record_projection_dtype):
+            trainer.train()
+
+        assert projection_dtypes  # the hook fired at all
+        assert set(projection_dtypes) == {torch.bfloat16}
+
+        release_memory(trainer.model, trainer)
 
     def test_train_with_eval(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only")
