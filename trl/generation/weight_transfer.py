@@ -186,5 +186,4 @@ class WeightTransferClient:
         if self.model_update_group is None:
             return
         self.model_update_group.group.store = None
-        self.model_update_group.group.socket = None
         self.model_update_group = None
