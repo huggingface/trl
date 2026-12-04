@@ -3547,6 +3547,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", id="gemma4"),
         ],
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
@@ -3558,7 +3559,9 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         trainer = self._trainer(model_id)
         streamed = dict(trainer._streaming_iter())
 
-        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()}
+        # Persistent buffers are checkpoint weights too, such as Gemma 4's `layer_scalar` (#8786)
+        persistent_buffers = {n for n, _ in trainer.model.named_buffers()} & trainer.model.state_dict().keys()
+        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()} | persistent_buffers
         assert any(name.startswith("model.language_model.") for name in streamed)
         assert _vision_parameter_names(trainer.model) <= streamed.keys()
 
