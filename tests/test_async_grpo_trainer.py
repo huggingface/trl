@@ -4577,6 +4577,9 @@ class TestTreePackingParity(TrlTestCase):
         for name, param in model.named_parameters():
             if name.endswith(("A_log", "dt_bias")):
                 param.data.fill_(-4.0)
+            # Some tiny models have all-zero weights (Qwen4-Exp's PLE short convolution), which would hide a leak there
+            elif not param.any():
+                torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
         # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
