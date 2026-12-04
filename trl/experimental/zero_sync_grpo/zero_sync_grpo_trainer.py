@@ -1975,10 +1975,9 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             return
         # The pause is granted at the engine's next step boundary, so this is the length of the step it had in flight
         pause_start = time.perf_counter()
-        self._pause = self._manager.pause()
+        # With "release", the engine copies its KV cache to the host for the step and takes it back when it resumes
+        self._pause = self._manager.pause(release_memory=self.args.kv_cache_during_step == "release")
         self._pause.__enter__()
-        if self.args.kv_cache_during_step == "release":
-            self._manager.release_memory()
         self._metrics[mode]["generation/pause_s"].append(time.perf_counter() - pause_start)
         if self.args.kv_cache_during_step == "lend":
             # The step allocates from the cache's memory until the loan ends in `_resume_generation`, which gives back
@@ -2014,8 +2013,6 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                 self._metrics[mode]["generation/lent_beyond_gib"].append(loan.extra_bytes / 2**30)
         finally:  # the loan gives the cache back intact even when it raises
             if self._pause is not None:
-                if self.args.kv_cache_during_step == "release":
-                    self._manager.restore_memory()
                 self._pause.__exit__(None, None, None)
                 self._pause = None
 
