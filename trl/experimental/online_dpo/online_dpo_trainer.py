@@ -1381,9 +1381,14 @@ class OnlineDPOTrainer(_BaseTrainer):
         if self.args.n_gpu > 1:
             loss = loss.mean()  # mean() to average on multi-gpu parallel training
 
+        # HF Trainer expects training_step to scale the loss by the gradient
+        # accumulation steps *before* backward; the previous code divided only the
+        # returned value (used for logging), so gradients were summed unscaled over
+        # the accumulation window and effectively multiplied by the number of steps.
+        loss = loss / self.current_gradient_accumulation_steps
         self.accelerator.backward(loss, **kwargs)
 
-        return loss.detach() / self.args.gradient_accumulation_steps
+        return loss.detach()
 
     # Same as Trainer._maybe_log_save_evaluate but log our metrics
     def _maybe_log_save_evaluate(
