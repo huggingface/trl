@@ -4110,6 +4110,14 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
         ],
     )
     def test_weight_sync_streams_every_weight(self, model_id, make_vllm_server):
@@ -4137,9 +4145,11 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
 
         trainer.train()
 
+        # Persistent buffers are checkpoint weights too, such as Gemma 4's `layer_scalar` (#8786)
+        persistent_buffers = {n for n, _ in trainer.model.named_buffers()} & trainer.model.state_dict().keys()
         assert server.weight_syncs
         for streamed in server.weight_syncs:
-            assert set(streamed) == {n for n, _ in trainer.model.named_parameters()}
+            assert set(streamed) == {n for n, _ in trainer.model.named_parameters()} | persistent_buffers
             assert any(name.startswith("model.language_model.") for name in streamed)
             assert _vision_parameter_names(trainer.model) <= set(streamed)
 
