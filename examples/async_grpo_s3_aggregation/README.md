@@ -138,19 +138,29 @@ from the team harness. The independent phase runs after team evaluation so its s
 
 The evaluator writes independent attempts to `.independent.jsonl` and the results to `.summary.json` alongside the
 team JSONL. It matches each team's observed completion-token spend to the pool's mean cost per attempt, including
-invalid or unparseable attempts, and compares budgets in expectation. It reports paired margins over a single independent attempt, balanced-seat
-plurality voting, and balanced-seat pass@k. Voting uses seeded draws without replacement and splits ties evenly;
-invalid answers abstain. Pass@k is exact at integer budgets and both curves interpolate between integers. The
+invalid or unparseable attempts, and compares budgets in expectation. It reports paired margins over a single
+independent attempt, balanced-seat plurality voting, and balanced-seat pass@k. As in the official
+[RCI reference curves](https://github.com/lixuan27/RCI-official/blob/a056bf9cb30e5b06f1f1a9b945526e24f88e5cd3/rci/ladder/curves.py#L87),
+voting enumerates pools with at most 5,000 possible draws and uses seeded sampling without replacement above that
+cutoff. Ties split evenly and invalid answers abstain. Pass@k is exact at integer budgets, and both curves interpolate
+between integers. The
 same problem subset is used for each reported margin. Budgets beyond the pool are counted as capped and excluded from
 those margins. Increase the pool size if many problems are capped.
 
 Use `--compare-to runs/earlier.jsonl` to get paired changes in solve rate and completion-token spend, and in the two
-matched margins when both evaluations recorded independent pools. Intervals bootstrap held-out problems conditional
-on the recorded pools. Team success uses any correct team answer, so the closest comparator is independent pass@k.
+matched margins when both evaluations recorded independent pools. When the earlier run has an independent pool, the
+summary also uses that fixed pool to split the pass@k margin change into an accuracy term and a token-cost term,
+following [RCI's accuracy–cost decomposition](https://github.com/lixuan27/RCI-official/blob/a056bf9cb30e5b06f1f1a9b945526e24f88e5cd3/rci/ladder/channels.py#L98).
+It also reports the new checkpoint's margin at the earlier checkpoint's budget. Intervals bootstrap held-out problems
+conditional on the recorded pools. Team success uses any correct team answer, so the closest comparator is independent pass@k.
 Inspect the invalid-answer rate and reference scores alongside each margin, since the independent pool is sampled from
 each checkpoint. For older evaluation files without settings, the summary marks settings as unverified.
 Per-team logs also record valid and correct answer counts, empty inbox reads and notification checks, and output
 tokens attributed to each communication tool. Mixed turns split their tokens in proportion to communication calls.
+Following [RCI's token ledger](https://github.com/lixuan27/RCI-official/blob/a056bf9cb30e5b06f1f1a9b945526e24f88e5cd3/rci/ladder/ledger.py#L66),
+S3 separately tracks output tokens from turns that yield to the board without submitting or calling a tool, and from
+polling-only turns whose calls return no new message content or notification. Polling tokens are already included in
+communication tokens.
 
 ## Results
 

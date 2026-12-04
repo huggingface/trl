@@ -242,6 +242,7 @@ class AgentTools:
     def __init__(self, board: Board, name: str, teammates: list[str], events: list[dict]):
         self.board, self.name, self.teammates, self.events = board, name, teammates, events
         self.at = 0  # the agent's context length, for the event log
+        self.visible_message_ids: set[int] = set()
 
     def message(self, to: str, text: str) -> str:
         if not isinstance(to, str) or not isinstance(text, str):
@@ -256,15 +257,21 @@ class AgentTools:
         return json.dumps({"status": "sent", "to": to})
 
     def read_messages(self) -> str:
-        msgs = [{"from": m.sender, "text": m.text} for m in self.board.read(self.name)]
+        read = self.board.read(self.name)
+        self.visible_message_ids.update(m.id for m in read)
+        msgs = [{"from": m.sender, "text": m.text} for m in read]
         self.events.append({"kind": "read", "at": self.at, "n": len(msgs), "from": [m["from"] for m in msgs]})
         return json.dumps({"messages": msgs})
 
     def check_notifications(self) -> str:
+        unread = self.board.unread(self.name)
+        message_ids = {m.id for m in unread}
+        newly_visible = len(message_ids - self.visible_message_ids)
+        self.visible_message_ids.update(message_ids)
         counts: dict[str, int] = {}
-        for m in self.board.unread(self.name):
+        for m in unread:
             counts[m.sender] = counts.get(m.sender, 0) + 1
-        self.events.append({"kind": "check_notifications", "at": self.at, "n": sum(counts.values())})
+        self.events.append({"kind": "check_notifications", "at": self.at, "n": len(unread), "new": newly_visible})
         return json.dumps({"unread_by_sender": counts})
 
     def _run(self, call: dict) -> str:
@@ -300,6 +307,8 @@ class AgentState:
     inference_output_tokens: int = 0
     communication_output_tokens: int = 0
     communication_tokens_by_tool: dict[str, float] = field(default_factory=dict)
+    idle_output_tokens: int = 0
+    polling_output_tokens: int = 0
 
 
 class Agent:
@@ -346,6 +355,7 @@ class Agent:
         if not any(m.id not in self.notified for m in unread):
             return None
         self.notified |= {m.id for m in unread}
+        self.tools.visible_message_ids.update(m.id for m in unread)
         counts: dict[str, int] = {}
         for m in unread:
             counts[m.sender] = counts.get(m.sender, 0) + 1
@@ -396,12 +406,21 @@ class Agent:
                     for name, count in communication.items():
                         old = st.communication_tokens_by_tool.get(name, 0.0)
                         st.communication_tokens_by_tool[name] = old + segment_tokens * count / communication.total()
+                turn_tokens = segment_tokens
                 segment, segment_tokens = "", 0
                 if calls:
+                    before_tools = len(st.events)
                     results = [
                         json.dumps({"error": "tool call is not valid JSON"}) if "_bad" in c else self.tools._run(c)
                         for c in calls
                     ]
+                    tool_events = st.events[before_tools:]
+                    if len(tool_events) == len(calls) and all(
+                        (event["kind"] == "read" and event["n"] == 0)
+                        or (event["kind"] == "check_notifications" and event["new"] == 0)
+                        for event in tool_events
+                    ):
+                        st.polling_output_tokens += turn_tokens
                     note = self._notice()
                     if note is not None:
                         results.append(note)
@@ -414,6 +433,7 @@ class Agent:
                     self.board.finish(st.name)
                     reason = "answered"
                     break
+                st.idle_output_tokens += turn_tokens
                 stalled = await self.board.idle(st.name, self.notified)
                 if stalled:
                     reason = "idle"
@@ -459,6 +479,8 @@ class Episode:
             "empty_notification_checks": sum(
                 e["n"] == 0 for st in self.agents for e in st.events if e["kind"] == "check_notifications"
             ),
+            "idle_output_tokens": sum(st.idle_output_tokens for st in self.agents),
+            "polling_output_tokens": sum(st.polling_output_tokens for st in self.agents),
             **{
                 f"{name}_output_tokens": sum(st.communication_tokens_by_tool.get(name, 0.0) for st in self.agents)
                 for name in COMMUNICATION_TOOLS

@@ -33,7 +33,7 @@ from pathlib import Path
 
 from harness import Chat, Problem, Settings, VLLMSampler, parse_answer, run_team
 from harness.task import N_NUMBERS, after_thinking, number_words, valid_answer
-from ladder import compare_checkpoints, estimate, ladder_rows
+from ladder import compare_checkpoints, decompose_pass_margin, estimate, ladder_rows
 from transformers import AutoTokenizer
 
 
@@ -66,7 +66,9 @@ async def main() -> None:
     ap.add_argument(
         "--independent-per-seat", type=int, default=0, help="independent samples per seat for the RCI ladder"
     )
-    ap.add_argument("--vote-draws", type=int, default=512, help="stratified draws per integer plurality-vote budget")
+    ap.add_argument(
+        "--vote-draws", type=int, default=2000, help="stratified draws when plurality voting uses sampling"
+    )
     ap.add_argument("--compare-to", type=Path, help="previous checkpoint's team evaluation JSONL")
     a = ap.parse_args()
     if not 1 <= a.n <= N_NUMBERS or min(a.episodes, a.concurrency, a.vote_draws, a.final_tokens) < 1:
@@ -191,13 +193,19 @@ async def main() -> None:
                 key: estimate(row[key] for row in ladder.values()) for key in next(iter(ladder.values()))
             }
         if previous:
-            prior_pool = a.compare_to.with_suffix(".independent.jsonl")
-            prior_ladder, _ = (
-                ladder_rows(previous, read_rows(prior_pool), a.vote_draws)
+            prior_pool = (
+                read_rows(a.compare_to.with_suffix(".independent.jsonl"))
                 if any(row.get("independent_per_seat") for row in previous.values())
-                else ({}, {})
+                else {}
+            )
+            prior_ladder, prior_accounting = (
+                ladder_rows(previous, prior_pool, a.vote_draws) if prior_pool else ({}, {})
             )
             summary["checkpoint_change"] = compare_checkpoints(teams, previous, ladder, prior_ladder)
+            if prior_pool:
+                summary["pass_margin_decomposition"] = decompose_pass_margin(
+                    teams, previous, prior_pool, prior_accounting["independent_completion_tokens_per_attempt"]
+                )
         summary_path = out.with_suffix(".summary.json")
         summary_path.write_text(json.dumps(summary, indent=2) + "\n")
         print(f"RCI evaluation summary -> {summary_path}")

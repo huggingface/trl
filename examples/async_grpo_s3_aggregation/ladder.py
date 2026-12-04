@@ -17,8 +17,12 @@
 import math
 import random
 from collections import Counter
+from itertools import combinations, product
 
 import numpy as np
+
+
+EXACT_VOTE_MAX = 5000  # Matches the exhaustive enumeration cutoff in RCI's seat-stratified vote.
 
 
 def _pass_at(k, seats, target):
@@ -36,23 +40,47 @@ def _pass_at(k, seats, target):
     return 1.0 - coefficients[extras] / math.comb(len(seats), extras)
 
 
+def _vote_score(answers, target):
+    votes = Counter(answer for answer in answers if answer is not None)
+    if not votes[target]:
+        return 0.0
+    high = max(votes.values())
+    return (votes[target] == high) / sum(count == high for count in votes.values())
+
+
 def _vote_at(k, seats, target, rng, draws):
     if k <= 1:
         return k * _pass_at(1, seats, target)
     base, extras = divmod(k, len(seats))
+    size = len(seats[0])  # Every seat has the same number of independent attempts.
+    plans = math.comb(len(seats), extras)
+    samples_per_plan = math.comb(size, base) ** (len(seats) - extras) * math.comb(size, base + 1) ** extras
+    if plans * samples_per_plan <= EXACT_VOTE_MAX:
+        score = 0.0
+        for extra_seats in combinations(range(len(seats)), extras):
+            samples = [combinations(seat, base + (i in extra_seats)) for i, seat in enumerate(seats)]
+            score += sum(
+                _vote_score((answer for group in sample for answer in group), target) for sample in product(*samples)
+            )
+        return score / (plans * samples_per_plan)
+
     score = 0.0
     for _ in range(draws):
         extra_seats = set(rng.sample(range(len(seats)), extras))
-        votes = Counter(
-            answer
-            for i, seat in enumerate(seats)
-            for answer in rng.sample(seat, base + (i in extra_seats))
-            if answer is not None
+        score += _vote_score(
+            (answer for i, seat in enumerate(seats) for answer in rng.sample(seat, base + (i in extra_seats))), target
         )
-        high = max(votes.values(), default=0)
-        if votes[target]:
-            score += (votes[target] == high) / sum(count == high for count in votes.values())
     return score / draws
+
+
+def _seat_answers(reference):
+    return [[tuple(a["answer"]) if a["answer"] is not None else None for a in seat] for seat in reference["seats"]]
+
+
+def _pass_at_budget(budget, seats, target):
+    lo, hi = math.floor(budget), math.ceil(budget)
+    low = _pass_at(lo, seats, target)
+    return low + (budget - lo) * (_pass_at(hi, seats, target) - low) if hi > lo else low
 
 
 def ladder_rows(teams, pool, vote_draws):
@@ -74,9 +102,7 @@ def ladder_rows(teams, pool, vote_draws):
     rows = {}
     capped = 0
     for problem, row in sorted(teams.items()):
-        seats = [
-            [tuple(a["answer"]) if a["answer"] is not None else None for a in seat] for seat in pool[problem]["seats"]
-        ]
+        seats = _seat_answers(pool[problem])
         target = tuple(row["target"])
         budget = row["inference_output_tokens"] / unit_cost
         lo, hi = math.floor(budget), math.ceil(budget)
@@ -85,10 +111,9 @@ def ladder_rows(teams, pool, vote_draws):
             continue
         fraction = budget - lo
         rng = random.Random(problem)
-        pass_score = _pass_at(lo, seats, target)
+        pass_score = _pass_at_budget(budget, seats, target)
         vote_score = _vote_at(lo, seats, target, rng, vote_draws)
         if hi > lo:
-            pass_score += fraction * (_pass_at(hi, seats, target) - pass_score)
             vote_score += fraction * (_vote_at(hi, seats, target, rng, vote_draws) - vote_score)
         scores = {"single": _pass_at(1, seats, target), "pass_at_budget": pass_score, "vote_at_budget": vote_score}
         rows[problem] = {
@@ -141,3 +166,32 @@ def compare_checkpoints(current, previous, current_ladder, previous_ladder):
         for key in ("margin_over_pass_at_budget", "margin_over_vote_at_budget"):
             result[key] = estimate(current_ladder[p][key] - previous_ladder[p][key] for p in matched)
     return result
+
+
+def decompose_pass_margin(current, previous, reference_pool, unit_cost):
+    """Split the pass@k margin change on one fixed independent pool into accuracy and cost terms."""
+    problems = sorted(current.keys() & previous.keys() & reference_pool.keys())
+    rows = []
+    for problem in problems:
+        a, b = current[problem], previous[problem]
+        seats = _seat_answers(reference_pool[problem])
+        budget_a, budget_b = (row["inference_output_tokens"] / unit_cost for row in (a, b))
+        if max(budget_a, budget_b) > sum(map(len, seats)):
+            continue
+        target = tuple(a["target"])
+        pass_a, pass_b = (_pass_at_budget(budget, seats, target) for budget in (budget_a, budget_b))
+        accuracy = float(a["success"]) - float(b["success"])
+        cost = pass_b - pass_a
+        rows.append(
+            {
+                "accuracy": accuracy,
+                "cost": cost,
+                "margin_change": accuracy + cost,
+                "current_margin_at_previous_budget": float(a["success"]) - pass_b,
+            }
+        )
+    return {
+        "capped_problems": len(problems) - len(rows),
+        "graded_problems": len(rows),
+        **({key: estimate(row[key] for row in rows) for key in rows[0]} if rows else {}),
+    }
