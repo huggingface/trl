@@ -9,12 +9,12 @@ Currently supported commands are:
 ### Training Commands
 
 - `trl distillation`: distill a teacher model into a student with on-policy knowledge distillation
-- `trl dpo`: fine-tune a LLM with DPO
-- `trl grpo`: fine-tune a LLM with GRPO
-- `trl kto`: fine-tune a LLM with KTO
-- `trl reward`: train a Reward Model
-- `trl rloo`: fine-tune a LLM with RLOO
-- `trl sft`: fine-tune a LLM with SFT
+- `trl dpo`: fine-tune an LLM with DPO
+- `trl grpo`: fine-tune an LLM with GRPO
+- `trl kto`: fine-tune an LLM with KTO
+- `trl reward`: train a reward model
+- `trl rloo`: fine-tune an LLM with RLOO
+- `trl sft`: fine-tune an LLM with SFT
 
 ### Other Commands
 
