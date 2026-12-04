@@ -988,7 +988,7 @@ class AsyncRolloutLoop:
                 self._environment_pool[name] = [instance]
                 self.tools += [method for method in methods if method not in self.tools]
             # Each environment that owns its reward via `get_reward` becomes an extra reward source, named after the env
-            # class (its per-rollout value is scored inline in `_generate_loop` and summed in `_score_group`). One
+            # class (its per-rollout value is scored in each rollout task and summed in `_score_group`). One
             # column per such class: mixing an env that owns its reward with one that does not is safe.
             for env_type in self._env_reward_types:
                 self.reward_func_names.append(env_type.__name__)
@@ -1251,6 +1251,29 @@ class AsyncRolloutLoop:
             )
             preemptions_seen = preemptions
 
+    async def _generate_and_score_environment(
+        self, prompt: Messages, tools: list[Callable], group_id: int, environment: object
+    ) -> tuple[Rollout, tuple[type, float] | None]:
+        rollout = await self.generate_one(prompt, tools, group_id=group_id)
+        env_reward = None
+        # Score while this rollout's environment still holds its final state. The environment is returned to the pool
+        # by the generate loop, so it cannot be reset by another rollout during the await. Keep the `(env class,
+        # reward)` record to let `_score_group` place it in the matching column; `None` stays aligned with the other
+        # per-rollout lists when the environment owns no reward.
+        if self._env_reward_types:
+            env_type = type(environment)
+            if env_type in self._env_reward_types:
+                get_reward = environment.get_reward
+                t0 = time.monotonic()
+                if inspect.iscoroutinefunction(get_reward):
+                    reward = await get_reward()
+                else:
+                    reward = await asyncio.get_running_loop().run_in_executor(self._tool_pool, get_reward)
+                self._rates["env/reward_s"][0] += time.monotonic() - t0
+                self._rates["env/reward_s"][1] += 1
+                env_reward = (env_type, reward)
+        return rollout, env_reward
+
     async def _generate_loop(self, stop_event: asyncio.Event) -> None:
         pending_groups: dict[int, RolloutGroup] = {}
         pending_completed: dict[int, int] = {}
@@ -1353,7 +1376,9 @@ class AsyncRolloutLoop:
                         )
                         pending_completed[group_id] = 0
 
-                    task = asyncio.create_task(self.generate_one(prompt, tools, group_id=group_id))
+                    task = asyncio.create_task(
+                        self._generate_and_score_environment(prompt, tools, group_id, environment)
+                    )
                     rollout_tasks[task] = (group_id, name, environment, prompt, time.monotonic())
                     self._rollouts_unqueued += 1
                     dispatched += 1
@@ -1386,7 +1411,7 @@ class AsyncRolloutLoop:
                         raise task.exception()
                     self._total_rollouts += 1
 
-                    rollout = task.result()
+                    rollout, env_reward = task.result()
                     sequences, drifts = _chain_to_sequences(rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
@@ -1404,26 +1429,9 @@ class AsyncRolloutLoop:
                     group.tool_call_counts.append(rollout.tool_call_count)
                     group.tool_failure_counts.append(rollout.tool_failure_count)
                     group.rollout_rewards.append(rollout.reward)
-                    # The environment owns the reward: score it now, while this rollout's environment still holds its
-                    # final state and before returning it to the pool. `get_reward` may be async awaiting yields to
-                    # in-flight requests instead of halting them. The env is returned to the pool only after scoring, so
-                    # a concurrent rollout can't draw and reset it during the await. Record `(env class, reward)` so
-                    # `_score_group` can place it in the matching env's reward column; rollouts whose env owns no reward
-                    # record `None` (turned into NaN and ignored) to stay aligned with the group's other per-rollout lists.
-                    if self._env_reward_types:
-                        env_type = type(environment)
-                        if env_type in self._env_reward_types:
-                            get_reward = environment.get_reward
-                            t0 = time.monotonic()
-                            if inspect.iscoroutinefunction(get_reward):
-                                reward = await get_reward()
-                            else:
-                                reward = await loop.run_in_executor(self._tool_pool, get_reward)
-                            self._rates["env/reward_s"][0] += time.monotonic() - t0
-                            self._rates["env/reward_s"][1] += 1
-                            group.env_rewards.append((env_type, reward))
-                        else:
-                            group.env_rewards.append(None)
+                    # Reward grading ran concurrently with the other rollouts. Only now, after grading, can this
+                    # rollout's environment be reset and reused.
+                    group.env_rewards.append(env_reward)
                     if environment is not None:
                         self._environment_pool[name].append(environment)
                     self._total_completion_tokens += len(rollout.completion_ids)
