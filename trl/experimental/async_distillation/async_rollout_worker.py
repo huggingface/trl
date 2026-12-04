@@ -667,7 +667,7 @@ class _AsyncRolloutLoop:
         loss here wants one rank-sorted list per position (see `_parse_teacher_logprobs_at_position`).
 
         `temperature` reaches the reported logprobs only on a server started with `--logprobs-mode processed_logprobs`,
-        and a `teacher_top_k` above vLLM's default cap of 20 additionally needs `--max-logprobs -1`; see
+        and a `teacher_top_k` above vLLM's default cap of 20 additionally needs `--max-logprobs teacher_top_k`; see
         `AsyncDistillationConfig.teacher_server_urls` for the full `vllm serve` command.
         """
         payload = {
