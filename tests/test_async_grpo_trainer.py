@@ -791,6 +791,7 @@ class InProcessWeightTransferClient:
         self.server = server
         self.names = weight_update_info["names"]
         self.shapes = dict(zip(weight_update_info["names"], weight_update_info["shapes"], strict=True))
+        self.weights = server.model.state_dict()  # parameters and persistent buffers, sharing storage
 
     def init_weight_transfer(self):
         pass
@@ -803,7 +804,7 @@ class InProcessWeightTransferClient:
         with self.server.generate_lock, torch.no_grad():
             for name, tensor in iterator:
                 assert list(tensor.shape) == self.shapes[name], f"{name} does not match the manifest"
-                self.server.model.get_parameter(name).copy_(tensor)
+                self.weights[name].copy_(tensor)
                 names.append(name)
         assert names == self.names, "the weights sent do not match the manifest"
         self.server.weight_syncs.append(names)
