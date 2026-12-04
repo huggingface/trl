@@ -3150,6 +3150,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                 "distributed_config": DistributedConfig(fsdp_size=world_size, ep_size=world_size),
             },
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            max_steps=1,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -3162,7 +3163,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
-            peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+            # Non-zero adapters: LoRA starts B at zero, which leaves A without a gradient on the first step
+            peft_config=LoraConfig(target_modules=["q_proj", "v_proj"], init_lora_weights=False),
         )
         previous = {n: p.clone() for n, p in trainer.model.named_parameters() if p.requires_grad}
 
