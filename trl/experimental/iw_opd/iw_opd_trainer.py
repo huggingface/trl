@@ -1102,7 +1102,9 @@ class IWOPDTrainer(_BaseTrainer):
             # Normalize by the global number of valid tokens for gradient-accumulation-correct loss.
             jsd_sum = jsd.sum()
             if isinstance(num_items_in_batch, torch.Tensor):
-                num_items_in_batch = num_items_in_batch.to(jsd_sum.device)
+                num_items_in_batch = num_items_in_batch.to(jsd_sum.device).clamp_min(1)
+            else:
+                num_items_in_batch = max(num_items_in_batch, 1)
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
@@ -1272,7 +1274,9 @@ class IWOPDTrainer(_BaseTrainer):
         if num_items_in_batch is not None:
             loss_sum = loss.sum()
             if isinstance(num_items_in_batch, torch.Tensor):
-                num_items_in_batch = num_items_in_batch.to(loss_sum.device)
+                num_items_in_batch = num_items_in_batch.to(loss_sum.device).clamp_min(1)
+            else:
+                num_items_in_batch = max(num_items_in_batch, 1)
             return loss_sum / num_items_in_batch
         return loss.sum() / valid_mask.sum().clamp_min(1)
 
