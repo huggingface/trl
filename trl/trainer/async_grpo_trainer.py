@@ -2702,8 +2702,8 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
-def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
-    """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -2711,7 +2711,14 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
     building the manifest costs no all-gather.
     """
     is_peft = is_peft_model(model)
-    for name, param in model.named_parameters():
+    # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+    persistent_buffers = (
+        (f"{module_name}.{name}" if module_name else name, buffer)
+        for module_name, module in model.named_modules()
+        for name, buffer in module.named_buffers(recurse=False)
+        if name not in module._non_persistent_buffers_set
+    )
+    for name, param in itertools.chain(model.named_parameters(), persistent_buffers):
         # Strip the prefixes DDP/FSDP1 and gradient checkpointing add, so the names match vLLM's
         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
         # When using PEFT, we need to recover the original parameter name
