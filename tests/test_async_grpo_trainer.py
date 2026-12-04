@@ -825,6 +825,7 @@ class InProcessWeightTransferClient:
         assert vllm_client.server_url == server.url
         self.server = server
         self.shapes = dict(zip(weight_update_info["names"], weight_update_info["shapes"], strict=True))
+        self.weights = server.model.state_dict()  # parameters and persistent buffers, sharing storage
 
     def init_weight_transfer(self):
         pass
@@ -836,7 +837,7 @@ class InProcessWeightTransferClient:
         with self.server.generate_lock, torch.no_grad():
             for name, tensor in iterator:
                 assert list(tensor.shape) == self.shapes[name], f"{name} does not match the manifest"
-                self.server.model.get_parameter(name).copy_(tensor)
+                self.weights[name].copy_(tensor)
 
     def resume(self):
         pass
@@ -3547,6 +3548,14 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
         ],
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
@@ -3558,7 +3567,9 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         trainer = self._trainer(model_id)
         streamed = dict(trainer._streaming_iter())
 
-        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()}
+        # Persistent buffers are checkpoint weights too, such as Gemma 4's `layer_scalar` (#8786)
+        persistent_buffers = {n for n, _ in trainer.model.named_buffers()} & trainer.model.state_dict().keys()
+        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()} | persistent_buffers
         assert any(name.startswith("model.language_model.") for name in streamed)
         assert _vision_parameter_names(trainer.model) <= streamed.keys()
 
