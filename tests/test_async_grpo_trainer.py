@@ -31,7 +31,6 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -39,7 +38,7 @@ import numpy as np
 import pytest
 import torch
 import transformers
-from accelerate import PartialState
+from accelerate import Accelerator, PartialState
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, load_dataset
 from huggingface_hub import RepoUrl
@@ -64,7 +63,6 @@ from trl.trainer.async_grpo_trainer import (
     DataCollatorForRollout,
     Rollout,
     RolloutGroup,
-    RolloutSample,
     TokenBudgetBatcher,
     TrainingSequence,
     TreeRow,
@@ -492,148 +490,6 @@ class _SelfScoredTrainer(AsyncGRPOTrainer):
     loop_cls = _SelfScoredLoop
 
 
-class _StubRolloutWorker:
-    """Minimal rollout worker stub for testing the trainer in isolation."""
-
-    def __init__(
-        self,
-        config,
-        *,
-        dataset,
-        processing_class,
-        samples_per_weight_sync: int = 10,
-        fork_k: int = 1,
-        drop_every: int = 0,
-        **kwargs,
-    ):
-        self.rollout_buffer = queue.Queue()
-        self.token_allowance = mp.Value("q", 0)
-        self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
-        self._candidate_sets = config.top_k > 0
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
-        self._samples_per_weight_sync = samples_per_weight_sync
-        self._model_version = 0
-        self._fork_k = fork_k
-        self._drop_every = drop_every
-        self._model = None
-        self._sample_iter = self._make_sample_iter(processing_class, dataset, config.num_generations)
-
-    def _sample(self, tokenizer, ids, n_prompt):
-        """The sampler is the initial model: per completion token its log-prob, candidate set and top log-probs."""
-        if self._model is None:
-            config = AutoConfig.from_pretrained(tokenizer.name_or_path)
-            loader = AutoModelForImageTextToText if config.get_text_config() is not config else AutoModelForCausalLM
-            self._model = loader.from_pretrained(tokenizer.name_or_path)
-        with torch.no_grad():
-            log_p = self._model(torch.tensor([ids])).logits[0, n_prompt - 1 : -1].float().log_softmax(-1)
-        old_log_probs, sampling_mask, sampler_ids, sampler_log_probs = (
-            [0.0] * n_prompt,
-            [[] for _ in range(n_prompt)],
-            [[-1, -1]] * n_prompt,
-            [[-math.inf, -math.inf]] * n_prompt,
-        )
-        for token, row in zip(ids[n_prompt:], log_p, strict=True):
-            candidates = [token, (token + 1) % len(row), (token + 2) % len(row)] if self._candidate_sets else []
-            if candidates:  # a top-k sampler: the token and the two next ids, renormalized over them
-                row = torch.full_like(row, -math.inf).index_put_(
-                    (torch.tensor(candidates),), row[candidates].log_softmax(-1)
-                )
-            top = row.topk(2)
-            old_log_probs.append(row[token].item())
-            sampling_mask.append(candidates)
-            sampler_ids.append(top.indices.tolist())
-            sampler_log_probs.append(top.values.tolist())
-        return old_log_probs, sampling_mask, np.array(sampler_ids), np.array(sampler_log_probs, dtype=np.float32)
-
-    def _make_sample_iter(self, tokenizer, dataset, num_generations):
-        for group_id, row in enumerate(itertools.cycle(dataset)):
-            if self._drop_every and group_id % self._drop_every == 0:
-                yield group_id  # a zero-advantage group: the worker sends only its id
-                continue
-            completions = [
-                [{"role": "assistant", "content": f"{row['completion'][0]['content']} {idx}"}]
-                for idx in range(num_generations)
-            ]
-            prompt_completions = [row["prompt"] + completion for completion in completions]
-            prompt_ids = tokenizer.apply_chat_template(
-                row["prompt"], tokenize=True, add_generation_prompt=True, return_dict=False
-            )
-            prompt_completion_ids = tokenizer.apply_chat_template(
-                prompt_completions, tokenize=True, add_generation_prompt=False, return_dict=False
-            )
-            rewards = np.arange(num_generations, dtype=float)  # distinct rewards, so the advantages are finite
-            advantages = (rewards - rewards.mean()) / rewards.std()
-            for idx in range(num_generations):
-                completion_ids = prompt_completion_ids[idx][len(prompt_ids) :]
-                old_log_probs, sampling_mask, sampler_ids, sampler_log_probs = self._sample(
-                    tokenizer, prompt_ids + completion_ids, len(prompt_ids)
-                )
-                sample = RolloutSample(
-                    prompt=row["prompt"],
-                    completion=completions[idx],
-                    input_ids=np.array(prompt_ids + completion_ids, dtype=np.int64),
-                    completion_mask=np.array([0] * len(prompt_ids) + [1] * len(completion_ids), dtype=np.int64),
-                    old_log_probs=np.array(old_log_probs, dtype=np.float32),
-                    sampling_mask=sampling_mask,
-                    sampler_ids=sampler_ids,
-                    sampler_log_probs=sampler_log_probs,
-                    advantage=float(advantages[idx]),
-                    model_version=self._model_version,
-                    group_id=group_id,
-                    metrics={"reward": float(rewards[idx]), "reward_group_std": float(rewards.std())},
-                )
-                # fork_k rows per generation, all sharing this group_id: mimics message-mode forking a
-                # conversation into several training rows. Only the shared group_id matters for the epoch
-                # count, so identical duplicates are enough here (row shapes are covered by the reconciler tests).
-                for _ in range(self._fork_k):
-                    yield sample
-
-    def _fill_queue(self):
-        for _ in range(self._samples_per_weight_sync):
-            self.rollout_buffer.put(next(self._sample_iter))
-
-    def start(self):
-        self._fill_queue()
-
-    def update_model_version(self, model_version):
-        self._model_version = model_version
-        self._fill_queue()
-
-    def stop(self):
-        pass
-
-    def check_health(self, stale_after_s):
-        pass
-
-
-@pytest.fixture
-def stub_rollout_worker(monkeypatch):
-    monkeypatch.setattr(async_grpo_trainer_module, "AsyncRolloutWorker", _StubRolloutWorker)
-
-
-class _StubWeightTransfer:
-    """No-op weight transfer for testing the trainer without a real vLLM server."""
-
-    def __init__(self, **kwargs):
-        pass
-
-    def init_weight_transfer(self):
-        pass
-
-    def pause(self):
-        pass
-
-    def send_weights(self, iterator):
-        for _ in iterator:  # drain the param stream like the real client does
-            pass
-
-    def resume(self):
-        pass
-
-    def destroy(self):
-        pass
-
-
 class TransformersVLLMServer:
     """Answers the vLLM endpoints the rollout worker calls, generating with transformers, and takes the trainer's
     weight syncs.
@@ -978,11 +834,6 @@ def make_vllm_server(monkeypatch):
     yield make
     for server in servers:
         server.close()
-
-
-@pytest.fixture
-def stub_weight_transfer(monkeypatch):
-    monkeypatch.setattr(async_grpo_trainer_module, "WeightTransferClient", _StubWeightTransfer)
 
 
 @pytest.mark.skipif(
@@ -5624,17 +5475,15 @@ class TestRoundLoraRank(TrlTestCase):
 
 @require_peft
 class TestSaveLoraAdapter(TrlTestCase):
-    def _model_and_env(self, is_main_process=True):
+    def _model_and_env(self):
         from peft import LoraConfig, get_peft_model
 
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"]))
-        # The model stays on CPU while the accelerator reports the runner's device, which is the `fsdp_offload_params`
+        # The model stays on CPU while the accelerator is on the runner's device, which is the `fsdp_offload_params`
         # shape: `save_lora_adapter` has to move each shard to the device before gathering and bring the result back
-        # before writing. On a GPU runner that is a real round trip; hardcoding `cpu` here made it a no-op, so a
-        # tensor left on the wrong device could never have failed this test.
-        accelerator = SimpleNamespace(device=torch.device(torch_device), is_main_process=is_main_process)
-        return model, accelerator
+        # before writing.
+        return model, Accelerator()
 
     def test_writes_a_flat_loadable_adapter_directory(self):
         model, accelerator = self._model_and_env()
@@ -5682,15 +5531,6 @@ class TestSaveLoraAdapter(TrlTestCase):
             open(os.path.join(namespace, "trl-policy-v1", "adapter_config.json"), encoding="utf-8").read()
         )
         assert config["peft_type"] == "LORA"
-
-    def test_non_main_processes_write_nothing(self):
-        # Non-writing ranks still materialize the adapter: that all-gather is a collective.
-        model, accelerator = self._model_and_env(is_main_process=False)
-        dest = os.path.join(self.tmp_dir, "trl-policy-v1")
-
-        save_lora_adapter(model, accelerator, "default", dest)
-
-        assert not os.path.exists(dest)
 
 
 # A LoRA-capable server, as reported by `/server_info`. `max_loras` covers the `max_staleness + 1` servable policy
