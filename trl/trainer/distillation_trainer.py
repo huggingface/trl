@@ -109,6 +109,38 @@ if is_wandb_available():
 logger = get_logger(__name__)
 
 
+def _get_logit_scale(config) -> float:
+    """Return the multiplicative logit scale declared by a model config, or 1.0 if it has none.
+
+    The chunked divergence loss projects backbone hidden states through ``lm_head`` directly, so it must reproduce
+    every post-processing step the model's own forward applies to its logits. Configs express that scale under
+    several names (Cohere/Gemma ``logit_scale``/``output_multiplier``, Falcon-H1/Granite/MiniCPM3/HyperCLOVA X,
+    and Inkling's ``logits_mup_width_multiplier``). Models without a scale (e.g. MPT) are left unscaled.
+    """
+    logit_scale = getattr(config, "logit_scale", None)
+    if logit_scale is None:
+        logit_scale = getattr(config, "output_multiplier", None)
+    if logit_scale is None:
+        logit_scale = getattr(config, "lm_head_multiplier", None)
+    if logit_scale is None and getattr(config, "logits_scaling", None) is not None:
+        logits_scaling = config.logits_scaling
+        logit_scale = logits_scaling if config.model_type == "hyperclovax" else 1 / logits_scaling
+    # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head; in logit space that is
+    # an equivalent multiplication by its reciprocal. The other scales above multiply the logits directly.
+    if logit_scale is None and getattr(config, "logits_mup_width_multiplier", None) is not None:
+        logit_scale = 1 / config.logits_mup_width_multiplier
+    return 1.0 if logit_scale is None else logit_scale
+
+
+def _effective_vocab_size(config) -> int | None:
+    """Return the number of LM-head rows the model's forward actually uses, if fewer than the padded vocabulary."""
+    unpadded = getattr(config, "unpadded_vocab_size", None)
+    vocab_size = getattr(config, "vocab_size", None)
+    if unpadded is not None and vocab_size is not None and unpadded < vocab_size:
+        return unpadded
+    return None
+
+
 class _SupportsReset(Protocol):
     def reset(self, **kwargs) -> str | None: ...
 
@@ -131,6 +163,8 @@ def _chunked_divergence_loss(
     student_final_logit_softcapping: float | None = None,
     teacher_final_logit_softcapping: float | None = None,
     temperature: float = 1.0,
+    student_effective_vocab: int | None = None,
+    teacher_effective_vocab: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Memory-efficient generalized JSD over student/teacher hidden states and their `lm_head` weights.
@@ -169,6 +203,10 @@ def _chunked_divergence_loss(
             If set, applies `softcap * tanh(logits / softcap)` to the teacher's logits, after the scale.
         temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature applied to both distributions before the divergence, after any scale/softcapping.
+        student_effective_vocab / teacher_effective_vocab (`int`, *optional*):
+            Number of `lm_head` rows the model's own forward actually uses, when fewer than the padded vocabulary.
+            The truncation is applied inside the kernel's ZeRO-3 gather context so the original `Parameter`s stay
+            intact; see [`~kernels.chunked_divergence.ChunkedDivergenceFunction`].
 
     Returns:
         `tuple[torch.Tensor, torch.Tensor, torch.Tensor]`: scalar loss, sum of per-token student entropy (in nats), and
@@ -214,6 +252,8 @@ def _chunked_divergence_loss(
         student_final_logit_softcapping,
         teacher_logit_scale,
         teacher_final_logit_softcapping,
+        student_effective_vocab,
+        teacher_effective_vocab,
     )
     if not compact:
         per_token_divergence = per_token_divergence.masked_fill(~valid, 0)
@@ -2253,19 +2293,7 @@ class DistillationTrainer(_BaseTrainer):
         loss_mask = loss_mask.to(student_lm_head.weight.device)
         # On VLMs the logit post-processing lives on `text_config`, so read it through `get_text_config()`.
         student_config = unwrapped_student.config.get_text_config()
-        # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real 0.0 is kept
-        # as-is. Muse Glimmer applies the same pre-softcap multiplier under the name `output_multiplier`.
-        student_logit_scale = getattr(student_config, "logit_scale", None)
-        if student_logit_scale is None:
-            student_logit_scale = getattr(student_config, "output_multiplier", None)
-        # Falcon-H1 multiplies the logits by `lm_head_multiplier`. Granite and MiniCPM3 divide them by
-        # `logits_scaling`, while HyperCLOVA X multiplies them by it.
-        if student_logit_scale is None:
-            student_logit_scale = getattr(student_config, "lm_head_multiplier", None)
-        if student_logit_scale is None and getattr(student_config, "logits_scaling", None) is not None:
-            logits_scaling = student_config.logits_scaling
-            student_logit_scale = logits_scaling if student_config.model_type == "hyperclovax" else 1 / logits_scaling
-        student_logit_scale = 1.0 if student_logit_scale is None else student_logit_scale
+        student_logit_scale = _get_logit_scale(student_config)
 
         # The per-teacher losses are summed, so they share one denominator: the local valid-token count in evaluation
         denominator = loss_mask.sum().clamp(min=1) if num_items_in_batch is None else num_items_in_batch
@@ -2311,17 +2339,12 @@ class DistillationTrainer(_BaseTrainer):
 
             # Read the teacher's logit post-processing the same way as the student's, above
             teacher_config = unwrapped_teacher.config.get_text_config()
-            teacher_logit_scale = getattr(teacher_config, "logit_scale", None)
-            if teacher_logit_scale is None:
-                teacher_logit_scale = getattr(teacher_config, "output_multiplier", None)
-            if teacher_logit_scale is None:
-                teacher_logit_scale = getattr(teacher_config, "lm_head_multiplier", None)
-            if teacher_logit_scale is None and getattr(teacher_config, "logits_scaling", None) is not None:
-                logits_scaling = teacher_config.logits_scaling
-                teacher_logit_scale = (
-                    logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
-                )
-            teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
+            teacher_logit_scale = _get_logit_scale(teacher_config)
+            # Some models (e.g. Inkling) allocate a padded `lm_head` but discard the extra rows in their own forward.
+            # Pass the effective row count to the kernel, which truncates *inside* the ZeRO-3 gather context: slicing
+            # the `Parameter` here would replace it with a plain tensor and break `maybe_gather_lm_head_ctx`.
+            student_vocab_size = _effective_vocab_size(student_config)
+            teacher_vocab_size = _effective_vocab_size(teacher_config)
             teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
                 student_hidden_states[scored],
                 teacher_hidden_states,
@@ -2334,6 +2357,8 @@ class DistillationTrainer(_BaseTrainer):
                 teacher_lm_head_bias=teacher_lm_head.bias,
                 student_logit_scale=student_logit_scale,
                 teacher_logit_scale=teacher_logit_scale,
+                student_effective_vocab=student_vocab_size,
+                teacher_effective_vocab=teacher_vocab_size,
                 student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
                 teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
                 temperature=self.temperature,

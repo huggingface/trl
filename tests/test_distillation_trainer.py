@@ -25,13 +25,13 @@ from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
-from transformers import AutoConfig, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoConfig, AutoModelForCausalLM, BitsAndBytesConfig, PreTrainedTokenizerFast
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl import DistillationConfig, DistillationTrainer
 from trl.experimental.gkd.gkd_trainer import GKDTrainer
-from trl.trainer.distillation_trainer import _chunked_divergence_loss
+from trl.trainer.distillation_trainer import _chunked_divergence_loss, _get_logit_scale
 
 from .testing_utils import (
     TrlTestCase,
@@ -622,6 +622,34 @@ class TestChunkedDivergenceLoss(TrlTestCase):
         assert torch.count_nonzero(sh.grad) == 0
         assert torch.count_nonzero(sw.grad) == 0
         assert torch.count_nonzero(s_bias.grad) == 0
+
+    def test_effective_vocab_truncation_keeps_full_parameter_and_zero_pad_grad(self):
+        # ZeRO-3 gathers `lm_head` via `maybe_gather_lm_head_ctx`, which reads `Parameter.ds_status`. The effective
+        # vocab truncation must therefore happen *inside* the kernel's gather context, not by slicing the Parameter
+        # in the caller: a sliced tensor has no `ds_status` and would break the gather. Passing the row count as an
+        # integer keeps the full Parameter intact, and the padded rows must receive no gradient (#7894 follow-up).
+        sh, th, sw, tw, mask = self._inputs()
+        eff = sw.size(0) - 2
+        sw = sw.clone().requires_grad_(True)
+        tw = tw.clone().requires_grad_(False)
+        loss, _, _ = _chunked_divergence_loss(
+            sh,
+            th,
+            sw,
+            tw,
+            mask,
+            beta=0.5,
+            student_effective_vocab=eff,
+            teacher_effective_vocab=eff,
+        )
+        # Truncation happens in the kernel: the loss matches an explicitly truncated reference, and the caller's
+        # weight tensor is still the full (unshaped) Parameter it handed in.
+        expected = _reference_chunked_divergence(sh, th, sw[:eff], tw[:eff], mask, beta=0.5)
+        torch.testing.assert_close(loss, expected)
+        loss.backward()
+        assert sw.grad is not None
+        assert sw.grad.shape == sw.shape  # full shape, so ZeRO-3 can reduce it back to the shards
+        assert torch.count_nonzero(sw.grad[eff:]) == 0  # discarded pad rows get no gradient
 
 
 class TestDistillationTrainer(TrlTestCase):
@@ -1839,6 +1867,128 @@ class TestDistillationTrainer(TrlTestCase):
             reference = jsd.sum() / num_valid
 
         torch.testing.assert_close(loss, reference, rtol=1e-4, atol=1e-6)
+
+    def _build_inkling_distillation_trainer(self, case):
+        """Build a tiny Inkling student/teacher whose full forwards are identical by construction.
+
+        ``case`` is either ``"mup_scale"`` (teacher has a different muP divisor compensated in its head weight) or
+        ``"padded_vocab"`` (teacher's unused padded head rows are perturbed). In both cases the models' real forward
+        logits match, so the distillation loss and student gradients must be zero.
+        """
+        import copy
+
+        from transformers import InklingForCausalLM, InklingTextConfig
+        from tokenizers import Tokenizer, models as tk_models, pre_tokenizers as tk_pre_tokenizers
+
+        torch.manual_seed(42)
+        config = InklingTextConfig(
+            vocab_size=32,
+            unpadded_vocab_size=24 if case == "padded_vocab" else None,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            swa_num_attention_heads=2,
+            swa_num_key_value_heads=1,
+            swa_head_dim=16,
+            d_rel=4,
+            rel_extent=16,
+            sliding_window_size=16,
+            layer_types=["hybrid_sliding", "hybrid"],
+            mlp_layer_types=["dense", "sparse"],
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+            max_position_embeddings=64,
+            logits_mup_width_multiplier=16.0,
+            attention_dropout=0.0,
+            tie_word_embeddings=False,
+            attn_implementation="eager",
+        )
+        student = InklingForCausalLM(config).float().train().to(torch_device)
+        teacher = copy.deepcopy(student).eval()
+        with torch.no_grad():
+            if case == "mup_scale":
+                teacher.config.logits_mup_width_multiplier = 24.0
+                teacher.lm_head.weight.mul_(24.0 / 16.0)
+            else:
+                teacher.lm_head.weight[24:].normal_(mean=0.0, std=config.initializer_range)
+        teacher.requires_grad_(False)
+
+        tokenizer = Tokenizer(tk_models.WordLevel({f"t{i}": i for i in range(32)}, unk_token="t0"))
+        tokenizer.pre_tokenizer = tk_pre_tokenizers.Whitespace()
+        tok = PreTrainedTokenizerFast(
+            tokenizer_object=tokenizer, unk_token="t0", pad_token="t0", bos_token="t1", eos_token="t2"
+        )
+        # Capture the forward comparison before the trainer attaches its forward-redirection hook to the student.
+        ids = torch.tensor([[1, 3, 5, 7, 9, 11, 2]], device=torch_device)
+        forward_mask = torch.ones_like(ids)
+        with torch.no_grad():
+            z_s = student(input_ids=ids, attention_mask=forward_mask, use_cache=False).logits[:, :-1][:, -4:]
+            z_t = teacher(input_ids=ids, attention_mask=forward_mask, use_cache=False).logits[:, :-1][:, -4:]
+
+        trainer = DistillationTrainer(
+            model=student,
+            teacher_model=teacher,
+            processing_class=tok,
+            train_dataset=Dataset.from_dict({"prompt": ["t1 t3 t5"]}),
+            args=DistillationConfig(
+                output_dir=self.tmp_dir,
+                per_device_train_batch_size=1,
+                max_completion_length=4,
+                max_steps=1,
+                beta=0.5,
+                temperature=1.0,
+                report_to="none",
+                save_strategy="no",
+                disable_tqdm=True,
+            ),
+        )
+        return trainer, z_s, z_t
+
+    @pytest.mark.parametrize("case", ["mup_scale", "padded_vocab"])
+    def test_compute_loss_matches_forward_with_inkling_output_processing(self, case):
+        # The chunked JSD path projects backbone hidden states through `lm_head` directly, so it must reproduce
+        # Inkling's output processing: dividing hidden states by `logits_mup_width_multiplier`, and dropping the
+        # padded `lm_head` rows beyond `unpadded_vocab_size`. Otherwise it compares/distills wrong log-probabilities
+        # and produces a nonzero gradient even when the two models' full forwards are identical (#7894).
+        trainer, z_s, z_t = self._build_inkling_distillation_trainer(case)
+        student = trainer.model
+        torch.testing.assert_close(z_s, z_t, rtol=1e-4, atol=1e-5)
+
+        ids = torch.tensor([[1, 3, 5, 7, 9, 11, 2]], device=torch_device)
+        mask = torch.ones_like(ids)
+        batch = {
+            "prompt_ids": ids[:, :3],
+            "prompt_mask": mask[:, :3],
+            "completion_ids": ids[:, 3:],
+            "completion_mask": mask[:, 3:],
+        }
+        student.zero_grad(set_to_none=True)
+        loss = trainer.compute_loss(student, batch, num_items_in_batch=4)
+        loss.backward()
+        torch.testing.assert_close(loss, torch.zeros_like(loss), rtol=0, atol=1e-5)
+        grad_norm = sum(
+            p.grad.double().square().sum() for p in student.parameters() if p.grad is not None
+        ).sqrt()
+        assert grad_norm.item() < 1e-4, (
+            f"Logits match but the distillation loss produced a student gradient of {grad_norm.item():.3e}"
+        )
+
+    def test_get_logit_scale_precedence(self):
+        # Inkling's muP divisor is a division before the head, i.e. a reciprocal multiplier on the logits. It must
+        # not be mistaken for the direct multipliers used by other model families, and models with no scale stay 1.0.
+        # Use real config objects (not a stand-in) so the test keeps tracking `_get_logit_scale`'s real inputs.
+        from transformers import InklingTextConfig, MistralConfig
+
+        assert _get_logit_scale(InklingTextConfig(logits_mup_width_multiplier=24.0)) == pytest.approx(1 / 24)
+        scaled = InklingTextConfig(logits_mup_width_multiplier=24.0)
+        scaled.logit_scale = 0.7
+        assert _get_logit_scale(scaled) == 0.7
+        assert _get_logit_scale(MistralConfig()) == 1.0
 
     def test_pad_token_id_synced_with_model_config(self):
         # This model's tokenizer has no pad token, so the trainer falls back to the eos token. The model configs must
