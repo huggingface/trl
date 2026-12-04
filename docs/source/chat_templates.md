@@ -24,12 +24,12 @@ TRL stores reference copies of the original templates so it can identify support
 
 ## Qwen4
 
-The Qwen4 checkpoints (e.g. `Qwen/Qwen4-35B-A3B`) ship a tokenizer that needs `trust_remote_code=True` and has no chat template. The transformers tokenizer and its chat template are in the `tokenizer-compat` subfolder, so pass it as the processing class:
+The Qwen4 checkpoints (e.g. `Qwen/Qwen4-35B-A3B`) ship a tokenizer and processor that need `trust_remote_code=True` and have no chat template. [`huggingface/Qwen4-35B-A3B-processor`](https://huggingface.co/huggingface/Qwen4-35B-A3B-processor) has the same processor without remote code, with its chat template, so pass it as the processing class:
 
 ```python
-from transformers import AutoTokenizer
+from transformers import AutoProcessor
 
-tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat")
+processor = AutoProcessor.from_pretrained("huggingface/Qwen4-35B-A3B-processor")
 ```
 
 ## Training templates
