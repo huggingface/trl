@@ -495,7 +495,8 @@ class _StubRolloutWorker:
                     input_ids=np.array(prompt_ids + completion_ids, dtype=np.int64),
                     completion_mask=np.array([0] * len(prompt_ids) + [1] * len(completion_ids), dtype=np.int64),
                     old_log_probs=np.array(old_log_probs, dtype=np.float32),
-                    sampling_mask=sampling_mask,
+                    sampling_mask=np.fromiter(itertools.chain.from_iterable(sampling_mask), dtype=np.int64),
+                    sampling_mask_counts=np.fromiter(map(len, sampling_mask), dtype=np.int64),
                     sampler_ids=sampler_ids,
                     sampler_log_probs=sampler_log_probs,
                     advantage=float(advantages[idx]),
@@ -3076,7 +3077,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             sample = _tree_sample([1, token_id], n_prompt=1, advantage=advantage)
             sample["old_log_probs"][1] = probability.log().item()
             if top_k:
-                sample["sampling_mask"][1] = list(range(4))
+                sample["sampling_mask"] = np.arange(4, dtype=np.int64)
+                sample["sampling_mask_counts"][1] = 4
             sample["sampler_ids"] = np.array([[-1] * num_sampler_logprobs, list(range(num_sampler_logprobs))])
             sample["sampler_log_probs"] = np.array(
                 [[-np.inf] * num_sampler_logprobs, q[:num_sampler_logprobs].log().tolist()], dtype=np.float32
@@ -4063,7 +4065,8 @@ def _rollout_sample(length: int, advantage: float = 0.0, reward: float = 0.0) ->
         "input_ids": input_ids,
         "completion_mask": np.array([0] + [1] * (length - 1), dtype=np.int64),
         "old_log_probs": np.zeros(length, dtype=np.float32),
-        "sampling_mask": [[] for _ in range(length)],
+        "sampling_mask": np.zeros(0, dtype=np.int64),
+        "sampling_mask_counts": np.zeros(length, dtype=np.int64),
         "sampler_ids": np.full((length, 0), -1, dtype=np.int64),
         "sampler_log_probs": np.full((length, 0), -np.inf, dtype=np.float32),
         "advantage": advantage,
@@ -4160,11 +4163,13 @@ class TestPackingAwareBatching(TrlTestCase):
         # at the position that predicts its token, like `shift_labels`. Rows are padded to the longest with -1 and 0.
         collator = DataCollatorForRollout(pad_token_id=0, num_processes=2)
         a = _rollout_sample(3)
-        a["sampling_mask"] = [[], [1, 5, 7], [2]]
+        a["sampling_mask"] = np.array([1, 5, 7, 2], dtype=np.int64)
+        a["sampling_mask_counts"] = np.array([0, 3, 1])
         a["sampler_ids"] = np.array([[-1, -1], [1, 5], [2, -1]])
         a["sampler_log_probs"] = np.array([[-np.inf, -np.inf], [-0.1, -0.2], [0.0, -np.inf]], dtype=np.float32)
         b = _rollout_sample(2)
-        b["sampling_mask"] = [[], [1, 9]]
+        b["sampling_mask"] = np.array([1, 9], dtype=np.int64)
+        b["sampling_mask_counts"] = np.array([0, 2])
         b["sampler_ids"] = np.array([[-1], [1]])
         b["sampler_log_probs"] = np.array([[-np.inf], [-0.3]], dtype=np.float32)
 
@@ -4229,7 +4234,8 @@ def _tree_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0, group
         "input_ids": np.array(tokens, dtype=np.int64),
         "completion_mask": np.array([0] * n_prompt + [1] * (len(tokens) - n_prompt), dtype=np.int64),
         "old_log_probs": np.array([0.0] * n_prompt + [-0.5] * (len(tokens) - n_prompt), dtype=np.float32),
-        "sampling_mask": [[] for _ in tokens],
+        "sampling_mask": np.zeros(0, dtype=np.int64),
+        "sampling_mask_counts": np.zeros(len(tokens), dtype=np.int64),
         "sampler_ids": np.full((len(tokens), 0), -1, dtype=np.int64),
         "sampler_log_probs": np.full((len(tokens), 0), -np.inf, dtype=np.float32),
         "advantage": advantage,
@@ -4583,9 +4589,12 @@ class TestTreePackingParity(TrlTestCase):
                 if truncated:
                     # Each completion token was drawn from a candidate set of 1 to 4 ids that holds it. The set depends
                     # only on the token and its position, so samples sharing a prefix agree on it.
+                    candidates = []
                     for p in range(len(prompt), len(sample["input_ids"])):
-                        sample["sampling_mask"][p] = [int(sample["input_ids"][p]) + k for k in range(1 + p % 4)]
+                        candidates += [int(sample["input_ids"][p]) + k for k in range(1 + p % 4)]
+                        sample["sampling_mask_counts"][p] = 1 + p % 4
                         sample["old_log_probs"][p] = -np.log(1 + p % 4)
+                    sample["sampling_mask"] = np.array(candidates, dtype=np.int64)
                 samples.append(sample)
         return samples
 
@@ -5514,6 +5523,20 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[2].input_ids.tolist() == seq_b2.input_ids
 
         assert all(s.model_version == 7 for s in samples)
+
+    def test_candidate_sets_are_laid_end_to_end(self):
+        seq_a = TrainingSequence(
+            [1, 2, 10, 11], [0, 0, 1, 1], [0, 0, -0.1, -0.2], [[], [], [10, 12], [11]], [{}] * 4, "c0"
+        )
+        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c1")
+        group = _group([[seq_a], [seq_b]], completions_ids=[[10, 11], [20]])
+
+        samples = asyncio.run(_rollout_loop(reward_funcs=[two_reward])._score_group(group))
+
+        assert samples[0].sampling_mask.dtype == samples[0].sampling_mask_counts.dtype == np.int64
+        assert samples[0].sampling_mask.tolist() == [10, 12, 11]
+        assert samples[0].sampling_mask_counts.tolist() == [0, 0, 2, 1]
+        assert samples[1].sampling_mask.tolist() == [] and samples[1].sampling_mask_counts.tolist() == [0, 0, 0]
 
     def test_async_callable_class_reward_func_is_awaited(self):
         seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
