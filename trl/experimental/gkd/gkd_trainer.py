@@ -306,7 +306,9 @@ class GKDTrainer(SFTTrainer):
             # Normalize by the global number of valid tokens for gradient-accumulation-correct loss (see issue #4719).
             jsd_sum = jsd.sum()
             if isinstance(num_items_in_batch, torch.Tensor):
-                num_items_in_batch = num_items_in_batch.to(jsd_sum.device)
+                num_items_in_batch = num_items_in_batch.to(jsd_sum.device).clamp_min(1)
+            else:
+                num_items_in_batch = max(num_items_in_batch, 1)
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
