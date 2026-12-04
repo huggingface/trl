@@ -2718,6 +2718,10 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
         # weights that move once the adapter has been merged into them.
         if not is_peft and not param.requires_grad:
             continue
+        # Under PEFT, only the base weights of the adapted layers and the modules to save move: the other base weights
+        # never change either, so they are not sent
+        if is_peft and ".base_layer." not in name and "modules_to_save.default." not in name:
+            continue
         # Strip the prefixes DDP/FSDP1 and gradient checkpointing add, so the names match vLLM's
         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
         # When using PEFT, we need to recover the original parameter name

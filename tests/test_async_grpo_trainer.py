@@ -6085,6 +6085,28 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # the base checkpoint's name — sending both would repeat that name and desync the packed transfer.
         assert len(sent) == len(set(sent))
 
+    def test_merged_sync_sends_only_the_adapted_weights(self, server):
+        sent = []
+
+        class _RecordingWeightTransfer(_StubWeightTransfer):
+            def send_weights(self, iterator):
+                sent.extend(name for name, _ in iterator)
+
+        trainer = self._build(
+            server, self._lora_config(modules_to_save=["lm_head"]), weight_transfer=_RecordingWeightTransfer
+        )
+        trainer._sync_weight()
+
+        # The adapted projections and the module to save. The other base weights (embeddings, MLPs, norms) never
+        # change, so the server keeps its own copy.
+        projections = {
+            f"model.layers.{i}.self_attn.{proj}.{kind}"
+            for i in range(trainer.model.config.num_hidden_layers)
+            for proj in ("q_proj", "v_proj")
+            for kind in ("weight", "bias")
+        }
+        assert set(sent) == projections | {"lm_head.weight"}
+
     @require_vllm  # the merged path builds the real `WeightTransferClient`, whose constructor requires vLLM
     def test_vllm_manifest_and_streaming_iter_agree_element_for_element(self, server):
         # The server sizes its receive buffers from the manifest, so a name present in one and not the other
