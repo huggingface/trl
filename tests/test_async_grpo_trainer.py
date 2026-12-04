@@ -4420,9 +4420,9 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.22.0"),
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
 )
-_QWEN4_EXP_BEFORE_5_25 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.25.0"),
-    reason="Tree packing of Qwen4-Exp requires transformers>=5.25.0",
+_QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.26.0"),
+    reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
 )
 
 
@@ -4464,7 +4464,7 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="qwen4-exp",
-            marks=_QWEN4_EXP_BEFORE_5_25,
+            marks=_QWEN4_EXP_BEFORE_5_26,
         ),
         pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", {}, id="nemotron3-nano"),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", {}, id="lfm2", marks=_LFM2_CONV_BEFORE_5_22),

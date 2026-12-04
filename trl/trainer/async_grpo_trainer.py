@@ -3196,11 +3196,11 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
-        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.25.0"):
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.26.0"):
             raise ValueError(
-                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.25.0: "
-                "before it, Qwen4-Exp lacks the `_select_tokens`, `_shift_right_ignore_eos` and `_short_conv` methods "
-                "tree packing patches, so these steps would read across samples."
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.26.0: "
+                "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
+                "computes along each sample's path, so its selection would read across samples."
             )
         recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:

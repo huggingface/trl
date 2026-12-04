@@ -17,8 +17,6 @@ from functools import cache, cached_property, wraps
 
 import torch
 import torch.nn.functional as F
-import transformers
-from packaging.version import Version
 
 from .tree_paths import tree_path_sources
 
@@ -180,52 +178,30 @@ def _patch_modeling():
     ngram._shift_right_ignore_eos = tree_shift_right
     ple._short_conv = tree_short_conv
 
-    if Version(transformers.__version__) >= Version("5.26.0"):
-        indexer_forward = indexer.forward
+    indexer_forward = indexer.forward
 
-        @wraps(indexer_forward)
-        def tree_indexer_forward(
-            self, hidden_states, position_embeddings, attention_mask, cache=None, tree_qwen4_exp=None, **kwargs
-        ):
-            if tree_qwen4_exp is None:
-                return indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache, **kwargs)
-            # The model's indexer queries and raw keys, then the selection along paths
-            hidden_shape = (*hidden_states.shape[:-1], -1, self.index_head_dim)
-            q, k = self.index_qk_proj(hidden_states).split(
-                [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
-            )
-            cos, sin = position_embeddings
-            q = modeling.apply_rotary_pos_emb(
-                self.q_layernorm(q.reshape(hidden_shape)), cos=cos, sin=sin, unsqueeze_dim=2
-            )
-            selected = tree_qwen4_exp.qsa_select_tokens(
-                q,
-                k.reshape(hidden_shape).squeeze(2),
-                cos,
-                sin,
-                self.k_layernorm,
-                self.token_budget // self.compress_ratio,
-                self.compress_ratio,
-            )
-            return selected.unsqueeze(0)
+    @wraps(indexer_forward)
+    def tree_indexer_forward(
+        self, hidden_states, position_embeddings, attention_mask, cache=None, tree_qwen4_exp=None, **kwargs
+    ):
+        if tree_qwen4_exp is None:
+            return indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache, **kwargs)
+        # The model's indexer queries and raw keys, then the selection along paths
+        hidden_shape = (*hidden_states.shape[:-1], -1, self.index_head_dim)
+        q, k = self.index_qk_proj(hidden_states).split(
+            [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
+        )
+        cos, sin = position_embeddings
+        q = modeling.apply_rotary_pos_emb(self.q_layernorm(q.reshape(hidden_shape)), cos=cos, sin=sin, unsqueeze_dim=2)
+        selected = tree_qwen4_exp.qsa_select_tokens(
+            q,
+            k.reshape(hidden_shape).squeeze(2),
+            cos,
+            sin,
+            self.k_layernorm,
+            self.token_budget // self.compress_ratio,
+            self.compress_ratio,
+        )
+        return selected.unsqueeze(0)
 
-        indexer.forward = tree_indexer_forward
-    else:
-        select_tokens = indexer._select_tokens
-
-        @wraps(select_tokens)
-        def tree_select_tokens(
-            self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, tree_qwen4_exp=None, **kwargs
-        ):
-            if tree_qwen4_exp is None:
-                return select_tokens(self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs)
-            selected = tree_qwen4_exp.qsa_select_tokens(
-                q, raw_keys, full_cos, full_sin, self.k_layernorm, self.block_topk, self.compress_ratio
-            )
-            # As a bool mask `(1, 1, n, n)`; column n is a bin for the -1 entries, dropped at the end
-            n = tree_qwen4_exp.n_tokens
-            mask = torch.zeros(n, n + 1, dtype=torch.bool, device=selected.device)
-            mask.scatter_(1, selected.masked_fill(selected < 0, n), True)
-            return mask[:, :n].contiguous().view(1, 1, n, n)
-
-        indexer._select_tokens = tree_select_tokens
+    indexer.forward = tree_indexer_forward
