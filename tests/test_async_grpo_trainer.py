@@ -3331,7 +3331,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
     @require_peft
     def test_train_vlm_peft_model(self, model_id, make_vllm_server):
         model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
-        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
         model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"]))
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
@@ -3352,19 +3351,19 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             train_dataset=dataset,
         )
 
-        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+        previous_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-        # Check that the peft params have changed and the base model params have not changed
-        for n, param in previous_trainable_params.items():
+        # Check that the adapter params have changed and all the other params have not changed
+        for n, param in previous_params.items():
             new_param = trainer.model.get_parameter(n)
-            if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
-            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
-                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            if "lora_" in n:
+                assert not torch.equal(param, new_param), f"Adapter parameter {n} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {n} has changed."
 
     @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
     def test_train_vlm_multi_image(self, make_vllm_server):
