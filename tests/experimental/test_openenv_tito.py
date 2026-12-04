@@ -353,6 +353,7 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
         released.append(blocking.closed.wait(3))
 
     blocking.wait_for_completion = wait
+    blocking.close = MagicMock(side_effect=blocking.close)
     broken = Session(captured_entry())
     broken.row["prompt_token_ids"] = []
 
@@ -368,6 +369,7 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
         loop._run()
     assert blocking.closed.is_set() and broken.closed.is_set()
     assert released == [True]
+    blocking.close.assert_called_once()
     assert loop._stop_event.is_set()
 
 
