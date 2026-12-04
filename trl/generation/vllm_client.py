@@ -951,9 +951,8 @@ class VLLMClient:
         Closes the weight update group and cleans up the communication group.
         """
         if self.communicator is not None:
-            # The group holds a socket to the trainer, which the server would keep waiting on.
+            # The group's store holds a socket to the trainer, which the server would keep waiting on.
             self.communicator.group.store = None
-            self.communicator.group.socket = None
             self.communicator = None
 
 
