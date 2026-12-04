@@ -341,6 +341,12 @@ training_args = GRPOConfig(
 
 For a full training example, see [`examples/grpo_continuous_batching/grpo_continuous_batching.py`](https://github.com/huggingface/trl/blob/main/examples/grpo_continuous_batching/grpo_continuous_batching.py).
 
+### Diagnose BF16 log-probability differences with Inductor
+
+When GRPO reuses a rollout across optimizer updates, it can cache the old-policy log-probabilities and recompute the current policy's log-probabilities for the loss. With `torch_compile=True` and the Inductor backend, the eager and compiled scoring paths can produce different values even before the first optimizer update. In BF16, one source of this difference is that Inductor can fuse operations without rounding intermediate values at the same points as eager PyTorch.
+
+To check for this source of differences, start the training process with `TORCHINDUCTOR_EMULATE_PRECISION_CASTS=1` on a PyTorch version that supports [Inductor's precision cast option](https://github.com/pytorch/pytorch/blob/main/torch/_inductor/config.py). Compare the scores and updates using the same initial weights, completion token IDs, and rewards in both runs. The option is specific to Inductor, and rollout reuse still allows the old and current policy scores to differ after the weights change.
+
 ### GRPO at scale: train a 70B+ Model on multiple nodes
 
 When training large models like **Qwen2.5-72B**, you need several key optimizations to make the training efficient and scalable across multiple GPUs and nodes. These include:
