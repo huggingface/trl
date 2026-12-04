@@ -60,7 +60,6 @@ from trl.trainer import async_grpo_trainer as async_grpo_trainer_module
 from trl.trainer.async_grpo_trainer import (
     TREE_ATTENTION,
     AsyncRolloutLoop,
-    AsyncRolloutWorker,
     DataCollatorForRollout,
     Rollout,
     RolloutGroup,
@@ -94,6 +93,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PrefixTuningConfig, get_peft_model
+    from peft.tuners.lora import LoraLayer
 
 
 # Tree packing refuses gated DeltaNet layers (Qwen3.5) before transformers 5.15 (see #8406)
@@ -594,12 +594,14 @@ class TransformersVLLMServer:
             place a test can observe the trainer's state at load time.
         weight_syncs (`list[list[str]]`):
             Names of the parameters each weight sync sent, oldest sync first.
+        requests (`list[tuple[str, dict]]`):
+            Path and body of each generation request, oldest first.
     """
 
     def __init__(self, model_id: str, logprobs_mode: str = "processed_logprobs", trust_remote_code: bool = False):
         self.model_id = model_id
         self.logprobs_mode = logprobs_mode
-        self.generation_requests = 0
+        self.requests: list[tuple[str, dict]] = []
         config = AutoConfig.from_pretrained(model_id, trust_remote_code=trust_remote_code)
         loader = AutoModelForImageTextToText if config.get_text_config() is not config else AutoModelForCausalLM
         self.model = loader.from_pretrained(model_id, dtype=torch.bfloat16, trust_remote_code=trust_remote_code)
@@ -659,7 +661,7 @@ class TransformersVLLMServer:
 
     def post(self, path: str, body: dict) -> tuple[int, object]:
         if path in ("/v1/completions", "/inference/v1/generate"):
-            self.generation_requests += 1
+            self.requests.append((path, body))
         if path == "/v1/completions":
             completion_ids, logprobs, _ = self.generate(body["prompt"], body)
             top = logprobs.topk(body["logprobs"])
@@ -822,13 +824,15 @@ class InProcessWeightTransferClient:
     """Copies the trainer's weight syncs into a [`TransformersVLLMServer`]'s model, in place of [`WeightTransferClient`],
     which streams them to vLLM over NCCL and so needs vLLM installed and one device per rank.
 
-    It takes the arguments of [`WeightTransferClient`], so the trainer builds it the same way, and checks each weight
-    it receives against the manifest the trainer declared.
+    It takes the arguments of [`WeightTransferClient`], so the trainer builds it the same way, and checks the weights
+    it receives against the manifest the trainer declared: vLLM sizes its receive buffers from the manifest, so a sync
+    has to send exactly its weights, in its order.
     """
 
     def __init__(self, server: TransformersVLLMServer, *, vllm_client, weight_update_info, compute_dtype=None):
         assert vllm_client.server_url == server.url
         self.server = server
+        self.names = weight_update_info["names"]
         self.shapes = dict(zip(weight_update_info["names"], weight_update_info["shapes"], strict=True))
 
     def init_weight_transfer(self):
@@ -844,6 +848,7 @@ class InProcessWeightTransferClient:
                 assert list(tensor.shape) == self.shapes[name], f"{name} does not match the manifest"
                 self.server.model.get_parameter(name).copy_(tensor)
                 names.append(name)
+        assert names == self.names, "the weights sent do not match the manifest"
         self.server.weight_syncs.append(names)
 
     def resume(self):
@@ -2930,7 +2935,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     def test_expert_parallel_merged_sync_sends_merged_lora_weights_body(self, make_vllm_server):
         # Sharded at load, the base weights are DTensors next to plain LoRA weights, so the merge goes through
         # `implicit_replication`
-        from peft.tuners.lora import LoraLayer
         from transformers.distributed import DistributedConfig
 
         server = make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
@@ -3011,11 +3015,11 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             with pytest.raises(RuntimeError, match="Rollout worker child") as excinfo:
                 trainer.train()
             assert "processed_logprobs" in str(excinfo.value.__cause__)
-            assert server.generation_requests == 0
+            assert server.requests == []
         else:
             trainer.train()
             assert trainer.state.global_step == 1
-            assert server.generation_requests > 0
+            assert server.requests
             assert math.isfinite(trainer.state.log_history[-1]["train_loss"])
 
     @pytest.mark.parametrize("correction", [{}, {"top_k": 3}, {"score_centering": False}])
@@ -5889,21 +5893,6 @@ class TestSaveLoraAdapter(TrlTestCase):
         assert not os.path.exists(dest)
 
 
-class TestRolloutRequestModel(TrlTestCase):
-    def _loop(self, lora_name):
-        return _rollout_loop(model_name="Qwen/Qwen3-4B", lora_name=lora_name)
-
-    def test_dense_runs_request_the_base_model(self):
-        assert self._loop(None)._request_model == "Qwen/Qwen3-4B"
-
-    def test_adapter_runs_request_the_versioned_adapter(self):
-        # In vLLM's API an adapter *is* a model name: naming the base model would silently serve the base model.
-        loop = self._loop("trl-policy")
-        assert loop._request_model == "trl-policy-v0"
-        loop._model_version_value.value = 3
-        assert loop._request_model == "trl-policy-v3"
-
-
 # A LoRA-capable server, as reported by `/server_info`. `max_loras` covers the `max_staleness + 1` servable policy
 # versions plus the one being loaded, for the tests' default `max_staleness=1`.
 SERVER_LORA_CONFIG = {"max_lora_rank": 32, "max_loras": 3}
@@ -6015,94 +6004,65 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
     """The trainer against a [`TransformersVLLMServer`], through its real `AsyncVLLMClient`.
 
     The trainer probes, loads, pauses, resumes and unloads through `AsyncVLLMClient` exactly as it does in production,
-    and the assertions read what the server saw: `server.loaded`, `server.evicted`, `server.paused`.
+    and the assertions read what the server saw: `server.loaded`, `server.evicted`, `server.paused`,
+    `server.weight_syncs` and `server.requests`.
     """
 
-    model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
-
-    @pytest.fixture
-    def server(self, make_vllm_server):
-        return make_vllm_server(self.model_id)
-
-    def _lora_config(self, **kwargs):
-        from peft import LoraConfig
-
-        kwargs.setdefault("target_modules", ["q_proj", "v_proj"])
-        kwargs.setdefault("r", 8)
-        return LoraConfig(**kwargs)
-
-    def _build(
-        self,
-        server: TransformersVLLMServer,
-        peft_config,
-        lora_config=None,
-        weight_transfer=_StubWeightTransfer,
-        rollout_worker=_StubRolloutWorker,
-        **config_kwargs,
-    ):
-        """Build a trainer against `server`, configured to look like a server started with the given flags.
-
-        `weight_transfer` is the class the trainer builds for a merged sync. `rollout_worker` is the class the trainer
-        builds as its worker: the real `AsyncRolloutWorker` is cheap until `start()` and useful for reading what it was
-        told.
-        """
-        server.lora_config = lora_config
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        config_kwargs.setdefault("max_staleness", 1)
-        args = AsyncGRPOConfig(
-            output_dir=self.tmp_dir,
-            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            per_device_train_batch_size=3,
-            num_generations=3,
-            max_completion_length=8,
-            token_budget=64,  # set explicitly so the batcher does not size itself from the server's max_model_len
-            vllm_server_base_url=server.url,
-            vllm_server_timeout=5.0,
-            report_to="none",
-            **config_kwargs,
-        )
-        with (
-            patch.object(async_grpo_trainer_module, "WeightTransferClient", weight_transfer),
-            patch.object(async_grpo_trainer_module, "AsyncRolloutWorker", rollout_worker),
-        ):
-            return AsyncGRPOTrainer(
-                model=self.model_id,
-                reward_funcs=str_length_reward,
-                args=args,
-                train_dataset=dataset,
-                peft_config=peft_config,
-            )
-
-    def test_a_misconfigured_server_raises_at_init(self, server):
+    def test_a_misconfigured_server_raises_at_init(self, make_vllm_server):
         # The probe runs on rank 0 only, so its error is broadcast and raised on every rank: raising on rank 0 alone
         # would leave the other ranks waiting in the collective that shares the sync mode.
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        server.lora_config = {"max_lora_rank": 8, "max_loras": 3}
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir, max_staleness=1, vllm_server_base_url=server.url, report_to="none"
+        )
         with pytest.raises(ValueError, match="--max-lora-rank"):
-            self._build(server, self._lora_config(r=16), lora_config={"max_lora_rank": 8, "max_loras": 3})
-
-    @pytest.mark.parametrize(("lora_config", "expected"), [(SERVER_LORA_CONFIG, "trl-policy"), (None, None)])
-    def test_the_rollout_worker_is_told_the_vllm_adapter_name(self, server, lora_config, expected):
-        # In vLLM's API an adapter *is* a model name: a rollout request that does not name it is served by the base
-        # model, silently, with plausible rewards. The real worker is built here (it spawns nothing until `start()`)
-        # to read the `lora_name` the trainer hands it.
-        trainer = self._build(server, self._lora_config(), lora_config=lora_config, rollout_worker=AsyncRolloutWorker)
-        assert trainer.rollout_worker._loop_kwargs["lora_name"] == expected
+            AsyncGRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(r=16),
+            )
 
     # --- adapter sync, as the server sees it -----------------------------------------------------------------------
 
-    def test_adapter_sync_loads_the_adapter_before_bumping_the_version(self, server):
-        trainer = self._build(server, self._lora_config(), lora_config=SERVER_LORA_CONFIG)
-        version_at_load = []
-        server.on_load = lambda name, path: version_at_load.append(trainer.model_version)
+    def test_adapter_sync_loads_the_adapter_before_bumping_the_version(self, make_vllm_server):
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        server.lora_config = SERVER_LORA_CONFIG
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        trainer._sync_weight()
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=1,
+            max_staleness=1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(),
+        )
+        loads = []
+        server.on_load = lambda name, path: loads.append((name, trainer.model_version))
+
+        trainer.train()
 
         # The rollout worker derives the adapter it requests from `model_version`, so the version must move only
-        # once the adapter it names exists on the server.
-        assert version_at_load == [0]
-        assert trainer.model_version == 1
-        assert trainer.rollout_worker._model_version == 1
-        assert list(server.loaded) == ["trl-policy-v1"]
-        path = server.loaded["trl-policy-v1"]
+        # once the adapter it names exists on the server: the sync at train start, then the sync of the step
+        assert loads == [("trl-policy-v1", 0), ("trl-policy-v2", 1)]
+        # In vLLM's API an adapter *is* a model name: a rollout request that does not name it is served by the base
+        # model, silently, with plausible rewards
+        requested = {body["model"] for _, body in server.requests}
+        assert requested and requested <= {"trl-policy-v1", "trl-policy-v2"}
+        path = server.loaded["trl-policy-v2"]
         assert os.path.isfile(os.path.join(path, "adapter_config.json"))
         # The server resolves the path in its own process, with its own cwd, possibly on another host. vLLM reads a
         # path it cannot resolve as a Hub repo id, so a relative one dies inside the engine.
@@ -6114,21 +6074,35 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         [(1, 3, ["trl-policy-v4", "trl-policy-v5"]), (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)])],
     )
     def test_adapter_sync_keeps_max_staleness_plus_one_versions_servable(
-        self, server, max_staleness, max_loras, servable_after_five
+        self, max_staleness, max_loras, servable_after_five, make_vllm_server
     ):
         # Regression: an early version evicted `v{N-2}` regardless of `max_staleness`, deleting an adapter that
         # in-flight requests could still name; vLLM resolves `lora_path` lazily inside the engine, so the missing
         # directory killed the engine with an `HFValidationError` rather than 404ing. `N-2` happens to equal
         # `N-(max_staleness+1)` at `max_staleness=1`, which is why the second row exists.
-        trainer = self._build(
-            server,
-            self._lora_config(),
-            lora_config={"max_lora_rank": 32, "max_loras": max_loras},
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        server.lora_config = {"max_lora_rank": 32, "max_loras": max_loras}
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=4,  # five syncs: the one at train start, then one per step
             max_staleness=max_staleness,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(),
         )
 
-        for _ in range(5):
-            trainer._sync_weight()
+        trainer.train()
 
         assert list(server.loaded) == servable_after_five
         # The server never had to evict one itself: the `--max-loras` bound left room for the load-then-unload.
@@ -6136,24 +6110,34 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # The files lag the unload by one sync, so one more directory than the servable set survives on disk.
         newest_deleted = 5 - (max_staleness + 1) - 1
         for version in range(1, 6):
-            exists = os.path.isdir(os.path.join(trainer._lora_dir, f"trl-policy-v{version}"))
+            exists = os.path.isdir(os.path.join(self.tmp_dir, ".vllm_lora", f"trl-policy-v{version}"))
             assert exists is (version > newest_deleted), f"trl-policy-v{version}"
 
     # --- merged fallback ---------------------------------------------------------------------------------------
 
-    def test_merged_sync_sends_base_names_only(self, server):
-        sent = []
+    def test_merged_sync_sends_base_names_only(self, make_vllm_server):
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        class _RecordingWeightTransfer(_StubWeightTransfer):
-            def send_weights(self, iterator):
-                sent.extend(name for name, _ in iterator)
-
-        trainer = self._build(
-            server, self._lora_config(modules_to_save=["lm_head"]), weight_transfer=_RecordingWeightTransfer
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=server.url,
+            report_to="none",
         )
-        trainer._sync_weight()
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(modules_to_save=["lm_head"]),
+        )
 
-        assert sent
+        trainer.train()
+
         forbidden = (
             "lora_",
             "base_model.model.",
@@ -6162,59 +6146,64 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
             "modules_to_save",
             "_checkpoint_wrapped_module.",
         )
-        for name in sent:
-            assert not any(token in name for token in forbidden), name
-        # `modules_to_save` keeps a trainable copy and the frozen original side by side. Only the copy is sent, under
-        # the base checkpoint's name — sending both would repeat that name and desync the packed transfer.
-        assert len(sent) == len(set(sent))
+        for sent in server.weight_syncs:
+            assert sent
+            for name in sent:
+                assert not any(token in name for token in forbidden), name
+            # `modules_to_save` keeps a trainable copy and the frozen original side by side. Only the copy is sent,
+            # under the base checkpoint's name — sending both would repeat that name and desync the packed transfer.
+            assert len(sent) == len(set(sent))
+        # Without an adapter on the server, the rollout requests name the base model
+        assert {body["model"] for _, body in server.requests} == {"trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"}
 
-    @require_vllm  # the merged path builds the real `WeightTransferClient`, whose constructor requires vLLM
-    def test_vllm_manifest_and_streaming_iter_agree_element_for_element(self, server):
-        # The server sizes its receive buffers from the manifest, so a name present in one and not the other
-        # desyncs the transfer. The real `WeightTransferClient` is built here; it only touches the network on
-        # `init_weight_transfer`, which is not called.
-        trainer = self._build(
-            server,
-            self._lora_config(modules_to_save=["lm_head"]),
-            lora_config=None,
-            weight_transfer=WeightTransferClient,
-        )
-        manifest = trainer.weight_transfer._weight_update_info
-
-        assert manifest["names"] == [name for name, _ in trainer._streaming_iter()]
-        assert len(manifest["names"]) == len(manifest["shapes"]) == len(manifest["dtype_names"])
-        assert manifest["names"] == [name for name, _ in _iter_vllm_named_params(trainer.model)]
-
-    def test_merged_sync_and_lora_bias_raises(self, server):
+    def test_merged_sync_and_lora_bias_raises(self, make_vllm_server):
         # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which can't express a LoRA bias
-        with pytest.raises(ValueError, match="LoRA adapters without `lora_bias` only"):
-            self._build(server, self._lora_config(lora_bias=True))
-
-    def test_merged_sync_sends_merged_lora_weights(self, server):
-        from peft.tuners.lora import LoraLayer
-
-        sent = {}
-
-        class _RecordingWeightTransfer(_StubWeightTransfer):
-            def send_weights(self, iterator):
-                sent.update((name, tensor.clone()) for name, tensor in iterator)
-
-        # Non-zero adapters, so that the merged weights differ from the base ones
-        trainer = self._build(
-            server, self._lora_config(init_lora_weights=False), weight_transfer=_RecordingWeightTransfer
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            report_to="none",
         )
-        lora_layers = {
-            name.removeprefix("base_model.model.") + ".weight": module
-            for name, module in trainer.model.named_modules()
-            if isinstance(module, LoraLayer)
-        }
+        with pytest.raises(ValueError, match="LoRA adapters without `lora_bias` only"):
+            AsyncGRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(lora_bias=True),
+            )
+
+    def test_merged_sync_sends_merged_lora_weights(self, make_vllm_server):
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            # Non-zero adapters, so that the merged weights differ from the base ones
+            peft_config=LoraConfig(init_lora_weights=False),
+        )
+        lora_layers = {name: module for name, module in trainer.model.named_modules() if isinstance(module, LoraLayer)}
         base_weights = {name: module.get_base_layer().weight.clone() for name, module in lora_layers.items()}
-        trainer._sync_weight()
+
+        trainer.train()
 
         for name, module in lora_layers.items():
             # vLLM gets the base weight with the adapter merged in, and the training model keeps its base weight
+            served = server.model.get_parameter(name.removeprefix("base_model.model.") + ".weight")
             expected = base_weights[name] + module.get_delta_weight("default")
-            assert torch.equal(sent[name], expected.to(sent[name].dtype)), name
+            assert torch.equal(served, expected.to(served.dtype)), name
             assert torch.equal(module.get_base_layer().weight, base_weights[name]), name
 
 
