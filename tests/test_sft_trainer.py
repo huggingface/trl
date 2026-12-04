@@ -61,13 +61,6 @@ if is_peft_available():
     )
 
 
-_HEAD_SIZE_NOT_MULTIPLE_OF_8 = pytest.mark.xfail(
-    reason="The tiny checkpoint's attention head size is not a multiple of 8, which Flash Attention kernels need, see #6857",
-    strict=True,
-    run=Version(torch.__version__) >= Version("2.13.0"),  # torch<2.13 leaks checkpoint hooks into later tests (#8302)
-)
-
-
 class TestDataCollatorForLanguageModeling(TrlTestCase):
     def test_basic_padding(self):
         """Test basic padding."""
@@ -361,7 +354,16 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
@@ -430,6 +432,9 @@ class TestSFTTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -534,6 +539,22 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
         ],
     )
     def test_train_model(self, model_id):
@@ -553,7 +574,19 @@ class TestSFTTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            if (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_dft_loss_matches_reference(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
@@ -2258,6 +2291,13 @@ class TestSFTTrainer(TrlTestCase):
             {"use_reentrant": False},
             {"selective": True},
             {"selective": False},
+            pytest.param(
+                {"selective": True, "offload": True},
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.17.0"),
+                    reason="Checkpoint offloading was introduced in transformers-5.17.0",
+                ),
+            ),
         ],
     )
     def test_train_with_gradient_checkpointing_kwargs(self, gradient_checkpointing_kwargs):
@@ -2310,11 +2350,19 @@ class TestSFTTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("selective", [False, True])
     @require_torch_accelerator
-    def test_train_with_activation_offloading(self):
+    def test_train_with_activation_offloading(self, selective):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, activation_offloading=True, report_to="none")
+        # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8134)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            checkpointing_args = {"activation_checkpointing_kwargs": {"selective": selective}}
+        else:
+            checkpointing_args = {"gradient_checkpointing_kwargs": {"selective": selective}}
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir, activation_offloading=True, **checkpointing_args, report_to="none"
+        )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2440,6 +2488,22 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
                 id="muse-spark",
                 marks=pytest.mark.skipif(
@@ -2481,6 +2545,17 @@ class TestSFTTrainer(TrlTestCase):
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
+                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
 
@@ -2505,11 +2580,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                 ],
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-LlavaForConditionalGeneration",
-                id="llava",
-                marks=_HEAD_SIZE_NOT_MULTIPLE_OF_8,
-            ),
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param(
                 "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
@@ -2532,23 +2603,47 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
                 id="qwen3.5-nothink",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.2.0"),
-                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                    ),
-                    _HEAD_SIZE_NOT_MULTIPLE_OF_8,
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
                 id="qwen3.6-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
                 marks=[
                     pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.2.0"),
-                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                        Version(transformers.__version__) < Version("5.16.0"),
+                        reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                     ),
-                    _HEAD_SIZE_NOT_MULTIPLE_OF_8,
+                    pytest.mark.xfail(
+                        raises=ValueError,
+                        reason="Qwen4-Exp doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.26.0"),
+                        reason="Qwen4 models were introduced in transformers-5.26.0",
+                    ),
+                    pytest.mark.xfail(
+                        raises=ValueError,
+                        reason="Qwen4 doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        strict=True,
+                    ),
                 ],
             ),
             pytest.param(
@@ -2606,6 +2701,17 @@ class TestSFTTrainer(TrlTestCase):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
+                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
@@ -2881,17 +2987,26 @@ class TestSFTTrainer(TrlTestCase):
             else:
                 raise ValueError(f"Unexpected parameter {n} in model: {trainer.model}")
 
+    @pytest.mark.parametrize(
+        ("compute_dtype", "adapter_dtype"),
+        [
+            pytest.param(torch.bfloat16, torch.bfloat16, id="bf16"),
+            pytest.param(torch.float16, torch.float32, id="fp16"),
+        ],
+    )
     @require_peft
     @require_bitsandbytes
-    def test_train_peft_and_quantization(self):
+    def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, learning_rate=0.1, report_to="none")
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16, report_to="none"
+        )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",  # identifier, so that the trainer quantizes it
@@ -2911,13 +3026,13 @@ class TestSFTTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.state.log_history[-1]["mean_token_accuracy"] is not None
 
-        # Check that the peft params have changed, and that they are cast to bfloat16, as recommended by the QLoRA
-        # paper. The base model params are not checked: bitsandbytes casts the biases of a Linear4bit in-place during
-        # the forward pass, so some of them change in a way that is unrelated to training.
+        # Check that the peft params have changed, and that they are in bfloat16 in bf16, as recommended by the QLoRA
+        # paper, and in float32 in fp16. The base model params are not checked: bitsandbytes casts the biases of a
+        # Linear4bit in-place during the forward pass, so some of them change in a way that is unrelated to training.
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if "lora" in n:  # We expect the peft params to be different
-                assert param.dtype == torch.bfloat16, f"Parameter {n} is not in bfloat16."
+                assert param.dtype == adapter_dtype, f"Parameter {n} is not in {adapter_dtype}."
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft

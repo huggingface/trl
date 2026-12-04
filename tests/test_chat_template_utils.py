@@ -61,6 +61,7 @@ from trl.chat_template_utils import (
     has_generation_markers,
     is_chat_template_prefix_preserving,
     is_chat_template_stop_token_trained,
+    laguna_chat_template,
     laguna_v2_chat_template,
     laguna_v3_chat_template,
     laguna_v4_chat_template,
@@ -71,6 +72,7 @@ from trl.chat_template_utils import (
     lfm2_chat_template,
     lfm2_v2_chat_template,
     lfm2_v3_chat_template,
+    llama3_1_v2_chat_template,
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_v2_chat_template,
     muse_glimmer_chat_template,
@@ -89,6 +91,7 @@ from trl.chat_template_utils import (
     phi4_mini_reasoning_chat_template,
     qwen2_5_base_chat_template,
     qwen2_5_v2_chat_template,
+    qwen3_6_chat_template,
     qwen3_6_v2_chat_template,
     qwen3_8_chat_template,
     qwen3_8_v2_chat_template,
@@ -350,7 +353,7 @@ class TestAddResponseSchema:
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 lfm2_2_5_chat_template,
-                id="lfm2-2.5-v1",
+                id="lfm2.5-v1",
                 marks=pytest.mark.skipif(
                     not _SUPPORTS_RESPONSE_TEMPLATE,
                     reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
@@ -623,6 +626,41 @@ class TestAddResponseSchema:
         prefix = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True)
         response = tokenizer(completion, add_special_tokens=False).input_ids
         assert parse_response(tokenizer, response, prefix=prefix.input_ids) == expected
+
+    @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(laguna_chat_template, id="laguna"),
+            pytest.param(laguna_v2_chat_template, id="laguna-v2"),
+            pytest.param(laguna_v3_chat_template, id="laguna-v3"),
+            pytest.param(laguna_v4_chat_template, id="laguna-v4"),
+        ],
+    )
+    @pytest.mark.parametrize("enable_thinking", [False, True])
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="Laguna only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_laguna(self, chat_template, enable_thinking):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LagunaForCausalLM")
+        tokenizer.chat_template = chat_template
+        tokenizer = add_response_schema(tokenizer)
+        tool_calls = [
+            {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
+            {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris (FR), France"}}},
+        ]
+        assistant = {"role": "assistant", "content": "Let me check.", "tool_calls": tool_calls}
+        if enable_thinking:
+            assistant["reasoning_content"] = "Hmmm."
+        messages = [{"role": "user", "content": "What is 3*4?"}, assistant]
+        prefix = tokenizer.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=enable_thinking
+        )
+        text = tokenizer.apply_chat_template(
+            messages, tokenize=True, return_dict=True, enable_thinking=enable_thinking
+        )
+        response = text.input_ids[len(prefix.input_ids) :]
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids, tools=[multiply]) == assistant
 
     @pytest.mark.parametrize(
         "completion, expected",
@@ -1109,6 +1147,14 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.9.0"),
+                    reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 id="lfm2.5",
                 marks=pytest.mark.skipif(
@@ -1315,7 +1361,12 @@ class TestSupportsToolCalling:
             ),
             # Renders tool message content as plain text but drops assistant tool_calls
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+            # So does the launch Llama 3.1 revision, a copy of the Llama 3 template
+            pytest.param(
+                ("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"
+            ),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             # The earlier LFM2 revision renders `tools` into the system prompt and wraps tool message content in
             # <|tool_response_start|> / <|tool_response_end|>, but never reads `tool_calls`: the model is trained to
             # emit <|tool_call_start|> / <|tool_call_end|> as plain text inside `content`.
@@ -1834,6 +1885,9 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         ),
         pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
         pytest.param(
+            "trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2", marks=require_vision
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3", marks=require_vision
         ),
         pytest.param(
@@ -1885,6 +1939,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(("trl-internal-testing/tiny-Lfm2ForCausalLM", lfm2_v3_chat_template), id="lfm2-v3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
+        pytest.param(("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
@@ -2126,8 +2181,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ],
         ),
         pytest.param(
-            ("trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6", qwen3_6_v2_chat_template),
-            id="qwen3.6-v2",
+            ("trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6", qwen3_6_chat_template),
+            id="qwen3.6-v1",
             marks=[
                 require_vision,
                 pytest.mark.skipif(
@@ -2148,8 +2203,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ],
         ),
         pytest.param(
-            ("trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8", qwen3_8_v2_chat_template),
-            id="qwen3.8-v2",
+            ("trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8", qwen3_8_chat_template),
+            id="qwen3.8-v1",
             marks=[
                 require_vision,
                 pytest.mark.skipif(
@@ -3077,6 +3132,14 @@ class TestNamedChatTemplateVariants:
         ),
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
         pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                not _SUPPORTS_RESPONSE_TEMPLATE,
+                reason="Laguna only gets a new-style response template, which requires transformers>=5.13",
+            ),
+        ),
         pytest.param(
             "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
             id="lfm2.5",

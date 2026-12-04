@@ -36,7 +36,7 @@ from datasets import Dataset
 from transformers import PreTrainedTokenizerBase
 
 from ...import_utils import is_aiohttp_available
-from ...trainer.utils import print_prompt_completions_sample
+from ...trainer.utils import print_prompt_completions_sample, redact_secrets
 
 
 if is_aiohttp_available():
@@ -240,6 +240,7 @@ class _AsyncRolloutLoop:
         log_completions_steps: int = 100,
         num_completions_to_print: int | None = None,
         dataset_start_index: int = 0,
+        trained_prompts: list[int] | None = None,
     ):
         self.model_name = model_name
         self.lora_name = lora_name
@@ -249,6 +250,7 @@ class _AsyncRolloutLoop:
             self._dataset_iter = iter(dataset.select(range(start, len(dataset))))
         else:
             self._dataset_iter = iter(dataset)
+        self._trained_prompts = set(trained_prompts or [])
         self.tokenizer = processing_class
         self.eos_token_ids = eos_token_ids
         self.rollout_buffer = rollout_buffer  # shared mp.Queue
@@ -431,8 +433,8 @@ class _AsyncRolloutLoop:
                     # subsample here without this gate — printing on every sample would flood logs over a long run.
                     if self.log_completions and self._total_samples_scored % self.log_completions_steps == 0:
                         print_prompt_completions_sample(
-                            prompts=[sample.prompt],
-                            completions=[sample.completion],
+                            prompts=redact_secrets([sample.prompt]),
+                            completions=redact_secrets([sample.completion]),
                             rewards={},
                             advantages=None,  # no group-relative advantage in distillation
                             step=self._total_samples_scored,
@@ -544,7 +546,8 @@ class _AsyncRolloutLoop:
                 self._dataset_iter = iter(self.dataset)
                 row = next(self._dataset_iter)
             # One sample per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
-            yield prompt_id, row
+            if prompt_id not in self._trained_prompts:
+                yield prompt_id, row
             prompt_id += 1
 
     def _resolve_teacher_server_url(self, row: dict[str, Any]) -> tuple[str, str]:

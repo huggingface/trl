@@ -366,12 +366,11 @@ class GRPOConfig(_BaseConfig):
             parameter corresponds to the `delta` threshold in Equation 9 of the [DeepSeek-V3.2
             paper](https://huggingface.co/papers/2512.02556). It expects a positive value (e.g., 0.5).
         use_bias_correction_kl (`bool`, *optional*, defaults to `True`):
-            Whether to multiply the KL term by the importance sampling ratio, so that the KL gradient becomes the
-            unbiased reverse-KL gradient, as described in the [DeepSeek-V3.2
-            paper](https://huggingface.co/papers/2512.02556). This changes the KL gradient whenever `beta != 0`,
-            including on-policy: the ratio is differentiable, so it affects the gradient even where its value is
-            exactly 1. The unbiased reverse-KL property holds for `importance_sampling_level="token"`; with
-            `"sequence"` a sequence-level weight is broadcast onto the per-token KL.
+            Whether to multiply the KL term by the per-token importance sampling ratio, so that the KL gradient becomes
+            the unbiased reverse-KL gradient, as described in the [DeepSeek-V3.2
+            paper](https://huggingface.co/papers/2512.02556). The per-token ratio is used whatever the value of
+            `importance_sampling_level`. This changes the KL gradient whenever `beta != 0`, including on-policy: the
+            ratio is differentiable, so it affects the gradient even where its value is exactly 1.
 
         > Parameters that control the logging
 
@@ -498,8 +497,8 @@ class GRPOConfig(_BaseConfig):
     num_generations: int | None = field(
         default=8,
         metadata={
-            "help": "Number of generations to sample. The effective batch size (num_processes * per_device_batch_size "
-            "* gradient_accumulation_steps) must be evenly divisible by this value."
+            "help": "Number of generations per prompt to sample. The effective batch size (num_processes * "
+            "per_device_batch_size * gradient_accumulation_steps) must be evenly divisible by this value."
         },
     )
     num_generations_eval: int | None = field(
@@ -545,12 +544,16 @@ class GRPOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Batch size to use for generation. If `None`, it defaults to the effective training batch size: "
-            "`per_device_train_batch_size * num_processes * steps_per_generation`."
+            "`per_device_train_batch_size * num_processes * steps_per_generation`. In other words, there is one "
+            "generation batch processed per optimization step. Mutually exclusive with `steps_per_generation`."
         },
     )
     steps_per_generation: int | None = field(
         default=None,
-        metadata={"help": "Number of steps per generation. If `None`, it defaults to `gradient_accumulation_steps`."},
+        metadata={
+            "help": "Number of steps per generation. If `None`, it defaults to `gradient_accumulation_steps`. "
+            "Mutually exclusive with `generation_batch_size`."
+        },
     )
     temperature: float = field(
         default=1.0,
@@ -824,36 +827,32 @@ class GRPOConfig(_BaseConfig):
     loss_type: str = field(
         default="dapo",
         metadata={
-            "help": "Specifies the loss formulation to use. Supported values are 'grpo', 'dr_grpo', 'dapo', "
-            "'bnpo', 'cispo', 'sapo', 'luspo', and 'vespo'. "
-            "'grpo': Aggregates token-level losses by normalizing over sequence length. Not recommended due to length "
-            "bias—this approach tends to prefer shorter completions with positive advantages and longer ones with "
-            "negative advantages. "
-            "'dapo' (default): Aggregates token-level losses by normalizing with the number of active token in the "
-            "global accumulated batch. This method was introduced in the DAPO paper to eliminate length bias. "
-            "'dr_grpo': Aggregates token-level losses by normalizing with a global constant. This method was "
-            "introduced in the Dr. GRPO paper to eliminate length bias. The value of the constant corresponds to "
-            "`max_completion_length`. "
-            "'bnpo': Aggregates token-level losses by normalizing with the number of active token in the local batch. "
-            "Note that normalization is performed over the local batch only, so results may slightly vary depending "
-            "on the local batch size, despite a constant effective batch size. When using "
-            "`per_device_train_batch_size==1`, the loss is equivalent to the GRPO loss. "
-            "'cispo': Clips the importance sampling weights instead of the advantage scaled importance weights. "
-            "The clipped weights are then multiplied with the advantages and policy model's log probs. "
-            "Individual token losses are aggregated by normalizing with the number of active tokens in "
-            "the global accumulated batch. This method was introduced in the "
-            "[MiniMax-M1 paper](https://huggingface.co/papers/2506.13585). "
-            "'sapo': Soft Adaptive Policy Optimization loss, as introduced in the "
-            "[Soft Adaptive Policy Optimization paper](https://huggingface.co/papers/2511.20347). "
-            "Replaces hard clipping with a smooth, temperature-controlled gate that adaptively attenuates "
-            "off-policy updates while preserving useful learning signals. "
-            "'luspo': Length-Unbiased Sequence Policy Optimization loss. A sequence-level loss that scales each "
-            "sequence's loss by its length. This is a modification of GSPO and requires "
+            "help": "Specifies the loss formulation to use. Supported values are: `'grpo'`: Aggregates token-level "
+            "losses by normalizing over sequence length. Not recommended due to length bias—this approach tends to "
+            "prefer shorter completions with positive advantages and longer ones with negative advantages. "
+            "`'dr_grpo'`: Aggregates token-level losses by normalizing with a global constant. This method was "
+            "introduced in the [Dr. GRPO paper](https://huggingface.co/papers/2503.20783) to eliminate length bias. "
+            "The value of the constant corresponds to `max_completion_length`. `'dapo'` (default): Aggregates "
+            "token-level losses by normalizing with the number of active token in the global accumulated batch. This "
+            "method was introduced in the [DAPO paper](https://huggingface.co/papers/2503.14476) to eliminate length "
+            "bias. `'bnpo'`: Aggregates token-level losses by normalizing with the number of active token in the "
+            "local batch. Note that normalization is performed over the local batch only, so results may slightly "
+            "vary depending on the local batch size, despite a constant effective batch size. When using "
+            "`per_device_train_batch_size==1`, the loss is equivalent to the GRPO loss. `'cispo'`: Clips the "
+            "importance sampling weights instead of the advantage scaled importance weights. The clipped weights are "
+            "then multiplied with the advantages and policy model's log probs. Individual token losses are aggregated "
+            "by normalizing with the number of active tokens in the global accumulated batch. This method was "
+            "introduced in the [MiniMax-M1 paper](https://huggingface.co/papers/2506.13585). `'sapo'`: Soft Adaptive "
+            "Policy Optimization loss, as introduced in the [Soft Adaptive Policy Optimization "
+            "paper](https://huggingface.co/papers/2511.20347). Replaces hard clipping with a smooth, "
+            "temperature-controlled gate that adaptively attenuates off-policy updates while preserving useful "
+            "learning signals. `'luspo'`: Length-Unbiased Sequence Policy Optimization loss. A sequence-level loss "
+            "that scales each sequence's loss by its length. This is a modification of GSPO and requires "
             "`importance_sampling_level='sequence'`. Introduced in the [LUSPO "
-            "paper](https://huggingface.co/papers/2602.05261). "
-            "'vespo': Variational Sequence-Level Soft Policy Optimization. Replaces hard clipping with a smooth, "
-            "asymmetric Gamma weighting function applied directly to sequence-level importance weights. Introduced in "
-            "the [VESPO paper](https://huggingface.co/papers/2602.10693)."
+            "paper](https://huggingface.co/papers/2602.05261). `'vespo'`: Variational Sequence-Level Soft Policy "
+            "Optimization. Replaces hard clipping with a smooth, asymmetric Gamma weighting function applied directly "
+            "to sequence-level importance weights. Introduced in the [VESPO "
+            "paper](https://huggingface.co/papers/2602.10693)."
         },
     )
     mask_truncated_completions: bool = field(
@@ -868,7 +867,8 @@ class GRPOConfig(_BaseConfig):
         default=False,
         metadata={
             "help": "Whether to synchronize the reference model with the active model every `ref_model_sync_steps` "
-            "steps, using the `ref_model_mixup_alpha` parameter."
+            "steps, using the `ref_model_mixup_alpha` parameter. This synchronization originates from the "
+            "[TR-DPO](https://huggingface.co/papers/2404.09656) paper."
         },
     )
     ref_model_mixup_alpha: float = field(
@@ -900,18 +900,21 @@ class GRPOConfig(_BaseConfig):
         default=0.0,
         metadata={
             "help": "Coefficient of the entropy regularization term in the loss. A positive value adds an entropy "
-            "bonus that encourages exploration. The bonus is always the mean per-token entropy regardless of "
-            "`loss_type` (not rescaled to a loss type's policy normalization), so `entropy_coef` has the same "
-            "meaning for every loss type. When `use_adaptive_entropy=True`, this serves as the initial "
-            "coefficient and is updated each optimizer step. Has no effect when set to `0.0` (default)."
+            "bonus that encourages exploration by keeping the policy from collapsing to near-deterministic outputs. "
+            "The bonus is always the mean per-token entropy regardless of `loss_type`; it is not rescaled to match a "
+            "loss type's policy normalization, so `entropy_coef` has the same meaning for every loss type. When "
+            "`use_adaptive_entropy=True`, this serves as the initial coefficient and is updated each optimizer step. "
+            "Has no effect when set to `0.0` (default)."
         },
     )
     use_adaptive_entropy: bool = field(
         default=False,
         metadata={
-            "help": "Whether to use adaptive entropy control, introduced in Skywork-OR1 "
-            "(https://huggingface.co/papers/2505.22312). When enabled, `entropy_coef` is incremented by "
-            "`entropy_coef_delta` when entropy is below `entropy_target`, and decremented otherwise."
+            "help": "Whether to use adaptive entropy control, introduced in "
+            "[Skywork-OR1](https://huggingface.co/papers/2505.22312). When enabled, the entropy coefficient "
+            "`entropy_coef` is updated each optimizer step: incremented by `entropy_coef_delta` when the current "
+            "entropy is below `entropy_target`, and decremented otherwise. The coefficient is only applied when "
+            "entropy is at or below `entropy_target`."
         },
     )
     entropy_coef_min: float = field(
@@ -924,17 +927,22 @@ class GRPOConfig(_BaseConfig):
     )
     entropy_coef_delta: float = field(
         default=0.005,
-        metadata={"help": "Step size for adjusting the entropy coefficient during adaptive entropy control."},
+        metadata={
+            "help": "Step size for adjusting the entropy coefficient at each optimizer step during adaptive entropy "
+            "control."
+        },
     )
     entropy_target: float = field(
         default=0.2,
         metadata={
-            "help": "Target mean per-token entropy (nats) for adaptive entropy control. The coefficient is only "
-            "applied when current entropy is at or below this value. Measured over the same token set as the "
-            "policy loss (all completion tokens, or the high-entropy subset when top_entropy_quantile < 1.0). "
-            "Typical language models have per-token entropies of 2–10 nats, so the default of 0.2 almost never "
-            "triggers regularization (only on near-complete collapse); set it close to the entropy observed "
-            "early in training and tune from there."
+            "help": "Target mean per-token entropy (in nats) used by adaptive entropy control. The coefficient is "
+            "only applied when the current entropy falls at or below this value. Measured over the same token set as "
+            "the policy loss: all completion tokens by default, or only the high-entropy subset when "
+            "`top_entropy_quantile < 1.0`. Typical language models have per-token entropies in the range 2–10 nats, "
+            "so the default of `0.2` almost never triggers regularization (only on near-complete entropy collapse); "
+            "set it close to the entropy you observe early in training (logged as the `entropy` metric) so the bonus "
+            "engages before the policy collapses (and account for the token subset when using "
+            "`top_entropy_quantile`)."
         },
     )
     max_tool_calling_iterations: int | None = field(
@@ -952,40 +960,36 @@ class GRPOConfig(_BaseConfig):
     vllm_importance_sampling_correction: bool = field(
         default=True,
         metadata={
-            "help": "Whether to apply Importance Sampling (IS) to correct for the mismatch between vLLM "
-            "completion logprobs and recomputed training logprobs. If set to `False`, no IS is applied "
-            "regardless of `vllm_importance_sampling_mode`. When `True`, the selected mode determines how "
-            "IS ratios are computed and constrained. With `top_p < 1`, `top_k > 0` or `min_p > 0`, the recomputed "
-            "logprobs are normalized over the candidate set each token was sampled from, which requires "
-            "vLLM 0.28 or later and, in server mode, a server started with `--return-sampling-mask` (and "
-            "`--enable-scale-out` from vLLM 0.30); otherwise, the IS "
-            "ratios are biased. vLLM bounds that "
-            "candidate set with `top_k`, so `top_p < 1`, `min_p > 0` and structured outputs, which restrict it to the "
-            "tokens the grammar allows, require `top_k > 0` (e.g. `top_k=512`). Structured outputs, which would "
-            "otherwise stall training, also require that candidate set. vLLM also applies "
-            "`repetition_penalty` to the logprobs it returns, so `repetition_penalty != 1.0` requires "
-            "`vllm_importance_sampling_correction=False`."
+            "help": "Whether to apply Importance Sampling (IS) to correct for the mismatch between vLLM completion "
+            "logprobs and recomputed training logprobs. If set to `False`, no IS is applied regardless of "
+            "`vllm_importance_sampling_mode`. When `True`, the selected mode determines how the IS ratios are "
+            "computed and constrained. With `top_p < 1`, `top_k > 0` or `min_p > 0`, the recomputed logprobs are "
+            "normalized over the candidate set each token was sampled from, which requires vLLM 0.28 or later and, in "
+            "server mode, a server started with `--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30); "
+            "otherwise, the IS ratios are biased. vLLM bounds that candidate set with `top_k`, so `top_p < 1`, `min_p "
+            "> 0` and structured outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` "
+            "(e.g. `top_k=512`). Structured outputs, which would otherwise stall training, also require that "
+            "candidate set. vLLM also applies `repetition_penalty` to the logprobs it returns, so `repetition_penalty "
+            "!= 1.0` requires `vllm_importance_sampling_correction=False`."
         },
     )
     vllm_importance_sampling_mode: str = field(
         default="sequence_mask",
         metadata={
-            "help": "Specifies how Importance Sampling (IS) is performed when "
-            "vllm_importance_sampling_correction=True. Modes are defined along two orthogonal "
-            "dimensions: (1) constraint, which determines how to handle ratios outside the bounds "
-            "[C_min, C_max]—either truncation (clip to range, ρ ← clamp(ρ, C_min, C_max)) or "
-            "masking (set ratios above C_max or below C_min to zero); and (2) granularity, which determines whether "
-            "ratios are computed per token or as a single sequence-level ratio applied to all tokens. "
-            "Supported options are: 'token_truncate', 'token_mask', 'sequence_truncate', and "
-            "'sequence_mask'."
+            "help": "Specifies how Importance Sampling is performed when `vllm_importance_sampling_correction=True`. "
+            "Possible values are: `'token_truncate'`: Token-level truncated IS. Per-token ratios are clipped to "
+            "[C_min, C_max]. `'token_mask'`: Token-level masked IS. Per-token ratios outside [C_min, C_max] are set "
+            "to zero. `'sequence_truncate'`: Sequence-level truncated IS. A single sequence ratio is clipped to "
+            "[C_min, C_max] and applied to all tokens in the sequence. `'sequence_mask'`: Sequence-level masked IS. "
+            "Sequences with ratios outside [C_min, C_max] are masked out."
         },
     )
     vllm_importance_sampling_clip_max: float | None = field(
         default=3.0,
         metadata={
-            "help": "Importance sampling upper bound C_max used by `vllm_importance_sampling_mode`. For '*_truncate' "
-            "modes, ratios are clipped from above at C_max. For '*_mask' modes, ratios larger than C_max are set to "
-            "zero."
+            "help": "Importance sampling upper bound C_max used by `vllm_importance_sampling_mode`. For `*_truncate` "
+            "modes, importance ratios are clipped from above at C_max. For `*_mask` modes, ratios larger than C_max "
+            "are set to zero."
         },
     )
     vllm_importance_sampling_clip_min: float | None = field(
@@ -1008,12 +1012,11 @@ class GRPOConfig(_BaseConfig):
     use_bias_correction_kl: bool = field(
         default=True,
         metadata={
-            "help": "Whether to multiply the KL term by the importance sampling ratio, so that the KL gradient "
-            "becomes the unbiased reverse-KL gradient, as described in the [DeepSeek-V3.2 "
-            "paper](https://huggingface.co/papers/2512.02556). This changes the KL gradient whenever `beta != 0`, "
-            "including on-policy: the ratio is differentiable, so it affects the gradient even where its value is "
-            "exactly 1. The unbiased reverse-KL property holds for `importance_sampling_level='token'`; with "
-            "'sequence' a sequence-level weight is broadcast onto the per-token KL."
+            "help": "Whether to multiply the KL term by the per-token importance sampling ratio, so that the KL "
+            "gradient becomes the unbiased reverse-KL gradient, as described in the [DeepSeek-V3.2 "
+            "paper](https://huggingface.co/papers/2512.02556). The per-token ratio is used whatever the value of "
+            "`importance_sampling_level`. This changes the KL gradient whenever `beta != 0`, including on-policy: "
+            "the ratio is differentiable, so it affects the gradient even where its value is exactly 1."
         },
     )
 
@@ -1022,7 +1025,8 @@ class GRPOConfig(_BaseConfig):
         default=False,
         metadata={
             "help": "Whether to log a sample of (prompt, completion) pairs every `logging_steps` steps. If `rich` is "
-            "installed, it prints the sample. If `wandb` logging is enabled, it logs it to `wandb`."
+            "installed, it prints the sample. If `wandb` and/or `trackio` logging is enabled, it logs it to `wandb` "
+            "and/or `trackio`."
         },
     )
     log_multimodal: bool = field(

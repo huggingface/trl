@@ -204,7 +204,9 @@ class KTOConfig(_BaseConfig):
     loss_type: str = field(
         default="kto",
         metadata={
-            "help": "Type of loss to use.",
+            "help": "Type of loss to use. Possible values are: `'kto'`: KTO loss from the "
+            "[KTO](https://huggingface.co/papers/2402.01306) paper. `'apo_zero_unpaired'`: Unpaired variant of "
+            "APO-zero loss from the [APO](https://huggingface.co/papers/2408.06266) paper.",
             "choices": ["kto", "apo_zero_unpaired"],
         },
     )
