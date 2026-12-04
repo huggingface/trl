@@ -3491,7 +3491,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
-        # The base Trainer's skip-and-replay loop does not apply to a live rollout queue
+        # The rollout worker resumes from the checkpoint's prompt index, so the base Trainer's data skipping is off
         assert trainer.args.ignore_data_skip is True
 
         # Distinct-length completions within the group give reward variance, so no group is dropped
@@ -3586,7 +3586,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     def test_checkpoint_pushed_to_the_hub_holds_the_rollout_state(self, make_vllm_server, monkeypatch):
         uploads = {}
 
-        class HubApi:  # the Hub is remote: record the files of each upload instead
+        class HubApi:  # stands in for the Hub, which is remote, and records the files of each upload
             def create_repo(self, repo_id, **kwargs):
                 return RepoUrl(f"https://huggingface.co/trl-internal-testing/{repo_id}")
 
