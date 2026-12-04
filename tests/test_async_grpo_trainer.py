@@ -76,7 +76,6 @@ from trl.trainer.async_grpo_trainer import (
     round_lora_rank,
     save_lora_adapter,
     select_adapter_sync,
-    tree_attn_implementation,
     validate_lora_for_vllm_sync,
 )
 from trl.trainer.base_trainer import _BaseTrainer
@@ -4591,12 +4590,14 @@ class TestTreePackingParity(TrlTestCase):
                 torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
-        # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
-        # attention for the relative bias and sinks.
+        # The per-sample reference uses the kernel that tree attention picks for this device, Inkling 2 its eager
+        # attention for the relative bias and sinks, and Qwen4-Exp sdpa, which applies its indexer's selection mask.
         inkling2 = model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}
         if inkling2:
             model.activation_checkpointing_enable()
             reference = "eager"
+        elif model.config.get_text_config().model_type == "qwen4_exp_text":
+            reference = "sdpa"
         elif torch.version.hip:
             reference = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
@@ -4618,9 +4619,6 @@ class TestTreePackingParity(TrlTestCase):
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        # Models whose attention selects its own keys (Qwen4-Exp) tree-pack under sdpa, and the reference is sdpa too
-        if tree_attn_implementation(model.config) == "sdpa":
-            reference = "sdpa"
         packed_loss, packed_grads = run([packed])
         # Models that refuse Flash Attention take it on their language model (#8400)
         (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
