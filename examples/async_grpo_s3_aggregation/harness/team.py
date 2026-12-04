@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -52,10 +54,12 @@ from .task import (
     opening,
     parse_answer,
     team_reward,
+    valid_answer,
 )
 
 
 READ_LIMIT = 16
+COMMUNICATION_TOOLS = ("message", "read_messages", "check_notifications")
 
 
 @dataclass
@@ -74,9 +78,10 @@ class Settings:
 
 
 class Sampler(Protocol):
-    async def generate(self, prompt_ids: list[int], max_tokens: int) -> tuple[list[int], list[float], str]:
+    async def generate(self, prompt_ids: list[int], max_tokens: int) -> tuple[list[int], list[float], str, int]:
         """Sample at most `max_tokens` after `prompt_ids`: the token ids, their sampling logprobs, and the finish
-        reason, `"length"` when cut at `max_tokens` and `"stop"` otherwise."""
+        reason, `"length"` when cut at `max_tokens` and `"stop"` otherwise, followed by the number of tokens the server
+        generated before any harness-side clipping."""
 
 
 class VLLMSampler:
@@ -92,7 +97,7 @@ class VLLMSampler:
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=512, keepalive_expiry=2.0),
         )
 
-    async def generate(self, prompt_ids, max_tokens):
+    async def generate(self, prompt_ids, max_tokens, *, seed: int | None = None):
         body = {
             "model": self.model,
             "prompt": prompt_ids,
@@ -102,6 +107,8 @@ class VLLMSampler:
             "logprobs": 0,
             "return_token_ids": True,
         }
+        if seed is not None:
+            body["seed"] = seed
         for k in range(5):  # transport errors are retried: nothing is appended to a context until a response arrives
             try:
                 r = await self.client.post(f"{self.base_url}/v1/completions", json=body)
@@ -113,7 +120,8 @@ class VLLMSampler:
                 await asyncio.sleep(0.5 * 2**k)
         c = r.json()["choices"][0]
         lps = [float(x) if x is not None else 0.0 for x in c["logprobs"]["token_logprobs"]]
-        return list(c["token_ids"]), lps, c.get("finish_reason") or "stop"
+        ids = list(c["token_ids"])
+        return ids, lps, c.get("finish_reason") or "stop", len(ids)
 
     async def aclose(self):
         await self.client.aclose()
@@ -256,6 +264,7 @@ class AgentTools:
         counts: dict[str, int] = {}
         for m in self.board.unread(self.name):
             counts[m.sender] = counts.get(m.sender, 0) + 1
+        self.events.append({"kind": "check_notifications", "at": self.at, "n": sum(counts.values())})
         return json.dumps({"unread_by_sender": counts})
 
     def _run(self, call: dict) -> str:
@@ -287,6 +296,10 @@ class AgentState:
     final_generated: int = 0
     answer: list[int] | None = None
     events: list[dict] = field(default_factory=list)
+    inference_prompt_tokens: int = 0
+    inference_output_tokens: int = 0
+    communication_output_tokens: int = 0
+    communication_tokens_by_tool: dict[str, float] = field(default_factory=dict)
 
 
 class Agent:
@@ -303,7 +316,10 @@ class Agent:
     # ---- tokens -------------------------------------------------------------------------------------------------
     async def _gen(self, max_tokens: int) -> str:
         st = self.st
-        ids, lps, self._finish = await self.sampler.generate(st.tokens, max_tokens)
+        prompt_tokens = len(st.tokens)
+        ids, lps, self._finish, generated_tokens = await self.sampler.generate(st.tokens, max_tokens)
+        st.inference_prompt_tokens += prompt_tokens
+        st.inference_output_tokens += generated_tokens
         st.tokens += ids
         st.mask += [1] * len(ids)
         st.logprobs += lps
@@ -346,7 +362,7 @@ class Agent:
         st, i = self.st, self.p.names.index(self.st.name)
         st.tokens = self.chat.prompt(opening(st.name, self.teammates, self.n, self.p.numbers[i], self.s.token_cost))
         st.mask, st.logprobs, st.prompt_len = [0] * len(st.tokens), [0.0] * len(st.tokens), len(st.tokens)
-        s, segment = self.s, ""
+        s, segment, segment_tokens = self.s, "", 0
         try:
             while True:
                 room = self._room()
@@ -355,17 +371,18 @@ class Agent:
                     reason = "allowance" if st.work_generated >= s.work_tokens else "context"
                     break
                 before = len(st.tokens)
+                previous_output_tokens = st.inference_output_tokens
                 segment += await self._gen(min(s.chunk, room))
+                segment_tokens += st.inference_output_tokens - previous_output_tokens
                 st.work_generated += len(st.tokens) - before
                 if self._finish == "length":  # a request boundary: deliver a notification if one is due
                     # unless the work budget is spent: the final request comes next, with no turn to act on it
                     note = self._notice() if self._room() > 0 else None
                     if note is not None:
                         self._tool_results([note])
-                        segment = ""
+                        segment, segment_tokens = "", 0
                     continue
                 visible = after_thinking(segment)
-                segment = ""
                 calls = []
                 for raw in TOOL_CALL.findall(visible):
                     try:
@@ -373,6 +390,13 @@ class Agent:
                         calls.append(c if isinstance(c, dict) else {"_bad": raw})
                     except json.JSONDecodeError:
                         calls.append({"_bad": raw})
+                communication = Counter(name for c in calls if (name := c.get("name")) in COMMUNICATION_TOOLS)
+                if communication:
+                    st.communication_output_tokens += segment_tokens
+                    for name, count in communication.items():
+                        old = st.communication_tokens_by_tool.get(name, 0.0)
+                        st.communication_tokens_by_tool[name] = old + segment_tokens * count / communication.total()
+                segment, segment_tokens = "", 0
                 if calls:
                     results = [
                         json.dumps({"error": "tool call is not valid JSON"}) if "_bad" in c else self.tools._run(c)
@@ -424,6 +448,34 @@ class Episode:
     success: bool
     tokens: int  # sum_i |tau_i|: every generated token, work and final
     reward: float
+    duration_s: float
+
+    def collaboration_metrics(self) -> dict[str, int | float]:
+        target = self.problem.target
+        return {
+            "valid_answers": sum(valid_answer(st.answer, len(target)) for st in self.agents),
+            "correct_answers": sum(st.answer == target for st in self.agents),
+            "empty_reads": sum(e["n"] == 0 for st in self.agents for e in st.events if e["kind"] == "read"),
+            "empty_notification_checks": sum(
+                e["n"] == 0 for st in self.agents for e in st.events if e["kind"] == "check_notifications"
+            ),
+            **{
+                f"{name}_output_tokens": sum(st.communication_tokens_by_tool.get(name, 0.0) for st in self.agents)
+                for name in COMMUNICATION_TOOLS
+            },
+        }
+
+    def compute_metrics(self) -> dict[str, int | float]:
+        prompt_tokens = sum(st.inference_prompt_tokens for st in self.agents)
+        output_tokens = sum(st.inference_output_tokens for st in self.agents)
+        communication_tokens = sum(st.communication_output_tokens for st in self.agents)
+        return {
+            "inference_tokens": prompt_tokens + output_tokens,
+            "inference_prompt_tokens": prompt_tokens,
+            "inference_output_tokens": output_tokens,
+            "communication_output_tokens": communication_tokens,
+            "duration_s": self.duration_s,
+        }
 
     def summary(self, with_tokens: bool = False) -> dict:
         target = self.problem.target
@@ -435,6 +487,8 @@ class Episode:
             "success": self.success,
             "tokens": self.tokens,
             "reward": self.reward,
+            **self.compute_metrics(),
+            **self.collaboration_metrics(),
             "agents": [],
         }
         for a in self.agents:
@@ -456,6 +510,7 @@ class Episode:
 async def run_team(
     sampler: Sampler, chat: Chat, problem: int, seed: int, n: int = 4, s: Settings | None = None
 ) -> Episode:
+    started = time.monotonic()
     s = s or Settings()
     p = Problem.make(problem, seed, n)
     board = Board(p.names)
@@ -465,4 +520,6 @@ async def run_team(
     states = [t.result() for t in tasks]
     success = any(a.answer == p.target for a in states)
     tokens = sum(a.work_generated + a.final_generated for a in states)
-    return Episode(p, list(states), success, tokens, team_reward(success, tokens, n, s.allowance))
+    return Episode(
+        p, list(states), success, tokens, team_reward(success, tokens, n, s.allowance), time.monotonic() - started
+    )

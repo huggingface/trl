@@ -110,6 +110,48 @@ python examples/async_grpo_s3_aggregation/evaluate.py --url http://127.0.0.1:800
 Held-out problems use ids 1,000,000 and up, and the team seed is the episode index, so reruns score the same
 teams. Add `--save-tokens` to keep each agent's full token context.
 
+### Compute and performance
+
+For checkpoint comparisons, use the held-out solve rate as the performance axis and plot it against these three
+measurements:
+
+- **RL training compute.** `compute/rl_train_flops` is Transformers' cumulative forward and backward FLOP estimate.
+  Pass `--trainer-state /path/to/checkpoint/trainer_state.json` to record it and the checkpoint step in the evaluation
+  output.
+- **Inference spend.** `team/inference_tokens` is the mean per episode across all agents. It sums the full prompt
+  submitted on each successful request and the returned output, including tokens the training harness clips. This
+  counts repeated prompts at each request, regardless of prefix-cache hits.
+- **Communication intensity.** `team/communication_output_tokens_per_hour` divides the output tokens from turns
+  that send messages, read messages, or check notifications by the sum of episode wall-clock hours. It includes the
+  sampled reasoning in those turns. Elapsed time includes server waits at the configured concurrency.
+
+Evaluation JSONL includes the corresponding per-episode token counts and duration. Compare checkpoints at the same
+evaluation concurrency and with the same limits and held-out problems. The token measurements are proxies for
+inference compute, in units of tokens rather than FLOPs.
+
+### RCI-style held-out comparison
+
+Add `--independent-per-seat 16` to an evaluation command to sample sixteen independent attempts for each seat on
+each problem. The independent prompt gives that seat's original private number and asks for the original full sorted
+list in a single completion with the same per-agent output allowance. The tool-free prompt is a different scaffold
+from the team harness. The independent phase runs after team evaluation so its serving load stays out of team timing.
+
+The evaluator writes independent attempts to `.independent.jsonl` and the results to `.summary.json` alongside the
+team JSONL. It matches each team's observed completion-token spend to the pool's mean cost per attempt, including
+invalid or unparseable attempts, and compares budgets in expectation. It reports paired margins over a single independent attempt, balanced-seat
+plurality voting, and balanced-seat pass@k. Voting uses seeded draws without replacement and splits ties evenly;
+invalid answers abstain. Pass@k is exact at integer budgets and both curves interpolate between integers. The
+same problem subset is used for each reported margin. Budgets beyond the pool are counted as capped and excluded from
+those margins. Increase the pool size if many problems are capped.
+
+Use `--compare-to runs/earlier.jsonl` to get paired changes in solve rate and completion-token spend, and in the two
+matched margins when both evaluations recorded independent pools. Intervals bootstrap held-out problems conditional
+on the recorded pools. Team success uses any correct team answer, so the closest comparator is independent pass@k.
+Inspect the invalid-answer rate and reference scores alongside each margin, since the independent pool is sampled from
+each checkpoint. For older evaluation files without settings, the summary marks settings as unverified.
+Per-team logs also record valid and correct answer counts, empty inbox reads and notification checks, and output
+tokens attributed to each communication tool. Mixed turns split their tokens in proportion to communication calls.
+
 ## Results
 
 50 updates of about 150 teams on 2 H100s took about 4.8 hours. The checkpoint is
