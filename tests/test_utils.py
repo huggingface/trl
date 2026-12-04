@@ -2069,6 +2069,14 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         ),
     ),
     pytest.param(
+        "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+        id="gemma4-unified",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.10.0"),
+            reason="Gemma4Unified models were introduced in transformers-5.10.0",
+        ),
+    ),
+    pytest.param(
         "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
         id="inkling2",
         marks=[
