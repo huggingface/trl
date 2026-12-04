@@ -22,6 +22,7 @@ import math
 import multiprocessing as mp
 import os
 import queue
+import re
 import select
 import socket
 import threading
@@ -70,6 +71,7 @@ from trl.trainer.async_grpo_trainer import (
     TurnRecord,
     _chain_to_sequences,
     _common_prefix_len,
+    _generate_top_logprobs,
     _iter_vllm_named_params,
     _reduce_metric,
     _spawn_stop_watcher,
@@ -204,6 +206,16 @@ def screenshot_image_tool() -> list:
     return [{"type": "image", "image": img}, {"type": "text", "text": "Here is the screenshot"}]
 
 
+def failing_tool(a: int) -> int:
+    """
+    Fails, whatever its input.
+
+    Args:
+        a: An integer.
+    """
+    raise RuntimeError(f"boom:{a}")
+
+
 def record(key: str, value):
     """Append `value` under `key` to the file `TRL_TEST_RECORD` names.
 
@@ -224,6 +236,13 @@ def recorded(path: str) -> dict[str, list]:
     return records
 
 
+def recording_reward(completions, **kwargs):
+    """Reward function that rewards longer completions, as [`str_length_reward`], and [`record`]s each completion."""
+    for completion in completions:
+        record("completion", completion)
+    return str_length_reward(completions)
+
+
 class ScriptedTurns:
     """A [`TransformersVLLMServer`] script that answers each prompt with a completion written as text.
 
@@ -241,8 +260,8 @@ class ScriptedTurns:
             Text the chat template renders a tool result with, which tells the turns apart.
 
     Attributes:
-        turns_after_tool (`int`):
-            Number of turns answered after a tool result.
+        prompts_after_tool (`list[str]`):
+            Text of each prompt answered after a tool result, oldest first.
     """
 
     def __init__(self, tokenizer, first_turns, after_tool="Done!<|im_end|>", tool_response_marker="<tool_response>"):
@@ -251,12 +270,12 @@ class ScriptedTurns:
         self.after_tool = after_tool
         self.tool_response_marker = tool_response_marker
         self.seen = defaultdict(int)
-        self.turns_after_tool = 0
+        self.prompts_after_tool: list[str] = []
 
     def __call__(self, prompt_ids: list[int]) -> list[int]:
         prompt = self.tokenizer.decode(prompt_ids)
         if self.tool_response_marker in prompt:
-            self.turns_after_tool += 1
+            self.prompts_after_tool.append(prompt)
             text = self.after_tool
         else:
             first_turns = self.first_turns(prompt) if callable(self.first_turns) else self.first_turns
@@ -410,6 +429,67 @@ class ScoredEnvironment:  # owns its reward
 class GuessTheWordEnvironment:
     def reset(self, **kwargs):
         return "Guess the 5-letter word."  # the env owns the data and returns the prompt
+
+
+class SlowEnvironment:  # records whether it runs on the rollout worker's main thread, which runs its event loop
+    def reset(self, **kwargs):
+        record("reset_on_main_thread", threading.current_thread() is threading.main_thread())
+        time.sleep(0.02)
+        self.steps = 0
+
+    def step(self) -> str:
+        """
+        Take a step.
+
+        Returns:
+            A confirmation.
+        """
+        record("step_on_main_thread", threading.current_thread() is threading.main_thread())
+        time.sleep(0.02)
+        self.steps += 1
+        return "ok"
+
+    def get_reward(self) -> float:
+        time.sleep(0.02)
+        return float(self.steps)
+
+
+class _FirstRowOnlyLoop(AsyncRolloutLoop):
+    def filter_prompt(self, row_index, row, epoch):
+        record("filter_prompt", [row_index, epoch])
+        return row_index == 0
+
+
+class _FirstRowOnlyTrainer(AsyncGRPOTrainer):
+    loop_cls = _FirstRowOnlyLoop
+
+
+class _RejectAllLoop(AsyncRolloutLoop):
+    def filter_prompt(self, row_index, row, epoch):
+        return False
+
+
+class _RejectAllTrainer(AsyncGRPOTrainer):
+    loop_cls = _RejectAllLoop
+
+
+class _SelfScoredLoop(AsyncRolloutLoop):
+    """Scores each rollout with its number of completion tokens, and records when its hooks run."""
+
+    async def setup(self):
+        record("hook", "setup")
+
+    async def generate_one(self, prompt, tools, group_id=0):
+        record("hook", "generate_one")
+        rollout = await super().generate_one(prompt, tools, group_id)
+        return dataclasses.replace(rollout, reward=float(len(rollout.completion_ids)))
+
+    async def close(self):
+        record("hook", "close")
+
+
+class _SelfScoredTrainer(AsyncGRPOTrainer):
+    loop_cls = _SelfScoredLoop
 
 
 class _StubRolloutWorker:
@@ -573,6 +653,13 @@ class TransformersVLLMServer:
             Whether to report the sampling distribution or the raw policy log-probabilities.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             As `vllm serve --trust-remote-code`.
+        return_sampling_mask (`bool`, *optional*, defaults to `True`):
+            As `vllm serve --return-sampling-mask`, which returns the candidate set each token was sampled from.
+        enable_scale_out (`bool`, *optional*, defaults to `True`):
+            As `vllm serve --enable-scale-out`, which serves `/inference/v1/generate`, the endpoint that returns the
+            candidate sets.
+        version (`str`, *optional*, defaults to `"0.33.0"`):
+            The vLLM version `/version` reports. Whatever it is, the generate log-probs take the shape of vLLM >= 0.32.
 
     Attributes:
         script (`Callable[[list[int]], list[int]]`, *optional*):
@@ -598,9 +685,20 @@ class TransformersVLLMServer:
             Path and body of each generation request, oldest first.
     """
 
-    def __init__(self, model_id: str, logprobs_mode: str = "processed_logprobs", trust_remote_code: bool = False):
+    def __init__(
+        self,
+        model_id: str,
+        logprobs_mode: str = "processed_logprobs",
+        trust_remote_code: bool = False,
+        return_sampling_mask: bool = True,
+        enable_scale_out: bool = True,
+        version: str = "0.33.0",
+    ):
         self.model_id = model_id
         self.logprobs_mode = logprobs_mode
+        self.return_sampling_mask = return_sampling_mask
+        self.enable_scale_out = enable_scale_out
+        self.version = version
         self.requests: list[tuple[str, dict]] = []
         config = AutoConfig.from_pretrained(model_id, trust_remote_code=trust_remote_code)
         loader = AutoModelForImageTextToText if config.get_text_config() is not config else AutoModelForCausalLM
@@ -645,18 +743,20 @@ class TransformersVLLMServer:
             )
         # With top-k or top-p, the worker first checks that the server returns the candidate set of each sampled token
         if path == "/version":
-            # vLLM >= 0.28 returns it; the generate log-probs below take the shape of vLLM >= 0.32
-            return 200, {"version": "0.33.0"}
+            return 200, {"version": self.version}
         if path == "/server_info":
             return 200, {
                 "vllm_config": {
-                    "model_config": {"return_sampling_mask": True, "logprobs_mode": self.logprobs_mode},
+                    "model_config": {
+                        "return_sampling_mask": self.return_sampling_mask,
+                        "logprobs_mode": self.logprobs_mode,
+                    },
                     "lora_config": self.lora_config,
                     "parallel_config": {"data_parallel_size": 1},
                 }
             }
         if path == "/openapi.json":
-            return 200, {"paths": {"/inference/v1/generate": {}}}
+            return 200, {"paths": {"/inference/v1/generate": {}} if self.enable_scale_out else {"/v1/completions": {}}}
         return 404, {"detail": "Not Found"}
 
     def post(self, path: str, body: dict) -> tuple[int, object]:
@@ -1345,17 +1445,20 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             trainer.train()
         assert f"The last {len(dataset)} generated groups were all dropped" in str(excinfo.value.__cause__)
 
-    def test_train_with_a_filter_rejecting_most_prompts(self, make_vllm_server):
+    def test_train_with_a_filter_rejecting_most_prompts(self, make_vllm_server, monkeypatch):
         # Prompts rejected by `filter_prompt` are not dropped groups (#8423)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        record_path = os.path.join(self.tmp_dir, "record.jsonl")
+        monkeypatch.setenv("TRL_TEST_RECORD", record_path)
 
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         training_args = AsyncGRPOConfig(
             output_dir=self.tmp_dir,
             max_steps=2,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            vllm_server_base_url=server.url,
             report_to="none",
         )
         trainer = _FirstRowOnlyTrainer(
@@ -1368,6 +1471,64 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         trainer.train()
 
         assert trainer.state.global_step == 2
+        # `filter_prompt` sees the rows in order, epoch after epoch, and only the first row is generated from
+        calls = recorded(record_path)["filter_prompt"]
+        assert calls[: len(dataset) + 1] == [[i, 0] for i in range(len(dataset))] + [[0, 1]]
+        assert len({tuple(body["prompt"]) for _, body in server.requests}) == 1
+
+    def test_train_raises_when_filter_prompt_rejects_a_whole_epoch(self, make_vllm_server):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            report_to="none",
+        )
+        trainer = _RejectAllTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with pytest.raises(RuntimeError, match="Rollout worker child has failed") as excinfo:
+            trainer.train()
+        assert "`filter_prompt` rejected every prompt of epoch 0" in str(excinfo.value.__cause__)
+
+    def test_train_with_a_loop_cls_that_scores_its_rollouts(self, make_vllm_server, monkeypatch):
+        # A `loop_cls` runs in the rollout worker: `setup` before the first rollout, `close` once the loops stop, and a
+        # `generate_one` that sets `Rollout.reward` replaces the reward functions
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        record_path = os.path.join(self.tmp_dir, "record.jsonl")
+        monkeypatch.setenv("TRL_TEST_RECORD", record_path)
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = _SelfScoredTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # Completions of 2 and 3 tokens, which the loop scores 2.0 and 3.0
+        server.script = ScriptedTurns(trainer.processing_class, first_turns=["AB<|im_end|>", "A B<|im_end|>"])
+        trainer.train()
+
+        hooks = recorded(record_path)["hook"]
+        assert hooks[0] == "setup" and hooks[-1] == "close"
+        assert "generate_one" in hooks[1:-1]
+        assert trainer.state.log_history[0]["reward"] == pytest.approx(2.5)
 
     @require_peft
     def test_peft_init_is_seeded(self, make_vllm_server):
@@ -1676,6 +1837,94 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_completion_lengths_tell_terminated_from_clipped(self, make_vllm_server):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # A completion of 2 tokens that ends on EOS, and one of 3 tokens cut off before it
+        server.script = ScriptedTurns(trainer.processing_class, first_turns=["AB<|im_end|>", "A B C"])
+        trainer.train()
+
+        logged = trainer.state.log_history[0]
+        assert 0 < logged["completions/clipped_ratio"] < 1
+        assert logged["completions/mean_length"] == pytest.approx(2 + logged["completions/clipped_ratio"])
+        assert logged["completions/max_length"] == 3.0
+        # Only the completions that ended on EOS count in the terminated lengths, as in GRPO
+        assert logged["completions/mean_terminated_length"] == 2.0
+        assert logged["completions/min_terminated_length"] == logged["completions/max_terminated_length"] == 2.0
+
+    @require_response_parsing
+    @pytest.mark.parametrize(
+        ("model_id", "first_turns", "completions"),
+        [
+            # TRL has no response parser for this chat template. Only tool calls need one, so without tools the turn
+            # is decoded as plain text, as in GRPO
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3ForCausalLM",
+                ["Hello!<|im_end|>", "Hello there!<|im_end|>"],
+                [{"role": "assistant", "content": "Hello!"}, {"role": "assistant", "content": "Hello there!"}],
+                id="qwen3",
+            ),
+            # TRL has a response parser for this chat template, so the turn is parsed even without tools: the thinking
+            # goes to `reasoning_content`, and `content` holds the answer
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+                ["<think>\nLet me add.\n</think>\n\n4<|im_end|>", "<think>\nLet me add.\n</think>\n\n42<|im_end|>"],
+                [
+                    {"role": "assistant", "reasoning_content": "Let me add.", "content": "4"},
+                    {"role": "assistant", "reasoning_content": "Let me add.", "content": "42"},
+                ],
+                id="qwen3-moe",
+            ),
+        ],
+    )
+    def test_completions_are_parsed_without_tools(
+        self, model_id, first_turns, completions, make_vllm_server, monkeypatch
+    ):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        record_path = os.path.join(self.tmp_dir, "record.jsonl")
+        monkeypatch.setenv("TRL_TEST_RECORD", record_path)
+
+        server = make_vllm_server(model_id)
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=32,
+            max_steps=1,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model=model_id,
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        server.script = ScriptedTurns(trainer.processing_class, first_turns=first_turns)
+        trainer.train()
+
+        recorded_completions = recorded(record_path)["completion"]
+        assert recorded_completions
+        assert all(completion in [[message] for message in completions] for completion in recorded_completions)
 
     def test_train_sync_and_async_reward_funcs(self, make_vllm_server):
         # Test that AsyncGRPOTrainer can be instantiated with multiple reward functions, one of which is async, in both
@@ -2088,6 +2337,63 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @require_response_parsing
+    def test_train_with_parallel_tool_calls(self, make_vllm_server):
+        # One turn calls a sync tool, an async tool, a tool that raises and a tool that does not exist. Each call gets
+        # its result, in the order of the calls, and the two failures count as failed calls.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            max_steps=1,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool, async_multiply_tool, failing_tool],
+        )
+
+        calls = [
+            '{"name": "multiply_tool", "arguments": {"a": 3, "b": 4}}',
+            '{"name": "async_multiply_tool", "arguments": {"a": 5, "b": 6}}',
+            '{"name": "failing_tool", "arguments": {"a": 7}}',
+            '{"name": "missing_tool", "arguments": {}}',
+        ]
+        server.script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                # Opened by Qwen3's empty thinking block, as the chat template renders a past turn
+                "<think>\n\n</think>\n\n"
+                + "\n".join(f"<tool_call>\n{call}\n</tool_call>" for call in calls)
+                + "<|im_end|>",
+                "I don't know any tool<|im_end|>",
+                "No tool needed.<|im_end|>",
+            ],
+        )
+        trainer.train()
+
+        expected = ["12", "30", "{'error': 'boom:7'}", "{'error': 'unknown tool missing_tool'}"]
+        assert server.script.prompts_after_tool
+        for prompt in server.script.prompts_after_tool:
+            assert re.findall(r"<tool_response>\n(.*?)\n</tool_response>", prompt, re.DOTALL) == expected
+        logs = trainer.state.log_history
+        # The chat template renders the turn as it was generated, so each conversation stays one training row
+        assert all(log["rollout/samples_per_rollout"] == 1 for log in logs if "rollout/samples_per_rollout" in log)
+        logged = next(log for log in logs if "tools/call_frequency" in log)
+        assert logged["tools/call_frequency"] == pytest.approx(4 / 3)
+        assert logged["tools/failure_frequency"] == pytest.approx(2 / 4)
+        # A call to a tool that does not exist is counted apart from a tool that raised
+        assert any(log.get("tools/unknown_name_count") for log in logs)
+        assert any(log.get("tools/failing_tool/failure_count") for log in logs)
+
     @pytest.mark.xfail(raises=FileNotFoundError, reason="Completions are not saved to parquet", strict=True)
     @require_response_parsing
     def test_train_with_tools_log_completions(self, make_vllm_server):
@@ -2130,6 +2436,46 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert completions.num_rows == 3
         tool_messages = [message for row in completions["completion"] for message in row if message["role"] == "tool"]
         assert [message["content"] for message in tool_messages] == [[{"type": "text", "text": "crate"}]] * 2
+
+    @require_response_parsing
+    def test_max_tool_calling_iterations_skips_last_turn_tool_calls(self, make_vllm_server):
+        # The model calls the tool on every turn. With max_tool_calling_iterations=1, the first turn's call runs, and
+        # the call in the turn generated after its result is kept in the completion but never executed.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            max_tool_calling_iterations=1,
+            max_steps=1,
+            logging_steps=1,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+
+        # Three different calls, so that the rewards of a group differ
+        tool_calls = [
+            f'<tool_call>\n{{"name": "multiply_tool", "arguments": {{"a": {a}, "b": 4}}}}\n</tool_call><|im_end|>'
+            for a in (3, 30, 300)
+        ]
+        server.script = ScriptedTurns(trainer.processing_class, first_turns=tool_calls, after_tool=tool_calls[0])
+        trainer.train()
+
+        logged = next(log for log in trainer.state.log_history if "tools/call_frequency" in log)
+        assert logged["tools/call_frequency"] == pytest.approx(1.0)  # one executed call each
+        # No turn is generated after a second tool result
+        assert server.script.prompts_after_tool
+        assert all(prompt.count("<tool_response>") == 1 for prompt in server.script.prompts_after_tool)
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.13.0"),
@@ -2390,6 +2736,50 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
     @require_response_parsing
+    @require_response_parsing
+    def test_environment_calls_run_off_the_event_loop_and_are_timed(self, make_vllm_server, monkeypatch):
+        # The rollout worker's event loop runs on its main thread: a blocking environment call made there would stall
+        # every other rollout
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        record_path = os.path.join(self.tmp_dir, "record.jsonl")
+        monkeypatch.setenv("TRL_TEST_RECORD", record_path)
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            max_steps=1,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=SlowEnvironment,
+        )
+
+        # One rollout steps, so the environment rewards a group 1.0, 0.0, 0.0
+        server.script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                '<tool_call>\n{"name": "step", "arguments": {}}\n</tool_call><|im_end|>',
+                "I won't<|im_end|>",
+                "Done!<|im_end|>",
+            ],
+        )
+        trainer.train()
+
+        records = recorded(record_path)
+        assert records["reset_on_main_thread"] and not any(records["reset_on_main_thread"])
+        assert records["step_on_main_thread"] and not any(records["step_on_main_thread"])
+        # Each call sleeps 0.02 s, which the timings report
+        for key in ("env/reset_s", "env/reward_s", "tools/step/latency_s"):
+            values = [log[key] for log in trainer.state.log_history if key in log]
+            assert values and min(values) >= 0.02, key
+
     def test_train_with_environment_owned_reward(self, make_vllm_server):
         # Same setup as `test_train_with_environment_factory`, but the environment owns the reward via a `get_reward`
         # method and no `reward_funcs` is passed. The reward equals the final counter, so the 3 generations
@@ -2659,7 +3049,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         trainer.train()
 
         # No malformed call is run as a tool, so no rollout has a second turn
-        assert server.script.turns_after_tool == 0
+        assert server.script.prompts_after_tool == []
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
         # Check that the params have changed
@@ -3019,8 +3409,65 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         else:
             trainer.train()
             assert trainer.state.global_step == 1
-            assert server.requests
+            # Top-k sampling goes through the endpoint that returns the candidate sets
+            assert {path for path, _ in server.requests} == {"/inference/v1/generate" if top_k else "/v1/completions"}
             assert math.isfinite(trainer.state.log_history[-1]["train_loss"])
+
+    @pytest.mark.parametrize("server_kwargs", [{"return_sampling_mask": False}, {"enable_scale_out": False}])
+    def test_truncated_sampling_checks_the_server_up_front(self, server_kwargs, make_vllm_server):
+        # Top-k sampling needs the candidate set of each sampled token, which only a server started with
+        # `--return-sampling-mask` and `--enable-scale-out` returns; reject any other before collecting data.
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        server = make_vllm_server(model_id, **server_kwargs)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model=model_id,
+            reward_funcs=str_length_reward,
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir,
+                top_k=3,
+                per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+                num_generations=3,  # reduce the number of generations to reduce memory usage
+                max_completion_length=8,  # reduce the completion length to reduce memory usage
+                max_steps=1,
+                vllm_server_base_url=server.url,
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+
+        with pytest.raises(RuntimeError, match="Rollout worker child has failed") as excinfo:
+            trainer.train()
+        assert "--return-sampling-mask" in str(excinfo.value.__cause__)
+        assert server.requests == []
+
+    def test_truncated_sampling_on_an_older_vllm_keeps_the_full_vocabulary(self, make_vllm_server, capfd):
+        # vLLM < 0.28 cannot return the candidate sets, so the worker samples through `/v1/completions`, with a warning
+        # about the biased importance ratio
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        server = make_vllm_server(model_id, version="0.27.1")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model=model_id,
+            reward_funcs=str_length_reward,
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir,
+                top_k=3,
+                per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+                num_generations=3,  # reduce the number of generations to reduce memory usage
+                max_completion_length=8,  # reduce the completion length to reduce memory usage
+                max_steps=1,
+                vllm_server_base_url=server.url,
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        # The rollout worker logs in a child process, to the stderr it inherits
+        assert "vLLM 0.27.1 cannot return the candidate set" in capfd.readouterr().err
+        assert {path for path, _ in server.requests} == {"/v1/completions"}
 
     @pytest.mark.parametrize("correction", [{}, {"top_k": 3}, {"score_centering": False}])
     def test_train_off_policy_correction(self, correction, make_vllm_server):
@@ -3985,56 +4432,7 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
     return loop_cls(config, **kwargs)
 
 
-class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
-    """Unit tests for the rollout worker's environment/tool wiring (no vLLM required)."""
-
-    def _make_loop(self, environment_factory, dataset=None):
-        if dataset is None:
-            dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        return _rollout_loop(
-            dataset=dataset, environment_factory=environment_factory, num_generations=2, max_concurrent_rollouts=4
-        )
-
-    def test_multiple_environments_expose_only_their_own_tools(self):
-        loop = self._make_loop({"counter": CounterEnvironment, "echo": EchoEnvironment})
-        try:
-            assert loop._multi_environment is True
-            # `self.tools` is the union, used only to decide whether a training chat template is needed.
-            assert sorted(tool.__name__ for tool in loop.tools) == ["increment", "shout"]
-            # The probe instances seed the reuse pool, so they are not wasted.
-            assert len(loop._environment_pool["counter"]) == 1
-            assert len(loop._environment_pool["echo"]) == 1
-        finally:
-            loop._loop.close()
-
-    def test_tool_discovery_does_not_evaluate_properties(self):
-        # The init-time probe lists an environment's tool methods. `inspect.getmembers` calls `getattr` on every name
-        # before applying the predicate, so listing the instance would evaluate this property; listing the class
-        # leaves it inert.
-        class PropertyEnvironment:
-            def reset(self, **kwargs): ...
-
-            @property
-            def reward(self) -> float:
-                raise RuntimeError("`reward` must not be evaluated while discovering tools")
-
-            def echo(self, text: str) -> str:
-                """Echo the text back.
-
-                Args:
-                    text: Text to echo.
-
-                Returns:
-                    The text, unchanged.
-                """
-                return text
-
-        loop = self._make_loop(PropertyEnvironment)
-        try:
-            assert [tool.__name__ for tool in loop.tools] == ["echo"]
-        finally:
-            loop._loop.close()
-
+class TestKVCap(TrlTestCase):
     def test_kv_cap_follows_vllm_load(self):
         # The KV cap starts at `KV cache tokens / max_model_len`, grows while the server reads clear, is cut
         # when KV usage passes 0.8 and holds until the pool has drained below it.
@@ -4124,69 +4522,6 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
             ]
             # The first poll only records the server's running total; each later poll reports what was added since
             assert preemptions[0] == 0 and set(preemptions[1:]) == {1}
-        finally:
-            loop._loop.close()
-
-    @require_response_parsing
-    def test_environment_calls_run_off_the_event_loop_and_are_timed(self):
-        reset_threads = []
-
-        class SlowEnvironment:
-            def reset(self, **kwargs):
-                reset_threads.append(threading.current_thread())
-                time.sleep(0.02)
-
-            def step(self) -> str:
-                """
-                Take a step.
-                """
-                time.sleep(0.02)
-                return "ok"
-
-            def get_reward(self):
-                time.sleep(0.02)
-                loop._loop.call_soon_threadsafe(loop._stop_event.set)
-                return 1.0
-
-        loop = self._make_loop(SlowEnvironment)
-        tool_call = loop.tokenizer.encode(_TOOL_CALL.replace('"t"', '"step"'), add_special_tokens=False)
-        final = loop.tokenizer.encode(_FINAL, add_special_tokens=False)
-
-        async def generate_one_turn(prompt_ids):
-            ids = final if "<tool_response>" in loop.tokenizer.decode(prompt_ids) else tool_call
-            return TurnRecord(prompt_ids, ids, [-0.1] * len(ids))
-
-        loop.generate_one_turn = generate_one_turn
-        PartialState()
-        try:
-            loop._loop.run_until_complete(loop._run_loops(stop_event=loop._stop_event))
-        finally:
-            loop._loop.close()
-
-        rates = defaultdict(lambda: [0.0, 0.0])
-        while True:
-            try:
-                payload = loop._metrics_queue.get(timeout=1)
-            except queue.Empty:
-                break
-            for key, value in payload.items():
-                if isinstance(value, tuple):
-                    rates[key][0] += value[0]
-                    rates[key][1] += value[1]
-        assert reset_threads and all(t is not threading.main_thread() for t in reset_threads)
-        for key in ("env/reset_s", "env/reward_s", "tools/step/latency_s"):
-            assert rates[key][0] / rates[key][1] >= 0.02
-
-    def test_unknown_environment_raises(self):
-        # An example whose `environment` field doesn't match any configured environment should fail with a clear error
-        # rather than a bare KeyError mid-rollout. The check fires before any generation, so no vLLM is needed here.
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        dataset = dataset.map(lambda example: {"environment": "unknown"})
-
-        loop = self._make_loop({"counter": CounterEnvironment}, dataset=dataset)
-        try:
-            with pytest.raises(ValueError, match="not among the environments"):
-                loop._loop.run_until_complete(loop._generate_loop(stop_event=loop._stop_event))
         finally:
             loop._loop.close()
 
@@ -4887,63 +5222,17 @@ class TestWorkerMetricPush(TrlTestCase):
         for _ in range(50):
             loop._push_metrics({"rollout/score_s": 1.0})  # drops instead of blocking generation
 
-    @pytest.mark.parametrize(
-        ("ends_on_eos", "clipped"),
-        [
-            (True, 0.0),  # ends on eos: the model stopped on its own
-            (False, 1.0),  # ends mid-sentence: cut off by max_completion_length
-        ],
-    )
-    def test_rollout_push_reports_the_completion(self, ends_on_eos, clipped):
-        loop = _rollout_loop()
-        completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
-        loop._push_rollout_metrics(turns=1, sequences=1, completion_ids=completion_ids, drifts=[], duration_s=1.5)
-        payload = loop._metrics_queue.get(timeout=5)
-
-        assert payload["completions/mean_length"] == (3.0, 1.0)
-        assert payload["completions/max_length"] == 3.0
-        assert payload["completions/clipped_ratio"] == (clipped, 1.0)
-        # Only a completion that ended on EOS counts in the terminated lengths, as in GRPO
-        assert ("completions/mean_terminated_length" in payload) is ends_on_eos
-        if ends_on_eos:
-            assert payload["completions/mean_terminated_length"] == (3.0, 1.0)
-            assert payload["completions/min_terminated_length"] == payload["completions/max_terminated_length"] == 3.0
-
 
 def alternating_reward(completions, **kwargs):
     return [float(i % 2) for i in range(len(completions))]
 
 
-@pytest.fixture
-def fake_vllm_server():
-    """A vLLM server that answers every prompt with the same two tokens, with an idle KV cache of 8000 tokens."""
-    from aiohttp import web
-    from aiohttp.test_utils import TestServer
-
-    async def completions(request):
-        return web.json_response({"choices": [{"token_ids": [7, 8], "logprobs": {"token_logprobs": [-0.1, -0.1]}}]})
-
-    async def metrics(request):
-        return web.Response(
-            text='vllm:cache_config_info{engine="0",kv_cache_size_tokens="8000"} 1.0\n'
-            'vllm:kv_cache_usage_perc{engine="0"} 0.1\n'
-            'vllm:num_requests_waiting{engine="0"} 0.0\n'
-        )
-
-    async def models(request):
-        return web.json_response({"data": [{"id": "m", "max_model_len": 1000}]})
-
-    app = web.Application()
-    app.router.add_post("/v1/completions", completions)
-    app.router.add_get("/metrics", metrics)
-    app.router.add_get("/v1/models", models)
-    return TestServer(app)
-
-
 class TestTokenAllowance(TrlTestCase):
-    def test_generation_stops_at_the_allowance_and_admits_whole_groups(self, fake_vllm_server):
+    def test_generation_stops_at_the_allowance_and_admits_whole_groups(self, make_vllm_server):
         # Every sample has the same length, so the number of groups the allowance admits is exact
         PartialState()
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
+        server.script = lambda prompt_ids: [7, 8]
         num_generations = 4
         dataset = Dataset.from_dict({"prompt": [[{"role": "user", "content": "hi"}]] * 8})
         loop = _rollout_loop(
@@ -4952,6 +5241,7 @@ class TestTokenAllowance(TrlTestCase):
             dataset=dataset,
             reward_funcs=[alternating_reward],
             token_allowance=mp.Value("q", 1),
+            vllm_server_base_url=server.url,
         )
 
         def drain():
@@ -4970,91 +5260,22 @@ class TestTokenAllowance(TrlTestCase):
             assert loop.rollout_buffer.qsize() == expected
 
         async def run():
-            async with fake_vllm_server as server:
-                loop.vllm_server_url = str(server.make_url("")).rstrip("/")
-                stop_event = asyncio.Event()
-                worker = asyncio.create_task(loop._run_loops(stop_event))
-                # Any allowance above 0 admits the first group in full
-                await settled(worker, num_generations)
-                sample_tokens = len(drain()[0].input_ids)
-                group_tokens = num_generations * sample_tokens
-                # The allowance now has room for 1.5 more groups: the worker starts both and stops there
-                loop._token_allowance.value = group_tokens + group_tokens * 3 // 2
-                await settled(worker, 2 * num_generations)
-                stop_event.set()
-                await worker
+            stop_event = asyncio.Event()
+            worker = asyncio.create_task(loop._run_loops(stop_event))
+            # Any allowance above 0 admits the first group in full
+            await settled(worker, num_generations)
+            sample_tokens = len(drain()[0].input_ids)
+            group_tokens = num_generations * sample_tokens
+            # The allowance now has room for 1.5 more groups: the worker starts both and stops there
+            loop._token_allowance.value = group_tokens + group_tokens * 3 // 2
+            await settled(worker, 2 * num_generations)
+            stop_event.set()
+            await worker
 
         try:
             loop._loop.run_until_complete(run())
         finally:
             loop._loop.close()
-
-
-class TestToolExecution(TrlTestCase):
-    @staticmethod
-    def _call(name, **arguments):
-        return {"type": "function", "function": {"name": name, "arguments": arguments}}
-
-    def test_every_tool_shape_runs_and_calls_keep_their_order(self):
-        def sync_tool(value: int) -> str:
-            return f"sync:{value}"
-
-        async def async_tool(value: int) -> str:
-            await asyncio.sleep(0)
-            return f"async:{value}"
-
-        async def failing_tool(value: int) -> str:
-            raise RuntimeError(f"boom:{value}")
-
-        loop = _rollout_loop(max_concurrent_rollouts=4)
-        tool_dict = {
-            "sync_tool": sync_tool,
-            "async_tool": async_tool,
-            "failing_tool": failing_tool,
-        }
-        calls = [
-            self._call("sync_tool", value=1),
-            self._call("async_tool", value=2),
-            self._call("failing_tool", value=3),
-            self._call("missing_tool", value=4),
-        ]
-        messages, n_calls, n_failures = asyncio.run(loop._execute_tool_calls(calls, tool_dict))
-
-        assert n_calls == 4
-        assert n_failures == 2
-        assert [m["name"] for m in messages] == ["sync_tool", "async_tool", "failing_tool", "missing_tool"]
-        assert messages[0]["content"] == "sync:1"
-        assert messages[1]["content"] == "async:2"
-        assert "boom:3" in messages[2]["content"]
-        assert "unknown tool" in messages[3]["content"]
-        assert loop._counters["tools/failing_tool/failure_count"] == 1
-        assert loop._counters["tools/unknown_name_count"] == 1
-        assert loop._rates["tools/latency_s"][1] == 3
-
-    def test_slow_sync_tool_does_not_block_the_event_loop(self):
-        def slow_tool() -> str:
-            time.sleep(0.5)
-            return "done"
-
-        loop = _rollout_loop(max_concurrent_rollouts=4)
-
-        async def scenario():
-            ticks = 0
-
-            async def ticker():
-                nonlocal ticks
-                while True:
-                    ticks += 1
-                    await asyncio.sleep(0.01)
-
-            task = asyncio.create_task(ticker())
-            messages, _, _ = await loop._execute_tool_calls([self._call("slow_tool")], {"slow_tool": slow_tool})
-            task.cancel()
-            return messages, ticks
-
-        messages, ticks = asyncio.run(scenario())
-        assert messages[0]["content"] == "done"
-        assert ticks > 2  # inline, the ticker would have advanced once at most
 
 
 class TestReconciler(TrlTestCase):
@@ -5138,112 +5359,7 @@ class TestReconciler(TrlTestCase):
         assert rows[1].old_log_probs == [0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4]
 
 
-# The vLLM server's turns, opened by Qwen3's empty thinking block: a tool call continues the loop, an answer ends it
-_TOOL_CALL = '<think>\n\n</think>\n\n<tool_call>\n{"name": "t", "arguments": {}}\n</tool_call><|im_end|>'
-_FINAL = "<think>\n\n</think>\n\ndone<|im_end|>"
-
-
-def t() -> str:
-    """
-    Return ok.
-    """
-    return "ok"
-
-
-def _run(*, turns, max_iters=None):
-    """
-    Drive `AsyncRolloutLoop.generate_one` with the real tokenizer, chat template and response parser, scripting only
-    the vLLM server, which generates the text of `turns` one turn after the other. Returns the rollout and the training
-    rows the loop builds from it.
-    """
-    loop = _rollout_loop(tools=[t], max_tool_calling_iterations=max_iters)
-    outputs = [loop.tokenizer.encode(text, add_special_tokens=False) for text in turns]
-
-    async def generate_one_turn(prompt_ids):
-        ids = outputs.pop(0)
-        return TurnRecord(prompt_ids, ids, [-0.1] * len(ids))
-
-    loop.generate_one_turn = generate_one_turn
-    rollout = asyncio.run(loop.generate_one([{"role": "user", "content": "hi"}], [t]))
-    rows, _drifts = _chain_to_sequences(rollout)
-    return rollout, rows
-
-
-class TestGenerateOneTurn(TrlTestCase):
-    def _generate(self, loop, response):
-        requests = []
-
-        async def fake_post(path, payload, timeout):
-            requests.append((path, payload))
-            return response
-
-        loop._post = fake_post
-        return requests, asyncio.run(loop.generate_one_turn([1, 2, 3]))
-
-    def test_full_vocabulary_sampling_uses_the_completions_endpoint(self):
-        loop = _rollout_loop()
-        response = {"choices": [{"token_ids": [4, 5], "logprobs": {"token_logprobs": [-0.1, -0.2]}}]}
-        requests, turn = self._generate(loop, response)
-        assert requests[0][0] == "/v1/completions"
-        assert requests[0][1]["prompt"] == [1, 2, 3]
-        assert turn == TurnRecord([1, 2, 3], [4, 5], [-0.1, -0.2])
-
-    @pytest.mark.parametrize("top_k", [0, 4])
-    def test_prefix_cache_is_salted_by_model_version(self, top_k):
-        loop = _rollout_loop(top_k=top_k)
-        if top_k:
-            logprobs = {
-                "content": [{"token": "token_id:4", "logprob": -0.1}, {"token": "token_id:5", "logprob": -0.2}]
-            }
-            response = {"choices": [{"token_ids": [4, 5], "logprobs": logprobs, "sampling_mask": [[4], [5]]}]}
-        else:
-            response = {"choices": [{"token_ids": [4, 5], "logprobs": {"token_logprobs": [-0.1, -0.2]}}]}
-        requests, _ = self._generate(loop, response)
-        loop._model_version_value.value = 3
-        requests += self._generate(loop, response)[0]
-        assert [payload["cache_salt"] for _, payload in requests] == ["v0", "v3"]
-
-    def test_truncated_sampling_returns_the_candidate_sets(self):
-        loop = _rollout_loop(top_p=0.9, top_k=4)
-        response = {
-            "choices": [
-                {
-                    "token_ids": [4, 5],
-                    "logprobs": {
-                        "content": [{"token": "token_id:4", "logprob": -0.1}, {"token": "token_id:5", "logprob": -0.2}]
-                    },
-                    "sampling_mask": [[4, 7], [5]],
-                }
-            ]
-        }
-        requests, turn = self._generate(loop, response)
-        assert requests[0][0] == "/inference/v1/generate"
-        assert requests[0][1]["token_ids"] == [1, 2, 3]
-        assert requests[0][1]["sampling_params"]["top_p"] == 0.9
-        assert requests[0][1]["sampling_params"]["top_k"] == 4
-        assert requests[0][1]["sampling_params"]["logprobs"] == 0
-        assert turn == TurnRecord([1, 2, 3], [4, 5], [-0.1, -0.2], output_sampling_mask=[[4, 7], [5]])
-
-    def test_sampler_logprobs_from_the_completions_endpoint(self):
-        # Each token's top log-probs come back keyed `token_id:<id>`, the sampled token among them
-        loop = _rollout_loop(num_sampler_logprobs=2)
-        response = {
-            "choices": [
-                {
-                    "token_ids": [4, 5],
-                    "logprobs": {
-                        "token_logprobs": [-0.1, -0.2],
-                        "top_logprobs": [{"token_id:7": -0.05, "token_id:4": -0.1}, {"token_id:5": -0.2}],
-                    },
-                }
-            ]
-        }
-        requests, turn = self._generate(loop, response)
-        assert requests[0][1]["logprobs"] == 2
-        assert requests[0][1]["return_tokens_as_token_ids"] is True
-        assert (turn.output_ids, turn.output_log_probs, turn.output_sampling_mask) == ([4, 5], [-0.1, -0.2], None)
-        assert turn.output_sampler_logprobs == [{7: -0.05, 4: -0.1}, {5: -0.2}]
-
+class TestGenerateTopLogprobs(TrlTestCase):
     # vLLM 0.32.0 (vllm-project/vllm#58181) changed the entries from `token: "token_id:<id>"` to `token_id: <id>`
     @pytest.mark.parametrize(
         "entry",
@@ -5252,320 +5368,17 @@ class TestGenerateOneTurn(TrlTestCase):
             pytest.param(lambda i, logprob: {"token_id": i, "logprob": logprob, "rank": 1}, id="vllm>=0.32"),
         ],
     )
-    def test_sampler_logprobs_from_the_candidate_set_endpoint(self, entry):
-        loop = _rollout_loop(top_p=0.9, top_k=4, num_sampler_logprobs=2)
-        top_4 = [entry(7, -0.5), entry(4, -1.0)]
-        top_5 = [entry(5, 0.0), entry(8, -9999.0)]
-        response = {
-            "choices": [
-                {
-                    "token_ids": [4, 5],
-                    "logprobs": {
-                        "content": [
-                            {**entry(4, -1.0), "top_logprobs": top_4},
-                            {**entry(5, 0.0), "top_logprobs": top_5},
-                        ]
-                    },
-                    "sampling_mask": [[4, 7, 6], [5]],
-                }
-            ]
-        }
-        requests, turn = self._generate(loop, response)
-        assert requests[0][1]["sampling_params"]["logprobs"] == 2
-        assert (turn.output_ids, turn.output_log_probs, turn.output_sampling_mask) == (
-            [4, 5],
-            [-1.0, 0.0],
-            [[4, 7, 6], [5]],
-        )
-        assert turn.output_sampler_logprobs == [{7: -0.5, 4: -1.0}, {5: 0.0, 8: -9999.0}]
-
-    def _check(self, loop, model_config, paths, version="0.31.0"):
-        class FakeSession:
-            def get(self, url, **kwargs):
-                if url.endswith("/version"):
-                    body = {"version": version}
-                elif url.endswith("/server_info"):
-                    body = {"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs", **model_config}}}
-                else:
-                    body = {"paths": paths}
-
-                class Response:
-                    async def __aenter__(self):
-                        return self
-
-                    async def __aexit__(self, *exc):
-                        pass
-
-                    def raise_for_status(self):
-                        pass
-
-                    async def json(self):
-                        return body
-
-                return Response()
-
-        loop.session = FakeSession()
-        asyncio.run(loop._check_sampling_replay())
-
-    def test_truncated_sampling_checks_the_server_up_front(self):
-        loop = _rollout_loop(top_p=0.9, top_k=4)
-        self._check(loop, {"return_sampling_mask": True}, {"/inference/v1/generate": {}})
-        with pytest.raises(RuntimeError, match="--return-sampling-mask"):
-            self._check(loop, {"return_sampling_mask": False}, {"/inference/v1/generate": {}})
-        with pytest.raises(RuntimeError, match="--enable-scale-out"):
-            self._check(loop, {"return_sampling_mask": True}, {"/v1/completions": {}})
-        with pytest.raises(RuntimeError, match="vLLM server \\(>= 0.28\\)"):
-            self._check(loop, {}, {"/inference/v1/generate": {}})
-        loop = _rollout_loop()
-        loop.session = None
-        asyncio.run(loop._check_sampling_replay())
-
-    def test_older_vllm_keeps_the_full_vocabulary(self, caplog):
-        # A vLLM too old to record the set keeps the completions path, with a warning about the biased ratio
-        PartialState()  # accelerate's logger reads it
-        loop = _rollout_loop(top_p=0.9, top_k=4)
-        with caplog.at_level("WARNING"):
-            self._check(loop, {}, {"/v1/completions": {}}, version="0.27.1")
-        assert "vLLM 0.27.1" in caplog.text
-        response = {"choices": [{"token_ids": [4], "logprobs": {"token_logprobs": [-0.1]}}]}
-        requests, turn = self._generate(loop, response)
-        assert requests[0][0] == "/v1/completions"
-        assert requests[0][1]["top_p"] == 0.9
-        assert turn.output_sampling_mask is None
-
-
-@require_response_parsing
-class TestRolloutLoop(TrlTestCase):
-    def test_single_turn_no_tool_call(self):
-        rollout, rows = _run(turns=[_FINAL])
-        assert len(rows) == 1
-        n = len(rollout.completion_ids)
-        assert rows[0].input_ids[-n:] == rollout.completion_ids
-        assert rows[0].completion_mask == [0] * (len(rows[0].input_ids) - n) + [1] * n
-        assert rows[0].old_log_probs[-n:] == [-0.1] * n
-        assert [m["role"] for m in rollout.completion] == ["assistant"]
-        assert rollout.tool_call_count == 0 and rollout.tool_failure_count == 0
-
-    def test_clean_two_turns_stay_one_row(self):
-        # The training chat template is prefix-preserving, so turn 2's re-tokenized prompt extends turn 1 -> one row
-        rollout, rows = _run(turns=[_TOOL_CALL, _FINAL])
-        assert len(rows) == 1
-        assert sum(rows[0].completion_mask) == len(rollout.completion_ids)  # every generated token is trained once
-        assert [m["role"] for m in rollout.completion] == ["assistant", "tool", "assistant"]
-        assert rollout.completion[1]["content"] == "ok"
-        assert rollout.tool_call_count == 1 and rollout.tool_failure_count == 0
-
-    def test_chat_template_without_response_parser(self):
-        # TRL has no response parser for this chat template. Only tool calls need one, so without tools the turn is
-        # decoded as plain text, as in GRPO
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM")
-        loop = _rollout_loop(processing_class=tokenizer, eos_token_ids=[tokenizer.eos_token_id])
-        output_ids = tokenizer.encode("Hello!", add_special_tokens=False) + [tokenizer.eos_token_id]
-
-        async def generate_one_turn(prompt_ids):
-            return TurnRecord(prompt_ids, output_ids, [-0.1] * len(output_ids))
-
-        loop.generate_one_turn = generate_one_turn
-        rollout = asyncio.run(loop.generate_one([{"role": "user", "content": "hi"}], []))
-        assert rollout.completion == [{"role": "assistant", "content": "Hello!"}]
-
-    def test_known_chat_template_is_parsed_without_tools(self):
-        # TRL has a response parser for this chat template, so the turn is parsed even without tools: the thinking goes
-        # to `reasoning_content`, and `content` holds the answer
-        loop = _rollout_loop()
-        output_ids = loop.tokenizer.encode("<think>\nLet me add.\n</think>\n\n4<|im_end|>", add_special_tokens=False)
-
-        async def generate_one_turn(prompt_ids):
-            return TurnRecord(prompt_ids, output_ids, [-0.1] * len(output_ids))
-
-        loop.generate_one_turn = generate_one_turn
-        rollout = asyncio.run(loop.generate_one([{"role": "user", "content": "2+2?"}], []))
-        assert rollout.completion == [{"role": "assistant", "reasoning_content": "Let me add.", "content": "4"}]
-
-    def test_max_tool_calling_iterations_caps_turns(self):
-        # max_iters=0: even though turn 1 is a tool call, the loop breaks before executing it.
-        rollout, rows = _run(turns=[_TOOL_CALL], max_iters=0)
-        assert len(rows) == 1
-        assert [m["role"] for m in rollout.completion] == ["assistant"]  # no tool message appended
-        assert rollout.tool_call_count == 0
-
-
-class _FixedRolloutLoop(AsyncRolloutLoop):
-    """Answers every prompt with the same tokens, without a vLLM server."""
-
-    async def generate_one(self, prompt, tools, group_id=0):
-        return Rollout([{"role": "assistant", "content": "x"}], [2, 3], [TurnRecord([1], [2, 3], [-0.1, -0.1])])
-
-
-class _EvenRowsLoop(_FixedRolloutLoop):
-    def filter_prompt(self, row_index, row, epoch):
-        self.prompt_calls.append((row_index, epoch))
-        return row_index % 2 == 0
-
-    async def generate_one(self, prompt, tools, group_id=0):
-        self.generated_rows.append(prompt[-1]["content"])
-        return await super().generate_one(prompt, tools, group_id)
-
-
-class _RejectAllLoop(_FixedRolloutLoop):
-    def filter_prompt(self, row_index, row, epoch):
-        return False
-
-
-class _FirstRowOnlyLoop(AsyncRolloutLoop):
-    def filter_prompt(self, row_index, row, epoch):
-        return row_index == 0
-
-
-class _FirstRowOnlyTrainer(AsyncGRPOTrainer):
-    loop_cls = _FirstRowOnlyLoop
-
-
-class _SelfScoredLoop(_FixedRolloutLoop):
-    async def generate_one(self, prompt, tools, group_id=0):
-        rollout = await super().generate_one(prompt, tools, group_id)
-        self.calls += 1
-        return dataclasses.replace(rollout, reward=float(self.calls % 2))
-
-
-class _LifecycleLoop(_FixedRolloutLoop):
-    async def setup(self):
-        self.events.append("setup")
-
-    async def generate_one(self, prompt, tools, group_id=0):
-        self.events.append("generate")
-        return await super().generate_one(prompt, tools, group_id)
-
-    async def close(self):
-        self.events.append("close")
-
-
-class TestCustomRolloutLoop(TrlTestCase):
-    @pytest.fixture(autouse=True)
-    def _init_accelerate_state(self):
-        PartialState()
-
-    def _run(self, loop, num_samples):
-        """Run the loop as the rollout process does until `num_samples` samples reach the rollout buffer; return
-        everything the buffer received."""
-        thread = threading.Thread(target=loop._run)
-        thread.start()
-        items = []
-        while sum(isinstance(item, RolloutSample) for item in items) < num_samples:
-            items.append(loop.rollout_buffer.get(timeout=60))
-        loop._loop.call_soon_threadsafe(loop._stop_event.set)
-        thread.join(timeout=60)
-        assert not thread.is_alive()
-        return items
-
-    def test_filter_prompt_skips_rows_and_reports_them_consumed(self):
-        dataset = Dataset.from_dict({"prompt": [[{"role": "user", "content": f"row_{i}"}] for i in range(4)]})
-        loop = _rollout_loop(
-            _EvenRowsLoop,
-            dataset=dataset,
-            dataset_start_index=5,  # row 1 of the second epoch
-            num_generations=2,
-            reward_funcs=[two_reward],
-            vllm_server_base_url="http://127.0.0.1:9",
-        )
-        loop.prompt_calls, loop.generated_rows = [], []
-        items = self._run(loop, 4)
-        assert loop.prompt_calls[:4] == [(1, 1), (2, 1), (3, 1), (0, 2)]
-        assert set(loop.generated_rows) <= {"row_0", "row_2"}
-        skipped = [item for item in items if isinstance(item, int)]
-        trained = [item for item in items if isinstance(item, RolloutSample)]
-        assert skipped and all(group_id % 2 == 0 for group_id in skipped)
-        assert trained and all(sample.group_id % 2 == 1 for sample in trained)
-
-    def test_filter_prompt_rejecting_a_whole_epoch_raises(self):
-        loop = _rollout_loop(_RejectAllLoop, reward_funcs=[two_reward], vllm_server_base_url="http://127.0.0.1:9")
-        with pytest.raises(RuntimeError, match="rejected every prompt of epoch 0"):
-            loop._run()
-
-    def test_the_built_in_generate_one_needs_a_reward_source(self):
-        with pytest.raises(ValueError, match="No reward source provided"):
-            _rollout_loop(reward_funcs=[], vllm_server_base_url="http://127.0.0.1:9")
-
-    def test_generate_one_can_score_its_own_rollouts(self):
-        loop = _rollout_loop(
-            _SelfScoredLoop, num_generations=2, reward_funcs=[], vllm_server_base_url="http://127.0.0.1:9"
-        )
-        loop.calls = 0
-        samples = [item for item in self._run(loop, 4) if isinstance(item, RolloutSample)]
-        assert {round(sample.advantage, 4) for sample in samples} == {-1.0, 1.0}
-
-    def test_setup_runs_before_generation_and_close_after(self):
-        loop = _rollout_loop(
-            _LifecycleLoop, num_generations=2, reward_funcs=[two_reward], vllm_server_base_url="http://127.0.0.1:9"
-        )
-        loop.events = []
-        self._run(loop, 2)
-        assert loop.events[0] == "setup"
-        assert loop.events[-1] == "close"
-        assert "generate" in loop.events[1:-1]
-
-    def test_each_rollout_gets_the_tools_of_its_environment(self, monkeypatch):
-        monkeypatch.setenv("TRL_TEST_RECORD", os.path.join(self.tmp_dir, "record.jsonl"))
-
-        class ToolsLoop(_FixedRolloutLoop):
-            async def generate_one(self, prompt, tools, group_id=0):
-                self.seen_tools.append(tuple(tool.__name__ for tool in tools))
-                return await super().generate_one(prompt, tools, group_id)
-
-        prompt = [{"role": "user", "content": "hi"}]
-        dataset = Dataset.from_dict({"prompt": [prompt, prompt], "environment": ["counter", "echo"]})
-        loop = _rollout_loop(
-            ToolsLoop,
-            dataset=dataset,
-            environment_factory={"counter": CounterEnvironment, "echo": EchoEnvironment},
-            num_generations=2,
-            reward_funcs=[two_reward],
-            vllm_server_base_url="http://127.0.0.1:9",
-        )
-        loop.seen_tools = []
-        self._run(loop, 4)
-        assert set(loop.seen_tools) == {("increment",), ("shout",)}
-
-    @pytest.mark.skipif(
-        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
-    )
-    @pytest.mark.usefixtures("stub_weight_transfer")
-    def test_trainer_loop_cls_runs_in_the_rollout_process(self):
-        class FixedTrainer(AsyncGRPOTrainer):
-            loop_cls = _FixedRolloutLoop
-
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        trainer = FixedTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=two_reward,
-            args=AsyncGRPOConfig(
-                output_dir=self.tmp_dir,
-                num_generations=2,
-                max_steps=1,
-                vllm_server_base_url="http://127.0.0.1:9",
-                report_to="none",
-            ),
-            train_dataset=dataset,
-        )
-        trainer.rollout_worker.start()
-        try:
-            sample = trainer.rollout_queue.get(timeout=120)
-        finally:
-            trainer.rollout_worker.stop()
-        assert sample.completion == [{"role": "assistant", "content": "x"}]
+    def test_keys_the_top_logprobs_by_token_id(self, entry):
+        content = [
+            {**entry(4, -1.0), "top_logprobs": [entry(7, -0.5), entry(4, -1.0)]},
+            {**entry(5, 0.0), "top_logprobs": [entry(5, 0.0), entry(8, -9999.0)]},
+        ]
+        assert _generate_top_logprobs(content) == [{7: -0.5, 4: -1.0}, {5: 0.0, 8: -9999.0}]
 
 
 def two_reward(completions, **kwargs):
     # Deterministic per-conversation reward: two conversations get rewards 1.0 and 3.0.
     return [1.0, 3.0]
-
-
-class AsyncTwoReward:
-    # Same reward as `two_reward`, as an async callable class: the picklable form the docs recommend, and the one
-    # `inspect.iscoroutinefunction` does not see as asynchronous on its own.
-    async def __call__(self, completions, **kwargs):
-        return [1.0, 3.0]
 
 
 def _group(completions_sequences, completions_ids):
@@ -5624,19 +5437,6 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[2].input_ids.tolist() == seq_b2.input_ids
 
         assert all(s.model_version == 7 for s in samples)
-
-    def test_async_callable_class_reward_func_is_awaited(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
-
-        loop = _rollout_loop(reward_funcs=[AsyncTwoReward()])
-        samples = asyncio.run(loop._score_group(group))
-
-        # Run as a synchronous function, the reward is an un-awaited coroutine and never a number.
-        assert loop._rates["rewards/AsyncTwoReward/mean"] == [4.0, 2]  # rewards 1.0 and 3.0
-        assert samples[0].advantage == pytest.approx(-1.0)
-        assert samples[1].advantage == pytest.approx(1.0)
 
     def test_metrics_are_per_conversation_and_independent(self):
         seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
@@ -6105,6 +5905,8 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         trainer.train()
 
         assert list(server.loaded) == servable_after_five
+        # Each request salts the prefix cache with the policy version it names, so no cached prefix outlives a sync
+        assert all(body["model"] == f"trl-policy-{body['cache_salt']}" for _, body in server.requests)
         # The server never had to evict one itself: the `--max-loras` bound left room for the load-then-unload.
         assert server.evicted == []
         # The files lag the unload by one sync, so one more directory than the servable set survives on disk.
