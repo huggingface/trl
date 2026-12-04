@@ -2147,6 +2147,14 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         ),
     ),
     pytest.param(
+        "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+        id="qwen4-moe",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.26.0"),
+            reason="Qwen4 models were introduced in transformers-5.26.0",
+        ),
+    ),
+    pytest.param(
         "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
         id="muse-spark",
         marks=pytest.mark.skipif(
@@ -2312,6 +2320,14 @@ class TestAddFusedLMHeadLoss:
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.16.0"),
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
         ],
