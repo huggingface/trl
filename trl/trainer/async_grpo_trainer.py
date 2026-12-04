@@ -366,7 +366,7 @@ TREE_ATTENTION = "tree_fa3"
 
 
 def tree_attn_implementation(config) -> str:
-    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp), tree attention otherwise."""
+    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
     layer_types = getattr(config.get_text_config(), "layer_types", None) or []
     return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
@@ -3176,8 +3176,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             raise ValueError(
                 f"{type(model).__name__} has {sorted(layer_types)} layers. Tree packing routes attention, "
                 "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions, Inkling 2's hybrid layers "
-                "and Qwen4-Exp's indexed attention along each sample's own path; any other recurrent or convolutional "
-                "layer would scan across samples."
+                "and Qwen4-Exp's and Qwen4-MoE's indexed attention along each sample's own path; any other recurrent "
+                "or convolutional layer would scan across samples."
             )
         if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
             raise ValueError(
@@ -3217,8 +3217,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
             if not patch_tree_qwen4_exp(model):
                 raise ValueError(
-                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's, the only indexed attention "
-                    "layers tree packing routes along each sample's own path."
+                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
+                    "indexed attention layers tree packing routes along each sample's own path."
                 )
         # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
         # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.

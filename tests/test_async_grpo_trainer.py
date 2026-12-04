@@ -4425,6 +4425,10 @@ _QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.26.0"),
     reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
 )
+_QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.26.0"),
+    reason="Qwen4-MoE was introduced in transformers-5.26.0",
+)
 
 
 _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
@@ -4466,6 +4470,13 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             {"dtype": torch.float32},
             id="qwen4-exp",
             marks=_QWEN4_EXP_BEFORE_5_26,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+            # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
+            {"dtype": torch.float32},
+            id="qwen4-moe",
+            marks=_QWEN4_MOE_BEFORE_5_26,
         ),
         pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", {}, id="nemotron3-nano"),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", {}, id="lfm2", marks=_LFM2_CONV_BEFORE_5_22),
