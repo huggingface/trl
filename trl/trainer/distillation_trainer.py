@@ -908,10 +908,6 @@ class DistillationTrainer(_BaseTrainer):
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
         self._multi_teacher = isinstance(teacher_model, dict)
-        if self._multi_teacher and self._is_vlm:
-            raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
-            )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -2280,6 +2276,18 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
+            teacher_multimodal_inputs = multimodal_inputs
+            if self._multi_teacher:
+                # Select the teacher's rows of the multimodal fields, the way `_prepare_inputs` shuffles them
+                batch = {
+                    k: inputs[k] for k in (*multimodal_keys, "num_images", "num_tiles") if inputs.get(k) is not None
+                }
+                batch = split_pixel_values_by_grid(batch)
+                batch = {
+                    k: v[scored] if isinstance(v, torch.Tensor) else [v[i] for i in scored] for k, v in batch.items()
+                }
+                batch = unsplit_pixel_values_by_grid(batch)
+                teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
@@ -2294,7 +2302,7 @@ class DistillationTrainer(_BaseTrainer):
                     input_ids[scored],
                     attention_mask[scored],
                     logits_to_keep,
-                    **multimodal_inputs,
+                    **teacher_multimodal_inputs,
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
