@@ -2587,7 +2587,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
     @require_response_parsing
-    @require_response_parsing
     def test_environment_calls_run_off_the_event_loop_and_are_timed(self, make_vllm_server, monkeypatch):
         # The rollout worker's event loop runs on its main thread: a blocking environment call made there would stall
         # every other rollout
@@ -2631,6 +2630,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             values = [log[key] for log in trainer.state.log_history if key in log]
             assert values and min(values) >= 0.02, key
 
+    @require_response_parsing
     def test_train_with_environment_owned_reward(self, make_vllm_server):
         # Same setup as `test_train_with_environment_factory`, but the environment owns the reward via a `get_reward`
         # method and no `reward_funcs` is passed. The reward equals the final counter, so the 3 generations
