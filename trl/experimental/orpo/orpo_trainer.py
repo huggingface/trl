@@ -736,7 +736,7 @@ class ORPOTrainer(_BaseTrainer):
         per_token_logps = selective_log_softmax(logits, labels)
 
         if average_log_prob:
-            return (per_token_logps * loss_mask).sum(-1) / loss_mask.sum(-1)
+            return (per_token_logps * loss_mask).sum(-1) / loss_mask.sum(-1).clamp_min(1)
         else:
             return (per_token_logps * loss_mask).sum(-1)
 
