@@ -905,6 +905,7 @@ class AsyncRolloutLoop:
         score_queue_maxsize: int = 16,
         lora_name: str | None = None,
         dataset_start_index: int = 0,
+        consumed_groups: list[int] | None = None,
         max_dropped_groups: int | None = None,
     ):
         self.config = config
@@ -918,6 +919,7 @@ class AsyncRolloutLoop:
         if dataset_start_index > 0:
             self._epoch, self._row_index = divmod(dataset_start_index, len(dataset))
             self._dataset_iter = iter(dataset.select(range(self._row_index, len(dataset))))
+        self._consumed_groups = set(consumed_groups or [])
         self.reward_funcs = reward_funcs
         self.reward_func_names = [get_callable_name(f) for f in reward_funcs]
         self.tokenizer = processing_class
@@ -1269,7 +1271,8 @@ class AsyncRolloutLoop:
                     if starts_group and not self._fits_token_allowance():
                         break
                     group_id, row_index, row = next(work_iter)
-                    if row is None:  # rejected by filter_prompt: the trainer counts it as consumed
+                    # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
+                    if row is None:
                         self._put_in_buffer(group_id)
                         await asyncio.sleep(0)
                         continue
@@ -1642,7 +1645,7 @@ class AsyncRolloutLoop:
 
     def _repeat_iterator(self) -> Iterator[tuple[int, int, dict[str, Any] | None]]:
         """Yield `(group_id, row_index, row)` once per generation of each prompt, or `(group_id, row_index, None)` once
-        for a prompt that `filter_prompt` rejects."""
+        for a prompt that `filter_prompt` rejects or that was consumed before the resume."""
         group_id = 0
         accepted_in_epoch = self._row_index > 0
         while True:
@@ -1658,7 +1661,10 @@ class AsyncRolloutLoop:
                 self._row_index, self._epoch = 0, self._epoch + 1
                 accepted_in_epoch = False
                 row = next(self._dataset_iter)
-            if self.filter_prompt(self._row_index, row, self._epoch):
+            if group_id in self._consumed_groups:
+                accepted_in_epoch = True
+                yield group_id, self._row_index, None
+            elif self.filter_prompt(self._row_index, row, self._epoch):
                 accepted_in_epoch = True
                 for _ in range(self.config.num_generations):
                     yield group_id, self._row_index, row
@@ -4119,9 +4125,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             consumed = self._trained_groups | self._dropped_groups
             first_unconsumed = next(g for g in itertools.count() if g not in consumed)
             prompt_index = self.rollout_worker._loop_kwargs["dataset_start_index"] + first_unconsumed
+            consumed_groups = sorted(g - first_unconsumed for g in consumed if g > first_unconsumed)
             # `model_version` rides along so adapter names keep counting across a resume: restarting at v1 would
             # republish a different adapter under a name a still-running server already holds.
-            rollout_state = {"prompt_index": prompt_index, "model_version": self.model_version}
+            rollout_state = {
+                "prompt_index": prompt_index,
+                "consumed_groups": consumed_groups,
+                "model_version": self.model_version,
+            }
             with open(os.path.join(checkpoint_dir, "rollout_state.json"), "w", encoding="utf-8") as f:
                 json.dump(rollout_state, f)
         super()._save_checkpoint(model, trial)
@@ -4132,6 +4143,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Always reset first so a stale value from a prior train() call is never carried over.
         if self.accelerator.is_main_process:
             self.rollout_worker._loop_kwargs["dataset_start_index"] = 0
+            self.rollout_worker._loop_kwargs["consumed_groups"] = []
             self._groups_before_resume = 0
             resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
             if resume_from_checkpoint is not None:
@@ -4148,6 +4160,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)
                     self.rollout_worker._loop_kwargs["dataset_start_index"] = rollout_state["prompt_index"]
+                    self.rollout_worker._loop_kwargs["consumed_groups"] = rollout_state.get("consumed_groups", [])
+                    self._dropped_groups.update(rollout_state.get("consumed_groups", []))
                     self._groups_before_resume = rollout_state["prompt_index"]
                     # Older checkpoints predate this field; resuming from one restarts numbering at v1, which is
                     # only safe against a freshly started server.
