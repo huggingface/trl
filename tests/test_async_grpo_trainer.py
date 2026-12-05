@@ -43,9 +43,16 @@ from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, load_dataset
 from packaging.version import Version
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, PreTrainedModel
+from transformers import (
+    AttentionInterface,
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+    PreTrainedModel,
+)
 from transformers.testing_utils import torch_device
-from transformers.utils import is_peft_available
+from transformers.utils import is_flash_attn_2_available, is_peft_available
 
 
 pytest.importorskip("transformers", minversion="5.2.0")
@@ -73,6 +80,7 @@ from trl.trainer.async_grpo_trainer import (
     _iter_vllm_named_params,
     _reduce_metric,
     _spawn_stop_watcher,
+    register_tree_attention,
     round_lora_rank,
     save_lora_adapter,
     select_adapter_sync,
@@ -95,6 +103,14 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PrefixTuningConfig, get_peft_model
+
+
+if torch.version.hip:
+    _DEFAULT_ATTN_IMPLEMENTATION = "kernels-community/aiter-flash-attn@v2"
+elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+    _DEFAULT_ATTN_IMPLEMENTATION = "kernels-community/flash-attn4@v1"
+else:
+    _DEFAULT_ATTN_IMPLEMENTATION = "kernels-community/flash-attn3"
 
 
 # Tree packing refuses gated DeltaNet layers (Qwen3.5) before transformers 5.15 (see #8406)
@@ -1224,9 +1240,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             assert trainer.train_dataset is train_dataset
 
     def test_train_model(self, make_vllm_server):
-        model = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32", attn_implementation="eager"
-        )
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32", attn_implementation="eager")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = AsyncGRPOConfig(
@@ -1235,7 +1250,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            vllm_server_base_url=make_vllm_server(model_id).url,
             report_to="none",
         )
         trainer = AsyncGRPOTrainer(
@@ -2925,6 +2940,120 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             assert torch.equal(module.get_base_layer().weight.full_tensor(), base_weights[name]), name
 
     @pytest.mark.parametrize(
+        "attn_implementation",
+        [
+            None,
+            pytest.param(
+                "flash_attention_2",
+                marks=pytest.mark.skipif(not is_flash_attn_2_available(), reason="Flash Attention 2 is not installed"),
+            ),
+            _DEFAULT_ATTN_IMPLEMENTATION,
+        ],
+    )
+    @pytest.mark.parametrize("gradient_checkpointing", [True, False])
+    def test_train_with_attention_backend(self, attn_implementation, gradient_checkpointing, make_vllm_server):
+        """An explicit kernel choice must retain tree packing and perform real optimizer updates."""
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        server = make_vllm_server(model_id)
+        model_init_kwargs = {"dtype": torch.bfloat16, "attn_implementation": attn_implementation}
+        args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            model_init_kwargs=model_init_kwargs.copy(),
+            gradient_checkpointing=gradient_checkpointing,
+            learning_rate=0.01,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_steps=2,
+            max_completion_length=8,
+            vllm_server_base_url=server.url,
+            save_strategy="no",
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model=model_id,
+            reward_funcs=str_length_reward,
+            args=args,
+            train_dataset=dataset,
+        )
+        assert trainer.attn_implementation == (attn_implementation or _DEFAULT_ATTN_IMPLEMENTATION)
+        initial = {name: param.clone() for name, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.global_step == 2
+        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
+        assert any(not torch.equal(initial[name], param) for name, param in trainer.model.named_parameters())
+        assert all(torch.isfinite(param).all() for param in trainer.model.parameters())
+        assert args.model_init_kwargs == model_init_kwargs
+
+    @pytest.mark.parametrize("attn_implementation", ["sdpa", "eager"])
+    def test_sequence_attention_cannot_replace_the_tree_wrapper(self, attn_implementation):
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError):
+            AsyncGRPOTrainer(
+                model=model_id,
+                reward_funcs=str_length_reward,
+                args=AsyncGRPOConfig(
+                    output_dir=self.tmp_dir,
+                    model_init_kwargs={"attn_implementation": attn_implementation},
+                    report_to="none",
+                ),
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.skipif(not is_flash_attn_2_available(), reason="Flash Attention 2 is not installed")
+    @pytest.mark.parametrize("fa2_first", [True, False])
+    @pytest.mark.usefixtures("stub_weight_transfer")
+    def test_backend_selection_is_per_trainer(self, fa2_first):
+        """Interleaved Trainers must preserve their backend and tree loss/gradients."""
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        default_backend = _DEFAULT_ATTN_IMPLEMENTATION
+        backends = ["flash_attention_2", default_backend]
+        if not fa2_first:
+            backends.reverse()
+        samples = [
+            _tree_sample([101, 102, 103, 201, 202], n_prompt=3, advantage=1.0),
+            _tree_sample([101, 102, 103, 301, 302], n_prompt=3, advantage=-1.0),
+        ]
+        for sample in samples:
+            sample["old_log_probs"][:] = -12.0
+        batch = DataCollatorForRollout(pad_token_id=0)([[_tree_row(samples)]])
+        trainers, losses, grads = [], [], []
+        for index, backend in enumerate([*backends, backends[0]]):
+            if index < 2:
+                trainer = AsyncGRPOTrainer(
+                    model=model_id,
+                    reward_funcs=str_length_reward,
+                    args=AsyncGRPOConfig(
+                        output_dir=os.path.join(self.tmp_dir, str(index)),
+                        model_init_kwargs={"dtype": torch.bfloat16, "attn_implementation": backend},
+                        report_to="none",
+                    ),
+                    train_dataset=dataset,
+                )
+                trainer.current_gradient_accumulation_steps = 1
+                trainer.model.to(torch_device).eval()
+                trainers.append(trainer)
+            else:
+                trainer = trainers[0]
+            assert trainer.attn_implementation == backend
+            assert trainer.model.config._attn_implementation == TREE_ATTENTION
+            trainer.model.zero_grad()
+            loss = trainer.compute_loss(trainer.model, {key: value.to(torch_device) for key, value in batch.items()})
+            loss.backward()
+            losses.append(loss.detach().float())
+            grads.append(
+                torch.cat([p.grad.float().flatten() for p in trainer.model.parameters() if p.grad is not None])
+            )
+
+        for index in (1, 2):
+            torch.testing.assert_close(losses[0], losses[index], atol=1e-3, rtol=1e-3)
+            assert (grads[0] - grads[index]).norm() < 5e-2 * grads[0].norm()
+
+    @pytest.mark.parametrize(
         ("temperature", "logprobs_mode", "top_k", "score_centering"),
         [
             (0.7, "processed_logprobs", 0, True),
@@ -4247,6 +4376,18 @@ class TestTreePacking(TrlTestCase):
         _tree_sample([101, 102, 103, 201, 202, 401], n_prompt=3, advantage=0.5),
     ]
 
+    def test_registration_preserves_standard_attention(self):
+        sdpa_attention = AttentionInterface()["sdpa"]
+        fa2_attention = AttentionInterface()["flash_attention_2"]
+
+        register_tree_attention()
+        tree_attention = AttentionInterface()[TREE_ATTENTION]
+        register_tree_attention()
+
+        assert AttentionInterface()[TREE_ATTENTION] is tree_attention
+        assert AttentionInterface()["sdpa"] is sdpa_attention
+        assert AttentionInterface()["flash_attention_2"] is fa2_attention
+
     def test_shared_prefixes_are_forwarded_once(self):
         row = _tree_row(self.ROWS).pack()
 
@@ -4428,6 +4569,8 @@ class TestTreePacking(TrlTestCase):
             assert all(len(group) > 0 for group in micro_batch)
 
 
+_FA2_AVAILABLE = pytest.mark.skipif(not is_flash_attn_2_available(), reason="Flash Attention 2 is not installed")
+
 _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.22.0"),
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
@@ -4451,27 +4594,30 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
 @require_torch_accelerator
 @pytest.mark.usefixtures("stub_weight_transfer")
 @pytest.mark.parametrize(
-    ("model_id", "model_init_kwargs"),
+    ("model_id", "model_init_kwargs", "attn_implementation"),
     [
-        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", {}, id="qwen2.5"),
-        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", {}, id="qwen3"),
-        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", {}, id="qwen3-moe"),
-        pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", {}, id="qwen3-vl"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", {}, None, id="qwen2.5"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", {}, None, id="qwen3"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", {}, None, id="qwen3-moe"),
+        pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", {}, None, id="qwen3-vl"),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
             {},
+            None,
             id="qwen3.5-think",
             marks=_GATED_DELTANET_BEFORE_5_15,
         ),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
             {},
+            None,
             id="qwen3.8",
             marks=_GATED_DELTANET_BEFORE_5_15,
         ),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
             {},
+            None,
             id="qwen3.6-moe",
             marks=_GATED_DELTANET_BEFORE_5_15,
         ),
@@ -4479,6 +4625,7 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
             # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
             {"dtype": torch.float32},
+            None,
             id="qwen4-exp",
             marks=_QWEN4_EXP_BEFORE_5_26,
         ),
@@ -4486,24 +4633,32 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
             # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
             {"dtype": torch.float32},
+            None,
             id="qwen4-moe",
             marks=_QWEN4_MOE_BEFORE_5_26,
         ),
-        pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", {}, id="nemotron3-nano"),
-        pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", {}, id="lfm2", marks=_LFM2_CONV_BEFORE_5_22),
-        pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM-2.5", {}, id="lfm2.5", marks=_LFM2_CONV_BEFORE_5_22),
+        pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", {}, None, id="nemotron3-nano"),
+        pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", {}, None, id="lfm2", marks=_LFM2_CONV_BEFORE_5_22),
         pytest.param(
-            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5", {}, id="lfm2.5-moe", marks=_LFM2_CONV_BEFORE_5_22
+            "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5", {}, None, id="lfm2.5", marks=_LFM2_CONV_BEFORE_5_22
         ),
-        pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", {}, id="qwen2-vl"),
-        pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, id="qwen2.5-vl"),
-        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", {}, id="llama3.1"),
-        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", {}, id="llama3.2"),
-        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", {}, id="mistral0.2"),
-        pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", {}, id="gemma"),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+            {},
+            None,
+            id="lfm2.5-moe",
+            marks=_LFM2_CONV_BEFORE_5_22,
+        ),
+        pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", {}, None, id="qwen2-vl"),
+        pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, None, id="qwen2.5-vl"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", {}, None, id="llama3.1"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", {}, None, id="llama3.2"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", {}, None, id="mistral0.2"),
+        pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", {}, None, id="gemma"),
         pytest.param(
             "trl-internal-testing/tiny-Gemma2ForCausalLM",
             {"sliding_window": 16},
+            None,
             id="gemma2",
             marks=[
                 pytest.mark.skipif(
@@ -4515,10 +4670,11 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
                 ),
             ],
         ),
-        pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", {}, id="gemma3"),
+        pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", {}, None, id="gemma3"),
         pytest.param(
             "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
             {},
+            None,
             id="gemma4",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.5.0"),
@@ -4529,6 +4685,7 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
+            None,
             id="inkling2",
             marks=_INKLING2_BEFORE_5_24,
         ),
@@ -4536,12 +4693,14 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
+            None,
             id="inkling2-loop",
             marks=_INKLING2_BEFORE_5_24,
         ),
         pytest.param(
             "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
             {},
+            None,
             id="deepseek-v3",
             marks=pytest.mark.skipif(
                 torch.version.hip is not None
@@ -4549,23 +4708,67 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
                 reason="DeepSeek's MLA has a V head dim different from Q/K, which FlashAttention-3 supports on Hopper only",
             ),
         ),
-        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", {}, id="glm4-moe"),
-        pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", {}, id="phi3.5"),
-        pytest.param("trl-internal-testing/tiny-CohereForCausalLM", {}, id="cohere"),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", {}, None, id="glm4-moe"),
+        pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", {}, None, id="phi3.5"),
+        pytest.param("trl-internal-testing/tiny-CohereForCausalLM", {}, None, id="cohere"),
         pytest.param(
             "trl-internal-testing/tiny-Cohere2ForCausalLM",
             {"sliding_window": 16},
+            None,
             id="cohere2",
         ),
         pytest.param(
             "trl-internal-testing/tiny-Olmo3ForCausalLM",
             {"sliding_window": 16},
+            None,
             id="olmo3",
         ),
-        pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", {}, id="smolvlm"),
-        pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", {}, id="llava"),
-        pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", {}, id="idefics3"),
-        pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", {}, id="internvl"),
+        pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", {}, None, id="smolvlm"),
+        pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", {}, None, id="llava"),
+        pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", {}, None, id="idefics3"),
+        pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", {}, None, id="internvl"),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            {},
+            "flash_attention_2",
+            id="qwen2.5-fa2",
+            marks=_FA2_AVAILABLE,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Gemma2ForCausalLM",
+            {"sliding_window": 16},
+            "flash_attention_2",
+            id="gemma2-fa2",
+            marks=_FA2_AVAILABLE,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            {},
+            "flash_attention_2",
+            id="qwen3-moe-fa2",
+            marks=_FA2_AVAILABLE,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            {},
+            "flash_attention_2",
+            id="qwen3-vl-fa2",
+            marks=_FA2_AVAILABLE,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+            {},
+            "flash_attention_2",
+            id="qwen3.5-think-fa2",
+            marks=[_FA2_AVAILABLE, _GATED_DELTANET_BEFORE_5_15],
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+            {},
+            "flash_attention_2",
+            id="deepseek-v3-fa2",
+            marks=_FA2_AVAILABLE,
+        ),
     ],
 )
 class TestTreePackingParity(TrlTestCase):
@@ -4590,14 +4793,17 @@ class TestTreePackingParity(TrlTestCase):
         return samples
 
     @pytest.mark.parametrize("truncated", [False, True], ids=["full-vocab", "truncated-sampling"])
-    def test_loss_and_grads_match_each_sample_alone(self, model_id, model_init_kwargs, truncated):
+    def test_loss_and_grads_match_each_sample_alone(self, model_id, model_init_kwargs, attn_implementation, truncated):
+        model_init_kwargs = {"dtype": torch.bfloat16, **model_init_kwargs}
+        if attn_implementation is not None:
+            model_init_kwargs["attn_implementation"] = attn_implementation
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncGRPOTrainer(
             model=model_id,
             reward_funcs=str_length_reward,
             args=AsyncGRPOConfig(
                 output_dir=self.tmp_dir,
-                model_init_kwargs={"dtype": torch.bfloat16, **model_init_kwargs},
+                model_init_kwargs=model_init_kwargs,
                 router_aux_loss_coef=0.0,
                 report_to="none",
             ),
@@ -4613,18 +4819,16 @@ class TestTreePackingParity(TrlTestCase):
                 torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
-        # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
-        # attention for the relative bias and sinks.
-        inkling2 = model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}
-        if inkling2:
+        # The per-sample reference uses the same backend as the tree adapter.
+        reference = attn_implementation or _DEFAULT_ATTN_IMPLEMENTATION
+        # Models whose attention selects its own keys (Qwen4-Exp) tree-pack under sdpa, and the reference is sdpa too
+        if tree_attn_implementation(model.config) == "sdpa":
+            reference = "sdpa"
+        assert trainer.attn_implementation == reference
+        # Inkling 2 uses eager attention for the relative bias and sinks.
+        if model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}:
             model.activation_checkpointing_enable()
             reference = "eager"
-        elif torch.version.hip:
-            reference = "kernels-community/aiter-flash-attn@v2"
-        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-            reference = "kernels-community/flash-attn4"
-        else:
-            reference = "kernels-community/flash-attn3"
         packed = collator([[_tree_row(samples)]])
         alone = [DataCollatorForRollout(pad_token_id=0)([[_tree_row([sample])]]) for sample in samples]
         for batch in alone:
@@ -4640,9 +4844,6 @@ class TestTreePackingParity(TrlTestCase):
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        # Models whose attention selects its own keys (Qwen4-Exp) tree-pack under sdpa, and the reference is sdpa too
-        if tree_attn_implementation(model.config) == "sdpa":
-            reference = "sdpa"
         packed_loss, packed_grads = run([packed])
         # Models that refuse Flash Attention take it on their language model (#8400)
         (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
