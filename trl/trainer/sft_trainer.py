@@ -1432,6 +1432,7 @@ class SFTTrainer(_BaseTrainer):
                 def tokenize_fn(example, processing_class, dataset_text_field, assistant_only_loss, chat_template):
                     tools = example.get("tools")
                     tools = json.loads(tools) if isinstance(tools, str) else tools
+                    tools = tools or None  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
                     apply_chat_template_kwargs = {
                         "chat_template": chat_template,
                         "tools": tools,
