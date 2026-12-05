@@ -623,6 +623,9 @@ class SDFTTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         if mode == "train":
             generate_every = self.args.steps_per_generation * self.num_iterations
+            # On resume, the Trainer skips the batches already trained on, so start at the same point of the block
+            if self._buffered_inputs is None and not self.args.ignore_data_skip:
+                self._step = self.state.global_step * self.args.gradient_accumulation_steps
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 buffered_batch = self._prepare_training_batch(generation_batch)
                 self._buffered_inputs = split_tensor_dict(buffered_batch, self.args.steps_per_generation)
