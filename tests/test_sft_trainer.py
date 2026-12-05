@@ -2052,6 +2052,17 @@ class TestSFTTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # The trainer's own metrics keep the dataset name too, so each dataset's are reported separately.
+            # See https://github.com/huggingface/trl/issues/8307.
+            assert not [
+                key
+                for key in metrics
+                if key.startswith("eval_") and not key.startswith(("eval_data1_", "eval_data2_"))
+            ]
+            data1_keys = {key.removeprefix("eval_data1_") for key in metrics if key.startswith("eval_data1_")}
+            data2_keys = {key.removeprefix("eval_data2_") for key in metrics if key.startswith("eval_data2_")}
+            assert data1_keys == data2_keys
+            assert "entropy" in data1_keys
 
     def test_train_with_metric_for_best_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
@@ -2199,6 +2210,25 @@ class TestSFTTrainer(TrlTestCase):
             trainer.train()
 
         assert trainer.state.log_history[-2]["eval_my_metric"] == 0.123
+
+    def test_evaluate_with_compute_metrics_runtime_key(self):
+        # A `compute_metrics` key ending in "_runtime" must not be taken for the prefix of the trainer's own metrics.
+        # See https://github.com/huggingface/trl/issues/8307.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
+
+        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset["train"],
+            compute_metrics=lambda eval_pred: {"decode_runtime": 1.0},
+        )
+
+        with pytest.warns(FutureWarning, match="`return_outputs=True`"):
+            metrics = trainer.evaluate(eval_dataset={"data1": dataset["test"]})
+
+        assert metrics["eval_data1_decode_runtime"] == 1.0
+        assert "eval_data1_entropy" in metrics
 
     def test_train_with_compute_loss_func(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
