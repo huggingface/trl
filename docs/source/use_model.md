@@ -2,7 +2,7 @@
 
 Once you have trained a model using either the SFTTrainer or DPOTrainer, you will have a fine-tuned model that can be used for text generation. In this section, we'll walk through the process of loading the fine-tuned model and generating text. If you need to run an inference server with the trained model, you can explore libraries such as [`text-generation-inference`](https://github.com/huggingface/text-generation-inference).
 
-## Load and Generate
+## Load and generate
 
 If you have fine-tuned a model fully, meaning without the use of PEFT you can simply load it like any other language model in transformers:
 
@@ -31,7 +31,7 @@ pipe = pipeline("text-generation", model=model_name_or_path)
 print(pipe("This movie was really")[0]["generated_text"])
 ```
 
-## Use Adapters PEFT
+## Use adapters PEFT
 
 ```python
 from peft import PeftConfig, PeftModel
