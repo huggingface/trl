@@ -1120,7 +1120,7 @@ class DPOTrainer(_BaseTrainer):
             if is_peft_model(self.model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, DPOTrainer does not keep a separate reference model in memory; instead, it recovers "
+                    "With PEFT, `DPOTrainer` does not keep a separate reference model in memory; instead, it recovers "
                     "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
                     "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
                     "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
@@ -1295,7 +1295,7 @@ class DPOTrainer(_BaseTrainer):
     def _precompute_ref_logps(self, dataset: Dataset, name: str, batch_size: int) -> Dataset:
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "`precompute_ref_log_probs=True` is not supported with IterableDataset. Please use a map-style "
+                "`precompute_ref_log_probs=True` is not supported with `IterableDataset`. Please use a map-style "
                 "Dataset or set `precompute_ref_log_probs=False`."
             )
         model_hash = self._precompute_model_hash
@@ -1505,7 +1505,7 @@ class DPOTrainer(_BaseTrainer):
                 chosen_scores = (torch.exp(t_chosen_float) - 1.0).to(dtype) * coef
                 rejected_scores = (torch.exp(t_rejected_float) - 1.0).to(dtype) * coef
         else:
-            raise ValueError(f"Unknown f_divergence_type: {self.f_divergence_type}")
+            raise ValueError(f"Unknown `f_divergence_type`: {self.f_divergence_type}")
 
         delta_score = chosen_scores - rejected_scores
 

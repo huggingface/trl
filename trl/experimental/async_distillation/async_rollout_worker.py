@@ -769,7 +769,7 @@ class AsyncRolloutWorker:
 
     def start(self) -> None:
         if self._process is not None:
-            logger.warning("AsyncRolloutWorker.start() called but child process is already running; ignoring.")
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
         self._heartbeat_value.value = time.time()
@@ -777,7 +777,7 @@ class AsyncRolloutWorker:
             pickle.dumps(self._loop_kwargs)
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             raise TypeError(
-                "AsyncRolloutWorker forwards its constructor kwargs to a spawned child process, so they must be "
+                "`AsyncRolloutWorker` forwards its constructor kwargs to a spawned child process, so they must be "
                 "picklable. Lambdas and closures are not: use a module-level function, functools.partial, or a "
                 "callable class instance instead."
             ) from e
@@ -811,12 +811,12 @@ class AsyncRolloutWorker:
                 exit_code = self._process.exitcode
                 self._process = None
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child exited during init (exitcode={exit_code}). "
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
                     "Check the child's stderr for the traceback."
                 )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child did not signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
         logger.info("AsyncRolloutWorker child is ready")
 

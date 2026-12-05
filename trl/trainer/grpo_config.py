@@ -1115,7 +1115,7 @@ class GRPOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "GRPOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
+                "`GRPOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
                 "`parallelism_config.sp_size > 1`) yet. GRPO builds model inputs after generation inside the trainer, "
                 "so Transformers' context-parallel / Ulysses sequence-parallel input sharding cannot be applied to the "
                 "raw generation batch. Set both `cp_size=1` and `sp_size=1`, or disable `parallelism_config`."
@@ -1147,8 +1147,8 @@ class GRPOConfig(_BaseConfig):
 
         if self.log_completions_hub_repo is not None and not self.log_completions:
             raise ValueError(
-                "log_completions_hub_repo is set, but log_completions is False. Enable log_completions to upload "
-                "completions to the Hub, or unset log_completions_hub_repo."
+                "`log_completions_hub_repo` is set, but `log_completions` is False. Enable `log_completions` to "
+                "upload completions to the Hub, or unset `log_completions_hub_repo`."
             )
 
         # `auto_find_batch_size` halves the train batch size on OOM, and the generation batch is derived from it. The
@@ -1170,8 +1170,8 @@ class GRPOConfig(_BaseConfig):
             # Just ensure the value is divisible by the global batch size
             if self.generation_batch_size % (self.per_device_train_batch_size * num_processes) != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size "
-                    f"({self.per_device_train_batch_size * num_processes})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({self.per_device_train_batch_size * num_processes})."
                 )
             self.steps_per_generation = self.generation_batch_size // (
                 self.per_device_train_batch_size * num_processes
@@ -1198,7 +1198,7 @@ class GRPOConfig(_BaseConfig):
         # num_generations.
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations "
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
                 f"({self.num_generations})."
             )
 
@@ -1228,8 +1228,8 @@ class GRPOConfig(_BaseConfig):
             and self.vllm_importance_sampling_clip_min >= self.vllm_importance_sampling_clip_max
         ):
             raise ValueError(
-                f"vllm_importance_sampling_clip_min ({self.vllm_importance_sampling_clip_min}) must be less than "
-                f"vllm_importance_sampling_clip_max ({self.vllm_importance_sampling_clip_max})."
+                f"`vllm_importance_sampling_clip_min` ({self.vllm_importance_sampling_clip_min}) must be less than "
+                f"`vllm_importance_sampling_clip_max` ({self.vllm_importance_sampling_clip_max})."
             )
 
         if (

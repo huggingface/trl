@@ -626,7 +626,7 @@ class ULDLoss(nn.Module):
                 # Multiple tokens map to this group - merge by multiplying in the scalar probabilities of the tokens
                 if token_ids is None:
                     raise ValueError(
-                        "token_ids must be provided when merging multi-token groups. "
+                        "`token_ids` must be provided when merging multi-token groups. "
                         "They are needed to extract the scalar probabilities of the actually generated tokens."
                     )
 
@@ -868,7 +868,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     else:
         raise ValueError(
             f"Unrecognised projection matrix format at {path}. Expected dict with "
-            "'indices'/'likelihoods' tensors or dict[(s_id, t_id)] -> count."
+            "'indices'/'likelihoods' tensors or `dict[(s_id, t_id)] -> count`."
         )
 
     # Drop sentinels and entries outside the model vocabularies.
@@ -1608,7 +1608,7 @@ class GOLDTrainer(SFTTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and use_vllm is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -2107,7 +2107,7 @@ class GOLDTrainer(SFTTrainer):
                 ):
                     raise ValueError(
                         "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
-                        "Use the default DataCollatorForChatML (or a collator that emits these fields) so the "
+                        "Use the default `DataCollatorForChatML` (or a collator that emits these fields) so the "
                         "teacher tokenizer has source text to align against."
                     )
                 if (
@@ -2117,7 +2117,7 @@ class GOLDTrainer(SFTTrainer):
                     and "byte_offsets" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing `byte_offsets`. Use the default DataCollatorForChatML or set "
+                        "Off-policy batch missing `byte_offsets`. Use the default `DataCollatorForChatML` or set "
                         "`use_extended_uld=False`."
                     )
                 if (
@@ -2127,7 +2127,7 @@ class GOLDTrainer(SFTTrainer):
                 ):
                     raise ValueError(
                         "Off-policy batch missing `byte_offsets`. X-Token loss requires byte offsets for "
-                        "token-span alignment. Use the default DataCollatorForChatML."
+                        "token-span alignment. Use the default `DataCollatorForChatML`."
                     )
 
                 self._buffered_inputs[i] = slice_inputs
@@ -2317,7 +2317,7 @@ class GOLDTrainer(SFTTrainer):
                     if len(prompt_ids) > prompt_max_length:
                         raise ValueError(
                             f"A tokenized VLM prompt has {len(prompt_ids)} tokens (including expanded image "
-                            f"tokens), exceeding the prompt budget of max_length - max_completion_length = "
+                            f"tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
                             f"{self.args.max_length} - {max_completion_length} = {prompt_max_length}. Increase `max_length` or set it to `None`."
                         )
 

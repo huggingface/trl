@@ -390,7 +390,7 @@ class VLLMGeneration:
             # the same number of ranks
             if not accelerator.num_processes % self.tensor_parallel_size == 0:
                 raise ValueError(
-                    f"tensor_parallel_size ({self.tensor_parallel_size}) must divide world size "
+                    f"`tensor_parallel_size` ({self.tensor_parallel_size}) must divide world size "
                     f"({accelerator.num_processes}) evenly."
                 )
 
@@ -447,7 +447,7 @@ class VLLMGeneration:
             # Sleep level 2 discards the weights; track it so that generate() knows it must re-push them
             self._llm_weights_sleeping = self.enable_sleep_mode
         else:
-            raise ValueError(f"vllm_mode must be either 'server' or 'colocate', got '{self.mode}'.")
+            raise ValueError(f"`vllm_mode` must be either 'server' or 'colocate', got '{self.mode}'.")
 
         # When using vLLM, the main process is responsible for loading the model weights. This can cause process
         # desynchronization and seems to lead to DeepSpeed hanging during initialization. To prevent this, we

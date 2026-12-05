@@ -923,17 +923,17 @@ class RLOOTrainer(_BaseTrainer):
             if self.beta == 0.0:
                 raise ValueError(
                     "You passed `sync_ref_model=True` while `beta=0.0`, which means the reference model is not used "
-                    "during training. Consequently, RLOOTrainer does not create a `ref_model` instance, and there is "
-                    "nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
+                    "during training. Consequently, `RLOOTrainer` does not create a `ref_model` instance, and there "
+                    "is nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
                 )
             if is_peft_model(model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, RLOOTrainer does not keep a separate reference model in memory; instead, it recovers "
-                    "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
-                    "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
-                    "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
-                    "feature request at https://github.com/huggingface/trl/issues."
+                    "With PEFT, `RLOOTrainer` does not keep a separate reference model in memory; instead, it "
+                    "recovers reference behavior by temporarily disabling the adapter. As a result, there is no "
+                    "standalone `ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full "
+                    "fine-tuning if you need a synced reference model. If you need `sync_ref_model` to work with "
+                    "PEFT, please open a feature request at https://github.com/huggingface/trl/issues."
                 )
             self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
 
@@ -1889,7 +1889,7 @@ class RLOOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The RLOOTrainer does not support returning outputs")
+            raise ValueError("The `RLOOTrainer` does not support returning outputs")
         return self._compute_loss(model, inputs)
 
     def _compute_loss(self, model, inputs):

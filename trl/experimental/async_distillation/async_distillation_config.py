@@ -403,17 +403,17 @@ class AsyncDistillationConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "AsyncDistillationTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
-                "or `parallelism_config.sp_size > 1`) yet. Distillation builds model inputs after generation "
-                "inside the trainer, so Transformers' context-parallel / Ulysses sequence-parallel input "
-                "sharding cannot be applied to the raw generation batch. Set both `cp_size=1` and `sp_size=1`, "
-                "or disable `parallelism_config`."
+                "`AsyncDistillationTrainer` does not support sequence-dim parallelism "
+                "(`parallelism_config.cp_size > 1` or `parallelism_config.sp_size > 1`) yet. Distillation builds "
+                "model inputs after generation inside the trainer, so Transformers' context-parallel / Ulysses "
+                "sequence-parallel input sharding cannot be applied to the raw generation batch. Set both `cp_size=1` "
+                "and `sp_size=1`, or disable `parallelism_config`."
             )
 
         if self.teacher_server_urls is None:
             self.teacher_server_urls = {"default": "http://localhost:8001"}
         if not self.teacher_server_urls:
-            raise ValueError("teacher_server_urls must have at least one entry.")
+            raise ValueError("`teacher_server_urls` must have at least one entry.")
 
         # Accelerator config: required for the async IterableDataset-backed dataloader to work correctly.
         # split_batches=True and dispatch_batches=True ensure that the main process drives the dataloader

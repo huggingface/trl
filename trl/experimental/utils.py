@@ -492,7 +492,7 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         if "prompt" not in examples[0] or "completion" not in examples[0]:
             raise KeyError(
-                "DataCollatorForVisionLanguageChatML requires 'prompt' and 'completion' keys in examples. "
+                "`DataCollatorForVisionLanguageChatML` requires 'prompt' and 'completion' keys in examples. "
                 f"Got keys: {list(examples[0].keys())}."
             )
 

@@ -85,7 +85,8 @@ def build_teacher_request_inputs(
     """Trim padded batch tensors into per-sample (prompt+completion) sequences for teacher-server requests."""
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -236,11 +237,11 @@ class SDFTTrainer(_BaseTrainer):
         peft_config: "PeftConfig | None" = None,
     ):
         if isinstance(train_dataset, IterableDataset):
-            raise NotImplementedError("Iterable datasets are not yet supported in SDFTTrainer.")
+            raise NotImplementedError("Iterable datasets are not yet supported in `SDFTTrainer`.")
         if isinstance(eval_dataset, IterableDataset) or (
             isinstance(eval_dataset, dict) and any(isinstance(ds, IterableDataset) for ds in eval_dataset.values())
         ):
-            raise NotImplementedError("Iterable eval datasets are not yet supported in SDFTTrainer.")
+            raise NotImplementedError("Iterable eval datasets are not yet supported in `SDFTTrainer`.")
 
         self.num_loss_tokens_to_skip = args.num_loss_tokens_to_skip
         self.teacher_context_builder = DemonstrationTeacherContextBuilder(self)
@@ -825,7 +826,7 @@ class SDFTTrainer(_BaseTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The SDFTTrainer does not support returning outputs")
+            raise ValueError("The `SDFTTrainer` does not support returning outputs")
 
         if self.use_teacher_server:
             loss = self._compute_server_distillation_loss(model, inputs)
@@ -878,7 +879,7 @@ class SDFTTrainer(_BaseTrainer):
             )
         else:
             raise ValueError(
-                "distillation_mode must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
+                "`distillation_mode` must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
                 f"got {self.args.distillation_mode!r}"
             )
 

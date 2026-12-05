@@ -475,7 +475,7 @@ class TestGRPORolloutDispatch(TrlTestCase):
     def test_generate_rollout_func_raises_when_required_keys_are_missing(self):
         trainer = self._make_trainer(self._make_rollout_func(prompt_ids=[[1]], completion_ids=[[2]]))
 
-        with pytest.raises(ValueError, match="rollout_func must return keys"):
+        with pytest.raises(ValueError, match="`rollout_func` must return keys"):
             trainer._generate(["prompt"])
 
 

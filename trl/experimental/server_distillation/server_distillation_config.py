@@ -86,9 +86,9 @@ class ServerDistillationConfig(DistillationConfig):
         super().__post_init__()
 
         if self.reverse_kl_top_1_mode not in {"sampled", "argmax"}:
-            raise ValueError("reverse_kl_top_1_mode must be one of: 'sampled', 'argmax'")
+            raise ValueError("`reverse_kl_top_1_mode` must be one of: 'sampled', 'argmax'")
         if self.teacher_model_server_url is None or not self.teacher_model_server_url.strip():
-            raise ValueError("teacher_model_server_url must be set for ServerDistillationTrainer.")
+            raise ValueError("`teacher_model_server_url` must be set for `ServerDistillationTrainer`.")
         if self.beta == 0 and self.loss_top_k < 1:
             raise ValueError(
                 f"`loss_top_k` must be positive with `beta=0` (got `loss_top_k={self.loss_top_k}`). The pure forward "

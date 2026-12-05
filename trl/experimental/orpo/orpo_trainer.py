@@ -171,7 +171,7 @@ class ORPOTrainer(_BaseTrainer):
         if args.model_init_kwargs is None:
             model_init_kwargs = {}
         elif not isinstance(model, str):
-            raise ValueError("You passed model_kwargs to the ORPOTrainer. But your model is already instantiated.")
+            raise ValueError("You passed `model_kwargs` to the `ORPOTrainer`. But your model is already instantiated.")
         else:
             model_init_kwargs = args.model_init_kwargs
             dtype = model_init_kwargs.get("dtype", "auto")
@@ -277,7 +277,7 @@ class ORPOTrainer(_BaseTrainer):
         if model is not None:
             self.is_encoder_decoder = model.config.is_encoder_decoder
         elif args.is_encoder_decoder is None:
-            raise ValueError("When no model is provided, you need to pass the parameter is_encoder_decoder.")
+            raise ValueError("When no model is provided, you need to pass the parameter `is_encoder_decoder`.")
         else:
             self.is_encoder_decoder = args.is_encoder_decoder
 
@@ -514,7 +514,7 @@ class ORPOTrainer(_BaseTrainer):
             num_diff_len = abs(chosen_prompt_len_input_ids - rejected_prompt_len_input_ids)
             if num_diff_tokens > 1 or num_diff_len > 1:
                 raise ValueError(
-                    "Chosen and rejected prompt_input_ids might only differ on the "
+                    "Chosen and rejected `prompt_input_ids` might only differ on the "
                     "last token due to tokenizer merge ops."
                 )
 
@@ -932,8 +932,10 @@ class ORPOTrainer(_BaseTrainer):
     ):
         if not self.use_dpo_data_collator:
             logger.warning(
-                "prediction_step is only implemented for DPODataCollatorWithPadding, and you passed a datacollator that is different than "
-                "DPODataCollatorWithPadding - you might see unexpected behavior. Alternatively, you can implement your own prediction_step method if you are using a custom data collator"
+                "`prediction_step` is only implemented for `DPODataCollatorWithPadding`, and you passed a "
+                "datacollator that is different than `DPODataCollatorWithPadding` - you might see unexpected "
+                "behavior. Alternatively, you can implement your own `prediction_step` method if you are using a "
+                "custom data collator"
             )
         if ignore_keys is None:
             if hasattr(model, "config"):
@@ -1041,7 +1043,7 @@ class ORPOTrainer(_BaseTrainer):
     def _shift_right(self, input_ids):
         if self.decoder_start_token_id is None:
             raise ValueError(
-                "model.config.decoder_start_token_id has to be defined. It is usually set to the pad_token_id."
+                "`model.config.decoder_start_token_id` has to be defined. It is usually set to the `pad_token_id`."
             )
 
         # shift inputs to the right
@@ -1055,7 +1057,7 @@ class ORPOTrainer(_BaseTrainer):
             shifted_input_ids[..., 0] = self.decoder_start_token_id
 
         if self.pad_token_id is None:
-            raise ValueError("model.config.pad_token_id has to be defined.")
+            raise ValueError("`model.config.pad_token_id` has to be defined.")
         # replace possible -100 values in labels by `pad_token_id`
         shifted_input_ids.masked_fill_(shifted_input_ids == -100, self.pad_token_id)
 

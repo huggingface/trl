@@ -90,7 +90,8 @@ def build_teacher_request_inputs(
     """Trim padded batch tensors into per-sample (prompt+completion) sequences for teacher-server requests."""
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -361,7 +362,7 @@ class SDPOTrainer(_BaseTrainer):
         peft_config=None,
     ):
         if reward_funcs is None or (isinstance(reward_funcs, list) and len(reward_funcs) == 0):
-            raise ValueError("`reward_funcs` is required for SDPOTrainer because SDPO must score rollouts.")
+            raise ValueError("`reward_funcs` is required for `SDPOTrainer` because SDPO must score rollouts.")
         if train_dataset is None:
             raise ValueError("`train_dataset` is required")
         if not isinstance(train_dataset, (Dataset, IterableDataset)):
@@ -1127,7 +1128,7 @@ class SDPOTrainer(_BaseTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The SDPOTrainer does not support returning outputs")
+            raise ValueError("The `SDPOTrainer` does not support returning outputs")
 
         if self.args.distillation_weight == 1.0:
             if self.use_teacher_server:
@@ -1188,7 +1189,7 @@ class SDPOTrainer(_BaseTrainer):
         elif self.loss_type == "dapo":
             loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
         else:
-            raise ValueError(f"Unsupported loss_type: {self.loss_type}")
+            raise ValueError(f"Unsupported `loss_type`: {self.loss_type}")
 
         mode = "train" if self.model.training else "eval"
         self._metrics[mode]["self_distillation/policy_loss"].append(
@@ -1240,7 +1241,7 @@ class SDPOTrainer(_BaseTrainer):
             )
         else:
             raise ValueError(
-                "distillation_mode must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
+                "`distillation_mode` must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
                 f"got {self.args.distillation_mode!r}"
             )
 

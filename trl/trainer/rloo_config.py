@@ -657,7 +657,7 @@ class RLOOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "RLOOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
+                "`RLOOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
                 "`parallelism_config.sp_size > 1`) yet. RLOO builds model inputs after generation inside the trainer, "
                 "so Transformers' context-parallel / Ulysses sequence-parallel input sharding cannot be applied to the "
                 "raw generation batch. Set both `cp_size=1` and `sp_size=1`, or disable `parallelism_config`."
@@ -682,8 +682,8 @@ class RLOOConfig(_BaseConfig):
             # Just ensure the value is divisible by the global batch size
             if self.generation_batch_size % (self.per_device_train_batch_size * num_processes) != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size "
-                    f"({self.per_device_train_batch_size * num_processes})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({self.per_device_train_batch_size * num_processes})."
                 )
             self.steps_per_generation = self.generation_batch_size // (
                 self.per_device_train_batch_size * num_processes
@@ -710,7 +710,7 @@ class RLOOConfig(_BaseConfig):
         # num_generations.
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations "
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
                 f"({self.num_generations})."
             )
 

@@ -1185,11 +1185,13 @@ class AsyncRolloutLoop:
                 response.raise_for_status()
                 models = await response.json()
         except Exception as e:
-            logger.warning(f"Could not read the vLLM server's KV capacity, starting at max_concurrent_rollouts: {e!r}")
+            logger.warning(
+                f"Could not read the vLLM server's KV capacity, starting at `max_concurrent_rollouts`: {e!r}"
+            )
             return
         kv_matches = re.findall(r'^vllm:cache_config_info\{.*kv_cache_size_tokens="(\d+)"', text, re.M)
         if not kv_matches:
-            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at max_concurrent_rollouts")
+            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`")
             return
         kv_tokens = sum(map(int, kv_matches))
         max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
@@ -2116,7 +2118,7 @@ class AsyncRolloutWorker:
 
     def start(self) -> None:
         if self._process is not None:
-            logger.warning("AsyncRolloutWorker.start() called but child process is already running; ignoring.")
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
         self._heartbeat_value.value = time.time()
@@ -2125,8 +2127,8 @@ class AsyncRolloutWorker:
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             # fails fast with an actionable message instead of an opaque traceback
             raise TypeError(
-                "AsyncRolloutWorker forwards the rollout loop's arguments (reward_funcs, tools, "
-                "environment_factory, harness callables) to a spawned child process, so they must be picklable. "
+                "`AsyncRolloutWorker` forwards the rollout loop's arguments (`reward_funcs`, `tools`, "
+                "`environment_factory`, harness callables) to a spawned child process, so they must be picklable. "
                 "Lambdas and closures are not: use a module-level function, functools.partial, or a callable class "
                 "instance instead (tools are registered under their __name__, so they must be module-level functions)."
             ) from e
@@ -2161,12 +2163,12 @@ class AsyncRolloutWorker:
                 exit_code = self._process.exitcode
                 self._process = None
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child exited during init (exitcode={exit_code}). "
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
                     "Check the child's stderr for the traceback."
                 )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child did not signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
         logger.info("AsyncRolloutWorker child is ready")
 
@@ -3355,14 +3357,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with AsyncGRPOTrainer on transformers below 5.13.0 requires the jmespath library for "
-                    "response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
+                    "Using tools with `AsyncGRPOTrainer` on transformers below 5.13.0 requires the jmespath library "
+                    "for response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
                     "5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # Reward functions
@@ -4139,11 +4141,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # IterableDataset is skipped deliberately: streaming datasets have no len() and can't be repositioned.
                 if not os.path.isfile(rollout_state_file):
                     logger.warning(
-                        "rollout_state.json not found in the checkpoint; "
+                        "`rollout_state.json` not found in the checkpoint; "
                         "the rollout worker will restart from prompt 0."
                     )
                 elif not isinstance(self.train_dataset, Dataset):
-                    logger.warning("Resuming with an IterableDataset; the rollout worker will restart from prompt 0.")
+                    logger.warning(
+                        "Resuming with an `IterableDataset`; the rollout worker will restart from prompt 0."
+                    )
                 else:
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)

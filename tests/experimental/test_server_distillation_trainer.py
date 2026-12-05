@@ -78,7 +78,7 @@ def test_config_rejects_reverse_kl_argmax(tmp_path):
 
 
 def test_config_rejects_invalid_reverse_kl_top_1_mode(tmp_path):
-    with pytest.raises(ValueError, match="reverse_kl_top_1_mode must be one of"):
+    with pytest.raises(ValueError, match="`reverse_kl_top_1_mode` must be one of"):
         ServerDistillationConfig(**_make_server_config_kwargs(tmp_path), reverse_kl_top_1_mode="invalid")
 
 
@@ -90,7 +90,7 @@ def test_config_rejects_mixed_loss_without_top_1(tmp_path):
 def test_config_requires_server_url(tmp_path):
     kwargs = _make_server_config_kwargs(tmp_path)
     kwargs.pop("teacher_model_server_url")
-    with pytest.raises(ValueError, match="teacher_model_server_url must be set for ServerDistillationTrainer"):
+    with pytest.raises(ValueError, match="`teacher_model_server_url` must be set for `ServerDistillationTrainer`"):
         ServerDistillationConfig(**kwargs, beta=0.5, loss_top_k=1)
 
 

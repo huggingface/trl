@@ -1726,7 +1726,7 @@ def get_training_chat_template(
         )
         processing_class = tokenizer
     if processing_class is None:
-        raise TypeError("get_training_chat_template() missing required argument: 'processing_class'")
+        raise TypeError("`get_training_chat_template()` missing required argument: 'processing_class'")
 
     # A chat template shipped as named variants loads as a dict, whose `default` variant is the one stored here
     chat_template = processing_class.chat_template
@@ -2046,26 +2046,26 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
     if tool_calls is None:
         return None
     if not isinstance(tool_calls, list):
-        raise ValueError("tool_calls must be a list or None.")
+        raise ValueError("`tool_calls` must be a list or None.")
 
     for idx, tool_call in enumerate(tool_calls):
         if not isinstance(tool_call, dict):
-            raise ValueError(f"tool_calls[{idx}] must be a dict.")
+            raise ValueError(f"`tool_calls[{idx}]` must be a dict.")
 
         # Handle nested function structure: {"type": "function", "function": {"name": ..., "arguments": ...}}
         if "function" in tool_call:
             func = tool_call["function"]
             if not isinstance(func, dict):
-                raise ValueError(f"tool_calls[{idx}]['function'] must be a dict.")
+                raise ValueError(f"`tool_calls[{idx}]['function']` must be a dict.")
             if not isinstance(func.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['function']['name'] must be a string.")
+                raise ValueError(f"`tool_calls[{idx}]['function']['name']` must be a string.")
             # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in func or func["arguments"] is None:
                 func["arguments"] = {}
         else:
             # Handle flat structure: {"name": ..., "arguments": ...}
             if not isinstance(tool_call.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['name'] must be a string.")
+                raise ValueError(f"`tool_calls[{idx}]['name']` must be a string.")
             # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in tool_call or tool_call["arguments"] is None:
                 tool_call["arguments"] = {}
@@ -2134,7 +2134,7 @@ def parse_response(
         else:
             parsed = tokenizer.parse_response(ids)
         if parsed is None:  # this can happen if the response is heavily truncated and even the content is lost
-            raise ValueError("parse_response returned None")
+            raise ValueError("`parse_response` returned None")
         # Hotfix: remove incorrectly appended EOS token from tool calls
         # See https://github.com/huggingface/transformers/issues/42249
         if isinstance(parsed.get("content"), str):

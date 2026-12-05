@@ -407,35 +407,35 @@ class IWOPDConfig(_BaseConfig):
         if self.beta < 0.0 or self.beta > 1.0:
             raise ValueError(f"beta must be in [0.0, 1.0], got {self.beta}.")
         if self.distillation_objective not in {"jsd", "iw_opd"}:
-            raise ValueError("distillation_objective must be one of: 'jsd', 'iw_opd'")
+            raise ValueError("`distillation_objective` must be one of: 'jsd', 'iw_opd'")
         if self.iw_opd_gamma < 0.0:
-            raise ValueError(f"iw_opd_gamma must be non-negative, got {self.iw_opd_gamma}.")
+            raise ValueError(f"`iw_opd_gamma` must be non-negative, got {self.iw_opd_gamma}.")
         if self.iw_opd_epsilon <= 0.0:
-            raise ValueError(f"iw_opd_epsilon must be positive, got {self.iw_opd_epsilon}.")
+            raise ValueError(f"`iw_opd_epsilon` must be positive, got {self.iw_opd_epsilon}.")
         if self.reverse_kl_top_1_mode not in {"sampled", "argmax"}:
-            raise ValueError("reverse_kl_top_1_mode must be one of: 'sampled', 'argmax'")
+            raise ValueError("`reverse_kl_top_1_mode` must be one of: 'sampled', 'argmax'")
 
         if self.max_length is not None and self.max_completion_length >= self.max_length:
             raise ValueError(
-                f"max_completion_length ({self.max_completion_length}) must be smaller than "
-                f"max_length ({self.max_length}) to leave room for the prompt."
+                f"`max_completion_length` ({self.max_completion_length}) must be smaller than "
+                f"`max_length` ({self.max_length}) to leave room for the prompt."
             )
 
         if self.max_prompt_length is None and self.max_length is not None:
             self.max_prompt_length = self.max_length - self.max_completion_length
 
         if self.num_generations < 1:
-            raise ValueError(f"num_generations must be at least 1, got {self.num_generations}.")
+            raise ValueError(f"`num_generations` must be at least 1, got {self.num_generations}.")
 
         local_sequence_batch_size = self.per_device_train_batch_size * self.gradient_accumulation_steps
         if self.generation_batch_size is None:
             self.generation_batch_size = local_sequence_batch_size // self.num_generations
         if self.generation_batch_size < 1:
-            raise ValueError(f"generation_batch_size must be at least 1, got {self.generation_batch_size}.")
+            raise ValueError(f"`generation_batch_size` must be at least 1, got {self.generation_batch_size}.")
         if self.generation_batch_size * self.num_generations != local_sequence_batch_size:
             raise ValueError(
-                "generation_batch_size * num_generations must equal per_device_train_batch_size * "
-                f"gradient_accumulation_steps. Got {self.generation_batch_size} * {self.num_generations} != "
+                "`generation_batch_size` * `num_generations` must equal `per_device_train_batch_size` * "
+                f"`gradient_accumulation_steps`. Got {self.generation_batch_size} * {self.num_generations} != "
                 f"{self.per_device_train_batch_size} * {self.gradient_accumulation_steps}."
             )
 

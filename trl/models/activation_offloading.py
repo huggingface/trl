@@ -157,7 +157,7 @@ class OffloadActivations(saved_tensors_hooks):
             self.s1 = self.device_module.Stream()  # comms stream
             self.fwd_stash = {}  # tensor_id => (activation, ev1)
             if max_fwd_stash_size < 1:
-                raise ValueError(f"max_fwd_stash_size should be at least 1 but is {max_fwd_stash_size}")
+                raise ValueError(f"`max_fwd_stash_size` should be at least 1 but is {max_fwd_stash_size}")
             self.max_fwd_stash_size = max_fwd_stash_size
             self.bwd_tensor_stash = {}  # tensor_id => activation
             self.bwd_ev_stash = {}  # tensor_id => ev0

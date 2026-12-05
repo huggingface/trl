@@ -1046,9 +1046,9 @@ class SFTTrainer(_BaseTrainer):
 
             if args.per_device_train_batch_size == 1 and not args.packing:
                 logger.warning(
-                    "You are using a per_device_train_batch_size of 1 with padding-free training. Using a batch size "
-                    "of 1 annihilate the benefits of padding-free training. Please consider increasing the batch size "
-                    "to at least 2."
+                    "You are using a `per_device_train_batch_size` of 1 with padding-free training. Using a batch "
+                    "size of 1 annihilate the benefits of padding-free training. Please consider increasing the batch "
+                    "size to at least 2."
                 )
 
         if args.assistant_only_loss and not is_conversational(dataset_sample):
@@ -1354,7 +1354,7 @@ class SFTTrainer(_BaseTrainer):
     ) -> Dataset | IterableDataset:
         if isinstance(dataset, Dataset) and dataset.format["type"] == "custom":
             raise ValueError(
-                "SFTTrainer cannot prepare a dataset that uses `Dataset.with_transform()`. The preparation pipeline "
+                "`SFTTrainer` cannot prepare a dataset that uses `Dataset.with_transform()`. The preparation pipeline "
                 "calls `Dataset.map()`, which reads through the transform and can bake a random or stateful transform "
                 "into the tokenized columns. Pass `dataset_kwargs={'skip_prepare_dataset': True}` and make the "
                 "transform return trainer-ready examples, including tokenized fields, or materialize deterministic "

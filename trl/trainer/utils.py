@@ -183,7 +183,7 @@ def pad(
         elif padding_side == "right":
             seq_start = 0
         else:
-            raise ValueError("padding_side must be 'left' or 'right'")
+            raise ValueError("`padding_side` must be 'left' or 'right'")
 
         # Define the slices
         seq_slice = slice(seq_start, seq_start + t.shape[0])
@@ -436,7 +436,7 @@ def log_table_to_comet_experiment(name: str, table: pd.DataFrame) -> None:
             The Pandas DataFrame containing the table to log.
     """
     if not is_comet_available():
-        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: pip install comet-ml")
+        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: `pip install comet-ml`")
 
     experiment = comet_ml.get_running_experiment()
     if experiment is not None:
@@ -1243,7 +1243,7 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
         lengths = batch["image_grid_thw"].prod(-1).tolist()  # [num_images]
         if sum(lengths) != pixel_values.size(0):
             raise ValueError(
-                f"Mismatch: sum(lengths) = {sum(lengths)} != pixel_values.size(0) = {pixel_values.size(0)}"
+                f"Mismatch: `sum(lengths)` = {sum(lengths)} != `pixel_values.size(0)` = {pixel_values.size(0)}"
             )
 
         boundaries = [0, *accumulate(num_images)]

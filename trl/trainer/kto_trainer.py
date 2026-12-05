@@ -1111,7 +1111,7 @@ class KTOTrainer(_BaseTrainer):
             if is_peft_model(self.model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, KTOTrainer does not keep a separate reference model in memory; instead, it recovers "
+                    "With PEFT, `KTOTrainer` does not keep a separate reference model in memory; instead, it recovers "
                     "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
                     "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
                     "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
@@ -1293,9 +1293,9 @@ class KTOTrainer(_BaseTrainer):
                             "You have different amounts of desirable/positive and undesirable/negative examples but the "
                             "weights on the desirable and undesirable losses don't seem to be in an ideal range. Based "
                             f"on your data, we recommend EITHER "
-                            f"desirable_weight in [{des_weight_lower_bound}, {des_weight_upper_bound}] or "
-                            f"undesirable_weight in [{und_weight_lower_bound}, {und_weight_upper_bound}] (but NOT BOTH). "
-                            "See the documentation on how to optimally set these weights.",
+                            f"`desirable_weight` in [{des_weight_lower_bound}, {des_weight_upper_bound}] or "
+                            f"`undesirable_weight` in [{und_weight_lower_bound}, {und_weight_upper_bound}] (but NOT "
+                            "BOTH). See the documentation on how to optimally set these weights.",
                         )
         return dataset
 
@@ -1336,7 +1336,7 @@ class KTOTrainer(_BaseTrainer):
     def _precompute_ref_logps(self, dataset: Dataset, name: str, batch_size: int) -> Dataset:
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "`precompute_ref_log_probs=True` is not supported with IterableDataset. Please use a map-style "
+                "`precompute_ref_log_probs=True` is not supported with `IterableDataset`. Please use a map-style "
                 "Dataset or set `precompute_ref_log_probs=False`."
             )
         model_hash = self._precompute_model_hash

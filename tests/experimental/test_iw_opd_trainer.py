@@ -137,22 +137,22 @@ def _variable_length_dataset():
 
 
 def test_distillation_config_rejects_invalid_reverse_kl_top_1_mode(tmp_path):
-    with pytest.raises(ValueError, match="reverse_kl_top_1_mode must be one of"):
+    with pytest.raises(ValueError, match="`reverse_kl_top_1_mode` must be one of"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), reverse_kl_top_1_mode="invalid")
 
 
 def test_distillation_config_rejects_invalid_distillation_objective(tmp_path):
-    with pytest.raises(ValueError, match="distillation_objective must be one of"):
+    with pytest.raises(ValueError, match="`distillation_objective` must be one of"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), distillation_objective="invalid")
 
 
 def test_distillation_config_rejects_invalid_iw_opd_gamma(tmp_path):
-    with pytest.raises(ValueError, match="iw_opd_gamma must be non-negative"):
+    with pytest.raises(ValueError, match="`iw_opd_gamma` must be non-negative"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), iw_opd_gamma=-0.1)
 
 
 def test_distillation_config_rejects_invalid_iw_opd_epsilon(tmp_path):
-    with pytest.raises(ValueError, match="iw_opd_epsilon must be positive"):
+    with pytest.raises(ValueError, match="`iw_opd_epsilon` must be positive"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), iw_opd_epsilon=0.0)
 
 

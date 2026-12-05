@@ -571,7 +571,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 if self.args.vllm_enable_sleep_mode:
                     self.llm.sleep(level=2)
             else:
-                raise ValueError(f"vllm_mode must be either 'server' or 'colocate', got '{self.vllm_mode}'.")
+                raise ValueError(f"`vllm_mode` must be either 'server' or 'colocate', got '{self.vllm_mode}'.")
             # vLLM specific sampling arguments
             self.structured_outputs_regex = args.vllm_structured_outputs_regex
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation

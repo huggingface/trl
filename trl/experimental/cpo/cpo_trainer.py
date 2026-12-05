@@ -161,7 +161,7 @@ class CPOTrainer(_BaseTrainer):
         if args.model_init_kwargs is None:
             model_init_kwargs = {}
         elif not isinstance(model, str):
-            raise ValueError("You passed model_kwargs to the CPOTrainer. But your model is already instantiated.")
+            raise ValueError("You passed `model_kwargs` to the `CPOTrainer`. But your model is already instantiated.")
         else:
             model_init_kwargs = args.model_init_kwargs
             dtype = model_init_kwargs.get("dtype", "auto")
@@ -267,7 +267,7 @@ class CPOTrainer(_BaseTrainer):
         if model is not None:
             self.is_encoder_decoder = model.config.is_encoder_decoder
         elif args.is_encoder_decoder is None:
-            raise ValueError("When no model is provided, you need to pass the parameter is_encoder_decoder.")
+            raise ValueError("When no model is provided, you need to pass the parameter `is_encoder_decoder`.")
         else:
             self.is_encoder_decoder = args.is_encoder_decoder
 
@@ -339,7 +339,7 @@ class CPOTrainer(_BaseTrainer):
                 "`label_smoothing` parameter will be ignored. Set `label_smoothing` to `0.0` to remove this warning.",
             )
         if args.loss_type == "kto_pair":
-            raise ValueError("Support for kto_pair has been removed in CPOTrainer. Please use KTOTrainer.")
+            raise ValueError("Support for `kto_pair` has been removed in `CPOTrainer`. Please use `KTOTrainer`.")
 
         self.beta = args.beta
         self.label_smoothing = args.label_smoothing
@@ -532,7 +532,7 @@ class CPOTrainer(_BaseTrainer):
             num_diff_len = abs(chosen_prompt_len_input_ids - rejected_prompt_len_input_ids)
             if num_diff_tokens > 1 or num_diff_len > 1:
                 raise ValueError(
-                    "Chosen and rejected prompt_input_ids might only differ on the "
+                    "Chosen and rejected `prompt_input_ids` might only differ on the "
                     "last token due to tokenizer merge ops."
                 )
 
@@ -1073,7 +1073,7 @@ class CPOTrainer(_BaseTrainer):
     def _shift_right(self, input_ids):
         if self.decoder_start_token_id is None:
             raise ValueError(
-                "model.config.decoder_start_token_id has to be defined. It is usually set to the pad_token_id."
+                "`model.config.decoder_start_token_id` has to be defined. It is usually set to the `pad_token_id`."
             )
 
         # shift inputs to the right
@@ -1087,7 +1087,7 @@ class CPOTrainer(_BaseTrainer):
             shifted_input_ids[..., 0] = self.decoder_start_token_id
 
         if self.pad_token_id is None:
-            raise ValueError("model.config.pad_token_id has to be defined.")
+            raise ValueError("`model.config.pad_token_id` has to be defined.")
         # replace possible -100 values in labels by `pad_token_id`
         shifted_input_ids.masked_fill_(shifted_input_ids == -100, self.pad_token_id)
 

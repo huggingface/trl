@@ -445,7 +445,8 @@ class SDFTConfig(_BaseConfig):
             global_batch_size = self.per_device_train_batch_size * num_processes
             if self.generation_batch_size % global_batch_size != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size ({global_batch_size})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({global_batch_size})."
                 )
             self.steps_per_generation = self.generation_batch_size // global_batch_size
         elif self.generation_batch_size is None and self.steps_per_generation is not None:
@@ -455,7 +456,8 @@ class SDFTConfig(_BaseConfig):
 
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations ({self.num_generations})."
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
+                f"({self.num_generations})."
             )
 
         if self.do_eval and self.eval_strategy != "no":
@@ -471,5 +473,5 @@ class SDFTConfig(_BaseConfig):
             or "{privileged_context}" not in self.teacher_prompt_template
         ):
             raise ValueError(
-                "teacher_prompt_template must contain both `{prompt}` and `{privileged_context}` placeholders"
+                "`teacher_prompt_template` must contain both `{prompt}` and `{privileged_context}` placeholders"
             )

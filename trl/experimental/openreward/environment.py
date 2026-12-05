@@ -157,7 +157,7 @@ class _RolloutEnvironment:
         _tool_specs: list[Any] | None = None,
     ) -> None:
         if (name is None) == (base_url is None):
-            raise ValueError("Provide exactly one of: name, base_url.")
+            raise ValueError("Provide exactly one of: `name`, `base_url`.")
 
         # Reuse a pre-built client/env when the spec has already discovered
         # them (saves N HTTP calls at trainer init); otherwise build fresh.
