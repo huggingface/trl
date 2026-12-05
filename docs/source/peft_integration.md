@@ -287,6 +287,7 @@ trainer.train()
 ### Group Relative Policy Optimization (GRPO)
 
 The `GRPOTrainer` optimizes policies using group-based rewards.
+`accuracy_reward` needs math-verify, which you can install with `pip install trl[math_verify]`.
 
 #### With LoRA
 
