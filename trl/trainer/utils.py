@@ -139,10 +139,10 @@ def pad(
     Args:
         tensors (`list[torch.Tensor]`):
             List of input tensors to pad.
-        padding_value (`int`):
-            Value to use for padding. Default is 0.
-        padding_side (`str`):
-            Side on which to add padding. Must be 'left' or 'right'. Default is 'right'.
+        padding_value (`int`, *optional*, defaults to `0`):
+            Value to use for padding.
+        padding_side (`str`, *optional*, defaults to `"right"`):
+            Side on which to add padding. Must be `"left"` or `"right"`.
         pad_to_multiple_of (`int`, *optional*):
             If set will pad the sequence to a multiple of the provided value.
 
@@ -711,6 +711,67 @@ def selective_log_softmax_and_entropy(
     if row_mask is not None:
         entropy = entropy.masked_fill(row_mask == 0, 0.0)
     return logprobs, entropy
+
+
+# Environment variables whose names look like credentials (HF_TOKEN, OPENAI_API_KEY, DB_PASSWORD, ...)
+_SECRET_ENV_NAME = re.compile(r"(^|_)(TOKEN|KEY|SECRET|PASSWORD)(_|$)", re.IGNORECASE)
+# Common token formats: Hugging Face, OpenAI and Anthropic (`sk-`), GitHub, AWS access key IDs, Google API keys, Slack
+# and PEM private keys (up to the end of the text if the END line is missing)
+_SECRET_PATTERN = re.compile(
+    r"\b(?:hf_|api_org_)[A-Za-z0-9]{30,}"
+    r"|\bsk-[A-Za-z0-9_-]{20,}"
+    r"|\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+)
+
+
+def redact_secrets(obj):
+    """
+    Replace secrets in logged prompts and completions with `"<REDACTED>"`.
+
+    A completion can contain what a tool or an environment returned, so a model that prints its environment puts the
+    trainer's credentials in the logs. This replaces the values of environment variables named like credentials
+    (`HF_TOKEN`, `*_API_KEY`, ...) and strings shaped like common tokens, in strings nested in lists and dicts.
+
+    Args:
+        obj (`str`, `list`, `dict` or any other type):
+            Prompt, completion or logged column value. Values that are not strings, lists or dicts (images, numbers)
+            are returned unchanged.
+
+    Returns:
+        Same type as `obj`:
+            A copy of `obj` with the secrets replaced.
+
+    Example:
+
+    ```python
+    >>> import os
+
+    >>> os.environ["MY_API_KEY"] = "my-secret-value"
+    >>> redact_secrets([{"role": "tool", "content": "MY_API_KEY=my-secret-value"}])
+    [{'role': 'tool', 'content': 'MY_API_KEY=<REDACTED>'}]
+    ```
+    """
+    # Short values ("1", "true") would redact unrelated text. Longest first, so a secret that contains another one is
+    # replaced whole.
+    secrets = [value for name, value in os.environ.items() if _SECRET_ENV_NAME.search(name) and len(value) >= 8]
+    secrets.sort(key=len, reverse=True)
+
+    def redact(obj):
+        if isinstance(obj, str):
+            for secret in secrets:
+                obj = obj.replace(secret, "<REDACTED>")
+            return _SECRET_PATTERN.sub("<REDACTED>", obj)
+        if isinstance(obj, list):
+            return [redact(item) for item in obj]
+        if isinstance(obj, dict):
+            return {key: redact(value) for key, value in obj.items()}
+        return obj
+
+    return redact(obj)
 
 
 def print_prompt_completions_sample(
@@ -1786,14 +1847,19 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose layers `compute_flops_per_token` describes: full attention in every layer, and a gate/up/down MLP
-# or routed experts of that shape. For each, the estimate matches 6 FLOPs per active weight on real checkpoints.
+# Model types whose attention `compute_flops_per_token` describes: full attention in every layer. The weights are
+# counted from the model itself, so any MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "gemma",
+    "glm4_moe",
     "granite",
+    "granitemoe",
     "llama",
+    "mixtral",
     "olmo2",
+    "phimoe",
     "qwen2",
+    "qwen2_moe",
     "qwen3",
     "qwen3_moe",
     "qwen3_vl_moe_text",
@@ -1802,59 +1868,52 @@ _FLOPS_PER_TOKEN_MODEL_TYPES = (
 )
 
 
-def compute_flops_per_token(config: PretrainedConfig, seq_len: int) -> int | None:
+def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     """
     Estimate training FLOPs per token for a causal language model (forward + backward).
 
-    Supports the dense and MoE model types in `_FLOPS_PER_TOKEN_MODEL_TYPES`. Backward is assumed to cost 2× the
-    forward pass, so total training FLOPs = 3 × forward FLOPs. The attention-score term uses the non-causal convention
-    (every token attends to the full `seq_len`, matching PaLM / Megatron / nanoGPT).
+    Supports the model types in `_FLOPS_PER_TOKEN_MODEL_TYPES`. Every weight a token goes through costs 2 FLOPs (a
+    multiply and an add), counted from the model's own parameters. Backward is assumed to cost 2× the forward pass, so
+    total training FLOPs = 3 × forward FLOPs. The attention-score term uses the non-causal convention (every token
+    attends to the full `seq_len`, matching PaLM / Megatron / nanoGPT).
 
     Args:
-        config ([`~transformers.PretrainedConfig`]):
-            The model configuration.
+        model ([`~transformers.PreTrainedModel`]):
+            The model.
         seq_len (`int`):
             The sequence length used for training.
 
     Returns:
         `int` or `None`: Estimated training FLOPs per token, or `None` if the model type is unsupported.
     """
+    config = model.config.get_text_config()
     if config.model_type not in _FLOPS_PER_TOKEN_MODEL_TYPES:
         return None
+    # Before transformers 5.0, each MoE model lays out its experts its own way (one module per expert, or GraniteMoE's
+    # `input_linear`), so the routed experts below can't be told apart
+    if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
+        return None
 
-    h = config.hidden_size
-    L = config.num_hidden_layers
-    V = config.vocab_size
-    n_heads = config.num_attention_heads
-    n_kv_heads = config.num_key_value_heads
-    # `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2 doesn't. Derive it when missing, like
-    # transformers' own modeling code does.
-    head_dim = getattr(config, "head_dim", None) or h // n_heads
+    # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
+    # first dimension, and a token only goes through `num_experts_per_tok` of them.
+    embedding = model.get_input_embeddings().weight
+    weight_flops = 0
+    for name, param in model.get_decoder().named_parameters():
+        if param is embedding or param.ndim < 2 or name.endswith("bias"):
+            continue
+        if ".experts." in name:
+            weight_flops += 2 * param.numel() * config.num_experts_per_tok // param.shape[0]
+        else:
+            weight_flops += 2 * param.numel()
+    # lm_head is a matmul, tied or not
+    weight_flops += 2 * model.get_output_embeddings().weight.numel()
 
-    # Attention: Q/K/V/O projections + attention score (Q·Kᵀ and attn·V).
-    qkv_flops = 2 * h * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
-    o_proj_flops = 2 * n_heads * head_dim * h
-    attn_score_flops = 2 * 2 * n_heads * head_dim * seq_len
-    attn_flops = qkv_flops + o_proj_flops + attn_score_flops
+    # Attention score (Q·Kᵀ and attn·V). `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2
+    # doesn't. Derive it when missing, like transformers' own modeling code does.
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    attn_score_flops = config.num_hidden_layers * 2 * 2 * config.num_attention_heads * head_dim * seq_len
 
-    # MoE dispatch: `num_experts_per_tok` is the canonical MoE marker — present on Mixtral,
-    # Qwen3-MoE, DeepSeek-V2, etc.; absent on dense configs.
-    num_experts_per_tok = getattr(config, "num_experts_per_tok", None)
-    if num_experts_per_tok is None:
-        mlp_flops = 2 * 3 * h * config.intermediate_size
-        total_layer_flops = L * (attn_flops + mlp_flops)
-    else:
-        # Routed experts (gate + up + down, 3 matmuls each) + router.
-        is_sparse = [layer_idx % config.decoder_sparse_step == 0 for layer_idx in range(L)]
-        moe_mlp_flops = num_experts_per_tok * 2 * 3 * h * config.moe_intermediate_size
-        moe_mlp_flops += 2 * h * config.num_experts
-        dense_mlp_flops = 2 * 3 * h * config.intermediate_size  # interspersed dense layers
-        total_layer_flops = sum(attn_flops + (moe_mlp_flops if sparse else dense_mlp_flops) for sparse in is_sparse)
-
-    # Embedding is a lookup (no FLOPs); lm_head is a 2*V*h matmul, tied or not.
-    lm_head_flops = 2 * V * h
-
-    forward_flops = total_layer_flops + lm_head_flops
+    forward_flops = weight_flops + attn_score_flops
     return 3 * forward_flops
 
 
