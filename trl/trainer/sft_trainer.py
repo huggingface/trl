@@ -826,7 +826,7 @@ class SFTTrainer(_BaseTrainer):
             )
         if self._is_vision_dataset and args.padding_free:
             raise ValueError(
-                "Padding-free training is yet not supported for vision datasets. Please set `padding_free=False` in "
+                "Padding-free training is not yet supported for vision datasets. Please set `padding_free=False` in "
                 "the `SFTConfig`."
             )
         if (
