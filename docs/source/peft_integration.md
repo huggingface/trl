@@ -287,15 +287,18 @@ trainer.train()
 ### Group Relative Policy Optimization (GRPO)
 
 The `GRPOTrainer` optimizes policies using group-based rewards.
+`accuracy_reward` needs math-verify, which you can install with `pip install trl[math_verify]`.
 
 #### With LoRA
 
 ```bash
 python trl/scripts/grpo.py \
     --model_name_or_path Qwen/Qwen2-0.5B \
-    --dataset_name trl-lib/math-reasoning \
+    --dataset_name HuggingFaceH4/Polaris-Dataset-53K \
+    --reward_funcs accuracy_reward \
     --learning_rate 1.0e-5 \
     --per_device_train_batch_size 2 \
+    --gradient_accumulation_steps 8 \
     --use_peft \
     --lora_r 32 \
     --lora_alpha 16 \
@@ -307,6 +310,7 @@ python trl/scripts/grpo.py \
 ```python
 from peft import LoraConfig
 from trl import GRPOConfig, GRPOTrainer
+from trl.rewards import accuracy_reward
 
 # Configure LoRA
 peft_config = LoraConfig(
@@ -326,6 +330,7 @@ training_args = GRPOConfig(
 # Create trainer with PEFT config
 trainer = GRPOTrainer(
     model="Qwen/Qwen2-0.5B",  # can pass model name or loaded model
+    reward_funcs=accuracy_reward,
     args=training_args,
     train_dataset=dataset,
     peft_config=peft_config,  # pass PEFT config here
