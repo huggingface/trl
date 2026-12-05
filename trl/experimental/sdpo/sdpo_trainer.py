@@ -1114,14 +1114,14 @@ class SDPOTrainer(_BaseTrainer):
                 with torch.inference_mode():
                     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]
             else:
-                output_reward_func = reward_func(
+                rewards = reward_func(
                     prompts=prompts,
                     completions=completions,
                     completion_ids=completion_ids_list,
                     **reward_kwargs,
                 )
-                output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         return self.accelerator.gather(rewards_per_func)
 
