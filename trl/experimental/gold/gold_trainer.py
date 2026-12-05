@@ -1375,10 +1375,10 @@ class GOLDTrainer(SFTTrainer):
             )
         if self._is_vlm and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision-language models. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `keep_end` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
 
         # Respect a user-provided data_collator for text; otherwise, pick the right collator based on modality.
@@ -1404,7 +1404,8 @@ class GOLDTrainer(SFTTrainer):
         teacher_model_init_kwargs = dict(args.teacher_model_init_kwargs or {})
         if not isinstance(teacher_model, str) and args.teacher_model_init_kwargs is not None:
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GOLDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GOLDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         dtype = teacher_model_init_kwargs.get("dtype")
         teacher_model_init_kwargs["dtype"] = dtype if dtype in ["auto", None] else getattr(torch, dtype)
@@ -2057,8 +2058,8 @@ class GOLDTrainer(SFTTrainer):
         )
         if batch_len % buffer_steps != 0:
             raise ValueError(
-                "The generation batch size must be divisible by gradient_accumulation_steps. Set "
-                "dataloader_drop_last=True or adjust per_device_train_batch_size / gradient_accumulation_steps."
+                "The generation batch size must be divisible by `gradient_accumulation_steps`. Set "
+                "`dataloader_drop_last=True` or adjust `per_device_train_batch_size` / `gradient_accumulation_steps`."
             )
 
         if self._vlm_collator is not None:

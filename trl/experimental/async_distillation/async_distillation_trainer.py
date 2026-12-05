@@ -393,8 +393,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             n = len(sample["input_ids"])
             if n > self.token_budget:
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue

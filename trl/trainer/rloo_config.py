@@ -668,9 +668,9 @@ class RLOOConfig(_BaseConfig):
         # prompt. There's no way to preserve the invariant while shrinking the batch, so reject it up front.
         if self.auto_find_batch_size:
             raise ValueError(
-                "auto_find_batch_size is not supported by RLOO, because the generation batch must contain full "
-                "prompt groups of num_generations completions, and reducing the batch size on out-of-memory breaks "
-                "this invariant. Set auto_find_batch_size=False and lower per_device_train_batch_size instead."
+                "`auto_find_batch_size` is not supported by RLOO, because the generation batch must contain full "
+                "prompt groups of `num_generations` completions, and reducing the batch size on out-of-memory breaks "
+                "this invariant. Set `auto_find_batch_size=False` and lower `per_device_train_batch_size` instead."
             )
 
         num_processes = self.world_size

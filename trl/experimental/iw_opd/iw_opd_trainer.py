@@ -1363,7 +1363,7 @@ class IWOPDTrainer(_BaseTrainer):
                 ).logits
         elif self.use_teacher_server:
             raise NotImplementedError(
-                "Fetching full teacher logits with use_teacher_server=True is not supported. "
+                "Fetching full teacher logits with `use_teacher_server=True` is not supported. "
                 "Server-backed distillation only supports per-token logprobs via "
                 "`_get_teacher_token_logprobs_from_server`."
             )

@@ -91,17 +91,17 @@ class ServerDistillationConfig(DistillationConfig):
             raise ValueError("teacher_model_server_url must be set for ServerDistillationTrainer.")
         if self.beta == 0 and self.loss_top_k < 1:
             raise ValueError(
-                f"loss_top_k must be positive with beta=0 (got loss_top_k={self.loss_top_k}). The pure forward "
+                f"`loss_top_k` must be positive with `beta=0` (got `loss_top_k={self.loss_top_k}`). The pure forward "
                 f"server path only has access to the teacher's top-k logprobs, so it cannot compute the exact "
-                f"full-vocabulary loss when loss_top_k=0."
+                f"full-vocabulary loss when `loss_top_k=0`."
             )
         if self.reverse_kl_top_1_mode == "argmax":
             raise ValueError(
-                "reverse_kl_top_1_mode='argmax' is not supported by ServerDistillationTrainer because the server "
+                "`reverse_kl_top_1_mode='argmax'` is not supported by `ServerDistillationTrainer` because the server "
                 "cannot provide teacher logprobs for arbitrary student-selected tokens."
             )
         if self.beta > 0 and self.loss_top_k != 1:
             raise ValueError(
-                f"loss_top_k must be 1 with beta>0 (got loss_top_k={self.loss_top_k}). Mixed forward/reverse "
+                f"`loss_top_k` must be 1 with `beta>0` (got `loss_top_k={self.loss_top_k}`). Mixed forward/reverse "
                 "distillation with an external teacher is only implemented for top-1 support."
             )

@@ -171,7 +171,8 @@ class CPOTrainer(_BaseTrainer):
                     dtype = getattr(torch, dtype)
                 if dtype != "auto" and not isinstance(dtype, torch.dtype):
                     raise ValueError(
-                        f"Invalid `dtype` passed to the CPOConfig. Expected a string with either `torch.dtype` or 'auto', but got {dtype}."
+                        f"Invalid `dtype` passed to the `CPOConfig`. Expected a string with either `torch.dtype` or "
+                        f"`'auto'`, but got {dtype}."
                     )
                 model_init_kwargs["dtype"] = dtype
             model_init_kwargs["device_map"] = model_init_kwargs.get("device_map", "auto")
@@ -280,7 +281,7 @@ class CPOTrainer(_BaseTrainer):
             )
         if args.max_length is None:
             logger.warning(
-                "`max_length` is not set in the CPOConfig's init"
+                "`max_length` is not set in the `CPOConfig`'s init"
                 " it will default to `512` by default, but you should do it yourself in the future.",
             )
             max_length = 512
@@ -289,8 +290,9 @@ class CPOTrainer(_BaseTrainer):
 
         if args.max_completion_length is None and self.is_encoder_decoder:
             logger.warning(
-                "When using an encoder decoder architecture, you should set `max_completion_length` in the CPOConfig's init"
-                " it will default to `128` by default, but you should do it yourself in the future.",
+                "When using an encoder decoder architecture, you should set `max_completion_length` in the "
+                "`CPOConfig`'s init it will default to `128` by default, but you should do it yourself in the "
+                "future.",
             )
             max_completion_length = 128
         else:
@@ -306,8 +308,8 @@ class CPOTrainer(_BaseTrainer):
                 args.remove_unused_columns = False
                 # warn users
                 logger.warning(
-                    "When using DPODataCollatorWithPadding, you should set `remove_unused_columns=False` in your TrainingArguments"
-                    " we have set it for you, but you should do it yourself in the future.",
+                    "When using `DPODataCollatorWithPadding`, you should set `remove_unused_columns=False` in your "
+                    "`TrainingArguments` we have set it for you, but you should do it yourself in the future.",
                 )
 
             self.use_dpo_data_collator = True

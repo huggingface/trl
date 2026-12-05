@@ -173,7 +173,7 @@ def patch_tree_inkling2(model) -> bool:
     if text_config.model_type not in {"inkling2_text", "inkling2_loop_text"}:
         return False
     if text_config.attention_dropout:
-        raise ValueError("Tree packing of Inkling 2 requires attention_dropout=0.")
+        raise ValueError("Tree packing of Inkling 2 requires `attention_dropout=0`.")
     if not _patch_modeling(text_config.model_type):
         return False
     model.set_attn_implementation("eager")

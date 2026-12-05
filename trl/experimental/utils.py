@@ -399,7 +399,7 @@ class DataCollatorForChatML:
 
             if len(current_prompt_ids) == 0:
                 raise ValueError(
-                    f"An example has no prompt tokens left after truncation to max_length={self.max_length}. This "
+                    f"An example has no prompt tokens left after truncation to `max_length={self.max_length}`. This "
                     "happens when the completion alone fills the whole window, so the prompt is entirely dropped, "
                     "leaving nothing to generate from. Increase `max_length`."
                 )

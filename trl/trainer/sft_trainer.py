@@ -822,7 +822,7 @@ class SFTTrainer(_BaseTrainer):
 
         if self._is_vision_dataset and args.packing:
             raise ValueError(
-                "Packing is not supported for vision datasets. Please set `packing=False` in the SFTConfig."
+                "Packing is not supported for vision datasets. Please set `packing=False` in the `SFTConfig`."
             )
         if self._is_vision_dataset and args.padding_free:
             raise ValueError(

@@ -2534,8 +2534,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
                 # Longer than the whole budget: fits in no row, so drop it (placing it would overshoot the budget
                 # or force an empty row that desyncs FSDP/EP collectives).
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue

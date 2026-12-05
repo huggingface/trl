@@ -588,7 +588,7 @@ class _AsyncRolloutLoop:
         max_model_len = self.teacher_max_model_lens[teacher_id]
         if max_model_len is not None and sequence_length >= max_model_len:
             raise ValueError(
-                f"Teacher {teacher_id!r} at {teacher_server_url} has max_model_len={max_model_len}, too short to "
+                f"Teacher {teacher_id!r} at {teacher_server_url} has `max_model_len={max_model_len}`, too short to "
                 f"score a {sequence_length}-token sequence (scoring needs one position past it). Serve every teacher "
                 "with a `--max-model-len` larger than the student's."
             )

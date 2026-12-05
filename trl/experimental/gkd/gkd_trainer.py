@@ -160,7 +160,8 @@ class GKDTrainer(SFTTrainer):
             teacher_model_init_kwargs = {}
         elif not isinstance(teacher_model, str):
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GKDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GKDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         else:
             teacher_model_init_kwargs = args.teacher_model_init_kwargs

@@ -441,52 +441,52 @@ class IWOPDConfig(_BaseConfig):
 
         if self.distillation_objective == "iw_opd" and self.lmbda < 1.0:
             raise ValueError(
-                "distillation_objective='iw_opd' requires lmbda=1.0 because IW-OPD is an on-policy objective."
+                "`distillation_objective='iw_opd'` requires `lmbda=1.0` because IW-OPD is an on-policy objective."
             )
         if self.distillation_objective == "iw_opd" and self.reverse_kl_top_1_mode != "sampled":
             raise ValueError(
-                "distillation_objective='iw_opd' requires reverse_kl_top_1_mode='sampled' because IW-OPD is defined "
-                "on sampled completion tokens."
+                "`distillation_objective='iw_opd'` requires `reverse_kl_top_1_mode='sampled'` because IW-OPD is "
+                "defined on sampled completion tokens."
             )
         if self.distillation_objective == "iw_opd" and self.use_vllm and self.vllm_sync_frequency != 1:
             raise ValueError(
-                "distillation_objective='iw_opd' with use_vllm=True requires vllm_sync_frequency=1 so generated "
+                "`distillation_objective='iw_opd'` with `use_vllm=True` requires `vllm_sync_frequency=1` so generated "
                 "rollouts match the training policy as closely as possible."
             )
         if self.use_teacher_server and (
             self.teacher_model_server_url is None or not self.teacher_model_server_url.strip()
         ):
-            raise ValueError("teacher_model_server_url must be set when use_teacher_server=True.")
+            raise ValueError("`teacher_model_server_url` must be set when `use_teacher_server=True`.")
 
         if self.use_teacher_server and self.beta == 0 and self.loss_top_k < 1:
             raise ValueError(
-                f"loss_top_k must be positive when using use_teacher_server=True with beta=0 "
-                f"(got loss_top_k={self.loss_top_k}). The pure forward server path only has access to the "
-                f"teacher's top-k logprobs, so it cannot compute the exact full-vocabulary loss when loss_top_k=0."
+                f"`loss_top_k` must be positive when using `use_teacher_server=True` with `beta=0` "
+                f"(got `loss_top_k={self.loss_top_k}`). The pure forward server path only has access to the "
+                f"teacher's top-k logprobs, so it cannot compute the exact full-vocabulary loss when `loss_top_k=0`."
             )
         if self.use_teacher_server and self.reverse_kl_top_1_mode == "argmax":
             raise ValueError(
-                "reverse_kl_top_1_mode='argmax' is not supported with use_teacher_server=True because the server "
+                "`reverse_kl_top_1_mode='argmax'` is not supported with `use_teacher_server=True` because the server "
                 "cannot provide teacher logprobs for arbitrary student-selected tokens."
             )
         if self.use_teacher_server and self.beta > 0 and self.loss_top_k != 1:
             raise ValueError(
-                f"loss_top_k must be 1 when using use_teacher_server=True with beta>0 "
-                f"(got loss_top_k={self.loss_top_k}). Mixed forward/reverse distillation with an external teacher "
+                f"`loss_top_k` must be 1 when using `use_teacher_server=True` with `beta>0` "
+                f"(got `loss_top_k={self.loss_top_k}`). Mixed forward/reverse distillation with an external teacher "
                 "is only implemented for top-1 support."
             )
         if self.reverse_kl_top_1_mode != "sampled" and (self.beta == 0 or self.loss_top_k != 1):
             warnings.warn(
-                f"reverse_kl_top_1_mode='{self.reverse_kl_top_1_mode}' has no effect when beta={self.beta} "
-                f"and loss_top_k={self.loss_top_k}. It only applies when beta > 0 and loss_top_k == 1.",
+                f"`reverse_kl_top_1_mode='{self.reverse_kl_top_1_mode}'` has no effect when `beta={self.beta}` "
+                f"and `loss_top_k={self.loss_top_k}`. It only applies when `beta > 0` and `loss_top_k == 1`.",
                 UserWarning,
                 stacklevel=2,
             )
 
         if self.num_generations > 1 and self.lmbda < 1.0:
             warnings.warn(
-                f"num_generations={self.num_generations} with lmbda={self.lmbda} means off-policy batches include "
-                f"{self.num_generations} copies of each sample. Consider lmbda=1.0 when num_generations > 1.",
+                f"`num_generations={self.num_generations}` with `lmbda={self.lmbda}` means off-policy batches include "
+                f"{self.num_generations} copies of each sample. Consider `lmbda=1.0` when `num_generations > 1`.",
                 UserWarning,
                 stacklevel=2,
             )

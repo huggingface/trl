@@ -625,7 +625,8 @@ class GOLDConfig(SFTConfig):
             self.generation_batch_size = local_sequence_batch_size // self.num_generations
         if self.generation_batch_size < 1:
             raise ValueError(
-                f"generation_batch_size must be at least 1. Got generation_batch_size={self.generation_batch_size}."
+                "`generation_batch_size` must be at least 1. Got "
+                f"`generation_batch_size={self.generation_batch_size}`."
             )
         if self.generation_batch_size * self.num_generations != local_sequence_batch_size:
             raise ValueError(
@@ -636,8 +637,8 @@ class GOLDConfig(SFTConfig):
             )
         if self.num_generations > 1 and self.lmbda < 1.0:
             warnings.warn(
-                f"num_generations={self.num_generations} with lmbda={self.lmbda} means off-policy batches include "
-                f"{self.num_generations} copies of each sample; consider lmbda=1.0 when num_generations > 1.",
+                f"`num_generations={self.num_generations}` with `lmbda={self.lmbda}` means off-policy batches include "
+                f"{self.num_generations} copies of each sample; consider `lmbda=1.0` when `num_generations > 1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -662,10 +663,10 @@ class GOLDConfig(SFTConfig):
             if self.uld_use_hybrid_loss:
                 if (self.uld_hybrid_matched_weight is None) != (self.uld_hybrid_unmatched_weight is None):
                     raise ValueError(
-                        "uld_hybrid_matched_weight and uld_hybrid_unmatched_weight must both be None (for adaptive "
-                        "weighting) or both be set to numeric values. Got uld_hybrid_matched_weight="
-                        f"{self.uld_hybrid_matched_weight} and uld_hybrid_unmatched_weight="
-                        f"{self.uld_hybrid_unmatched_weight}."
+                        "`uld_hybrid_matched_weight` and `uld_hybrid_unmatched_weight` must both be `None` (for "
+                        "adaptive weighting) or both be set to numeric values. Got `uld_hybrid_matched_weight="
+                        f"{self.uld_hybrid_matched_weight}` and `uld_hybrid_unmatched_weight="
+                        f"{self.uld_hybrid_unmatched_weight}`."
                     )
                 if self.uld_hybrid_matched_weight is not None:
                     if self.uld_hybrid_matched_weight < 0.0:
@@ -680,8 +681,8 @@ class GOLDConfig(SFTConfig):
         if self.xtoken_loss_type != "none":
             if self.lmbda != 0.0:
                 raise ValueError(
-                    "X-Token KD is off-policy only: set lmbda=0.0 when xtoken_loss_type != 'none'. "
-                    f"Got lmbda={self.lmbda}."
+                    "X-Token KD is off-policy only: set `lmbda=0.0` when `xtoken_loss_type != 'none'`. "
+                    f"Got `lmbda={self.lmbda}`."
                 )
             if self.xtoken_projection_matrix_path is None:
                 raise ValueError("xtoken_projection_matrix_path must be set when xtoken_loss_type != 'none'.")

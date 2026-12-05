@@ -157,7 +157,7 @@ def test_distillation_config_rejects_invalid_iw_opd_epsilon(tmp_path):
 
 
 def test_distillation_config_rejects_iw_opd_when_not_fully_on_policy(tmp_path):
-    with pytest.raises(ValueError, match="distillation_objective='iw_opd' requires lmbda=1.0"):
+    with pytest.raises(ValueError, match="`distillation_objective='iw_opd'` requires `lmbda=1.0`"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             distillation_objective="iw_opd",
@@ -166,7 +166,9 @@ def test_distillation_config_rejects_iw_opd_when_not_fully_on_policy(tmp_path):
 
 
 def test_distillation_config_rejects_iw_opd_with_argmax_top_1_mode(tmp_path):
-    with pytest.raises(ValueError, match="distillation_objective='iw_opd' requires reverse_kl_top_1_mode='sampled'"):
+    with pytest.raises(
+        ValueError, match="`distillation_objective='iw_opd'` requires `reverse_kl_top_1_mode='sampled'`"
+    ):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             distillation_objective="iw_opd",
@@ -175,7 +177,7 @@ def test_distillation_config_rejects_iw_opd_with_argmax_top_1_mode(tmp_path):
 
 
 def test_distillation_config_rejects_teacher_server_with_reverse_kl_argmax(tmp_path):
-    with pytest.raises(ValueError, match="reverse_kl_top_1_mode='argmax' is not supported"):
+    with pytest.raises(ValueError, match="`reverse_kl_top_1_mode='argmax'` is not supported"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             distillation_objective="jsd",
@@ -186,7 +188,7 @@ def test_distillation_config_rejects_teacher_server_with_reverse_kl_argmax(tmp_p
 
 
 def test_distillation_config_rejects_teacher_server_mixed_loss_without_top_1(tmp_path):
-    with pytest.raises(ValueError, match="loss_top_k must be 1 when using use_teacher_server=True with beta>0"):
+    with pytest.raises(ValueError, match="`loss_top_k` must be 1 when using `use_teacher_server=True` with `beta>0`"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             use_teacher_server=True,
@@ -197,7 +199,7 @@ def test_distillation_config_rejects_teacher_server_mixed_loss_without_top_1(tmp
 
 
 def test_distillation_config_requires_teacher_server_url(tmp_path):
-    with pytest.raises(ValueError, match="teacher_model_server_url must be set when use_teacher_server=True"):
+    with pytest.raises(ValueError, match="`teacher_model_server_url` must be set when `use_teacher_server=True`"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             use_teacher_server=True,
