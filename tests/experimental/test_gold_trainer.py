@@ -2210,6 +2210,57 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
     assert all(completion.endswith(eos_token) for completion in first_slice["original_completion_text"])
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.0.0"),
+    reason="Tool parsing is not supported in transformers versions below 5.0.0",
+)
+@require_response_parsing
+def test_on_policy_vlm_vllm_tool_rollout_collates(monkeypatch, tmp_path, vlm_dataset):
+    # The tool rollout prompts already hold their images, and the row still has its image column: collating the
+    # rollout must not fill the images in twice.
+    class ToolCallingVLLMGeneration:
+        def __init__(self, processing_class, **kwargs):
+            self.tokenizer = processing_class.tokenizer
+            self.tool_response_id = self.tokenizer.convert_tokens_to_ids("<tool_response>")
+
+        def sync_weights(self):
+            pass
+
+        def generate(self, prompts, images, num_generations):
+            tool_call = '<tool_call>\n{"name": "multiply", "arguments": {"a": 3, "b": 4}}\n</tool_call><|im_end|>'
+            completion_ids = [
+                self.tokenizer.encode("Done!<|im_end|>" if self.tool_response_id in prompt else tool_call)
+                for prompt in prompts
+            ]
+            return None, completion_ids, None, None, None
+
+    monkeypatch.setattr(gold_trainer_module, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(gold_trainer_module, "VLLMGeneration", ToolCallingVLLMGeneration)
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN3_VL,
+        teacher_model=_TINY_QWEN3_VL,
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="server",
+            lmbda=1.0,
+            max_completion_length=128,
+        ),
+        train_dataset=vlm_dataset,
+        tools=[multiply],
+    )
+    trainer._buffered_inputs = [None]
+    trainer._buffered_text_logs = [None]
+
+    trainer._generate_on_policy_vlm_raw([[dict(vlm_dataset[0])]], [0])
+    batch = trainer._materialize_vlm_slice(trainer._buffered_inputs[0])
+
+    supervised = trainer.processing_class.tokenizer.decode(batch["input_ids"][0][batch["labels"][0] != -100])
+    assert '"multiply"' in supervised and "Done!" in supervised
+    assert "12" not in supervised  # the tool result is masked
+
+
 def test_vlm_uld_custom_collator_missing_raw_fields_raises_clear_error(tmp_path, vlm_dataset):
     trainer = _gold_vlm_trainer(tmp_path, vlm_dataset, use_uld_loss=True)
     device = trainer.accelerator.device

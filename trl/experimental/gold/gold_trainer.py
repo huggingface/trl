@@ -2665,8 +2665,12 @@ class GOLDTrainer(SFTTrainer):
         tool_call_count = 0
         tool_failure_count = 0
         iteration_num = 0
+        # In vLLM server mode, and in colocate mode with tensor parallelism, generation gathers the prompts of several
+        # processes, so every process stays in the loop until no process has tool calls left. A process with no tool
+        # calls left generates from an empty list.
+        sync_processes = self.use_vllm and (self.vllm_mode == "server" or self.args.vllm_tensor_parallel_size > 1)
 
-        while idxs_with_tool and iteration_num < self.max_tool_calling_iterations:
+        while (idxs_with_tool or sync_processes) and iteration_num < self.max_tool_calling_iterations:
             prompt_completion_tools = [prompts[i] for i in idxs_with_tool]  # select only prompts that need tool calls
             # Snapshot state so we can rollback tool results that would exceed max_completion_length
             completions_len_before = [len(completions[i]) for i in idxs_with_tool]
@@ -2778,7 +2782,11 @@ class GOLDTrainer(SFTTrainer):
             prompt_completion_tool_ids = [
                 pct for pct, o in zip(prompt_completion_tool_ids, overlong, strict=True) if not o
             ]
-            if not idxs_with_tool:
+            # Checked after dropping the overlong tool results, which can empty every process
+            if sync_processes:
+                if not any(gather_object([bool(idxs_with_tool)])):
+                    break  # no process has tool calls left
+            elif not idxs_with_tool:
                 break  # all overlong, exit tool loop
 
             # Filter images and multimodal fields to match the current subset (index into full batch).
@@ -2792,7 +2800,7 @@ class GOLDTrainer(SFTTrainer):
                         (existing or []) + new for existing, new in zip(merged_images, tool_images, strict=True)
                     ]
             loop_images = [merged_images[i] for i in idxs_with_tool] if merged_images else None
-            if multimodal_fields:
+            if multimodal_fields and idxs_with_tool:
                 loop_multimodal_fields = {}
                 for k, v in multimodal_fields.items():
                     selected = [v[i] for i in idxs_with_tool]
@@ -3170,8 +3178,18 @@ class GOLDTrainer(SFTTrainer):
                     # collator can re-render them and mask the tool-result spans out of the labels.
                     synthetic["completion"] = slice_structured[slice_idx][i]
                     # Use the post-reset prompt (not the raw dataset row) so the loss conditions on the same
-                    # context — including any environment reset observation — the model generated from.
-                    synthetic["prompt"] = prompts_for_slice[i]
+                    # context — including any environment reset observation — the model generated from. Its images
+                    # are already filled in, and the collator fills them again from the row's image column, so pass
+                    # empty image placeholders.
+                    synthetic["prompt"] = [
+                        {
+                            **message,
+                            "content": [
+                                {"type": "image"} if part["type"] == "image" else part for part in message["content"]
+                            ],
+                        }
+                        for message in prompts_for_slice[i]
+                    ]
                 else:
                     # Wrap as content blocks so VLM chat templates (e.g. SmolVLM) that index
                     # `message.content[0]` can render the synthetic assistant turn.
