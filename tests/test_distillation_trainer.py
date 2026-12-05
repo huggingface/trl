@@ -2000,7 +2000,7 @@ class TestDistillationTrainer(TrlTestCase):
 
     def test_teacher_vocab_size_mismatch_raises_with_multiple_teachers(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        with pytest.raises(ValueError, match="teacher model 'b' has vocab_size"):
+        with pytest.raises(ValueError, match="teacher model 'b' has `vocab_size`"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model={
