@@ -213,7 +213,7 @@ trainer.train()
 > RewardConfig(learning_rate=1e-3, ...)
 > ```
 
-## Tool Calling with Reward Modeling
+## Tool calling with reward modeling
 
 The [`RewardTrainer`] fully supports fine-tuning models with _tool calling_ capabilities. In this case, each dataset example should include:
 
