@@ -414,6 +414,7 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
                     "must have the same `tools` and `chat_template_kwargs`."
                 )
             tools = json.loads(tools) if isinstance(tools, str) else tools
+            tools = tools or None  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
             # transformers 5.4.0 moved processor kwargs to the `processor_kwargs` argument (transformers#44881)
             if Version(transformers.__version__) >= Version("5.4.0"):
                 template_kwargs = {"processor_kwargs": processor_kwargs}
