@@ -19,7 +19,13 @@ import torch
 import transformers
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -194,7 +200,16 @@ class TestDPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
             pytest.param(
@@ -266,6 +281,9 @@ class TestDPOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -500,6 +518,22 @@ class TestDPOTrainer(TrlTestCase):
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
         ],
     )
     def test_train_model(self, model_id):
@@ -523,7 +557,19 @@ class TestDPOTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            if (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "loss_type",
@@ -1646,17 +1692,26 @@ class TestDPOTrainer(TrlTestCase):
         for tag in ["dpo", "trl"]:
             assert tag in trainer.model.model_tags
 
+    @pytest.mark.parametrize(
+        ("compute_dtype", "adapter_dtype"),
+        [
+            pytest.param(torch.bfloat16, torch.bfloat16, id="bf16"),
+            pytest.param(torch.float16, torch.float32, id="fp16"),
+        ],
+    )
     @require_peft
     @require_bitsandbytes
-    def test_train_peft_and_quantization(self):
+    def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, learning_rate=0.1, report_to="none")
+        training_args = DPOConfig(
+            output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16, report_to="none"
+        )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",  # identifier, so that the trainer quantizes it
@@ -1676,13 +1731,13 @@ class TestDPOTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.state.log_history[-1]["mean_token_accuracy"] is not None
 
-        # Check that the peft params have changed, and that they are cast to bfloat16, as recommended by the QLoRA
-        # paper. The base model params are not checked: bitsandbytes casts the biases of a Linear4bit in-place during
-        # the forward pass, so some of them change in a way that is unrelated to training.
+        # Check that the peft params have changed, and that they are in bfloat16 in bf16, as recommended by the QLoRA
+        # paper, and in float32 in fp16. The base model params are not checked: bitsandbytes casts the biases of a
+        # Linear4bit in-place during the forward pass, so some of them change in a way that is unrelated to training.
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if "lora" in n:  # We expect the peft params to be different
-                assert param.dtype == torch.bfloat16, f"Parameter {n} is not in bfloat16."
+                assert param.dtype == adapter_dtype, f"Parameter {n} is not in {adapter_dtype}."
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
@@ -1830,6 +1885,22 @@ class TestDPOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
                 id="muse-spark",
                 marks=pytest.mark.skipif(
@@ -1869,6 +1940,17 @@ class TestDPOTrainerVLM(TrlTestCase):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
+                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
@@ -2016,6 +2098,87 @@ class TestDPOTrainerVLM(TrlTestCase):
         assert batch["input_ids"].shape[1] % 128 == 0
         trainer.train()
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    def test_train_vlm_peft(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
+
+        training_args = DPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            report_to="none",
+        )
+        trainer = DPOTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    def test_train_vlm_peft_model(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        lora_config = LoraConfig(target_modules=["q_proj", "v_proj"])
+        model = get_peft_model(model, lora_config)
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
+
+        training_args = DPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            report_to="none",
+        )
+        trainer = DPOTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_vlm_keep_end_raises(self):
         # Regression test for #5285: keep_end with a VLM must raise at init time, not silently corrupt training.

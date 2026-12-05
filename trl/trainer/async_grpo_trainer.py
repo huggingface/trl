@@ -56,7 +56,14 @@ from packaging.version import Version
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
-from transformers import AttentionInterface, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
+from transformers import (
+    AttentionInterface,
+    AutoConfig,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    TrainerCallback,
+)
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.masking_utils import AttentionMaskInterface
@@ -93,6 +100,7 @@ from .utils import (
     nanmin,
     pad,
     print_prompt_completions_sample,
+    redact_secrets,
 )
 
 
@@ -355,6 +363,12 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
 
 
 TREE_ATTENTION = "tree_fa3"
+
+
+def tree_attn_implementation(config) -> str:
+    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
+    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
+    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
 
 def tree_attention(
@@ -1076,10 +1090,10 @@ class AsyncRolloutLoop:
         processed log-probabilities: raw log-probabilities describe the unmodified policy, so they give the wrong
         importance ratios and centering weights.
 
-        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config) and
-        `--enable-scale-out` (the endpoint that returns the set). Checked once up front: without them the first rollout
-        would fail on a route that does not exist, after retrying it for minutes. An older vLLM cannot return the set
-        at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
+        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config),
+        plus `--enable-scale-out` from vLLM 0.30 (the endpoint that returns the set). Checked once up front: without
+        them the first rollout would fail on a route that does not exist, after retrying it for minutes. An older vLLM
+        cannot return the set at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
         """
         if self.config.temperature != 1.0 or self.sampling_replay:
             async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
@@ -1112,8 +1126,8 @@ class AsyncRolloutLoop:
         if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
-                "its log-probabilities over. Start the vLLM server (>= 0.28) with "
-                "`--return-sampling-mask --enable-scale-out`."
+                "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
+                "`--enable-scale-out` from vLLM 0.30)."
             )
 
     async def setup(self) -> None:
@@ -1486,8 +1500,8 @@ class AsyncRolloutLoop:
 
             if self.config.log_completions and samples:
                 print_prompt_completions_sample(
-                    prompts=[s.prompt for s in samples],
-                    completions=[s.completion for s in samples],
+                    prompts=redact_secrets([s.prompt for s in samples]),
+                    completions=redact_secrets([s.completion for s in samples]),
                     rewards={"reward": [s.metrics["reward_trained"] for s in samples]},
                     advantages=[s.advantage for s in samples],
                     step=self._total_groups_scored,
@@ -2425,7 +2439,6 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 self.dropped_groups.add(sample)
                 continue
             self.consumed_tokens += len(sample.input_ids)
-            self.step_tokens += len(sample.input_ids)
             self.token_allowance.value = self.consumed_tokens + self.lookahead_tokens
 
             version = self.model_version_fn()
@@ -2434,6 +2447,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 logger.info(f"dropping stale sample (staleness={staleness}, max={self.max_staleness})")
                 self.metrics["sample/dropped_stale_count"].append(1.0)
                 continue  # drop stale, pull next
+            self.step_tokens += len(sample.input_ids)
 
             # Three different views of the same queue, and they must not be confused with each other:
             #   `rollout/queue_size`         how many scored samples are in it, counted where the TRAINER consumes
@@ -2702,8 +2716,8 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
-def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
-    """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -2711,12 +2725,14 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
     building the manifest costs no all-gather.
     """
     is_peft = is_peft_model(model)
-    for name, param in model.named_parameters():
-        # Frozen parameters (a VLM's vision tower) never change, so they are never sent. Under PEFT the filter is
-        # inverted: the trainable parameters are the adapter tensors vLLM never sees, and it is the frozen base
-        # weights that move once the adapter has been merged into them.
-        if not is_peft and not param.requires_grad:
-            continue
+    # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+    persistent_buffers = (
+        (f"{module_name}.{name}" if module_name else name, buffer)
+        for module_name, module in model.named_modules()
+        for name, buffer in module.named_buffers(recurse=False)
+        if name not in module._non_persistent_buffers_set
+    )
+    for name, param in itertools.chain(model.named_parameters(), persistent_buffers):
         # Strip the prefixes DDP/FSDP1 and gradient checkpointing add, so the names match vLLM's
         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
         # When using PEFT, we need to recover the original parameter name
@@ -3128,35 +3144,44 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs.setdefault("dtype", args.dtype)
             model_revision = model_init_kwargs.get("revision")
             self.attn_implementation = model_init_kwargs.pop("attn_implementation", None)
+            config = AutoConfig.from_pretrained(
+                model, revision=model_revision, trust_remote_code=args.trust_remote_code
+            )
         else:
             model_revision = None
+            config = model.config
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
                     "The `model_init_kwargs` will be ignored."
                 )
-        if self.attn_implementation is None:
-            if torch.version.hip:
-                self.attn_implementation = "kernels-community/aiter-flash-attn@v2"
-            elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-                # FlashAttention-3 has no kernels for Blackwell GPUs (compute capability 10 and above),
-                # FlashAttention-4 does.
-                self.attn_implementation = "kernels-community/flash-attn4@v1"
-            else:
-                self.attn_implementation = "kernels-community/flash-attn3"
-        if lazy_import_flash_attention(self.attn_implementation)[0][1] is None:
-            raise ValueError("Tree attention requires a FlashAttention implementation with variable-length support.")
+        if tree_attn_implementation(config) == "sdpa":
+            self.attn_implementation = "sdpa"
+        else:
+            if self.attn_implementation is None:
+                if torch.version.hip:
+                    self.attn_implementation = "kernels-community/aiter-flash-attn@v2"
+                elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+                    # FlashAttention-3 has no kernels for Blackwell GPUs (compute capability 10 and above),
+                    # FlashAttention-4 does.
+                    self.attn_implementation = "kernels-community/flash-attn4@v1"
+                else:
+                    self.attn_implementation = "kernels-community/flash-attn3"
+            if lazy_import_flash_attention(self.attn_implementation)[0][1] is None:
+                raise ValueError(
+                    "Tree attention requires a FlashAttention implementation with variable-length support."
+                )
         # The model uses the tree adapter; each forward selects the Trainer's underlying FlashAttention backend.
         register_tree_attention()
         if isinstance(model, str):
             model = create_model_from_path(
                 model,
                 device_map=None,
-                attn_implementation=TREE_ATTENTION,
+                attn_implementation=tree_attn_implementation(config),
                 **model_init_kwargs,
             )
         else:
-            model.set_attn_implementation(TREE_ATTENTION)
+            model.set_attn_implementation(tree_attn_implementation(config))
 
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
@@ -3169,14 +3194,20 @@ class AsyncGRPOTrainer(_BaseTrainer):
             "mlp",
         }
         # Check tree attention compat
-        if layer_types not in (set(), {"linear_attention"}, {"conv"}, {"hybrid", "hybrid_sliding"}):
+        if layer_types not in (
+            set(),
+            {"linear_attention"},
+            {"conv"},
+            {"hybrid", "hybrid_sliding"},
+            {"linear_attention", "indexed_attention"},
+        ):
             raise ValueError(
                 f"{type(model).__name__} has {sorted(layer_types)} layers. Tree packing routes attention, "
-                "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions and Inkling 2's hybrid "
-                "layers along each sample's own path; any other recurrent or convolutional layer would scan across "
-                "samples."
+                "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions, Inkling 2's hybrid layers "
+                "and Qwen4-Exp's and Qwen4-MoE's indexed attention along each sample's own path; any other recurrent "
+                "or convolutional layer would scan across samples."
             )
-        if layer_types == {"linear_attention"} and Version(transformers.__version__) < Version("5.15.0"):
+        if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
             raise ValueError(
                 f"Tree packing of {type(model).__name__}'s linear attention layers requires transformers>=5.15.0: "
                 "before it, these layers do not call the module-level functions tree packing patches, so they would "
@@ -3188,6 +3219,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.26.0"):
+            raise ValueError(
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.26.0: "
+                "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
+                "computes along each sample's path, so its selection would read across samples."
+            )
+        recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:
             from ..kernels.tree_inkling2 import patch_tree_inkling2
 
@@ -3196,17 +3234,42 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
                     "hybrid layers tree packing routes along each sample's own path."
                 )
-        elif layer_types and not patch_tree_recurrent(model, *layer_types):
+        elif recurrent_types and not patch_tree_recurrent(model, *recurrent_types):
             raise ValueError(
-                f"{type(model).__name__}'s {sorted(layer_types)} layers don't run through the functions tree packing "
-                "patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan across "
-                "samples."
+                f"{type(model).__name__}'s {sorted(recurrent_types)} layers don't run through the functions tree "
+                "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
+                "across samples."
             )
+        if "indexed_attention" in layer_types:
+            from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
+
+            if not patch_tree_qwen4_exp(model):
+                raise ValueError(
+                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
+                    "indexed attention layers tree packing routes along each sample's own path."
+                )
+        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
+        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
+        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
+        if self.explicit_attention_mask:
+            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
+            torch.backends.cuda.enable_cudnn_sdp(False)
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
                 "support."
             )
+        # `get_head_shapes` (added in transformers 5.18) also reads per-layer head dims, like Gemma 4's
+        if Version(transformers.__version__) >= Version("5.18.0"):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(text_config)[1]
+            head_dim = max(head_dim) if isinstance(head_dim, list) else head_dim
+            if head_dim > 256:
+                raise ValueError(
+                    f"{type(model).__name__} has attention layers with a head dim of {head_dim}, but the "
+                    "FlashAttention kernels used by tree packing support head dims up to 256."
+                )
 
         # MoE load-balancing auxiliary loss. `output_router_logits` in the config means the model returns its router
         # logits; `router_aux_loss_coef` is the architecture's own coefficient, 0.0 when the config declares none.
@@ -3297,12 +3360,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "from `target_modules`."
                 )
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
@@ -3653,6 +3718,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
+        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3662,6 +3728,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             fused_lm_head=True,
             tree_attn_implementation=self.attn_implementation,
             **router_kwargs,
+            **mask_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
@@ -3854,7 +3921,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:

@@ -422,6 +422,37 @@ glm4moe_template = {
     },
 }
 
+laguna_template = {
+    # Same tool-call format as `glm4moe_template`. The generation prompt pre-fills `<think>` (thinking) or `</think>`:
+    # the anchor consumes it, and reasoning opens only if a `</think>` follows
+    "defaults": {"role": "assistant"},
+    "start_anchor_pattern": r"<assistant>\n?(?:<think>|</think>\n?)?",
+    "fields": {
+        "reasoning_content": {
+            "open_pattern": r"\s*(?:<think>)?\n?(?=[\s\S]*?</think>)",
+            "close_pattern": r"\n?</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            # Laguna-XS.2 and Laguna-M.1 put a newline after the name and between key and value; the 2.1 templates
+            # put none
+            "open_pattern": r"<tool_call>(?P<name>[^<\s]+)\s*",
+            "close_pattern": r"</tool_call>\s*",
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": r"<arg_key>(?P<key>[^<]+)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>",
+                "value_parser": _XML_INLINE_VALUE_PARSER,
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"\s*</assistant>\s*|$",
+            "content": "text",
+        },
+    },
+}
+
 llama3_template = {
     "defaults": {"role": "assistant"},
     "start_anchor": "<|start_header_id|>assistant<|end_header_id|>\n\n",
@@ -767,9 +798,19 @@ glm5_3_flash_v3_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v3.jinja").
 
 gptoss_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss.jinja").read_text(encoding="utf-8")
 
+idefics2_chat_template = (_CHAT_TEMPLATES_DIR / "idefics2.jinja").read_text(encoding="utf-8")
+
 idefics3_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3.jinja").read_text(encoding="utf-8")
 
 inkling_chat_template = (_CHAT_TEMPLATES_DIR / "inkling.jinja").read_text(encoding="utf-8")
+
+laguna_chat_template = (_CHAT_TEMPLATES_DIR / "laguna.jinja").read_text(encoding="utf-8")
+
+laguna_v2_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v2.jinja").read_text(encoding="utf-8")
+
+laguna_v3_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v3.jinja").read_text(encoding="utf-8")
+
+laguna_v4_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v4.jinja").read_text(encoding="utf-8")
 
 lfm2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2.jinja").read_text(encoding="utf-8")
 
@@ -792,6 +833,8 @@ lfm2_2_5_vl_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl_v2.jinja").re
 llama3_chat_template = (_CHAT_TEMPLATES_DIR / "llama3.jinja").read_text(encoding="utf-8")
 
 llama3_1_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1.jinja").read_text(encoding="utf-8")
+
+llama3_1_v2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2.jinja").read_text(encoding="utf-8")
 
 llama3_2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2.jinja").read_text(encoding="utf-8")
 
@@ -983,16 +1026,32 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         glm5_3_chat_template,
         glm5_3_v2_chat_template,
         glm5_3_training_chat_template,
+        glm5_3_v2_training_chat_template,
         glm5_3_flash_chat_template,
         glm5_3_flash_v2_chat_template,
         glm5_3_flash_v3_chat_template,
         glm5_3_flash_training_chat_template,
+        glm5_3_flash_v2_training_chat_template,
+        glm5_3_flash_v3_training_chat_template,
     ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, glm4moe_template
     elif chat_template in [gptoss_chat_template, gptoss_training_chat_template]:
         schema, template = gptoss_schema, gptoss_template
+    elif chat_template in [
+        laguna_chat_template,
+        laguna_training_chat_template,
+        laguna_v2_chat_template,
+        laguna_v2_training_chat_template,
+        laguna_v3_chat_template,
+        laguna_v3_training_chat_template,
+        laguna_v4_chat_template,
+        laguna_v4_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, laguna_template
     elif chat_template in [
         llama3_1_chat_template,
         llama3_1_training_chat_template,
@@ -1036,6 +1095,7 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         qwen3_coder_chat_template,
         qwen3_coder_v2_chat_template,
         qwen3_coder_training_chat_template,
+        qwen3_coder_v2_training_chat_template,
         qwen3_coder_next_chat_template,
         qwen3_coder_next_training_chat_template,
     ]:
@@ -1425,13 +1485,33 @@ glm5_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_2_training.jinja").
 
 glm5_3_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_training.jinja").read_text(encoding="utf-8")
 
+glm5_3_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_v2_training.jinja").read_text(encoding="utf-8")
+
 glm5_3_flash_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_training.jinja").read_text(encoding="utf-8")
 
+glm5_3_flash_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+glm5_3_flash_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
+
 gptoss_training_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss_training.jinja").read_text(encoding="utf-8")
+
+idefics2_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics2_training.jinja").read_text(encoding="utf-8")
 
 idefics3_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3_training.jinja").read_text(encoding="utf-8")
 
 inkling_training_chat_template = (_CHAT_TEMPLATES_DIR / "inkling_training.jinja").read_text(encoding="utf-8")
+
+laguna_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_training.jinja").read_text(encoding="utf-8")
+
+laguna_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v2_training.jinja").read_text(encoding="utf-8")
+
+laguna_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v3_training.jinja").read_text(encoding="utf-8")
+
+laguna_v4_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v4_training.jinja").read_text(encoding="utf-8")
 
 lfm2_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_training.jinja").read_text(encoding="utf-8")
 
@@ -1442,6 +1522,8 @@ lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja"
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
+
+llama3_1_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2_training.jinja").read_text(encoding="utf-8")
 
 llama3_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2_training.jinja").read_text(encoding="utf-8")
 
@@ -1557,6 +1639,10 @@ qwen3_8_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_8_training.jinja"
 
 qwen3_coder_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_training.jinja").read_text(encoding="utf-8")
 
+qwen3_coder_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
 qwen3_coder_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_next_training.jinja").read_text(
     encoding="utf-8"
 )
@@ -1633,7 +1719,7 @@ def get_training_chat_template(
                 "Pass only `processing_class`; `tokenizer` is a deprecated alias for backward compatibility."
             )
         warnings.warn(
-            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in TRL 2.0. "
+            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in v2.0.0. "
             "Use `processing_class` instead.",
             FutureWarning,
             stacklevel=2,
@@ -1738,17 +1824,41 @@ def get_training_chat_template(
     if chat_template == glm5_3_chat_template:
         return glm5_3_training_chat_template
 
+    if chat_template == glm5_3_v2_chat_template:
+        return glm5_3_v2_training_chat_template
+
     if chat_template == glm5_3_flash_chat_template:
         return glm5_3_flash_training_chat_template
 
+    if chat_template == glm5_3_flash_v2_chat_template:
+        return glm5_3_flash_v2_training_chat_template
+
+    if chat_template == glm5_3_flash_v3_chat_template:
+        return glm5_3_flash_v3_training_chat_template
+
     if chat_template == gptoss_chat_template:
         return gptoss_training_chat_template
+
+    if chat_template == idefics2_chat_template:
+        return idefics2_training_chat_template
 
     if chat_template == idefics3_chat_template:
         return idefics3_training_chat_template
 
     if chat_template == inkling_chat_template:
         return inkling_training_chat_template
+
+    if chat_template == laguna_chat_template:
+        return laguna_training_chat_template
+
+    if chat_template == laguna_v2_chat_template:
+        return laguna_v2_training_chat_template
+
+    if chat_template == laguna_v3_chat_template:
+        return laguna_v3_training_chat_template
+
+    if chat_template == laguna_v4_chat_template:
+        return laguna_v4_training_chat_template
 
     if chat_template == lfm2_chat_template:
         return lfm2_training_chat_template
@@ -1764,6 +1874,9 @@ def get_training_chat_template(
 
     if chat_template == llama3_1_chat_template:
         return llama3_1_training_chat_template
+
+    if chat_template == llama3_1_v2_chat_template:
+        return llama3_1_v2_training_chat_template
 
     if chat_template == llama3_2_chat_template:
         return llama3_2_training_chat_template
@@ -1888,6 +2001,9 @@ def get_training_chat_template(
 
     if chat_template == qwen3_coder_chat_template:
         return qwen3_coder_training_chat_template
+
+    if chat_template == qwen3_coder_v2_chat_template:
+        return qwen3_coder_v2_training_chat_template
 
     if chat_template == qwen3_coder_next_chat_template:
         return qwen3_coder_next_training_chat_template
