@@ -172,7 +172,7 @@ def _override_model_generation_config(model, generation_kwargs=None):
     Args:
         model ([`~transformers.PreTrainedModel`]):
             The model (typically unwrapped_model) whose generation_config to temporarily override.
-        generation_kwargs (`dict`):
+        generation_kwargs (`dict`, *optional*):
             Generation kwargs to be used to override model's generation config.
     """
     if (
@@ -291,7 +291,7 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
 
 
 def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
-    # Check if the model is already a FSDP model due to `Manual Wrapping` and if so, don't wrap it again
+    # Check if the model is already an FSDP model due to `Manual Wrapping` and if so, don't wrap it again
     if not isinstance(model, (FSDP, FSDPModule)):
         fsdp_plugin = accelerator.state.fsdp_plugin
         if fsdp_plugin.fsdp_version == 1:
@@ -314,14 +314,15 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
         elif fsdp_plugin.fsdp_version == 2:
             from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-            mesh = getattr(accelerator, "torch_device_mesh", None)
             ignored_params = get_parameters_from_modules(fsdp_plugin.ignored_modules, model, accelerator.device)
             fsdp2_kwargs = {
                 "reshard_after_forward": fsdp_plugin.reshard_after_forward,
                 "offload_policy": fsdp_plugin.cpu_offload,
                 # `fully_shard` doesn't accept `None` in case of `MixedPrecisionPolicy`
                 "mp_policy": fsdp_plugin.mixed_precision_policy or MixedPrecisionPolicy(),
-                "mesh": mesh[tuple(accelerator.parallelism_config.fsdp_dim_names)] if mesh is not None else None,
+                "mesh": accelerator.torch_device_mesh[tuple(accelerator.parallelism_config.fsdp_dim_names)]
+                if accelerator.torch_device_mesh is not None
+                else None,
             }
             # `ignored_params` is only supported in torch >= 2.7.0
             if Version(torch.__version__) >= Version("2.7.0"):

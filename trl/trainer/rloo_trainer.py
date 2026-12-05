@@ -51,6 +51,7 @@ from transformers import (
 )
 from transformers.utils import is_peft_available, is_rich_available
 
+from ..chat_template_utils import get_chat_template_end_of_turn_token_id
 from ..data_utils import apply_chat_template, is_conversational, prepare_multimodal_messages
 from ..distributed import DistributedBackend
 from ..extras.profiling import profiling_context, profiling_decorator
@@ -75,6 +76,7 @@ from .utils import (
     nanstd,
     pad,
     print_prompt_completions_sample,
+    redact_secrets,
     repeat_iterable_dataset,
     shuffle_sequence_dict,
     shutdown_event_loop_in_daemon,
@@ -179,7 +181,7 @@ class RLOOTrainer(_BaseTrainer):
         args ([`RLOOConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
-            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset is
+            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
             ignored. The format of the samples can be either:
 
             - [Standard](dataset_formats#standard): Each sample contains plain text.
@@ -189,9 +191,9 @@ class RLOOTrainer(_BaseTrainer):
             When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
-        processing_class ([`~transformers.PreTrainedTokenizerBase`], [`~transformers.ProcessorMixin`], *optional*):
+        processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. The padding side must be set to "left". If `None`, the
             processing class is loaded from the model's name with [`~transformers.AutoProcessor.from_pretrained`]. A
             padding token, `tokenizer.pad_token`, must be set. If the processing class has not set a padding token,
@@ -338,6 +340,21 @@ class RLOOTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
+        # transformers 5.24.0 on, loading them with Flash Attention raises
+        if (
+            self._is_vlm
+            and Version(transformers.__version__) < Version("5.24.0")
+            and model.config.model_type
+            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+            and "flash" in model.config.get_text_config()._attn_implementation
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of "
+                f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
+                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+            )
+
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
 
@@ -345,16 +362,6 @@ class RLOOTrainer(_BaseTrainer):
         # configs.
         model.config.get_text_config().pad_token_id = self._tokenizer.pad_token_id
         model.generation_config.pad_token_id = self._tokenizer.pad_token_id
-
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
-        eos_token_ids = model.generation_config.eos_token_id
-        if eos_token_ids is None:
-            eos_token_ids = []
-        elif isinstance(eos_token_ids, int):
-            eos_token_ids = [eos_token_ids]
-        if self._tokenizer.eos_token_id not in eos_token_ids:
-            eos_token_ids = [self._tokenizer.eos_token_id, *eos_token_ids]
-        self.eos_token_ids = eos_token_ids
 
         # PEFT
         if peft_config is not None:
@@ -496,22 +503,25 @@ class RLOOTrainer(_BaseTrainer):
             if Version(transformers.__version__) >= Version("5.23.0"):
                 args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
-        # When using QLoRA, the PEFT adapter weights are converted to bf16 to follow the recommendations from the
-        # original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be done by
-        # passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
         # quantized models. See: https://github.com/huggingface/peft/issues/2889
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
         # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
         # represent, silently freezing it, see #7268.
-        if _is_quantized_model:
+        if _is_quantized_model and args.bf16:
             for name, param in model.named_parameters():
                 if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
@@ -520,7 +530,6 @@ class RLOOTrainer(_BaseTrainer):
         if not isinstance(reward_funcs, list):
             reward_funcs = [reward_funcs]
         self.reward_func_names = []
-        reward_model_revisions = [None] * len(reward_funcs)
         for i, reward_func in enumerate(reward_funcs):
             if isinstance(reward_func, str):
                 model_init_kwargs = args.model_init_kwargs or {}
@@ -528,9 +537,10 @@ class RLOOTrainer(_BaseTrainer):
                 if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                     model_init_kwargs["device_map"] = None
                 model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
-                reward_model_revisions[i] = model_init_kwargs.get("revision")
+                # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
+                reward_model_init_kwargs = {k: v for k, v in model_init_kwargs.items() if k != "revision"}
                 reward_funcs[i] = AutoModelForSequenceClassification.from_pretrained(
-                    reward_func, num_labels=1, **model_init_kwargs
+                    reward_func, num_labels=1, **reward_model_init_kwargs
                 )
             if isinstance(reward_funcs[i], nn.Module):  # Use Module over PretrainedModel for compat w/ compiled models
                 self.reward_func_names.append(get_config_model_id(reward_funcs[i].config).split("/")[-1])
@@ -576,7 +586,6 @@ class RLOOTrainer(_BaseTrainer):
                 if reward_processing_class is None:
                     reward_processing_class = AutoTokenizer.from_pretrained(
                         get_config_model_id(reward_func.config),
-                        revision=reward_model_revisions[i],
                         trust_remote_code=args.trust_remote_code,
                     )
                 if reward_processing_class.pad_token_id is None:
@@ -614,6 +623,9 @@ class RLOOTrainer(_BaseTrainer):
             self.continuous_batching_config = ContinuousBatchingConfig(**cb_kwargs)
         else:
             self.continuous_batching_config = None
+        # cuDNN SDPA (H100, B200) caches a graph per input shape: padding bounds them (#8439)
+        if args.pad_to_multiple_of == "auto":
+            args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
@@ -632,6 +644,27 @@ class RLOOTrainer(_BaseTrainer):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
             )
+
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
+        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        eos_token_ids = model.generation_config.eos_token_id
+        if eos_token_ids is None:
+            eos_token_ids = []
+        elif isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if self._tokenizer.eos_token_id not in eos_token_ids:
+            eos_token_ids = [self._tokenizer.eos_token_id, *eos_token_ids]
+        self.eos_token_ids = eos_token_ids
 
         # Iterable datasets can't be indexed, so the RepeatSampler can't be attached to them. Instead, the sampler's
         # ordering is reproduced by streaming (see `get_train_dataloader`/`get_eval_dataloader` and
@@ -836,7 +869,7 @@ class RLOOTrainer(_BaseTrainer):
                 min_p=self.min_p,
                 max_completion_length=self.max_completion_length,
                 logprobs=None,  # we don't need logprobs from vLLM in RLOO
-                generation_kwargs=args.generation_kwargs,
+                generation_kwargs={"stop_token_ids": self.eos_token_ids, **(args.generation_kwargs or {})},
             )
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
         else:
@@ -1358,9 +1391,8 @@ class RLOOTrainer(_BaseTrainer):
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
 
-    def _generate_single_turn(self, prompt_ids, images, multimodal_fields):
+    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, num_generations):
         device = self.accelerator.device
-        mode = "train" if self.model.training else "eval"
 
         # Generate completions using either vLLM or regular generation
         if self.use_vllm:
@@ -1371,7 +1403,6 @@ class RLOOTrainer(_BaseTrainer):
                 self._last_loaded_step = self.state.global_step
 
             # Generate using vLLM (note: RLOO doesn't use logprobs from generation, so we ignore them)
-            num_generations = self.num_generations if mode == "train" else self.num_generations_eval
             _, completion_ids, _, _, _ = self.vllm_generation.generate(
                 prompts=prompt_ids,
                 images=images,
@@ -1476,7 +1507,8 @@ class RLOOTrainer(_BaseTrainer):
         prompts = copy.deepcopy(prompts)
 
         prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
-        completion_ids = self._generate_single_turn(prompt_ids, images, multimodal_fields)
+        num_generations = self.num_generations if mode == "train" else self.num_generations_eval
+        completion_ids = self._generate_single_turn(prompt_ids, images, multimodal_fields, num_generations)
 
         # Decode completions. It's important to use `parse_response` when possible, because it handles tool calls.
         if is_conversational({"prompt": prompts[0]}):
@@ -1797,8 +1829,8 @@ class RLOOTrainer(_BaseTrainer):
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
 
         # Log prompts and completions
-        self._logs["prompt"].extend(gather_object(prompts))
-        self._logs["completion"].extend(gather_object(completions))
+        self._logs["prompt"].extend(gather_object(redact_secrets(prompts)))
+        self._logs["completion"].extend(gather_object(redact_secrets(completions)))
         for i, name in enumerate(self.reward_func_names):
             self._logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
         self._logs["advantages"].extend(all_process_advantages.tolist())
@@ -1808,7 +1840,7 @@ class RLOOTrainer(_BaseTrainer):
         # get mis-attributed across columns (dict insertion order may differ between processes).
         for column in sorted(set(gather_object(list(self._pending_extra_logs)))):
             values = self._pending_extra_logs.get(column, [None] * len(prompts))
-            self._logs["extra"][column].extend(gather_object(values))
+            self._logs["extra"][column].extend(gather_object(redact_secrets(values)))
         self._pending_extra_logs.clear()
 
         # Flush user-logged metrics (from log_metric), averaging across processes.

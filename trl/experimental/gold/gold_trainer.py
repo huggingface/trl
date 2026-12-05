@@ -26,7 +26,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from functools import partial
 from itertools import accumulate, takewhile
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import torch
@@ -87,6 +87,7 @@ from ...trainer.utils import (
     global_then_local_main_first,
     identity,
     pad,
+    redact_secrets,
     shutdown_event_loop_in_daemon,
     split_tensor_dict,
     start_event_loop_in_daemon,
@@ -137,7 +138,7 @@ def print_prompt_completions_sample_uld(
             List of completions corresponding to the prompts.
         step (`int`):
             Current training step number, used in the output title.
-        num_samples (`int` or `None`, *optional*, defaults to `None`):
+        num_samples (`int`, *optional*):
             Number of random samples to display. If `None` (default), all items will be displayed.
 
     Example:
@@ -1292,7 +1293,7 @@ class GOLDTrainer(SFTTrainer):
             None,
         ),
         preprocess_logits_for_metrics: (Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None) = None,
-        peft_config: Optional["PeftConfig"] = None,
+        peft_config: "PeftConfig | None" = None,
         tools: list[Callable] | None = None,
         environment_factory: EnvironmentFactory | None = None,
     ):
@@ -1671,6 +1672,22 @@ class GOLDTrainer(SFTTrainer):
             if args.xtoken_loss_type != "none"
             else None
         )
+
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
+        # transformers 5.24.0 on, loading them with Flash Attention raises
+        if (
+            self._is_vision_dataset
+            and Version(transformers.__version__) < Version("5.24.0")
+            and teacher_model.config.model_type
+            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+            and "flash" in teacher_model.config.get_text_config()._attn_implementation
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
+                "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                "`teacher_model_init_kwargs` instead."
+            )
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
@@ -4363,8 +4380,8 @@ class GOLDTrainer(SFTTrainer):
 
         if on_policy and self._buffered_text_logs is not None and self._buffered_text_logs[slice_idx] is not None:
             prompt_texts, completion_texts = self._buffered_text_logs[slice_idx]
-            self._textual_logs["prompt"].extend(gather_object(prompt_texts))
-            self._textual_logs["completion"].extend(gather_object(completion_texts))
+            self._textual_logs["prompt"].extend(gather_object(redact_secrets(prompt_texts)))
+            self._textual_logs["completion"].extend(gather_object(redact_secrets(completion_texts)))
 
         loss_scalar = float(loss.detach())
         step_equiv = 1.0 / self.args.gradient_accumulation_steps

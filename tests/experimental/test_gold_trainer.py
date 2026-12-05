@@ -62,7 +62,14 @@ from trl.experimental.utils import (
 )
 from trl.trainer.utils import RepeatSampler, identity
 
-from ..testing_utils import TrlTestCase, require_response_parsing, require_torch_accelerator
+from ..testing_utils import (
+    TrlTestCase,
+    is_ampere_or_newer,
+    require_kernels,
+    require_response_parsing,
+    require_torch_accelerator,
+    require_vision,
+)
 
 
 @pytest.fixture(scope="module")
@@ -914,7 +921,11 @@ def test_alignment_groups_cover_all_tokens(llama_tokenizer, qwen_tokenizer):
 
 
 @pytest.mark.parametrize(
-    "model_id", ["trl-internal-testing/tiny-SmolLM3ForCausalLM", "trl-internal-testing/tiny-Gemma2ForCausalLM"]
+    "model_id",
+    [
+        pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+    ],
 )
 def test_on_policy_completion_byte_offsets_match_encode_offsets(tmp_path, model_id):
     """On-policy offsets are derived from the generated token ids directly (per-token piece byte length, no
@@ -3902,7 +3913,9 @@ class TestXTokenLoss(TrlTestCase):
         torch.testing.assert_close(loss, expected)
 
 
-@pytest.mark.parametrize("teacher_id", [_TINY_LLAMA, _TINY_QWEN2])
+@pytest.mark.parametrize(
+    "teacher_id", [pytest.param(_TINY_LLAMA, id="llama3.2"), pytest.param(_TINY_QWEN2, id="qwen2.5")]
+)
 @pytest.mark.parametrize("loss_type", ["p_kl", "h_kl"])
 def test_xtoken_train_step_smoke(tmp_path, loss_type, teacher_id):
     """X-Token off-policy training runs one step end to end."""
@@ -4010,3 +4023,65 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
     assert any(update.abs().sum() > 0 for update in updates[0].values())
     for name in updates[0]:
         torch.testing.assert_close(updates[0][name], updates[1][name], atol=1e-7, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) >= Version("5.24.0"),
+    reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+)
+@require_vision
+@require_kernels
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
+    if torch.version.hip:
+        attn_implementation = "kernels-community/aiter-flash-attn@v2"
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        attn_implementation = "kernels-community/flash-attn4"
+    else:
+        attn_implementation = "kernels-community/flash-attn3"
+    training_args = GOLDConfig(
+        output_dir=str(tmp_path),
+        model_init_kwargs={"attn_implementation": attn_implementation},
+        report_to="none",
+    )
+    with pytest.raises(ValueError, match="Flash Attention"):
+        GOLDTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=vlm_dataset,
+        )
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) >= Version("5.24.0"),
+    reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+)
+@require_vision
+@require_kernels
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_dataset):
+    if torch.version.hip:
+        attn_implementation = "kernels-community/aiter-flash-attn@v2"
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        attn_implementation = "kernels-community/flash-attn4"
+    else:
+        attn_implementation = "kernels-community/flash-attn3"
+    training_args = GOLDConfig(
+        output_dir=str(tmp_path),
+        teacher_model_init_kwargs={"attn_implementation": attn_implementation},
+        report_to="none",
+    )
+    with pytest.raises(ValueError, match="Flash Attention"):
+        GOLDTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=vlm_dataset,
+        )

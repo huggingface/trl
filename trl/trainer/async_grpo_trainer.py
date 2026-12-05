@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import bisect
 import contextvars
 import copy
 import functools
@@ -56,7 +57,14 @@ from packaging.version import Version
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
-from transformers import AttentionInterface, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
+from transformers import (
+    AttentionInterface,
+    AutoConfig,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    TrainerCallback,
+)
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.masking_utils import AttentionMaskInterface
@@ -66,11 +74,13 @@ from transformers.utils import is_peft_available
 from ..chat_template_utils import (
     _SUPPORTS_RESPONSE_TEMPLATE,
     add_response_schema,
+    get_chat_template_end_of_turn_token_id,
     get_training_chat_template,
     is_chat_template_prefix_preserving,
     parse_response,
     supports_tool_calling,
 )
+from ..data_utils import is_conversational
 from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
@@ -90,6 +100,7 @@ from .utils import (
     nanmin,
     pad,
     print_prompt_completions_sample,
+    redact_secrets,
 )
 
 
@@ -100,6 +111,7 @@ if is_aiohttp_available():
 
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
+    from peft.tuners.lora import LoraLayer, ParamWrapper
 
 if is_trackio_available():
     import trackio
@@ -124,55 +136,91 @@ class TreeRow:
     it. The trie therefore forks one token before the samples diverge, and every node has a single next-token label: a
     branch costs one extra token per extra branch, and the loss can go through plain per-position labels. A sample's
     last token is keyed on `None`, which no other sample extends, so every sample ends on a leaf.
+
+    The trie is stored as chains: the tokens a sample adds, from where it leaves the trie to its end, form one chain,
+    laid out in `tokens` after the previous ones, and the chain hangs off the last node the sample shares:
+
+    ```
+    S0 = 10 20 30 40 50                       node     0  1  2  3  4    5  6  7    8  9
+    S1 = 10 20 30 60 70                       token   10 20 30 40 50   30 60 70   60 80
+    S2 = 10 20 30 60 80                       chain   └───── 0 ────┘   └── 1 ─┘   └ 2 ┘
+
+                  ┌── 30  40  50              chain_offsets = [0, 5, 8, 10]
+    10 ── 20 ─────┤                           chain_parents = [-1, 1, 5]   node each chain hangs off
+                  └── 30 ──┬── 60  70         chain_depths  = [0, 2, 3]    depth of its first token
+                           └── 60  80
+    ```
     """
 
     def __init__(self):
         self.samples: list[dict[str, Any]] = []
-        self.sample_nodes: list[list[int]] = []  # sample -> trie node of each of its tokens
-        self.tokens: list[int] = []  # node -> its token
-        self.children: list[dict[tuple[int, int | None], int]] = []  # node -> {(token, next token): child node}
-        self.roots: dict[tuple[int, int | None], int] = {}  # {(token, next token): root node}
+        self.sample_ends: list[int] = []  # sample -> node of its last token
+        self.tokens = np.zeros(0, dtype=np.int64)  # node -> its token
+        self.chain_offsets: list[int] = [0]  # chain c holds the nodes chain_offsets[c] to chain_offsets[c + 1] - 1
+        self.chain_parents: list[int] = []  # chain -> node it hangs off, -1 for a root
+        self.chain_depths: list[int] = []  # chain -> depth of its first node
         self.groups: set[Any] = set()
         self.trained = 0
         self.load = 0
 
+    def _walk(self, input_ids: np.ndarray) -> tuple[int, int]:
+        """
+        How many leading tokens of `input_ids` the trie holds, and the node of the last one, `-1` if none.
+
+        The walk compares whole chains. Since a node is also keyed on the next token, the sample shares a chain's nodes
+        up to one before the first token that differs, then goes on along the chains hanging off the last one:
+
+        ```
+        chain    30 60 70
+        sample   30 60 80     same = 2 tokens, so 1 node shared (the 30); then the chains hanging off that 30
+        ```
+        """
+        depth, node = 0, -1
+        while True:
+            for c in np.flatnonzero(np.asarray(self.chain_parents) == node):  # the chains hanging off `node`
+                start, end = self.chain_offsets[c], self.chain_offsets[c + 1]
+                ids = input_ids[depth : depth + end - start]
+                match = ids == self.tokens[start : start + len(ids)]
+                same = len(ids) if match.all() else int(match.argmin())
+                if same == end - start and depth + same == len(input_ids):
+                    return len(input_ids), end - 1  # a copy of the sample that added this chain
+                if same >= 2:
+                    depth, node = depth + same - 1, start + same - 2
+                    break
+            else:
+                return depth, node
+
+    def _nodes(self, end: int) -> np.ndarray:
+        """Node of each token of the sample ending at `end`: the chains from the root down to it."""
+        runs = []
+        while end != -1:
+            c = bisect.bisect_right(self.chain_offsets, end) - 1  # the chain holding `end`
+            runs.append(np.arange(self.chain_offsets[c], end + 1))
+            end = self.chain_parents[c]
+        return np.concatenate(runs[::-1])
+
     def fits(self, sample: dict[str, Any], budget: int) -> bool:
         """Whether the row stays within `budget` unique tokens and `budget` trained tokens with `sample` added."""
-        input_ids = sample["input_ids"].tolist()
-        children, shared = self.roots, 0
-        for key in zip(input_ids, [*input_ids[1:], None], strict=True):
-            if key not in children:
-                break
-            children = self.children[children[key]]
-            shared += 1
-        novel = len(input_ids) - shared
+        novel = len(sample["input_ids"]) - self._walk(sample["input_ids"])[0]
         return len(self.tokens) + novel <= budget and self.trained + int(sample["completion_mask"].sum()) <= budget
 
     def cost(self, sample: dict[str, Any]) -> int:
         """Load `add(sample)` would add to the row: `depth + 1` for each of its tokens not already in the trie."""
-        input_ids = sample["input_ids"].tolist()
-        children, shared = self.roots, 0
-        for key in zip(input_ids, [*input_ids[1:], None], strict=True):
-            if key not in children:
-                break
-            children = self.children[children[key]]
-            shared += 1
-        return sum(depth + 1 for depth in range(shared, len(input_ids)))
+        n, shared = len(sample["input_ids"]), self._walk(sample["input_ids"])[0]
+        return (n * (n + 1) - shared * (shared + 1)) // 2  # sum of depth + 1 over depths shared..n - 1
 
     def add(self, sample: dict[str, Any]) -> None:
-        input_ids = sample["input_ids"].tolist()
-        children = self.roots
-        nodes = []
-        for depth, key in enumerate(zip(input_ids, [*input_ids[1:], None], strict=True)):
-            if key not in children:
-                children[key] = len(self.tokens)
-                self.tokens.append(key[0])
-                self.children.append({})
-                self.load += depth + 1
-            nodes.append(children[key])
-            children = self.children[nodes[-1]]
+        input_ids = sample["input_ids"]
+        self.load += self.cost(sample)
+        shared, node = self._walk(input_ids)
+        if shared < len(input_ids):  # a copy of a sample already in the row adds no chain
+            self.chain_parents.append(node)
+            self.chain_depths.append(shared)
+            self.tokens = np.concatenate([self.tokens, input_ids[shared:]])
+            self.chain_offsets.append(len(self.tokens))
+            node = len(self.tokens) - 1
         self.samples.append(sample)
-        self.sample_nodes.append(nodes)
+        self.sample_ends.append(node)
         self.groups.add(sample["group_id"])
         self.trained += int(sample["completion_mask"].sum())
 
@@ -207,59 +255,74 @@ class TreeRow:
                 - `old_log_probs` (`M`), `advantages` (`M`): generator log-probability and advantage of each target.
                 - `segment_id` (`M`): index of the sample each target came from.
         """
-        input_ids, position_ids, offsets, paths, kv_index, cu_seqlens_k = [], [], [0], [], [], [0]
+        # Chains are laid out depth-first, each one whole. A chain is cut into segments after each node other chains
+        # hang off; those chains follow the whole chain, the ones hanging off its last segments first:
+        #
+        #            ┌── 30  40  50          packed   10 20 | 30 40 50 | 30 | 60 70 | 60 80
+        #  10 ── 20 ─┤                       segment  └ 0 ┘   └── 1 ─┘   └2┘  └ 3 ─┘  └ 4 ┘
+        #            └── 30 ──┬── 60  70     parent    -1       0        0      2      2
+        #                     └── 60  80
+        children = defaultdict(list)  # node -> the chains hanging off it, in the order they were added
+        for c, parent in enumerate(self.chain_parents):
+            children[parent].append(c)
+        is_branch = np.zeros(len(self.tokens), dtype=bool)
+        is_branch[[node for node in children if node != -1]] = True
+        packed = np.empty(len(self.tokens), dtype=np.int64)  # node -> its packed position
+        input_ids, position_ids, offsets, paths, cu_seqlens_k = [], [], [0], [], [0]
         parents, depths = [], []
-        packed = [0] * len(self.tokens)
-        stack = [(node, None, 0) for node in reversed(self.roots.values())]
+        stack = [(c, -1) for c in reversed(children[-1])]  # (chain, segment it follows)
         while stack:
-            node, parent, depth = stack.pop()
-            segment = len(paths)
-            start = len(input_ids)
-            parents.append(-1 if parent is None else parent)
-            depths.append(0 if parent is None else depths[parent] + 1)
-            while True:
-                packed[node] = len(input_ids)
-                input_ids.append(self.tokens[node])
-                position_ids.append(depth)
-                depth += 1
-                if len(self.children[node]) != 1:
-                    break
-                node = next(iter(self.children[node].values()))
-            offsets.append(len(input_ids))
-            paths.append((paths[parent] if parent is not None else []) + list(range(start, len(input_ids))))
-            kv_index.extend(paths[-1])
-            cu_seqlens_k.append(len(kv_index))
-            stack.extend((child, segment, depth) for child in reversed(self.children[node].values()))
+            c, parent = stack.pop()
+            start, end, depth = self.chain_offsets[c], self.chain_offsets[c + 1], self.chain_depths[c]
+            packed[start:end] = np.arange(offsets[-1], offsets[-1] + end - start)
+            input_ids.append(self.tokens[start:end])
+            position_ids.append(np.arange(depth, depth + end - start))
+            for last in [*(start + np.flatnonzero(is_branch[start : end - 1])).tolist(), end - 1]:
+                segment = len(paths)
+                parents.append(parent)
+                depths.append(0 if parent == -1 else depths[parent] + 1)
+                positions = np.arange(offsets[-1], packed[last] + 1)
+                paths.append(positions if parent == -1 else np.concatenate([paths[parent], positions]))
+                offsets.append(int(packed[last]) + 1)
+                cu_seqlens_k.append(cu_seqlens_k[-1] + len(paths[-1]))
+                stack.extend((child, segment) for child in reversed(children.get(last, [])))
+                parent = segment
 
         lengths = [end - start for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
-        shift_labels = [-100] * len(input_ids)
-        sampling_mask = [[] for _ in input_ids]
+        shift_labels = np.full(len(packed), -100)
+        # A position shared by several samples takes the candidate set of the last one, like its label
+        owner = np.zeros(len(packed), dtype=np.int64)  # position -> sample that labels it
+        owner_token = np.zeros(len(packed), dtype=np.int64)  # position -> that sample's token it predicts
+        counts = np.zeros(len(packed), dtype=np.int64)  # position -> size of its candidate set
         num_logprobs = max(sample["sampler_ids"].shape[1] for sample in self.samples)
-        sampler_ids = np.full((len(input_ids), num_logprobs), -1, dtype=np.int64)
-        sampler_log_probs = np.full((len(input_ids), num_logprobs), -math.inf, dtype=np.float32)
+        sampler_ids = np.full((len(packed), num_logprobs), -1, dtype=np.int64)
+        sampler_log_probs = np.full((len(packed), num_logprobs), -math.inf, dtype=np.float32)
         token_index, old_log_probs, advantages, segment_id = [], [], [], []
-        for i, (sample, nodes) in enumerate(zip(self.samples, self.sample_nodes, strict=True)):
-            ids, mask, logps = (sample[key].tolist() for key in ("input_ids", "completion_mask", "old_log_probs"))
-            first = len(token_index)
-            for p in range(1, len(nodes)):
-                if mask[p]:
-                    shift_labels[packed[nodes[p - 1]]] = ids[p]
-                    sampling_mask[packed[nodes[p - 1]]] = sample["sampling_mask"][p]
-                    token_index.append(packed[nodes[p - 1]])
-                    old_log_probs.append(logps[p])
-                    advantages.append(sample["advantage"])
-                    segment_id.append(i)
+        for i, (sample, end) in enumerate(zip(self.samples, self.sample_ends, strict=True)):
             trained = np.flatnonzero(sample["completion_mask"][1:]) + 1
-            sampler_ids[token_index[first:], : sample["sampler_ids"].shape[1]] = sample["sampler_ids"][trained]
-            sampler_log_probs[token_index[first:], : sample["sampler_ids"].shape[1]] = sample["sampler_log_probs"][
-                trained
-            ]
+            index = packed[self._nodes(end)[trained - 1]]
+            shift_labels[index] = sample["input_ids"][trained]
+            owner[index], owner_token[index] = i, trained
+            sizes = np.fromiter(map(len, sample["sampling_mask"]), dtype=np.int64, count=len(sample["sampling_mask"]))
+            counts[index] = sizes[trained]
+            sampler_ids[index, : sample["sampler_ids"].shape[1]] = sample["sampler_ids"][trained]
+            sampler_log_probs[index, : sample["sampler_ids"].shape[1]] = sample["sampler_log_probs"][trained]
+            token_index.append(index)
+            old_log_probs.append(sample["old_log_probs"][trained])
+            advantages.append(np.full(len(trained), sample["advantage"]))
+            segment_id.append(np.full(len(trained), i))
+        kv_index = np.concatenate(paths)
+        sampled = np.flatnonzero(counts)
+        candidates = (
+            self.samples[i]["sampling_mask"][p]
+            for i, p in zip(owner[sampled].tolist(), owner_token[sampled].tolist(), strict=True)
+        )
         return {
-            "input_ids": torch.tensor(input_ids),
-            "position_ids": torch.tensor(position_ids),
+            "input_ids": torch.tensor(np.concatenate(input_ids)),
+            "position_ids": torch.tensor(np.concatenate(position_ids)),
             "shift_labels": torch.tensor(shift_labels),
-            "sampling_mask": torch.tensor(list(chain.from_iterable(sampling_mask)), dtype=torch.long),
-            "sampling_mask_counts": torch.tensor(list(map(len, sampling_mask))),
+            "sampling_mask": torch.tensor(list(chain.from_iterable(candidates)), dtype=torch.long),
+            "sampling_mask_counts": torch.from_numpy(counts),
             "sampler_ids": torch.from_numpy(sampler_ids),
             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
             "tree_kv_index": torch.tensor(kv_index, dtype=torch.long),
@@ -271,10 +334,10 @@ class TreeRow:
                 [max(lengths), max(map(len, paths)), len(kv_index), sum(-(-length // 64) for length in lengths)]
                 + [depths.count(depth) for depth in range(max(depths) + 1)]
             ),
-            "token_index": torch.tensor(token_index, dtype=torch.long),
-            "old_log_probs": torch.tensor(old_log_probs, dtype=torch.float32),
-            "advantages": torch.tensor(advantages, dtype=torch.float32),
-            "segment_id": torch.tensor(segment_id, dtype=torch.long),
+            "token_index": torch.tensor(np.concatenate(token_index), dtype=torch.long),
+            "old_log_probs": torch.tensor(np.concatenate(old_log_probs), dtype=torch.float32),
+            "advantages": torch.tensor(np.concatenate(advantages), dtype=torch.float32),
+            "segment_id": torch.tensor(np.concatenate(segment_id), dtype=torch.long),
         }
 
 
@@ -300,6 +363,12 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
 
 
 TREE_ATTENTION = "tree_fa3"
+
+
+def tree_attn_implementation(config) -> str:
+    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
+    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
+    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
 
 @cache
@@ -445,6 +514,23 @@ RolloutId: TypeAlias = str
 def _by_token_id(top_logprobs: list[dict[str, float]]) -> list[dict[int, float]]:
     """Key each token's top log-probs by token id, which vLLM spells `token_id:<id>` when asked for ids."""
     return [{int(token.removeprefix("token_id:")): logprob for token, logprob in top.items()} for top in top_logprobs]
+
+
+def _generate_top_logprobs(content: list[dict]) -> list[dict[int, float]]:
+    """
+    Key each token's top log-probs from a `/inference/v1/generate` response by token id.
+
+    vLLM 0.32.0 (vllm-project/vllm#58181) changed the entries of this endpoint from `{"token": "token_id:<id>", ...}`
+    to `{"token_id": <id>, ...}`. The shape is read from each entry, not from the installed vLLM, because the server
+    can run another version.
+    """
+    return [
+        {
+            (top["token_id"] if "token_id" in top else int(top["token"].removeprefix("token_id:"))): top["logprob"]
+            for top in token["top_logprobs"]
+        }
+        for token in content
+    ]
 
 
 @dataclass(frozen=True)
@@ -1000,24 +1086,23 @@ class AsyncRolloutLoop:
     async def _check_sampling_replay(self) -> None:
         """Check that the server reports the sampling distribution and supports candidate-set replay.
 
-        With temperature scaling or top-k/top-p filtering, score centering needs processed log-probabilities: raw
-        log-probabilities describe the unmodified policy, so they give the wrong importance ratios and centering
-        weights.
+        With temperature scaling or top-k/top-p filtering, the importance sampling ratio and score centering need
+        processed log-probabilities: raw log-probabilities describe the unmodified policy, so they give the wrong
+        importance ratios and centering weights.
 
-        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config) and
-        `--enable-scale-out` (the endpoint that returns the set). Checked once up front: without them the first rollout
-        would fail on a route that does not exist, after retrying it for minutes. An older vLLM cannot return the set
-        at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
+        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config),
+        plus `--enable-scale-out` from vLLM 0.30 (the endpoint that returns the set). Checked once up front: without
+        them the first rollout would fail on a route that does not exist, after retrying it for minutes. An older vLLM
+        cannot return the set at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
         """
-        if self.config.score_centering and (self.config.temperature != 1.0 or self.sampling_replay):
+        if self.config.temperature != 1.0 or self.sampling_replay:
             async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
                 r.raise_for_status()
                 model_config = (await r.json())["vllm_config"]["model_config"]
             if model_config["logprobs_mode"] != "processed_logprobs":
                 raise RuntimeError(
-                    "Score centering with temperature scaling or top-k/top-p filtering requires sampler "
-                    "log-probabilities after those transformations. Start the vLLM server with "
-                    "`--logprobs-mode processed_logprobs`."
+                    "Temperature scaling or top-k/top-p filtering requires sampler log-probabilities after those "
+                    "transformations. Start the vLLM server with `--logprobs-mode processed_logprobs`."
                 )
         if not self.sampling_replay:
             return
@@ -1041,8 +1126,8 @@ class AsyncRolloutLoop:
         if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
-                "its log-probabilities over. Start the vLLM server (>= 0.28) with "
-                "`--return-sampling-mask --enable-scale-out`."
+                "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
+                "`--enable-scale-out` from vLLM 0.30)."
             )
 
     async def setup(self) -> None:
@@ -1415,8 +1500,8 @@ class AsyncRolloutLoop:
 
             if self.config.log_completions and samples:
                 print_prompt_completions_sample(
-                    prompts=[s.prompt for s in samples],
-                    completions=[s.completion for s in samples],
+                    prompts=redact_secrets([s.prompt for s in samples]),
+                    completions=redact_secrets([s.completion for s in samples]),
                     rewards={"reward": [s.metrics["reward_trained"] for s in samples]},
                     advantages=[s.advantage for s in samples],
                     step=self._total_groups_scored,
@@ -1723,6 +1808,8 @@ class AsyncRolloutLoop:
             "repetition_penalty": 1.0,
             "n": 1,
             "logprobs": self.num_sampler_logprobs,
+            # vLLM stops on the checkpoint's own eos only (#8566)
+            "stop_token_ids": list(self.eos_token_ids),
             # Unseeded requests draw their sampling seed from an RNG that every data-parallel vLLM engine seeds
             # identically, so samples of the same prompt spread across engines can decode the same text. A unique seed
             # per request keeps them independent.
@@ -1766,11 +1853,7 @@ class AsyncRolloutLoop:
         choice = output["choices"][0]
         content = choice["logprobs"]["content"]
         logprobs = [token["logprob"] for token in content]
-        sampler_logprobs = None
-        if self.num_sampler_logprobs:
-            sampler_logprobs = _by_token_id(
-                [{t["token"]: t["logprob"] for t in token["top_logprobs"]} for token in content]
-            )
+        sampler_logprobs = _generate_top_logprobs(content) if self.num_sampler_logprobs else None
         return TurnRecord(
             prompt_ids,
             choice["token_ids"],
@@ -2356,7 +2439,6 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 self.dropped_groups.add(sample)
                 continue
             self.consumed_tokens += len(sample.input_ids)
-            self.step_tokens += len(sample.input_ids)
             self.token_allowance.value = self.consumed_tokens + self.lookahead_tokens
 
             version = self.model_version_fn()
@@ -2365,6 +2447,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 logger.info(f"dropping stale sample (staleness={staleness}, max={self.max_staleness})")
                 self.metrics["sample/dropped_stale_count"].append(1.0)
                 continue  # drop stale, pull next
+            self.step_tokens += len(sample.input_ids)
 
             # Three different views of the same queue, and they must not be confused with each other:
             #   `rollout/queue_size`         how many scored samples are in it, counted where the TRAINER consumes
@@ -2606,8 +2689,35 @@ class DataCollatorForRollout(DataCollatorMixin):
         self.metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
 
 
-def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
-    """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+@torch.no_grad()
+def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
+    """
+    Merge the active adapters of a LoRA layer into the weight it adapts, out of place.
+
+    The training model is left untouched: merging into it and unmerging after the sync leaves rounding errors in the
+    frozen weight (#7423), and the unmerge can land before vLLM has read the merged weight (#8003).
+
+    Args:
+        module ([`~peft.tuners.lora.LoraLayer`]):
+            LoRA layer whose active adapters are merged.
+        weight (`torch.Tensor`):
+            Weight adapted by `module`, dequantized if it is quantized.
+
+    Returns:
+        `torch.Tensor`:
+            Merged weight, in the dtype of `weight`.
+    """
+    merged = weight
+    for adapter in module.active_adapters:
+        if adapter in module.lora_variant:  # e.g. DoRA
+            merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
+        elif adapter in module.lora_A or adapter in module.lora_embedding_A:
+            merged = merged + module.get_delta_weight(adapter)
+    return merged.to(weight.dtype)
+
+
+def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -2615,17 +2725,19 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
     building the manifest costs no all-gather.
     """
     is_peft = is_peft_model(model)
-    for name, param in model.named_parameters():
-        # Frozen parameters (a VLM's vision tower) never change, so they are never sent. Under PEFT the filter is
-        # inverted: the trainable parameters are the adapter tensors vLLM never sees, and it is the frozen base
-        # weights that move once the adapter has been merged into them.
-        if not is_peft and not param.requires_grad:
-            continue
+    # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+    persistent_buffers = (
+        (f"{module_name}.{name}" if module_name else name, buffer)
+        for module_name, module in model.named_modules()
+        for name, buffer in module.named_buffers(recurse=False)
+        if name not in module._non_persistent_buffers_set
+    )
+    for name, param in itertools.chain(model.named_parameters(), persistent_buffers):
         # Strip the prefixes DDP/FSDP1 and gradient checkpointing add, so the names match vLLM's
         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
         # When using PEFT, we need to recover the original parameter name
         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-        # Skip PEFT layers: they don't exist in vLLM, and they are merged already.
+        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
         if is_peft and model.prefix in name:
             continue
         # When module to save, remove its prefix and discard the original module
@@ -3032,15 +3144,18 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
             model_revision = model_init_kwargs.get("revision")
+            config = AutoConfig.from_pretrained(
+                model, revision=model_revision, trust_remote_code=args.trust_remote_code
+            )
             model = create_model_from_path(
                 model,
                 device_map=None,
-                attn_implementation=TREE_ATTENTION,
+                attn_implementation=tree_attn_implementation(config),
                 **model_init_kwargs,
             )
         else:
             model_revision = None
-            model.set_attn_implementation(TREE_ATTENTION)
+            model.set_attn_implementation(tree_attn_implementation(model.config))
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
@@ -3058,13 +3173,20 @@ class AsyncGRPOTrainer(_BaseTrainer):
             "mlp",
         }
         # Check tree attention compat
-        if layer_types not in (set(), {"linear_attention"}, {"conv"}):
+        if layer_types not in (
+            set(),
+            {"linear_attention"},
+            {"conv"},
+            {"hybrid", "hybrid_sliding"},
+            {"linear_attention", "indexed_attention"},
+        ):
             raise ValueError(
                 f"{type(model).__name__} has {sorted(layer_types)} layers. Tree packing routes attention, "
-                "transformers' gated DeltaNet and Mamba2 layers and LFM2's short convolutions along each sample's own "
-                "path; any other recurrent or convolutional layer would scan across samples."
+                "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions, Inkling 2's hybrid layers "
+                "and Qwen4-Exp's and Qwen4-MoE's indexed attention along each sample's own path; any other recurrent "
+                "or convolutional layer would scan across samples."
             )
-        if layer_types == {"linear_attention"} and Version(transformers.__version__) < Version("5.15.0"):
+        if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
             raise ValueError(
                 f"Tree packing of {type(model).__name__}'s linear attention layers requires transformers>=5.15.0: "
                 "before it, these layers do not call the module-level functions tree packing patches, so they would "
@@ -3076,17 +3198,57 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
-        if layer_types and not patch_tree_recurrent(model, *layer_types):
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.26.0"):
             raise ValueError(
-                f"{type(model).__name__}'s {sorted(layer_types)} layers don't run through the functions tree packing "
-                "patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan across "
-                "samples."
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.26.0: "
+                "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
+                "computes along each sample's path, so its selection would read across samples."
             )
+        recurrent_types = layer_types - {"indexed_attention"}
+        if layer_types == {"hybrid", "hybrid_sliding"}:
+            from ..kernels.tree_inkling2 import patch_tree_inkling2
+
+            if not patch_tree_inkling2(model):
+                raise ValueError(
+                    f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
+                    "hybrid layers tree packing routes along each sample's own path."
+                )
+        elif recurrent_types and not patch_tree_recurrent(model, *recurrent_types):
+            raise ValueError(
+                f"{type(model).__name__}'s {sorted(recurrent_types)} layers don't run through the functions tree "
+                "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
+                "across samples."
+            )
+        if "indexed_attention" in layer_types:
+            from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
+
+            if not patch_tree_qwen4_exp(model):
+                raise ValueError(
+                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
+                    "indexed attention layers tree packing routes along each sample's own path."
+                )
+        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
+        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
+        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
+        if self.explicit_attention_mask:
+            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
+            torch.backends.cuda.enable_cudnn_sdp(False)
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
                 "support."
             )
+        # `get_head_shapes` (added in transformers 5.18) also reads per-layer head dims, like Gemma 4's
+        if Version(transformers.__version__) >= Version("5.18.0"):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(text_config)[1]
+            head_dim = max(head_dim) if isinstance(head_dim, list) else head_dim
+            if head_dim > 256:
+                raise ValueError(
+                    f"{type(model).__name__} has attention layers with a head dim of {head_dim}, but the "
+                    "FlashAttention kernels used by tree packing support head dims up to 256."
+                )
 
         # MoE load-balancing auxiliary loss. `output_router_logits` in the config means the model returns its router
         # logits; `router_aux_loss_coef` is the architecture's own coefficient, 0.0 when the config declares none.
@@ -3129,16 +3291,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # configs.
         model.config.get_text_config().pad_token_id = processing_class.pad_token_id
         model.generation_config.pad_token_id = processing_class.pad_token_id
-
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
-        eos_token_ids = model.generation_config.eos_token_id
-        if eos_token_ids is None:
-            eos_token_ids = []
-        elif isinstance(eos_token_ids, int):
-            eos_token_ids = [eos_token_ids]
-        if processing_class.eos_token_id not in eos_token_ids:
-            eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
-        self.eos_token_ids = eos_token_ids
 
         # PEFT. Placed after `add_fused_lm_head`, which reads the bare `lm_head` and would otherwise have to
         # traverse `base_model.model` to find it.
@@ -3187,12 +3339,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "from `target_modules`."
                 )
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
@@ -3256,6 +3410,27 @@ class AsyncGRPOTrainer(_BaseTrainer):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
             )
+
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
+        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        eos_token_ids = model.generation_config.eos_token_id
+        if eos_token_ids is None:
+            eos_token_ids = []
+        elif isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if processing_class.eos_token_id not in eos_token_ids:
+            eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
+        self.eos_token_ids = eos_token_ids
 
         # Vision dataset detection
         dataset_sample = next(iter(train_dataset))
@@ -3368,6 +3543,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if isinstance(lora_sync, Exception):
                 raise lora_sync
             self._lora_sync = lora_sync
+            # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
+            # LoRA biases don't fit
+            if not lora_sync and any(
+                not isinstance(config, LoraConfig) or config.lora_bias for config in model.peft_config.values()
+            ):
+                raise ValueError(
+                    "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
+                    "base weights with the LoRA deltas merged in."
+                )
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self._lora_sync:
@@ -3513,6 +3697,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
+        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3521,6 +3706,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             score_ids=sampler_ids,
             fused_lm_head=True,
             **router_kwargs,
+            **mask_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
@@ -3713,7 +3899,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:
@@ -3774,10 +3960,25 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Iterate parameters one at a time. For FSDP2 (DTensor), full_tensor() all-gathers just this parameter across
         # FSDP ranks, then frees it once the generator advances — avoiding materializing the full model in memory.
         device = self.accelerator.device
-        for name, param in _iter_vllm_named_params(self.accelerator.unwrap_model(self.model)):
+        model = self.accelerator.unwrap_model(self.model)
+        lora_layers = {}
+        if is_peft_model(model):
+            # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
+            lora_layers = {
+                module.get_param() if isinstance(module, ParamWrapper) else module.get_base_layer().weight: module
+                for module in model.modules()
+                if isinstance(module, LoraLayer)
+            }
+        for name, param in _iter_vllm_named_params(model):
+            if param in lora_layers:
+                # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
+                # is treated as replicated. No-op without DTensors.
+                with implicit_replication():
+                    param = _merge_lora(lora_layers[param], param)
+            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
+            if param.is_cpu:
+                param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
-            if full.device != device:
-                full = full.to(device)
             yield name, full
 
     def _sync_weight(self):
@@ -3799,7 +4000,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         logger.info(f"Weight sync: done. Total {weight_sync_s:.1f}s")
 
     def _sync_weight_merged(self, t0: float) -> tuple[float, float, float]:
-        """Fold the adapter, if any, into the base weights and stream every parameter to vLLM over NCCL.
+        """Stream every parameter to vLLM over NCCL, with the adapter, if any, merged into the base weights.
 
         Args:
             t0 (`float`):
@@ -3809,9 +4010,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
             `tuple[float, float, float]`:
                 The pause, barrier and transfer phase marks, which [`_sync_weight`] turns into metrics.
         """
-        # Under DDP `self.model` is the wrapper, which exposes none of the PEFT API used below.
-        model = self.accelerator.unwrap_model(self.model)
-
         logger.info("Weight sync: pausing vLLM...")
         if self.accelerator.is_main_process:
             self.weight_transfer.pause()
@@ -3825,22 +4023,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
         t_barrier = time.time()
 
         logger.info(f"Weight sync: transferring weights... (barrier took {t_barrier - t_pause:.1f}s)")
-        # vLLM only knows the base checkpoint's parameters, so the adapter is folded into them for the send. The
-        # `finally` is not optional: leaving it merged would train merged weights from the next step on.
-        if is_peft_model(model):
-            with implicit_replication():
-                model.merge_adapter()
-        try:
-            if self.accelerator.is_main_process:
-                self.weight_transfer.send_weights(self._streaming_iter())
-            else:
-                # Non-rank-0 processes must still participate in full_tensor() collectives for FSDP2.
-                for _ in self._streaming_iter():
-                    pass
-        finally:
-            if is_peft_model(model):
-                with implicit_replication():
-                    model.unmerge_adapter()
+        if self.accelerator.is_main_process:
+            self.weight_transfer.send_weights(self._streaming_iter())
+        else:
+            # Non-rank-0 processes must still participate in full_tensor() collectives for FSDP2.
+            for _ in self._streaming_iter():
+                pass
         t_transfer = time.time()
 
         self.accelerator.wait_for_everyone()
