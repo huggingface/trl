@@ -488,6 +488,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @torch.compiler.disable
     def forward(
         ctx,
         hidden: torch.Tensor,  # [N, H]
@@ -632,6 +633,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         return logprobs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
 
     @staticmethod
+    @torch.compiler.disable
     def backward(ctx, grad_logprobs, grad_entropy, _grad_sq, _grad_mean, _grad_top1, grad_score):  # type: ignore
         # `trl.trainer.utils` imports this module, so import from it at call time
         from ..trainer.utils import maybe_gather_lm_head_ctx

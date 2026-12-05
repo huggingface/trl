@@ -601,6 +601,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @torch.compiler.disable
     def forward(
         ctx,
         student_hidden: torch.Tensor,  # [N, H_s]
@@ -786,6 +787,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         return divergence, entropy
 
     @staticmethod
+    @torch.compiler.disable
     def backward(ctx, grad_divergence: torch.Tensor | None, _):  # type: ignore
         (
             student_hidden,
