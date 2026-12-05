@@ -168,13 +168,14 @@ training_args = SFTConfig(..., activation_offloading=True)
 
 Under the hood, activation offloading implements PyTorch's [`saved_tensors_hooks`](https://pytorch.org/tutorials/intermediate/autograd_saved_tensors_hooks_tutorial.html#hooks-for-autograd-saved-tensors) to intercept activations during the forward pass. It intelligently manages which tensors to offload based on size and context, avoiding offloading output tensors that would be inefficient. For performance optimization, it can, via a flag (which is true by default), use CUDA streams to overlap computation with CPU-GPU transfers.
 
-## Padding Sequences to a Multiple
+## Padding sequences to a multiple
 
 > [!TIP]
-> This technique is supported for **SFT** and **Reward** trainers currently.
+> This technique is supported for **SFT**, **DPO**, **KTO**, **Reward**, **GRPO**, **RLOO** and **Distillation** trainers.
 
 When enabled, this option ensures that all sequences are **padded to a multiple** of the specified value.  
 This can improve computational efficiency on some hardware by aligning sequence lengths to memory-friendly boundaries.
+The default, `"auto"`, pads to a multiple of 128 on Neuron (AWS Trainium) and with SDPA attention on H100 and B200 GPUs, and does not pad elsewhere.
 
 <hfoptions id="pad_to_multiple_of">
 <hfoption id="SFT">
@@ -208,6 +209,14 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True  # canonical name since PyTor
 
 > [!WARNING]
 > With vLLM sleep mode (`vllm_enable_sleep_mode=True`), vLLM only reads `PYTORCH_CUDA_ALLOC_CONF` to work around this setting, so don't set only `PYTORCH_ALLOC_CONF`.
+
+## cuDNN attention on H100 and B200 GPUs
+
+On GPUs with compute capability 9.x or 10.x (H100, H200, B200, B300), PyTorch runs `attn_implementation="sdpa"` with cuDNN by default. cuDNN keeps a few megabytes of host memory for every new sequence length and never frees them ([pytorch/pytorch#202607](https://github.com/pytorch/pytorch/issues/202607)), so host memory keeps growing when sequence lengths vary. In training, the default [`pad_to_multiple_of="auto"`](#padding-sequences-to-a-multiple) pads to a multiple of 128 on these GPUs, which bounds the number of lengths. Generation with transformers still sees a new length at every step: make PyTorch prefer another attention backend:
+
+```bash
+export TORCH_CUDNN_SDPA_DEPRIORITIZED=1
+```
 
 ## Disabling model gathering for generation in online methods
 

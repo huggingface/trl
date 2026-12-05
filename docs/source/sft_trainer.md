@@ -246,7 +246,7 @@ trainer.train()
 > SFTConfig(learning_rate=1e-4, ...)
 > ```
 
-### Rapid Experimentation for SFT
+### Rapid experimentation for SFT
 
 RapidFire AI is an open-source experimentation engine that sits on top of TRL and lets you launch multiple SFT configurations at once, even on a single GPU. Instead of trying configurations sequentially, RapidFire lets you **see all their learning curves earlier, stop underperforming runs, and clone promising ones with new settings in flight** without restarting. For more information, see [RapidFire AI Integration](rapidfire_integration).
 
@@ -278,8 +278,8 @@ trainer = SFTTrainer(
 trainer.train()
 ```
 
-> [!WARNING]
-> Some base models, like those from Qwen, have a predefined chat template in the model's tokenizer. In these cases, it is not necessary to apply [`clone_chat_template()`], as the tokenizer already handles the formatting. However, it is necessary to align the EOS token with the chat template to ensure the model's responses terminate correctly. In these cases, specify `eos_token` in [`SFTConfig`]; for example, for `Qwen/Qwen2.5-1.5B`, one should set `eos_token="<|im_end|>"`.
+> [!NOTE]
+> Some base models, like those from Qwen, have a predefined chat template in the model's tokenizer. In these cases, it is not necessary to apply [`clone_chat_template()`], as the tokenizer already handles the formatting. The trainer adds the chat template's end-of-turn token (`<|im_end|>` for Qwen) to the stop tokens of the model's generation config, so the trained model's responses terminate correctly.
 
 Once trained, your model can now follow instructions and engage in conversations using its new chat template.
 
@@ -301,7 +301,7 @@ Alternatively, use the structured conversation format (recommended):
 [{'role': 'user', 'content': 'What is the capital of France? Answer in one word.'}, {'role': 'assistant', 'content': 'The capital of France is Paris.'}]
 ```
 
-## Tool Calling with SFT
+## Tool calling with SFT
 
 The [`SFTTrainer`] fully supports fine-tuning models with _tool calling_ capabilities. In this case, each dataset example should include:
 
@@ -310,7 +310,7 @@ The [`SFTTrainer`] fully supports fine-tuning models with _tool calling_ capabil
 
 For details on the expected dataset structure, see the [Dataset Format — Tool Calling](dataset_formats#tool-calling) section.
 
-## Training Vision Language Models
+## Training vision language models
 
 [`SFTTrainer`] fully supports training Vision-Language Models (VLMs). To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision Dataset](dataset_formats#vision-dataset) section.
 An example of such a dataset is the [LLaVA Instruct Mix](https://huggingface.co/datasets/trl-lib/llava-instruct-mix).

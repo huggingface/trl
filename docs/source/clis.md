@@ -6,24 +6,24 @@ TRL provides a powerful command-line interface (CLI) to fine-tune large language
 
 Currently supported commands are:
 
-### Training Commands
+### Training commands
 
 - `trl distillation`: distill a teacher model into a student with on-policy knowledge distillation
-- `trl dpo`: fine-tune a LLM with DPO
-- `trl grpo`: fine-tune a LLM with GRPO
-- `trl kto`: fine-tune a LLM with KTO
-- `trl reward`: train a Reward Model
-- `trl rloo`: fine-tune a LLM with RLOO
-- `trl sft`: fine-tune a LLM with SFT
+- `trl dpo`: fine-tune an LLM with DPO
+- `trl grpo`: fine-tune an LLM with GRPO
+- `trl kto`: fine-tune an LLM with KTO
+- `trl reward`: train a reward model
+- `trl rloo`: fine-tune an LLM with RLOO
+- `trl sft`: fine-tune an LLM with SFT
 
-### Other Commands
+### Other commands
 
 - `trl env`: get the system information
 - `trl vllm-serve`: serve a model with vLLM (deprecated, use `vllm serve` directly, see [vLLM integration](vllm_integration))
 
-## Fine-Tuning with the TRL CLI
+## Fine-tuning with the TRL CLI
 
-### Basic Usage
+### Basic usage
 
 You can launch training directly from the CLI by specifying required arguments like the model and dataset:
 
@@ -86,7 +86,7 @@ trl kto \
 </hfoption>
 </hfoptions>
 
-### Using Configuration Files
+### Using configuration files
 
 To keep your CLI commands clean and reproducible, you can define all training arguments in a YAML configuration file:
 
@@ -187,7 +187,7 @@ trl kto --config kto_config.yaml
 </hfoption>
 </hfoptions>
 
-### Scaling Up with torchrun
+### Scaling up with torchrun
 
 The TRL CLI launches training with [torchrun](https://docs.pytorch.org/docs/stable/elastic/run.html), one process per available GPU. Any `torchrun` argument can be passed directly to `trl`, such as `--nproc_per_node` or `--nnodes`.
 
@@ -645,7 +645,7 @@ trl kto --config kto_config.yaml
 
 To see all the available keywords for defining dataset mixtures, refer to the [`scripts.utils.DatasetConfig`] and [`DatasetMixtureConfig`] classes.
 
-## Getting the System Information
+## Getting the system information
 
 You can get the system information by running the following command:
 
