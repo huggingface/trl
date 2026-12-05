@@ -3989,6 +3989,40 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
         finally:
             loop._loop.close()
 
+    def test_environment_rewards_are_concurrent(self):
+        class ConcurrentRewardEnvironment:
+            barrier = None
+            next_reward = 0
+
+            def reset(self, **kwargs):
+                type(self).next_reward += 1
+                self.reward = float(type(self).next_reward)
+
+            async def get_reward(self):
+                await asyncio.wait_for(type(self).barrier.wait(), timeout=1)
+                return self.reward
+
+        loop = self._make_loop(ConcurrentRewardEnvironment)
+
+        async def fake_generate_one(prompt, tools, group_id=0):
+            return Rollout([{"role": "assistant", "content": "x"}], [2], [])
+
+        async def run():
+            ConcurrentRewardEnvironment.barrier = asyncio.Barrier(2)
+            loop.generate_one = fake_generate_one
+            stop_event = asyncio.Event()
+            worker = asyncio.create_task(loop._generate_loop(stop_event))
+            group = await asyncio.wait_for(loop._groups_to_score.get(), timeout=5)
+            stop_event.set()
+            await asyncio.wait_for(worker, timeout=5)
+            return group
+
+        try:
+            group = loop._loop.run_until_complete(run())
+            assert sorted(reward for _, reward in group.env_rewards) == [1.0, 2.0]
+        finally:
+            loop._loop.close()
+
     @require_response_parsing
     def test_environment_calls_run_off_the_event_loop_and_are_timed(self):
         reset_threads = []
