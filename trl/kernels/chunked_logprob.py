@@ -171,6 +171,9 @@ def _forward_kernel(
         new_m = tl.maximum(m, tl.max(z, axis=0))
         rescale = tl.exp(m - new_m)
         e = tl.where(mask, tl.exp(z - new_m), 0.0)
+        if HAS_ENTROPY:
+            shift = tl.where(m == -float("inf"), 0.0, m - new_m)
+            xs = (xs + s * shift) * rescale + tl.sum(e * tl.where(mask, z - new_m, 0.0), axis=0)
         s = s * rescale + tl.sum(e, axis=0)
         other_e = tl.where(offsets != local, e, 0.0)
         os = os * rescale + tl.sum(other_e, axis=0)
@@ -197,8 +200,6 @@ def _forward_kernel(
             so += tl.sum(tl.where((sm < tile_max) & (offsets == tile_argmax), 0.0, se), 0)
             si = tl.where(sm < tile_max, vocab_start + tile_argmax, si)
             sm = new_sm
-        if HAS_ENTROPY:
-            xs = xs * rescale + tl.sum(e * tl.where(mask, z, 0.0), axis=0)
         if HAS_LOG_SUM_SQ_PROBS:
             sq = sq * rescale * rescale + tl.sum(e * e, axis=0)
         m = new_m
@@ -232,7 +233,8 @@ def _backward_kernel(
     mm_ptr,
     mm_stride,
     targets_ptr,
-    log_z_ptr,
+    max_ptr,
+    log_sum_exp_ptr,
     support_log_z_ptr,
     logprobs_ptr,
     entropy_ptr,
@@ -272,7 +274,7 @@ def _backward_kernel(
         z = softcap * t * inv_t
     else:
         z = y * inv_t
-    log_p = z - tl.load(log_z_ptr + row)
+    log_p = (z - tl.load(max_ptr + row)) - tl.load(log_sum_exp_ptr + row)
     p = tl.exp(log_p)
 
     grad = tl.zeros((BLOCK_SIZE,), tl.float32)
@@ -362,6 +364,9 @@ def _forward_tile(
     new_m = torch.maximum(running_max, z.amax(-1))
     rescale = torch.exp(running_max - new_m)
     e = torch.exp(z - new_m.unsqueeze(-1))
+    if HAS_ENTROPY:
+        shift = torch.where(running_max == -math.inf, 0.0, running_max - new_m)
+        x_sum_exp.add_(sum_exp * shift).mul_(rescale).add_((e * (z - new_m.unsqueeze(-1))).sum(-1))
     sum_exp.mul_(rescale).add_(e.sum(-1))
     is_target = torch.arange(n_cols, device=z.device) == local.unsqueeze(-1)
     other_e = e.masked_fill(is_target, 0.0)
@@ -393,8 +398,6 @@ def _forward_tile(
         score_sum.mul_(rescale_score).add_(torch.where(new_max, rescale_score, 0.0)).add_(se.sum(-1))
         score_argmax.copy_(torch.where(new_max, vocab_start + tile_argmax, score_argmax))
         score_max.copy_(new_sm)
-    if HAS_ENTROPY:
-        x_sum_exp.mul_(rescale).add_((e * z).sum(-1))
     if HAS_LOG_SUM_SQ_PROBS:
         sq_sum_exp.mul_(rescale * rescale).add_((e * e).sum(-1))
     running_max.copy_(new_m)
@@ -407,7 +410,8 @@ def _backward_tile(
     tile,
     tile_stride,
     targets,
-    log_z,
+    running_max,
+    log_sum_exp,
     support_log_z,
     logprobs,
     entropy,
@@ -439,7 +443,7 @@ def _backward_tile(
         z = softcap * t * inv_t
     else:
         z = y * inv_t
-    log_p = z - log_z.unsqueeze(-1)
+    log_p = (z - running_max.unsqueeze(-1)) - log_sum_exp.unsqueeze(-1)
     p = torch.exp(log_p)
 
     grad = torch.zeros_like(z)
@@ -475,6 +479,9 @@ class ChunkedLogProbFunction(torch.autograd.Function):
     The projection runs in cuBLAS on `[TOKEN_CHUNK_SIZE, chunk_size]` tiles; a Triton kernel (torch ops on devices
     without Triton) folds each tile into online-logsumexp statistics in one pass. The backward recomputes each tile,
     turns it into the logits gradient in place, and accumulates the gradient GEMMs in fp32.
+
+    Entropy statistics and full-vocabulary backward normalization are centered at the running row maximum to avoid
+    cancellation when all logits share a large offset.
 
     Target-excluding normalization preserves the loss and target gradient at high confidence, following
     https://huggingface.co/papers/2610.31642.
@@ -591,13 +598,14 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     **kernel_args,
                 )
 
-        log_z = running_max + torch.log(sum_exp)
+        log_sum_exp = torch.log(sum_exp)
+        log_z = running_max + log_sum_exp
         support_log_z = log_z if support_ids is None else support_max + torch.log(support_sum_exp)
         # Exclude the target before summing: log1p preserves its loss even when its probability rounds to one.
         others = other_sum_exp if support_ids is None else support_other_sum_exp
         others_max = running_max if support_ids is None else support_max
         logprobs = -torch.nn.functional.softplus((others_max - target_logit) + torch.log(others))
-        entropy = log_z - x_sum_exp / sum_exp if "entropy" in outputs else None
+        entropy = log_sum_exp - x_sum_exp / sum_exp if "entropy" in outputs else None
         log_sum_sq_probs = torch.log(sq_sum_exp) - 2 * torch.log(sum_exp) if "log_sum_sq_probs" in outputs else None
         mean_logits = z_sum / vocab if "mean_logits" in outputs else None
         is_top1 = (target_logit >= running_max) & (target_logit > max_before_target) if "is_top1" in outputs else None
@@ -614,7 +622,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
             weight,
             bias,
             targets,
-            log_z,
+            running_max,
+            log_sum_exp,
             support_log_z,
             logprobs.clone(),
             log_z if entropy is None else entropy,
@@ -641,7 +650,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
             weight,
             bias,
             targets,
-            log_z,
+            running_max,
+            log_sum_exp,
             support_log_z,
             logprobs,
             entropy,
@@ -688,7 +698,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     support_mask = (
                         _support_mask(support_ids[token_start:token_end], start, end)
                         if support_ids is not None
-                        else log_z
+                        else log_sum_exp
                     )
                     if grad_score is not None:
                         y, local, in_tile = _gather_ids(tile, score_ids[token_start:token_end], start)
@@ -707,17 +717,18 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         tile,
                         tile.stride(0),
                         targets[token_start:token_end],
-                        log_z[token_start:token_end],
+                        running_max[token_start:token_end],
+                        log_sum_exp[token_start:token_end],
                         support_log_z[token_start:token_end],
                         logprobs[token_start:token_end],
                         entropy[token_start:token_end],
-                        grad_logprobs[token_start:token_end] if grad_logprobs is not None else log_z,
-                        grad_entropy[token_start:token_end] if grad_entropy is not None else log_z,
+                        grad_logprobs[token_start:token_end] if grad_logprobs is not None else log_sum_exp,
+                        grad_entropy[token_start:token_end] if grad_entropy is not None else log_sum_exp,
                         score_max[token_start:token_end],
                         score_log_z[token_start:token_end],
                         score_argmax[token_start:token_end],
-                        grad_score_sum[token_start:token_end] if grad_score is not None else log_z,
-                        grad_score_other[token_start:token_end] if grad_score is not None else log_z,
+                        grad_score_sum[token_start:token_end] if grad_score is not None else log_sum_exp,
+                        grad_score_other[token_start:token_end] if grad_score is not None else log_sum_exp,
                         support_mask,
                         support_mask.stride(0),
                         start,
