@@ -27,7 +27,8 @@ def _forward_kernel(
     row_mask_ptr,
     logprobs_ptr,
     entropy_ptr,
-    log_z_ptr,
+    max_ptr,
+    log_sum_exp_ptr,
     expected_logit_ptr,
     logits_batch_stride,
     logits_row_stride,
@@ -49,7 +50,8 @@ def _forward_kernel(
         if is_valid == 0:
             tl.store(logprobs_ptr + row, 0.0)
             tl.store(entropy_ptr + row, 0.0)
-            tl.store(log_z_ptr + row, 0.0)
+            tl.store(max_ptr + row, 0.0)
+            tl.store(log_sum_exp_ptr + row, 0.0)
             tl.store(expected_logit_ptr + row, 0.0)
             return
     logits_row_ptr = logits_ptr + batch * logits_batch_stride + row_in_batch * logits_row_stride
@@ -66,16 +68,20 @@ def _forward_kernel(
         new_max = tl.maximum(row_max, block_max)
         correction = tl.exp(row_max - new_max)
         probabilities = tl.where(mask, tl.exp(logits - new_max), 0.0)
+        shift = tl.where(row_max == -float("inf"), 0.0, row_max - new_max)
+        weighted_sum = (weighted_sum + denominator * shift) * correction + tl.sum(
+            probabilities * tl.where(mask, logits - new_max, 0.0), axis=0
+        )
         denominator = denominator * correction + tl.sum(probabilities, axis=0)
-        weighted_sum = weighted_sum * correction + tl.sum(probabilities * tl.where(mask, logits, 0.0), axis=0)
         row_max = new_max
 
-    log_z = row_max + tl.log(denominator)
+    log_sum_exp = tl.log(denominator)
     expected_logit = weighted_sum / denominator
     target_logit = tl.load(logits_row_ptr + index).to(tl.float32) / TEMPERATURE
-    tl.store(logprobs_ptr + row, target_logit - log_z)
-    tl.store(entropy_ptr + row, log_z - expected_logit)
-    tl.store(log_z_ptr + row, log_z)
+    tl.store(logprobs_ptr + row, (target_logit - row_max) - log_sum_exp)
+    tl.store(entropy_ptr + row, log_sum_exp - expected_logit)
+    tl.store(max_ptr + row, row_max)
+    tl.store(log_sum_exp_ptr + row, log_sum_exp)
     tl.store(expected_logit_ptr + row, expected_logit)
 
 
@@ -84,7 +90,8 @@ def _backward_kernel(
     logits_ptr,
     index_ptr,
     row_mask_ptr,
-    log_z_ptr,
+    max_ptr,
+    log_sum_exp_ptr,
     expected_logit_ptr,
     grad_logprobs_ptr,
     grad_entropy_ptr,
@@ -121,8 +128,9 @@ def _backward_kernel(
             return
     logits = tl.load(logits_row_ptr + offsets, mask=mask).to(tl.float32) / TEMPERATURE
     index = tl.load(index_ptr + batch * index_batch_stride + row_in_batch * index_row_stride)
-    log_z = tl.load(log_z_ptr + row)
-    probabilities = tl.exp(logits - log_z)
+    logits = logits - tl.load(max_ptr + row)
+    log_sum_exp = tl.load(log_sum_exp_ptr + row)
+    probabilities = tl.exp(logits - log_sum_exp)
 
     grad = tl.zeros((BLOCK_SIZE,), tl.float32)
     if HAS_LOGPROB_GRAD:
@@ -174,7 +182,8 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         n_cols = logits.shape[-1]
         logprobs = torch.empty(logits.shape[:-1], device=logits.device, dtype=torch.float32)
         entropy = torch.empty_like(logprobs)
-        log_z = torch.empty_like(logprobs)
+        row_max = torch.empty_like(logprobs)
+        log_sum_exp = torch.empty_like(logprobs)
         expected_logit = torch.empty_like(logprobs)
 
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
@@ -184,7 +193,8 @@ class _LogProbEntropyFunction(torch.autograd.Function):
             row_mask_ptr,
             logprobs,
             entropy,
-            log_z,
+            row_max,
+            log_sum_exp,
             expected_logit,
             logits_batch_stride,
             logits_row_stride,
@@ -201,13 +211,13 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         )
 
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(logits, index, log_z, expected_logit, row_mask)
+        ctx.save_for_backward(logits, index, row_max, log_sum_exp, expected_logit, row_mask)
         ctx.temperature = temperature
         return logprobs, entropy
 
     @staticmethod
     def backward(ctx, grad_logprobs: torch.Tensor | None, grad_entropy: torch.Tensor | None):
-        logits, index, log_z, expected_logit, row_mask = ctx.saved_tensors
+        logits, index, row_max, log_sum_exp, expected_logit, row_mask = ctx.saved_tensors
         # Read the strides off the unpacked tensors, not forward's: saved-tensor hooks such as activation offloading
         # can return a sliced view as a contiguous copy.
         batch_size, rows_per_batch, logits_batch_stride, logits_row_stride = _layout(logits)
@@ -226,7 +236,7 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         has_logprob_grad = grad_logprobs is not None
         has_entropy_grad = grad_entropy is not None
         if grad_logprobs is None:
-            grad_logprobs = log_z
+            grad_logprobs = log_sum_exp
         else:
             grad_logprobs = grad_logprobs.contiguous()
         if grad_entropy is None:
@@ -238,7 +248,8 @@ class _LogProbEntropyFunction(torch.autograd.Function):
             logits,
             index,
             row_mask_ptr,
-            log_z,
+            row_max,
+            log_sum_exp,
             expected_logit,
             grad_logprobs,
             grad_entropy,
@@ -269,5 +280,10 @@ def selective_log_softmax_and_entropy(
     temperature: float = 1.0,
     row_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute selected log-probabilities and Shannon entropy in one pass over logits."""
+    """
+    Compute selected log-probabilities and Shannon entropy in one pass over logits.
+
+    Online entropy statistics and backward normalization are centered at the running row maximum to avoid
+    cancellation when all logits share a large offset.
+    """
     return _LogProbEntropyFunction.apply(logits, index, temperature, row_mask)

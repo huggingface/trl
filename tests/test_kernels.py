@@ -48,6 +48,24 @@ def reference(logits, index, temperature, row_mask):
 @require_torch_accelerator
 @require_triton
 class TestLogProbEntropy:
+    @pytest.mark.parametrize("offset", [-10000.0, 10000.0])
+    def test_entropy_with_shared_logit_offset(self, offset):
+        torch.manual_seed(42)
+        logits = (torch.randn(3, 2053, device=torch_device) + offset).requires_grad_()
+        targets = torch.tensor([0, 1024, 2052], device=torch_device)
+        logprobs, entropy = selective_log_softmax_and_entropy(logits, targets)
+        (logprobs + 0.7 * entropy).sum().backward()
+
+        reference_logits = logits.detach().double().requires_grad_()
+        log_p = reference_logits.log_softmax(-1)
+        expected_logprobs = log_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        expected_entropy = -(log_p.exp() * log_p).sum(-1)
+        (expected_logprobs + 0.7 * expected_entropy).sum().backward()
+
+        torch.testing.assert_close(entropy.double(), expected_entropy, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(logprobs.double(), expected_logprobs, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(logits.grad.double(), reference_logits.grad, atol=1e-6, rtol=1e-4)
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize(
         ("logprob_weight", "entropy_weight", "use_mask"),
@@ -681,6 +699,33 @@ class TestChunkedDivergenceFunction:
 
 
 class TestHeadLossNumerics:
+    @pytest.mark.parametrize("device", ["cpu", torch_device])
+    @pytest.mark.parametrize("chunk_size", [257, 2053])
+    @pytest.mark.parametrize("offset", [0.0, -10000.0, 10000.0])
+    def test_entropy_with_shared_logit_offset(self, device, chunk_size, offset):
+        torch.manual_seed(42)
+        hidden = torch.eye(3, device=device, requires_grad=True)
+        weight = torch.randn(2053, 3, device=device, requires_grad=True)
+        bias = torch.full((2053,), offset, device=device, requires_grad=True)
+        targets = torch.tensor([0, 1024, 2052], device=device)
+
+        logprobs, entropy, *_ = ChunkedLogProbFunction.apply(hidden, weight, bias, targets, 1.0, chunk_size)
+        (logprobs + 0.7 * entropy).sum().backward()
+        actual_grads = hidden.grad.clone(), weight.grad.clone(), bias.grad.clone()
+
+        hidden.grad = weight.grad = bias.grad = None
+        # Match the fp32 projection and bias addition, then isolate the normalization error in fp64.
+        logits = F.linear(hidden, weight, bias).double()
+        log_p = logits.log_softmax(-1)
+        expected_logprobs = log_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        expected_entropy = -(log_p.exp() * log_p).sum(-1)
+        (expected_logprobs + 0.7 * expected_entropy).sum().backward()
+
+        torch.testing.assert_close(entropy.double(), expected_entropy, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(logprobs.double(), expected_logprobs, atol=1e-6, rtol=1e-6)
+        for actual, expected in zip(actual_grads, (hidden.grad, weight.grad, bias.grad), strict=True):
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-4)
+
     @pytest.mark.parametrize("device", ["cpu", torch_device])
     def test_confident_target_across_triton_blocks(self, device):
         targets = torch.tensor([0, 1024, 2052], device=device)
