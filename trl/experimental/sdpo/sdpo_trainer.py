@@ -131,7 +131,7 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
     if last_message.get("role") != "user":
         raise ValueError(
             f"Self-distillation teacher prompt construction expects the conversation to end with a user turn, "
-            f"but the last message has role '{last_message.get('role')}'. "
+            f"but the last message has role `'{last_message.get('role')}'`. "
             f"Prompts ending with assistant prefills or tool turns are not supported."
         )
     content = last_message.get("content", "")
@@ -525,7 +525,8 @@ class SDPOTrainer(_BaseTrainer):
                 )
             if args.distillation_mode not in ("sampled_token", "topk_logits"):
                 raise ValueError(
-                    "`use_teacher_server=True` only supports `distillation_mode` in {'sampled_token', 'topk_logits'}, "
+                    "`use_teacher_server=True` only supports `distillation_mode` in "
+                    "`{'sampled_token', 'topk_logits'}`, "
                     f"got {args.distillation_mode!r}. The server returns the teacher's top-k logprobs, not the full "
                     "vocabulary, so `full_logits` is unavailable. Note `topk_logits` distills over the teacher's own "
                     "top-k support (the server cannot score the student's top-k indices)."
@@ -733,7 +734,7 @@ class SDPOTrainer(_BaseTrainer):
             raise ValueError(
                 "`teacher_model_kind='ema'` with a non-pure-LoRA PEFT model is not supported: the separate EMA "
                 "teacher cannot be parameter-matched to the PEFT student. Use pure-LoRA training, a non-PEFT model, "
-                "or `teacher_model_kind` in {'live', 'base'}."
+                "or `teacher_model_kind` in `{'live', 'base'}`."
             )
 
         # Build the teacher from the model path (like the GRPO/DPO reference model) rather than deep-copying the
@@ -1241,7 +1242,7 @@ class SDPOTrainer(_BaseTrainer):
             )
         else:
             raise ValueError(
-                "`distillation_mode` must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
+                "`distillation_mode` must be one of: `'sampled_token'`, `'full_logits'`, `'topk_logits'`, "
                 f"got {self.args.distillation_mode!r}"
             )
 

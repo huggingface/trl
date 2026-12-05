@@ -733,7 +733,7 @@ class CPOTrainer(_BaseTrainer):
             losses = (logits - 1 / (2 * self.beta)) ** 2
         else:
             raise ValueError(
-                f"Unknown loss type: {self.loss_type}. Should be one of ['sigmoid', 'hinge', 'ipo', 'simpo']"
+                f"Unknown loss type: {self.loss_type}. Should be one of `['sigmoid', 'hinge', 'ipo', 'simpo']`"
             )
 
         # Calculate rewards for logging

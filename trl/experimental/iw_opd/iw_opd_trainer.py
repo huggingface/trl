@@ -643,7 +643,7 @@ class IWOPDTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(

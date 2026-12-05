@@ -370,7 +370,7 @@ class VLLMGeneration:
 
         if not is_vllm_available():
             raise ImportError(
-                "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                 "`pip install trl[vllm]` to use it."
             )
 
@@ -447,7 +447,7 @@ class VLLMGeneration:
             # Sleep level 2 discards the weights; track it so that generate() knows it must re-push them
             self._llm_weights_sleeping = self.enable_sleep_mode
         else:
-            raise ValueError(f"`vllm_mode` must be either 'server' or 'colocate', got '{self.mode}'.")
+            raise ValueError(f"`vllm_mode` must be either `'server'` or `'colocate'`, got `'{self.mode}'`.")
 
         # When using vLLM, the main process is responsible for loading the model weights. This can cause process
         # desynchronization and seems to lead to DeepSpeed hanging during initialization. To prevent this, we

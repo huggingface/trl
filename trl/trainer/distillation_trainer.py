@@ -463,7 +463,7 @@ class DistillationTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -490,7 +490,7 @@ class DistillationTrainer(_BaseTrainer):
 
         if environment_factory is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'environment_factory', which is an experimental feature. This API may change or be "
+                "You are using `environment_factory`, which is an experimental feature. This API may change or be "
                 "removed at any time without prior notice. Silence this warning by setting environment variable "
                 "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
@@ -942,7 +942,7 @@ class DistillationTrainer(_BaseTrainer):
                 raise ValueError(
                     "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
                     f"{teacher.__class__.__name__}, so the teacher would score image tokens with causal attention. "
-                    "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                    "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                     "`teacher_model_init_kwargs` instead."
                 )
             if self.is_deepspeed_enabled:
@@ -1040,7 +1040,7 @@ class DistillationTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install trl[vllm]` to use it."
                 )
             self.vllm_generation = VLLMGeneration(

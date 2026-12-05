@@ -1147,7 +1147,7 @@ class GRPOConfig(_BaseConfig):
 
         if self.log_completions_hub_repo is not None and not self.log_completions:
             raise ValueError(
-                "`log_completions_hub_repo` is set, but `log_completions` is False. Enable `log_completions` to "
+                "`log_completions_hub_repo` is set, but `log_completions` is `False`. Enable `log_completions` to "
                 "upload completions to the Hub, or unset `log_completions_hub_repo`."
             )
 
@@ -1180,7 +1180,7 @@ class GRPOConfig(_BaseConfig):
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
             raise ValueError(
-                "'generation_batch_size' and 'steps_per_generation' can not be both configured at the same time"
+                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time"
             )
 
         if self.do_eval and self.eval_strategy != "no":

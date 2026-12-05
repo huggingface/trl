@@ -778,7 +778,7 @@ class AsyncRolloutWorker:
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             raise TypeError(
                 "`AsyncRolloutWorker` forwards its constructor kwargs to a spawned child process, so they must be "
-                "picklable. Lambdas and closures are not: use a module-level function, functools.partial, or a "
+                "picklable. Lambdas and closures are not: use a module-level function, `functools.partial`, or a "
                 "callable class instance instead."
             ) from e
         self._process = self._mp_ctx.Process(

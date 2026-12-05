@@ -627,7 +627,7 @@ class SDPOConfig(_BaseConfig):
         elif self.generation_batch_size is None and self.steps_per_generation is not None:
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
-            raise ValueError("'generation_batch_size' and 'steps_per_generation' can not both be configured")
+            raise ValueError("`generation_batch_size` and `steps_per_generation` can not both be configured")
 
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(

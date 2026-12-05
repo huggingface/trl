@@ -352,7 +352,7 @@ class RLOOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -1295,9 +1295,9 @@ class RLOOTrainer(_BaseTrainer):
                     output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
                     if len(output_reward_func) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(output_reward_func)} rewards, but "
-                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            f"function returns exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(output_reward_func)} rewards, "
+                            f"but {len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            "function returns exactly one reward per completion."
                         )
                     rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
 
@@ -1312,7 +1312,7 @@ class RLOOTrainer(_BaseTrainer):
                     output = [r if r is not None else torch.nan for r in output]
                     if len(output) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{func_name}' returned {len(output)} rewards, but {len(prompts)} "
+                            f"The reward function `'{func_name}'` returned {len(output)} rewards, but {len(prompts)} "
                             f"were expected (one per prompt-completion pair). Make sure the reward function returns "
                             f"exactly one reward per completion."
                         )
@@ -1337,7 +1337,7 @@ class RLOOTrainer(_BaseTrainer):
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
             row_reward_kwargs["completion"] = completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
 

@@ -1886,7 +1886,7 @@ class AsyncRolloutLoop:
         for reward_func_name, rewards in zip(self.reward_func_names, all_rewards, strict=False):
             if len(rewards) != len(group.completions):
                 raise ValueError(
-                    f"The reward function '{reward_func_name}' returned {len(rewards)} rewards, but "
+                    f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                     f"{len(group.completions)} were expected (one per prompt-completion pair). Make sure the reward "
                     f"function returns exactly one reward per completion."
                 )
@@ -1912,7 +1912,7 @@ class AsyncRolloutLoop:
             row_reward_kwargs["prompt"] = group.prompts[nan_row_idx]
             row_reward_kwargs["completion"] = group.completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
         return all_rewards
@@ -2129,8 +2129,9 @@ class AsyncRolloutWorker:
             raise TypeError(
                 "`AsyncRolloutWorker` forwards the rollout loop's arguments (`reward_funcs`, `tools`, "
                 "`environment_factory`, harness callables) to a spawned child process, so they must be picklable. "
-                "Lambdas and closures are not: use a module-level function, functools.partial, or a callable class "
-                "instance instead (tools are registered under their __name__, so they must be module-level functions)."
+                "Lambdas and closures are not: use a module-level function, `functools.partial`, or a callable class "
+                "instance instead (tools are registered under their `__name__`, so they must be module-level "
+                "functions)."
             ) from e
         self._process = self._mp_ctx.Process(
             target=_child_main,
@@ -3438,8 +3439,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
         dataset_sample = next(iter(train_dataset))
         if "image" in dataset_sample or "images" in dataset_sample:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but `AsyncGRPOTrainer` "
-                "trains on text only, vision-language models included. Please remove the images from your dataset."
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but "
+                "`AsyncGRPOTrainer` trains on text only, vision-language models included. Please remove the images "
+                "from your dataset."
             )
 
         # Initialize the Trainer

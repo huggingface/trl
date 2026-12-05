@@ -1726,7 +1726,7 @@ def get_training_chat_template(
         )
         processing_class = tokenizer
     if processing_class is None:
-        raise TypeError("`get_training_chat_template()` missing required argument: 'processing_class'")
+        raise TypeError("`get_training_chat_template()` missing required argument: `processing_class`")
 
     # A chat template shipped as named variants loads as a dict, whose `default` variant is the one stored here
     chat_template = processing_class.chat_template
@@ -2046,7 +2046,7 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
     if tool_calls is None:
         return None
     if not isinstance(tool_calls, list):
-        raise ValueError("`tool_calls` must be a list or None.")
+        raise ValueError("`tool_calls` must be a list or `None`.")
 
     for idx, tool_call in enumerate(tool_calls):
         if not isinstance(tool_call, dict):
@@ -2134,7 +2134,7 @@ def parse_response(
         else:
             parsed = tokenizer.parse_response(ids)
         if parsed is None:  # this can happen if the response is heavily truncated and even the content is lost
-            raise ValueError("`parse_response` returned None")
+            raise ValueError("`parse_response` returned `None`")
         # Hotfix: remove incorrectly appended EOS token from tool calls
         # See https://github.com/huggingface/transformers/issues/42249
         if isinstance(parsed.get("content"), str):

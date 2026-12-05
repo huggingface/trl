@@ -403,17 +403,17 @@ class IWOPDConfig(_BaseConfig):
         super().__post_init__()
 
         if self.lmbda < 0.0 or self.lmbda > 1.0:
-            raise ValueError(f"lmbda must be in [0.0, 1.0], got {self.lmbda}.")
+            raise ValueError(f"`lmbda` must be in [0.0, 1.0], got {self.lmbda}.")
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError(f"beta must be in [0.0, 1.0], got {self.beta}.")
+            raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
         if self.distillation_objective not in {"jsd", "iw_opd"}:
-            raise ValueError("`distillation_objective` must be one of: 'jsd', 'iw_opd'")
+            raise ValueError("`distillation_objective` must be one of: `'jsd'`, `'iw_opd'`")
         if self.iw_opd_gamma < 0.0:
             raise ValueError(f"`iw_opd_gamma` must be non-negative, got {self.iw_opd_gamma}.")
         if self.iw_opd_epsilon <= 0.0:
             raise ValueError(f"`iw_opd_epsilon` must be positive, got {self.iw_opd_epsilon}.")
         if self.reverse_kl_top_1_mode not in {"sampled", "argmax"}:
-            raise ValueError("`reverse_kl_top_1_mode` must be one of: 'sampled', 'argmax'")
+            raise ValueError("`reverse_kl_top_1_mode` must be one of: `'sampled'`, `'argmax'`")
 
         if self.max_length is not None and self.max_completion_length >= self.max_length:
             raise ValueError(

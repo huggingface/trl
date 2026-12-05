@@ -593,9 +593,9 @@ class GOLDConfig(SFTConfig):
 
         # check lmbda and beta are in the range [0, 1]
         if self.lmbda < 0.0 or self.lmbda > 1.0:
-            raise ValueError("lmbda must be in the range [0.0, 1.0].")
+            raise ValueError("`lmbda` must be in the range [0.0, 1.0].")
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError("beta must be in the range [0.0, 1.0].")
+            raise ValueError("`beta` must be in the range [0.0, 1.0].")
 
         if self.use_privileged_context:
             if self.lmbda > 0:
@@ -679,7 +679,7 @@ class GOLDConfig(SFTConfig):
         _valid_xtoken_types = ("none", "p_kl", "h_kl")
         if self.xtoken_loss_type not in _valid_xtoken_types:
             raise ValueError(
-                f"`xtoken_loss_type` must be one of {_valid_xtoken_types}, got '{self.xtoken_loss_type}'."
+                f"`xtoken_loss_type` must be one of {_valid_xtoken_types}, got `'{self.xtoken_loss_type}'`."
             )
         if self.xtoken_loss_type != "none":
             if self.lmbda != 0.0:

@@ -105,7 +105,7 @@ def main(script_args, training_args, model_args, dataset_args):
                 reward_funcs.append(reward_func)
             else:
                 raise ValueError(
-                    f"Could not load reward function '{func_name}'. Expected one of "
+                    f"Could not load reward function `'{func_name}'`. Expected one of "
                     f"{list(reward_funcs_registry.keys())} or a valid import path."
                 )
 

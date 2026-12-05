@@ -1932,7 +1932,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         trainer.train()
 
         # The rollout worker scores in a child process, which logs to the stderr it inherits
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in capfd.readouterr().err
 
     def test_train_num_generations_larger_than_batch_size(self, make_vllm_server):

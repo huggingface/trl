@@ -692,7 +692,7 @@ class RLOOConfig(_BaseConfig):
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
             raise ValueError(
-                "'generation_batch_size' and 'steps_per_generation' can not be both configured at the same time"
+                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time"
             )
 
         if self.do_eval and self.eval_strategy != "no":

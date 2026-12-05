@@ -739,8 +739,8 @@ def get_act_offloading_ctx_manager(
         logger.warning(
             "During activation offloading, no output head was detected. If your model has an output head, it will be "
             "offloaded. This usually greatly slows training, given the large vocabulary size. To change this "
-            "behavior, set your output head as model.output and make it an nn.Module. You can disable this warning by "
-            "passing `warn_if_no_head=False`."
+            "behavior, set your output head as `model.output` and make it an `nn.Module`. You can disable this "
+            "warning by passing `warn_if_no_head=False`."
         )
 
     # Disable offloading for any Liger modules

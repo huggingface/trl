@@ -1883,7 +1883,7 @@ class TestRLOOTrainer(TrlTestCase):
         with caplog.at_level("WARNING", logger="trl.trainer.rloo_trainer"):
             trainer.train()
 
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in caplog.text
 
     def test_train_num_generations_larger_than_batch_size(self):

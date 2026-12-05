@@ -554,7 +554,7 @@ class WeaveCallback(TrainerCallback):
                                 total_score_values[scorer_name].append(score)
 
                             except Exception as scorer_e:
-                                logger.warning(f"Failed to apply scorer '{scorer_name}': {scorer_e}")
+                                logger.warning(f"Failed to apply scorer `'{scorer_name}'`: {scorer_e}")
 
                     pred_logger.finish()
                     successful_predictions += 1

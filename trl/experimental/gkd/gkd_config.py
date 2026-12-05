@@ -105,6 +105,6 @@ class GKDConfig(SFTConfig):
         super().__post_init__()
         # check lmbda and beta are in the range [0, 1]
         if self.lmbda < 0.0 or self.lmbda > 1.0:
-            raise ValueError("lmbda must be in the range [0.0, 1.0].")
+            raise ValueError("`lmbda` must be in the range [0.0, 1.0].")
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError("beta must be in the range [0.0, 1.0].")
+            raise ValueError("`beta` must be in the range [0.0, 1.0].")

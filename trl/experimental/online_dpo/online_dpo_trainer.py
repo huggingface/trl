@@ -308,8 +308,8 @@ class OnlineDPOTrainer(_BaseTrainer):
                 model_init_kwargs["dtype"] = dtype
             else:
                 raise ValueError(
-                    "Invalid `dtype` passed to `OnlineDPOConfig`. Expected either 'auto' or a string "
-                    f"representing a `torch.dtype` (e.g., 'float32'), but got {dtype}."
+                    "Invalid `dtype` passed to `OnlineDPOConfig`. Expected either `'auto'` or a string "
+                    f"representing a `torch.dtype` (e.g., `'float32'`), but got {dtype}."
                 )
             model_init_kwargs["device_map"] = model_init_kwargs.get("device_map", "auto")
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
@@ -494,7 +494,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install trl[vllm]` to use it."
                 )
 
@@ -571,7 +571,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 if self.args.vllm_enable_sleep_mode:
                     self.llm.sleep(level=2)
             else:
-                raise ValueError(f"`vllm_mode` must be either 'server' or 'colocate', got '{self.vllm_mode}'.")
+                raise ValueError(f"`vllm_mode` must be either `'server'` or `'colocate'`, got `'{self.vllm_mode}'`.")
             # vLLM specific sampling arguments
             self.structured_outputs_regex = args.vllm_structured_outputs_regex
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
