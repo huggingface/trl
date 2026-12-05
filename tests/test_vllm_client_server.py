@@ -573,6 +573,44 @@ class TestVLLMClientServerSamplingMask(TrlTestCase):
         kill_process(cls.server_process)
 
 
+@require_torch_multi_accelerator
+@pytest.mark.skipif(
+    not is_vllm_available(min_version="0.32.0"), reason="`--sleep-preserve-parameter-names` needs vLLM >= 0.32"
+)
+@pytest.mark.xdist_group("vllm_server")
+class TestVLLMClientServerPreservedWeights(TrlTestCase):
+    model_id = "Qwen/Qwen2.5-1.5B"
+
+    @classmethod
+    def setup_class(cls):
+        env = os.environ.copy()
+        VISIBLE_DEVICES = "ZE_AFFINITY_MASK" if torch_device == "xpu" else "CUDA_VISIBLE_DEVICES"
+        env[VISIBLE_DEVICES] = "1"  # Restrict to accelerator 1
+        env["VLLM_SERVER_DEV_MODE"] = "1"
+        cls.server_process = subprocess.Popen(
+            ["vllm", "serve", cls.model_id, *VLLM_SERVE_TRL_ARGS, "--sleep-preserve-parameter-names", "model.norm.*"],
+            env=env,
+        )
+        cls.client = VLLMClient(connection_timeout=240, host="localhost")
+        cls.client.init_communicator()
+
+    def test_preserved_weights_are_not_sent(self):
+        prompt_ids = AutoTokenizer.from_pretrained(self.model_id)(["Hello, AI!"])["input_ids"]
+        before = self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"]
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, device_map=torch_device)
+        # A zero final norm zeroes every logit, so the greedy completion would change if the norm were sent
+        model.model.norm.weight.data.zero_()
+
+        self.client.update_model_params(model)
+
+        assert self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"] == before
+
+    @classmethod
+    def teardown_class(cls):
+        cls.client.close_communicator()
+        kill_process(cls.server_process)
+
+
 # Same as above but using base_url to instantiate the client.
 @require_torch_multi_accelerator
 @require_vllm
