@@ -1012,6 +1012,7 @@ class AsyncRolloutLoop:
                 "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
                 "support will eventually be removed. See the Transformers response-parsing docs.",
                 FutureWarning,
+                stacklevel=2,
             )
 
         # The reward a rollout carries in `Rollout.reward` is the last reward column, set by a `generate_one` that
