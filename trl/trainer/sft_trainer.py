@@ -421,7 +421,7 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             output = self.processor(images=images, text=texts, return_tensors=self.return_tensors, **processor_kwargs)
         else:
             raise KeyError(
-                "The input examples must contain either 'messages' for conversational data or 'text' for standard "
+                "The input examples must contain either `'messages'` for conversational data or `'text'` for standard "
                 "data."
             )
 
@@ -772,7 +772,7 @@ class SFTTrainer(_BaseTrainer):
         if args.eos_token is not None:
             if args.eos_token not in self._tokenizer.get_vocab():
                 raise ValueError(
-                    f"The specified `eos_token` ('{args.eos_token}') is not found in the vocabulary of the given "
+                    f"The specified `eos_token` (`'{args.eos_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `eos_token` exists "
                     "in the vocabulary before using it as an EOS token."
                 )
@@ -806,7 +806,7 @@ class SFTTrainer(_BaseTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
@@ -822,7 +822,7 @@ class SFTTrainer(_BaseTrainer):
 
         if self._is_vision_dataset and args.packing:
             raise ValueError(
-                "Packing is not supported for vision datasets. Please set `packing=False` in the SFTConfig."
+                "Packing is not supported for vision datasets. Please set `packing=False` in the `SFTConfig`."
             )
         if self._is_vision_dataset and args.padding_free:
             raise ValueError(
@@ -857,7 +857,7 @@ class SFTTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         # PEFT
@@ -889,7 +889,7 @@ class SFTTrainer(_BaseTrainer):
                 # Ensure that the lm_head is trainable
                 if peft_config.modules_to_save is None or "lm_head" not in peft_config.modules_to_save:
                     logger.warning(
-                        "Cloning chat template added new tokens to the tokenizer, but 'lm_head' is not in PEFT's "
+                        "Cloning chat template added new tokens to the tokenizer, but `'lm_head'` is not in PEFT's "
                         "`modules_to_save`. As a result, the model may not learn to generate outputs with these new "
                         "tokens, leading to degraded generation quality. To fix this, add "
                         "`modules_to_save=['lm_head']` to your PEFT configuration."
@@ -1040,15 +1040,15 @@ class SFTTrainer(_BaseTrainer):
         if self.padding_free:
             if args.packing and args.packing_strategy == "wrapped":
                 logger.warning(
-                    "You are passing `padding_free=True` with the 'wrapped' packing strategy, which is not "
+                    "You are passing `padding_free=True` with the `'wrapped'` packing strategy, which is not "
                     "recommended. Please refer to the documentation to understand why this is not recommended."
                 )
 
             if args.per_device_train_batch_size == 1 and not args.packing:
                 logger.warning(
-                    "You are using a per_device_train_batch_size of 1 with padding-free training. Using a batch size "
-                    "of 1 annihilate the benefits of padding-free training. Please consider increasing the batch size "
-                    "to at least 2."
+                    "You are using a `per_device_train_batch_size` of 1 with padding-free training. Using a batch "
+                    "size of 1 annihilate the benefits of padding-free training. Please consider increasing the batch "
+                    "size to at least 2."
                 )
 
         if args.assistant_only_loss and not is_conversational(dataset_sample):
@@ -1102,7 +1102,7 @@ class SFTTrainer(_BaseTrainer):
             pad_token = args.pad_token or self._tokenizer.pad_token or self._tokenizer.eos_token
             if pad_token not in self._tokenizer.get_vocab():
                 raise ValueError(
-                    f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                    f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                     "in the vocabulary before using it as a padding token."
                 )
@@ -1167,7 +1167,7 @@ class SFTTrainer(_BaseTrainer):
 
         # Loss function
         if args.loss_type not in ("nll", "dft"):
-            raise ValueError(f"Invalid `loss_type` {args.loss_type} passed. Supported values are 'nll' and 'dft'.")
+            raise ValueError(f"Invalid `loss_type` {args.loss_type} passed. Supported values are `'nll'` and `'dft'`.")
         if args.loss_type == "dft" and compute_loss_func is not None:
             raise ValueError(
                 "You passed a `compute_loss_func` together with `loss_type='dft'` to the `SFTTrainer`. When using "
@@ -1354,7 +1354,7 @@ class SFTTrainer(_BaseTrainer):
     ) -> Dataset | IterableDataset:
         if isinstance(dataset, Dataset) and dataset.format["type"] == "custom":
             raise ValueError(
-                "SFTTrainer cannot prepare a dataset that uses `Dataset.with_transform()`. The preparation pipeline "
+                "`SFTTrainer` cannot prepare a dataset that uses `Dataset.with_transform()`. The preparation pipeline "
                 "calls `Dataset.map()`, which reads through the transform and can bake a random or stateful transform "
                 "into the tokenized columns. Pass `dataset_kwargs={'skip_prepare_dataset': True}` and make the "
                 "transform return trainer-ready examples, including tokenized fields, or materialize deterministic "
@@ -1561,7 +1561,7 @@ class SFTTrainer(_BaseTrainer):
                     sl = slice(-args.max_length, None)
                 else:
                     raise ValueError(
-                        f"Unsupported truncation mode: {args.truncation_mode}, expected 'keep_start' or 'keep_end'"
+                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
                     )
                 if isinstance(dataset, Dataset):  # `IterableDataset.map` does not support `desc`
                     map_kwargs["desc"] = f"Truncating {dataset_name} dataset"
@@ -1630,8 +1630,8 @@ class SFTTrainer(_BaseTrainer):
             cols = get_dataset_column_names(dataset)
             if "labels" not in cols and ("completion_mask" in cols or "assistant_masks" in cols):
                 raise ValueError(
-                    f"The {name} dataset has mask columns but no 'labels', and `skip_prepare_dataset=True` skips "
-                    "label building, so it would train on the full sequence. Add a 'labels' column (-100 for "
+                    f"The {name} dataset has mask columns but no `'labels'`, and `skip_prepare_dataset=True` skips "
+                    "label building, so it would train on the full sequence. Add a `'labels'` column (-100 for "
                     "non-loss tokens) or drop `skip_prepare_dataset`."
                 )
 
@@ -1768,7 +1768,7 @@ class SFTTrainer(_BaseTrainer):
                 local_num_tokens = torch.tensor(inputs["position_ids"].numel(), device=inputs["position_ids"].device)
                 num_tokens_in_batch = self.accelerator.gather_for_metrics(local_num_tokens).sum().item()
             else:
-                raise ValueError("Expected 'attention_mask' or 'position_ids' in inputs.")
+                raise ValueError("Expected `'attention_mask'` or `'position_ids'` in inputs.")
             self._total_train_tokens += num_tokens_in_batch // self._tp_size
         self._metrics[mode]["num_tokens"] = [self._total_train_tokens]
 

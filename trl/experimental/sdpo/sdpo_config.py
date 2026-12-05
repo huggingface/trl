@@ -620,17 +620,19 @@ class SDPOConfig(_BaseConfig):
             global_batch_size = self.per_device_train_batch_size * num_processes
             if self.generation_batch_size % global_batch_size != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size ({global_batch_size})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({global_batch_size})."
                 )
             self.steps_per_generation = self.generation_batch_size // global_batch_size
         elif self.generation_batch_size is None and self.steps_per_generation is not None:
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
-            raise ValueError("'generation_batch_size' and 'steps_per_generation' can not both be configured")
+            raise ValueError("`generation_batch_size` and `steps_per_generation` can not both be configured")
 
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations ({self.num_generations})."
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
+                f"({self.num_generations})."
             )
 
         if self.do_eval and self.eval_strategy != "no":

@@ -125,8 +125,8 @@ def compute_sampled_token_self_distillation_loss(
     """
     if distillation_alpha != 1.0:
         raise ValueError(
-            "Only reverse KL (alpha=1.0) is supported for token-level distillation when "
-            f"`distillation_mode='sampled_token'`, got alpha={distillation_alpha}"
+            "Only reverse KL (`alpha=1.0`) is supported for token-level distillation when "
+            f"`distillation_mode='sampled_token'`, got `alpha={distillation_alpha}`"
         )
 
     student_per_token_logps = selective_log_softmax(student_logits, completion_ids)

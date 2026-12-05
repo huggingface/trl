@@ -195,7 +195,7 @@ class HfArgumentParser(ArgumentParser):
                 raise ValueError(
                     "Only `Union[X, NoneType]` (i.e., `Optional[X]`) is allowed for `Union` because"
                     " the argument parser only supports one type per argument."
-                    f" Problem encountered in field '{field.name}'."
+                    f" Problem encountered in field `{field.name}`."
                 )
             if type(None) not in field.type.__args__:
                 # filter `str` in Union
@@ -377,7 +377,7 @@ class HfArgumentParser(ArgumentParser):
             return (*outputs, remaining_args)
         else:
             if remaining_args:
-                raise ValueError(f"Some specified arguments are not used by the HfArgumentParser: {remaining_args}")
+                raise ValueError(f"Some specified arguments are not used by the `HfArgumentParser`: {remaining_args}")
 
             return (*outputs,)
 
@@ -406,7 +406,7 @@ class HfArgumentParser(ArgumentParser):
             obj = dtype(**inputs)
             outputs.append(obj)
         if not allow_extra_keys and unused_keys:
-            raise ValueError(f"Some keys are not used by the HfArgumentParser: {sorted(unused_keys)}")
+            raise ValueError(f"Some keys are not used by the `HfArgumentParser`: {sorted(unused_keys)}")
         return tuple(outputs)
 
     def parse_json_file(self, json_file: str | os.PathLike, allow_extra_keys: bool = False) -> tuple[DataClass, ...]:

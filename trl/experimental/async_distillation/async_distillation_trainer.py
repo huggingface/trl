@@ -393,8 +393,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             n = len(sample["input_ids"])
             if n > self.token_budget:
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
@@ -1465,7 +1465,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self.train_dataset is None:
-                raise ValueError("train_dataset is required for AsyncDistillationTrainer")
+                raise ValueError("`train_dataset` is required for `AsyncDistillationTrainer`")
 
             if self._lora_sync:
                 # The adapter reaches the server as a directory path over HTTP, so there is no NCCL transfer group to
@@ -2136,11 +2136,13 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # IterableDataset is skipped deliberately: streaming datasets have no len() and can't be repositioned.
                 if not os.path.isfile(rollout_state_file):
                     logger.warning(
-                        "rollout_state.json not found in the checkpoint; "
+                        "`rollout_state.json` not found in the checkpoint; "
                         "the rollout worker will restart from prompt 0."
                     )
                 elif not isinstance(self.train_dataset, Dataset):
-                    logger.warning("Resuming with an IterableDataset; the rollout worker will restart from prompt 0.")
+                    logger.warning(
+                        "Resuming with an `IterableDataset`; the rollout worker will restart from prompt 0."
+                    )
                 else:
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)

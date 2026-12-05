@@ -90,7 +90,8 @@ def prepare_multimodal_messages(messages: list[dict[str, Any]], images: list | N
                 message = {**message, "content": [{"type": "text", "text": message["content"]}]}
         else:
             raise ValueError(
-                f"Invalid role in message: {message['role']}. Expected 'system', 'user', 'assistant', or 'tool'."
+                f"Invalid role in message: {message['role']}. Expected `'system'`, `'user'`, `'assistant'`, or "
+                "`'tool'`."
             )
         new_messages.append(message)
 
@@ -759,7 +760,7 @@ def _pack_bfd(
             for column in columns
         ]
     else:
-        raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use 'truncate' or 'split'.")
+        raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use `'truncate'` or `'split'`.")
 
     examples = pa.Table.from_arrays(columns, names=examples.column_names)
     lengths = pc.list_value_length(columns[0])
@@ -895,7 +896,7 @@ def pack_dataset(
 
     valid_strategies = ("bfd", "bfd_split", "wrapped")
     if strategy not in valid_strategies:
-        raise ValueError(f"Invalid packing strategy '{strategy}', must be one of {valid_strategies}.")
+        raise ValueError(f"Invalid packing strategy `'{strategy}'`, must be one of {valid_strategies}.")
     format = _get_dataset_format(dataset)
     dataset = dataset.with_format("arrow")
     if strategy == "bfd":
@@ -915,7 +916,7 @@ def pack_dataset(
     elif strategy == "wrapped":
         dataset = dataset.map(_pack_wrapped, batched=True, fn_kwargs={"seq_length": seq_length}, **map_kwargs)
     else:
-        raise ValueError(f"Invalid packing strategy '{strategy}', must be one of {valid_strategies}.")
+        raise ValueError(f"Invalid packing strategy `'{strategy}'`, must be one of {valid_strategies}.")
 
     if strategy in {"bfd", "bfd_split"} and "columns" in format:
         format["columns"] = format["columns"] + ["seq_lengths"]

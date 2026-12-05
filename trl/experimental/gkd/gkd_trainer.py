@@ -160,7 +160,8 @@ class GKDTrainer(SFTTrainer):
             teacher_model_init_kwargs = {}
         elif not isinstance(teacher_model, str):
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GKDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GKDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         else:
             teacher_model_init_kwargs = args.teacher_model_init_kwargs
@@ -178,9 +179,9 @@ class GKDTrainer(SFTTrainer):
         teacher_vocab_size = teacher_model.config.get_text_config().vocab_size
         if student_vocab_size != teacher_vocab_size:
             raise ValueError(
-                f"The student model has vocab_size {student_vocab_size} but the teacher model has "
-                f"vocab_size {teacher_vocab_size}. GKD compares the teacher's full next-token "
-                f"distribution, which requires a shared vocabulary. Use a teacher with the same vocab_size, or "
+                f"The student model has `vocab_size` {student_vocab_size} but the teacher model has "
+                f"`vocab_size` {teacher_vocab_size}. GKD compares the teacher's full next-token "
+                f"distribution, which requires a shared vocabulary. Use a teacher with the same `vocab_size`, or "
                 f"GOLD for cross-tokenizer distillation."
             )
 

@@ -164,7 +164,7 @@ class DataCollatorForPreference(DataCollatorMixin):
                 sl = slice(-self.max_length, None)
             else:
                 raise ValueError(
-                    f"Unsupported truncation mode: {self.truncation_mode}, expected 'keep_start' or 'keep_end'"
+                    f"Unsupported truncation mode: {self.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
                 )
             prompt_chosen_ids = [ids[sl] for ids in prompt_chosen_ids]
             prompt_rejected_ids = [ids[sl] for ids in prompt_rejected_ids]
@@ -837,7 +837,7 @@ class DPOTrainer(_BaseTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
@@ -876,7 +876,7 @@ class DPOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
         if data_collator is None:
             # Get the pad token: if not provided, use the one from the processing class or the eos token
@@ -884,7 +884,7 @@ class DPOTrainer(_BaseTrainer):
             pad_token = args.pad_token or self._tokenizer.pad_token or self._tokenizer.eos_token
             if pad_token not in self._tokenizer.get_vocab():
                 raise ValueError(
-                    f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                    f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                     "in the vocabulary before using it as a padding token."
                 )
@@ -938,24 +938,24 @@ class DPOTrainer(_BaseTrainer):
         self.use_weighting = args.use_weighting
         if self.use_weighting and any(loss_type in {"aot", "aot_unpaired"} for loss_type in self.loss_types):
             raise NotImplementedError(
-                "WPO-style weighting is not implemented for 'aot' or 'aot_unpaired' because those losses sort "
+                "WPO-style weighting is not implemented for `'aot'` or `'aot_unpaired'` because those losses sort "
                 "samples, which would misalign per-pair weights."
             )
         if "robust" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
             logger.warning(
-                "The `label_smoothing` parameter should lie in [0.0, 0.5) for the 'robust' loss. You provided "
+                "The `label_smoothing` parameter should lie in [0.0, 0.5) for the `'robust'` loss. You provided "
                 f"{self.label_smoothing}."
             )
         if "udpo" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
             # With ε >= 0.5, a = ε / (1 - ε) >= 1 and the UDPO loss no longer prefers the chosen completions
             raise ValueError(
-                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the 'udpo' loss, as it is the probability "
-                f"ε that a preference label is flipped. You provided {self.label_smoothing}. To use the parameter a "
-                "of the UDPO paper, set `label_smoothing=a / (1 + a)`."
+                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the `'udpo'` loss, as it is the "
+                f"probability ε that a preference label is flipped. You provided {self.label_smoothing}. To use the "
+                "parameter a of the UDPO paper, set `label_smoothing=a / (1 + a)`."
             )
         if "exo_pair" in self.loss_types and self.label_smoothing == 0.0:
             raise ValueError(
-                "Label smoothing must be greater than 0.0 when using 'exo_pair' loss. The EXO paper recommends a "
+                "Label smoothing must be greater than 0.0 when using `'exo_pair'` loss. The EXO paper recommends a "
                 "value of 1e-3."
             )
 
@@ -1120,7 +1120,7 @@ class DPOTrainer(_BaseTrainer):
             if is_peft_model(self.model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, DPOTrainer does not keep a separate reference model in memory; instead, it recovers "
+                    "With PEFT, `DPOTrainer` does not keep a separate reference model in memory; instead, it recovers "
                     "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
                     "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
                     "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
@@ -1295,7 +1295,7 @@ class DPOTrainer(_BaseTrainer):
     def _precompute_ref_logps(self, dataset: Dataset, name: str, batch_size: int) -> Dataset:
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "`precompute_ref_log_probs=True` is not supported with IterableDataset. Please use a map-style "
+                "`precompute_ref_log_probs=True` is not supported with `IterableDataset`. Please use a map-style "
                 "Dataset or set `precompute_ref_log_probs=False`."
             )
         model_hash = self._precompute_model_hash
@@ -1505,7 +1505,7 @@ class DPOTrainer(_BaseTrainer):
                 chosen_scores = (torch.exp(t_chosen_float) - 1.0).to(dtype) * coef
                 rejected_scores = (torch.exp(t_rejected_float) - 1.0).to(dtype) * coef
         else:
-            raise ValueError(f"Unknown f_divergence_type: {self.f_divergence_type}")
+            raise ValueError(f"Unknown `f_divergence_type`: {self.f_divergence_type}")
 
         delta_score = chosen_scores - rejected_scores
 
@@ -1649,9 +1649,9 @@ class DPOTrainer(_BaseTrainer):
 
             else:
                 raise ValueError(
-                    f"Unknown loss type: {loss_type}. Should be one of ['sigmoid', 'hinge', 'ipo', 'exo_pair', "
+                    f"Unknown loss type: {loss_type}. Should be one of `['sigmoid', 'hinge', 'ipo', 'exo_pair', "
                     "'nca_pair', 'robust', 'bco_pair', 'sppo_hard', 'aot', 'aot_unpaired', 'apo_zero', 'apo_down', "
-                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']"
+                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']`"
                 )
 
             if self.use_weighting:

@@ -419,7 +419,7 @@ class GRPOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -674,18 +674,18 @@ class GRPOTrainer(_BaseTrainer):
         # Rollout function
         if rollout_func is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'rollout_func', which is an experimental feature. This API may change or be removed at "
+                "You are using `rollout_func`, which is an experimental feature. This API may change or be removed at "
                 "any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
         self.rollout_func = rollout_func
         if environment_factory is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'environment_factory', which is an experimental feature. This API may change or be "
+                "You are using `environment_factory`, which is an experimental feature. This API may change or be "
                 "removed at any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -694,13 +694,13 @@ class GRPOTrainer(_BaseTrainer):
         if tools:
             if not Version(transformers.__version__) >= Version("5.0.0"):
                 raise ImportError(
-                    "Using tools with GRPOTrainer requires transformers version 5.0.0 or higher. Please upgrade "
+                    "Using tools with `GRPOTrainer` requires transformers version 5.0.0 or higher. Please upgrade "
                     "transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if environment_factory:
             if not Version(transformers.__version__) >= Version("5.2.0"):
                 raise ImportError(
-                    "Using `environment_factory` with GRPOTrainer requires transformers version 5.2.0 or higher. "
+                    "Using `environment_factory` with `GRPOTrainer` requires transformers version 5.2.0 or higher. "
                     "Please upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if tools or environment_factory:
@@ -708,14 +708,14 @@ class GRPOTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with GRPOTrainer on transformers below 5.13.0 requires the jmespath library for "
+                    "Using tools with `GRPOTrainer` on transformers below 5.13.0 requires the jmespath library for "
                     "response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
                     "5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # Set up the environments and extract their methods to be used as tools.
@@ -1025,8 +1025,8 @@ class GRPOTrainer(_BaseTrainer):
         if self.loss_type == "vespo" and self.use_vllm and self.vllm_importance_sampling_correction:
             if self.vllm_importance_sampling_mode not in ["token_truncate", "token_mask"]:
                 raise ValueError(
-                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either 'token_truncate' or "
-                    f"'token_mask'. Got: {self.vllm_importance_sampling_mode}."
+                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either `'token_truncate'` or "
+                    f"`'token_mask'`. Got: {self.vllm_importance_sampling_mode}."
                 )
 
         # Multi-step
@@ -1105,7 +1105,7 @@ class GRPOTrainer(_BaseTrainer):
 
                 if is_peft_available() and isinstance(target_model.lm_head, BaseTunerLayer):
                     raise ValueError(
-                        "`cast_lm_head_to_fp32=True` is not supported when the lm_head carries a PEFT "
+                        "`cast_lm_head_to_fp32=True` is not supported when the `lm_head` carries a PEFT "
                         "adapter (e.g. `target_modules` includes `lm_head`). Remove `lm_head` from the "
                         "adapter's target modules, or set `cast_lm_head_to_fp32=False`."
                     )
@@ -1335,17 +1335,17 @@ class GRPOTrainer(_BaseTrainer):
             if self.beta == 0.0:
                 raise ValueError(
                     "You passed `sync_ref_model=True` while `beta=0.0`, which means the reference model is not used "
-                    "during training. Consequently, GRPOTrainer does not create a `ref_model` instance, and there is "
-                    "nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
+                    "during training. Consequently, `GRPOTrainer` does not create a `ref_model` instance, and there "
+                    "is nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
                 )
             if is_peft_model(model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, GRPOTrainer does not keep a separate reference model in memory; instead, it recovers "
-                    "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
-                    "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
-                    "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
-                    "feature request at https://github.com/huggingface/trl/issues."
+                    "With PEFT, `GRPOTrainer` does not keep a separate reference model in memory; instead, it "
+                    "recovers reference behavior by temporarily disabling the adapter. As a result, there is no "
+                    "standalone `ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full "
+                    "fine-tuning if you need a synced reference model. If you need `sync_ref_model` to work with "
+                    "PEFT, please open a feature request at https://github.com/huggingface/trl/issues."
                 )
             self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
 
@@ -1780,9 +1780,9 @@ class GRPOTrainer(_BaseTrainer):
                     output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
                     if len(output_reward_func) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(output_reward_func)} rewards, but "
-                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            f"function returns exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(output_reward_func)} rewards, "
+                            f"but {len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            "function returns exactly one reward per completion."
                         )
                     rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
 
@@ -1797,7 +1797,7 @@ class GRPOTrainer(_BaseTrainer):
                     output = [r if r is not None else torch.nan for r in output]
                     if len(output) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{func_name}' returned {len(output)} rewards, but {len(prompts)} "
+                            f"The reward function `'{func_name}'` returned {len(output)} rewards, but {len(prompts)} "
                             f"were expected (one per prompt-completion pair). Make sure the reward function returns "
                             f"exactly one reward per completion."
                         )
@@ -1822,7 +1822,7 @@ class GRPOTrainer(_BaseTrainer):
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
             row_reward_kwargs["completion"] = completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
 
@@ -2402,7 +2402,7 @@ class GRPOTrainer(_BaseTrainer):
             missing_keys = required_keys - output.keys()
             if missing_keys:
                 missing_keys_list = sorted(missing_keys)
-                raise ValueError(f"rollout_func must return keys {missing_keys_list} in its output dict.")
+                raise ValueError(f"`rollout_func` must return keys {missing_keys_list} in its output dict.")
             extra_fields = {k: v for k, v in output.items() if k not in required_keys}
             prompt_ids, completion_ids, logprobs = output["prompt_ids"], output["completion_ids"], output["logprobs"]
             sampling_mask = None
@@ -2943,7 +2943,8 @@ class GRPOTrainer(_BaseTrainer):
                     std_rewards = torch.zeros_like(rewards)
             else:
                 raise ValueError(
-                    f"Invalid value for scale_rewards: {self.scale_rewards}. Must be one of 'batch', 'group', or 'none'."
+                    f"Invalid value for `scale_rewards`: {self.scale_rewards}. Must be one of `'batch'`, `'group'`, "
+                    "or `'none'`."
                 )
 
             advantages = rewards - mean_grouped_rewards
@@ -2965,8 +2966,8 @@ class GRPOTrainer(_BaseTrainer):
 
         else:
             raise ValueError(
-                f"Invalid multi_objective_aggregation: {self.multi_objective_aggregation}. Must be "
-                "'sum_then_normalize' or 'normalize_then_sum'."
+                f"Invalid `multi_objective_aggregation`: {self.multi_objective_aggregation}. Must be "
+                "`'sum_then_normalize'` or `'normalize_then_sum'`."
             )
 
         # Unscorable completions (every reward func returned None) carry no learning signal: their reward is NaN here,
@@ -3064,7 +3065,7 @@ class GRPOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The GRPOTrainer does not support returning outputs")
+            raise ValueError("The `GRPOTrainer` does not support returning outputs")
         return self._compute_loss(model, inputs)
 
     @staticmethod
@@ -3240,7 +3241,8 @@ class GRPOTrainer(_BaseTrainer):
                 )
             else:
                 raise ValueError(
-                    f"Unknown vLLM importance sampling level: {self.vllm_importance_sampling_mode}. Possible values are 'token_truncate', 'token_mask', 'sequence_truncate', and 'sequence_mask'."
+                    f"Unknown vLLM importance sampling level: {self.vllm_importance_sampling_mode}. Possible values "
+                    "are `'token_truncate'`, `'token_mask'`, `'sequence_truncate'`, and `'sequence_mask'`."
                 )
 
         if self.off_policy_mask_threshold is not None:
@@ -3266,8 +3268,8 @@ class GRPOTrainer(_BaseTrainer):
             log_importance_weights = log_importance_weights.unsqueeze(-1)
         else:
             raise ValueError(
-                f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are 'token' "
-                "and 'sequence'."
+                f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are `'token'` "
+                "and `'sequence'`."
             )
 
         coef_1 = torch.exp(log_importance_weights)

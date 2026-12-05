@@ -728,7 +728,7 @@ class VLLMClient:
                     Actual token IDs, same shape as `actual_logprobs`.
         """
         if temperature <= 0:
-            raise ValueError(f"temperature must be positive, got {temperature}")
+            raise ValueError(f"`temperature` must be positive, got {temperature}")
 
         chunk_size = chunk_size if chunk_size > 0 else len(sequences)
         chunks = [
@@ -813,7 +813,7 @@ class VLLMClient:
         if device.type != "cuda":
             raise NotImplementedError(
                 f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
-                f"'{device}'. Generation through the server is unaffected."
+                f"`'{device}'`. Generation through the server is unaffected."
             )
         if device.index is not None:
             torch.cuda.set_device(device)

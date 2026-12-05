@@ -403,90 +403,90 @@ class IWOPDConfig(_BaseConfig):
         super().__post_init__()
 
         if self.lmbda < 0.0 or self.lmbda > 1.0:
-            raise ValueError(f"lmbda must be in [0.0, 1.0], got {self.lmbda}.")
+            raise ValueError(f"`lmbda` must be in [0.0, 1.0], got {self.lmbda}.")
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError(f"beta must be in [0.0, 1.0], got {self.beta}.")
+            raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
         if self.distillation_objective not in {"jsd", "iw_opd"}:
-            raise ValueError("distillation_objective must be one of: 'jsd', 'iw_opd'")
+            raise ValueError("`distillation_objective` must be one of: `'jsd'`, `'iw_opd'`")
         if self.iw_opd_gamma < 0.0:
-            raise ValueError(f"iw_opd_gamma must be non-negative, got {self.iw_opd_gamma}.")
+            raise ValueError(f"`iw_opd_gamma` must be non-negative, got {self.iw_opd_gamma}.")
         if self.iw_opd_epsilon <= 0.0:
-            raise ValueError(f"iw_opd_epsilon must be positive, got {self.iw_opd_epsilon}.")
+            raise ValueError(f"`iw_opd_epsilon` must be positive, got {self.iw_opd_epsilon}.")
         if self.reverse_kl_top_1_mode not in {"sampled", "argmax"}:
-            raise ValueError("reverse_kl_top_1_mode must be one of: 'sampled', 'argmax'")
+            raise ValueError("`reverse_kl_top_1_mode` must be one of: `'sampled'`, `'argmax'`")
 
         if self.max_length is not None and self.max_completion_length >= self.max_length:
             raise ValueError(
-                f"max_completion_length ({self.max_completion_length}) must be smaller than "
-                f"max_length ({self.max_length}) to leave room for the prompt."
+                f"`max_completion_length` ({self.max_completion_length}) must be smaller than "
+                f"`max_length` ({self.max_length}) to leave room for the prompt."
             )
 
         if self.max_prompt_length is None and self.max_length is not None:
             self.max_prompt_length = self.max_length - self.max_completion_length
 
         if self.num_generations < 1:
-            raise ValueError(f"num_generations must be at least 1, got {self.num_generations}.")
+            raise ValueError(f"`num_generations` must be at least 1, got {self.num_generations}.")
 
         local_sequence_batch_size = self.per_device_train_batch_size * self.gradient_accumulation_steps
         if self.generation_batch_size is None:
             self.generation_batch_size = local_sequence_batch_size // self.num_generations
         if self.generation_batch_size < 1:
-            raise ValueError(f"generation_batch_size must be at least 1, got {self.generation_batch_size}.")
+            raise ValueError(f"`generation_batch_size` must be at least 1, got {self.generation_batch_size}.")
         if self.generation_batch_size * self.num_generations != local_sequence_batch_size:
             raise ValueError(
-                "generation_batch_size * num_generations must equal per_device_train_batch_size * "
-                f"gradient_accumulation_steps. Got {self.generation_batch_size} * {self.num_generations} != "
+                "`generation_batch_size` * `num_generations` must equal `per_device_train_batch_size` * "
+                f"`gradient_accumulation_steps`. Got {self.generation_batch_size} * {self.num_generations} != "
                 f"{self.per_device_train_batch_size} * {self.gradient_accumulation_steps}."
             )
 
         if self.distillation_objective == "iw_opd" and self.lmbda < 1.0:
             raise ValueError(
-                "distillation_objective='iw_opd' requires lmbda=1.0 because IW-OPD is an on-policy objective."
+                "`distillation_objective='iw_opd'` requires `lmbda=1.0` because IW-OPD is an on-policy objective."
             )
         if self.distillation_objective == "iw_opd" and self.reverse_kl_top_1_mode != "sampled":
             raise ValueError(
-                "distillation_objective='iw_opd' requires reverse_kl_top_1_mode='sampled' because IW-OPD is defined "
-                "on sampled completion tokens."
+                "`distillation_objective='iw_opd'` requires `reverse_kl_top_1_mode='sampled'` because IW-OPD is "
+                "defined on sampled completion tokens."
             )
         if self.distillation_objective == "iw_opd" and self.use_vllm and self.vllm_sync_frequency != 1:
             raise ValueError(
-                "distillation_objective='iw_opd' with use_vllm=True requires vllm_sync_frequency=1 so generated "
+                "`distillation_objective='iw_opd'` with `use_vllm=True` requires `vllm_sync_frequency=1` so generated "
                 "rollouts match the training policy as closely as possible."
             )
         if self.use_teacher_server and (
             self.teacher_model_server_url is None or not self.teacher_model_server_url.strip()
         ):
-            raise ValueError("teacher_model_server_url must be set when use_teacher_server=True.")
+            raise ValueError("`teacher_model_server_url` must be set when `use_teacher_server=True`.")
 
         if self.use_teacher_server and self.beta == 0 and self.loss_top_k < 1:
             raise ValueError(
-                f"loss_top_k must be positive when using use_teacher_server=True with beta=0 "
-                f"(got loss_top_k={self.loss_top_k}). The pure forward server path only has access to the "
-                f"teacher's top-k logprobs, so it cannot compute the exact full-vocabulary loss when loss_top_k=0."
+                f"`loss_top_k` must be positive when using `use_teacher_server=True` with `beta=0` "
+                f"(got `loss_top_k={self.loss_top_k}`). The pure forward server path only has access to the "
+                f"teacher's top-k logprobs, so it cannot compute the exact full-vocabulary loss when `loss_top_k=0`."
             )
         if self.use_teacher_server and self.reverse_kl_top_1_mode == "argmax":
             raise ValueError(
-                "reverse_kl_top_1_mode='argmax' is not supported with use_teacher_server=True because the server "
+                "`reverse_kl_top_1_mode='argmax'` is not supported with `use_teacher_server=True` because the server "
                 "cannot provide teacher logprobs for arbitrary student-selected tokens."
             )
         if self.use_teacher_server and self.beta > 0 and self.loss_top_k != 1:
             raise ValueError(
-                f"loss_top_k must be 1 when using use_teacher_server=True with beta>0 "
-                f"(got loss_top_k={self.loss_top_k}). Mixed forward/reverse distillation with an external teacher "
+                f"`loss_top_k` must be 1 when using `use_teacher_server=True` with `beta>0` "
+                f"(got `loss_top_k={self.loss_top_k}`). Mixed forward/reverse distillation with an external teacher "
                 "is only implemented for top-1 support."
             )
         if self.reverse_kl_top_1_mode != "sampled" and (self.beta == 0 or self.loss_top_k != 1):
             warnings.warn(
-                f"reverse_kl_top_1_mode='{self.reverse_kl_top_1_mode}' has no effect when beta={self.beta} "
-                f"and loss_top_k={self.loss_top_k}. It only applies when beta > 0 and loss_top_k == 1.",
+                f"`reverse_kl_top_1_mode='{self.reverse_kl_top_1_mode}'` has no effect when `beta={self.beta}` "
+                f"and `loss_top_k={self.loss_top_k}`. It only applies when `beta > 0` and `loss_top_k == 1`.",
                 UserWarning,
                 stacklevel=2,
             )
 
         if self.num_generations > 1 and self.lmbda < 1.0:
             warnings.warn(
-                f"num_generations={self.num_generations} with lmbda={self.lmbda} means off-policy batches include "
-                f"{self.num_generations} copies of each sample. Consider lmbda=1.0 when num_generations > 1.",
+                f"`num_generations={self.num_generations}` with `lmbda={self.lmbda}` means off-policy batches include "
+                f"{self.num_generations} copies of each sample. Consider `lmbda=1.0` when `num_generations > 1`.",
                 UserWarning,
                 stacklevel=2,
             )

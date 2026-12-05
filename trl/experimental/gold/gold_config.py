@@ -593,9 +593,9 @@ class GOLDConfig(SFTConfig):
 
         # check lmbda and beta are in the range [0, 1]
         if self.lmbda < 0.0 or self.lmbda > 1.0:
-            raise ValueError("lmbda must be in the range [0.0, 1.0].")
+            raise ValueError("`lmbda` must be in the range [0.0, 1.0].")
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError("beta must be in the range [0.0, 1.0].")
+            raise ValueError("`beta` must be in the range [0.0, 1.0].")
 
         if self.use_privileged_context:
             if self.lmbda > 0:
@@ -614,30 +614,32 @@ class GOLDConfig(SFTConfig):
         # Validate that max_length is sufficient for max_completion_length
         if self.max_length is not None and self.max_completion_length >= self.max_length:
             raise ValueError(
-                f"max_completion_length ({self.max_completion_length}) must be smaller than max_length ({self.max_length}) "
-                f"to leave room for the prompt. Consider increasing max_length or reducing max_completion_length."
+                f"`max_completion_length` ({self.max_completion_length}) must be smaller than `max_length` "
+                f"({self.max_length}) to leave room for the prompt. Consider increasing `max_length` or reducing "
+                "`max_completion_length`."
             )
 
         if self.num_generations < 1:
-            raise ValueError(f"num_generations must be at least 1, got {self.num_generations}.")
+            raise ValueError(f"`num_generations` must be at least 1, got {self.num_generations}.")
         local_sequence_batch_size = self.per_device_train_batch_size * self.gradient_accumulation_steps
         if self.generation_batch_size is None:
             self.generation_batch_size = local_sequence_batch_size // self.num_generations
         if self.generation_batch_size < 1:
             raise ValueError(
-                f"generation_batch_size must be at least 1. Got generation_batch_size={self.generation_batch_size}."
+                "`generation_batch_size` must be at least 1. Got "
+                f"`generation_batch_size={self.generation_batch_size}`."
             )
         if self.generation_batch_size * self.num_generations != local_sequence_batch_size:
             raise ValueError(
-                "generation_batch_size and num_generations must exactly partition the local optimizer-step batch. "
-                "Expected generation_batch_size * num_generations == per_device_train_batch_size * "
-                f"gradient_accumulation_steps, got {self.generation_batch_size} * {self.num_generations} != "
+                "`generation_batch_size` and `num_generations` must exactly partition the local optimizer-step batch. "
+                "Expected `generation_batch_size` * `num_generations` == `per_device_train_batch_size` * "
+                f"`gradient_accumulation_steps`, got {self.generation_batch_size} * {self.num_generations} != "
                 f"{self.per_device_train_batch_size} * {self.gradient_accumulation_steps}."
             )
         if self.num_generations > 1 and self.lmbda < 1.0:
             warnings.warn(
-                f"num_generations={self.num_generations} with lmbda={self.lmbda} means off-policy batches include "
-                f"{self.num_generations} copies of each sample; consider lmbda=1.0 when num_generations > 1.",
+                f"`num_generations={self.num_generations}` with `lmbda={self.lmbda}` means off-policy batches include "
+                f"{self.num_generations} copies of each sample; consider `lmbda=1.0` when `num_generations > 1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -645,16 +647,16 @@ class GOLDConfig(SFTConfig):
         # Validate ULD parameters
         if self.use_uld_loss:
             if self.uld_crossentropy_weight < 0.0:
-                raise ValueError("uld_crossentropy_weight must be non-negative.")
+                raise ValueError("`uld_crossentropy_weight` must be non-negative.")
             if self.uld_distillation_weight < 0.0:
-                raise ValueError("uld_distillation_weight must be non-negative.")
+                raise ValueError("`uld_distillation_weight` must be non-negative.")
             if self.uld_student_temperature <= 0.0:
-                raise ValueError("uld_student_temperature must be positive.")
+                raise ValueError("`uld_student_temperature` must be positive.")
             if self.uld_teacher_temperature <= 0.0:
-                raise ValueError("uld_teacher_temperature must be positive.")
+                raise ValueError("`uld_teacher_temperature` must be positive.")
             if self.uld_token_merge_strategy not in ("observed", "bayesian"):
                 raise ValueError(
-                    'uld_token_merge_strategy must be either "observed" or "bayesian", got '
+                    '`uld_token_merge_strategy` must be either "observed" or "bayesian", got '
                     f'"{self.uld_token_merge_strategy}".'
                 )
 
@@ -662,39 +664,41 @@ class GOLDConfig(SFTConfig):
             if self.uld_use_hybrid_loss:
                 if (self.uld_hybrid_matched_weight is None) != (self.uld_hybrid_unmatched_weight is None):
                     raise ValueError(
-                        "uld_hybrid_matched_weight and uld_hybrid_unmatched_weight must both be None (for adaptive "
-                        "weighting) or both be set to numeric values. Got uld_hybrid_matched_weight="
-                        f"{self.uld_hybrid_matched_weight} and uld_hybrid_unmatched_weight="
-                        f"{self.uld_hybrid_unmatched_weight}."
+                        "`uld_hybrid_matched_weight` and `uld_hybrid_unmatched_weight` must both be `None` (for "
+                        "adaptive weighting) or both be set to numeric values. Got `uld_hybrid_matched_weight="
+                        f"{self.uld_hybrid_matched_weight}` and `uld_hybrid_unmatched_weight="
+                        f"{self.uld_hybrid_unmatched_weight}`."
                     )
                 if self.uld_hybrid_matched_weight is not None:
                     if self.uld_hybrid_matched_weight < 0.0:
-                        raise ValueError("uld_hybrid_matched_weight must be non-negative.")
+                        raise ValueError("`uld_hybrid_matched_weight` must be non-negative.")
                     if self.uld_hybrid_unmatched_weight < 0.0:
-                        raise ValueError("uld_hybrid_unmatched_weight must be non-negative.")
+                        raise ValueError("`uld_hybrid_unmatched_weight` must be non-negative.")
 
         # Validate X-Token parameters
         _valid_xtoken_types = ("none", "p_kl", "h_kl")
         if self.xtoken_loss_type not in _valid_xtoken_types:
-            raise ValueError(f"xtoken_loss_type must be one of {_valid_xtoken_types}, got '{self.xtoken_loss_type}'.")
+            raise ValueError(
+                f"`xtoken_loss_type` must be one of {_valid_xtoken_types}, got `'{self.xtoken_loss_type}'`."
+            )
         if self.xtoken_loss_type != "none":
             if self.lmbda != 0.0:
                 raise ValueError(
-                    "X-Token KD is off-policy only: set lmbda=0.0 when xtoken_loss_type != 'none'. "
-                    f"Got lmbda={self.lmbda}."
+                    "X-Token KD is off-policy only: set `lmbda=0.0` when `xtoken_loss_type != 'none'`. "
+                    f"Got `lmbda={self.lmbda}`."
                 )
             if self.xtoken_projection_matrix_path is None:
-                raise ValueError("xtoken_projection_matrix_path must be set when xtoken_loss_type != 'none'.")
+                raise ValueError("`xtoken_projection_matrix_path` must be set when `xtoken_loss_type != 'none'`.")
             if self.xtoken_temperature <= 0.0:
-                raise ValueError("xtoken_temperature must be positive.")
+                raise ValueError("`xtoken_temperature` must be positive.")
             if self.xtoken_kl_weight < 0.0:
-                raise ValueError("xtoken_kl_weight must be non-negative.")
+                raise ValueError("`xtoken_kl_weight` must be non-negative.")
             if self.xtoken_ce_scale < 0.0:
-                raise ValueError("xtoken_ce_scale must be non-negative.")
+                raise ValueError("`xtoken_ce_scale` must be non-negative.")
             if self.xtoken_uncommon_topk < 0:
-                raise ValueError("xtoken_uncommon_topk must be non-negative.")
+                raise ValueError("`xtoken_uncommon_topk` must be non-negative.")
             if self.xtoken_vocab_topk < 0:
-                raise ValueError("xtoken_vocab_topk must be non-negative.")
+                raise ValueError("`xtoken_vocab_topk` must be non-negative.")
         if self.xtoken_loss_type != "none" and self.use_uld_loss:
             raise ValueError(
                 "`xtoken_loss_type` and `use_uld_loss` are mutually exclusive — use one cross-tokenizer "

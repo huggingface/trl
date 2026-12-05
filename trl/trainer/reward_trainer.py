@@ -435,7 +435,7 @@ class RewardTrainer(_BaseTrainer):
         if args.eos_token is not None:
             if args.eos_token not in processing_class.get_vocab():
                 raise ValueError(
-                    f"The specified `eos_token` ('{args.eos_token}') is not found in the vocabulary of the given "
+                    f"The specified `eos_token` (`'{args.eos_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `eos_token` exists "
                     "in the vocabulary before using it as an EOS token."
                 )
@@ -485,7 +485,7 @@ class RewardTrainer(_BaseTrainer):
                 # Ensure that the lm_head is trainable
                 if peft_config.modules_to_save is None or "lm_head" not in peft_config.modules_to_save:
                     logger.warning(
-                        "Cloning chat template added new tokens to the tokenizer, but 'lm_head' is not in PEFT's "
+                        "Cloning chat template added new tokens to the tokenizer, but `'lm_head'` is not in PEFT's "
                         "`modules_to_save`. As a result, the model may not learn to generate outputs with these new "
                         "tokens, leading to degraded generation quality. To fix this, add "
                         "`modules_to_save=['lm_head']` to your PEFT configuration."
@@ -621,7 +621,7 @@ class RewardTrainer(_BaseTrainer):
         pad_token = args.pad_token or processing_class.pad_token or processing_class.eos_token
         if pad_token not in processing_class.get_vocab():
             raise ValueError(
-                f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                 f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                 "in the vocabulary before using it as a padding token."
             )

@@ -448,7 +448,7 @@ class AsyncGRPOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "AsyncGRPOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
+                "`AsyncGRPOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
                 "or `parallelism_config.sp_size > 1`) yet. GRPO builds model inputs after generation "
                 "inside the trainer, so Transformers' context-parallel / Ulysses sequence-parallel input "
                 "sharding cannot be applied to the raw generation batch. Set both `cp_size=1` and `sp_size=1`, "
