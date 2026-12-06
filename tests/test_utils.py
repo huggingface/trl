@@ -2542,6 +2542,42 @@ class TestComputeFlopsPerToken(TrlTestCase):
         expected_delta = 3 * moe_layers * (2 - 1) * per_expert_per_layer
         assert f_hi - f_lo == expected_delta
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"), reason="Gemma 4 requires transformers 5.5"
+    )
+    @pytest.mark.parametrize("use_moe", [False, True])
+    def test_gemma4_per_layer_flops(self, use_moe):
+        config = transformers.Gemma4TextConfig(
+            vocab_size=64,
+            vocab_size_per_layer_input=64,
+            hidden_size=32,
+            hidden_size_per_layer_input=8,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            sliding_window=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            global_head_dim=16,
+            enable_moe_block=use_moe,
+            num_experts=4 if use_moe else None,
+            top_k_experts=2 if use_moe else None,
+            moe_intermediate_size=16 if use_moe else None,
+        )
+        model = AutoModelForCausalLM.from_config(config, attn_implementation="eager", experts_implementation="eager")
+        # Below the window, eager attention performs all the matmuls counted by the estimate.
+        seq_len = 4
+        with torch.no_grad(), FlopCounterMode(display=False) as counter:
+            model(input_ids=torch.arange(seq_len).unsqueeze(0), use_cache=False)
+        # Older Transformers computes the rotary frequencies with a batched outer product. Positional encodings
+        # are outside the weight and attention-score estimate regardless of how that product is implemented.
+        rope_ops = counter.get_flop_counts().get(f"{type(model).__name__}.model.rotary_emb", {})
+        forward_flops = counter.get_total_flops() - sum(rope_ops.values())
+        assert compute_flops_per_token(model, seq_len) == 3 * forward_flops // seq_len
+        # Past the window, only the full-attention layer grows, with 16 features per head.
+        assert compute_flops_per_token(model, 9) - compute_flops_per_token(model, 8) == 3 * 4 * 4 * 16
+
     def test_config_without_head_dim(self):
         # `head_dim` is optional on configs: Qwen2 doesn't declare it. Falling back to `hidden_size //
         # num_attention_heads` must give the same result as setting it explicitly.

@@ -1854,6 +1854,7 @@ _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "gemma",
     "gemma2",
     "gemma3_text",
+    "gemma4_text",
     "glm4_moe",
     "gpt_oss",
     "granite",
@@ -1905,32 +1906,42 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # first dimension, and a token only goes through `num_experts_per_tok` of them.
     embedding = model.get_input_embeddings().weight
     weight_flops = 0
-    for name, param in model.get_decoder().named_parameters():
+    decoder = model.get_decoder()
+    for name, param in decoder.named_parameters():
         if param is embedding or param.ndim < 2 or name.endswith("bias"):
             continue
+        # Gemma 4 can look up a second embedding table for its per-layer inputs.
+        if name == "embed_tokens_per_layer.weight":
+            continue
         if ".experts." in name:
-            weight_flops += 2 * param.numel() * config.num_experts_per_tok // param.shape[0]
+            active_experts = config.top_k_experts if config.model_type == "gemma4_text" else config.num_experts_per_tok
+            weight_flops += 2 * param.numel() * active_experts // param.shape[0]
         else:
             weight_flops += 2 * param.numel()
     # lm_head is a matmul, tied or not
     weight_flops += 2 * model.get_output_embeddings().weight.numel()
 
-    # Attention score (Q·Kᵀ and attn·V). `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2
-    # doesn't. Derive it when missing, like transformers' own modeling code does.
-    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    # Gemma 4's global and sliding layers can have different head dimensions.
+    if config.model_type == "gemma4_text":
+        head_dims = [layer.self_attn.head_dim for layer in decoder.layers]
+    else:
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        head_dims = [head_dim] * config.num_hidden_layers
     # A token attends to at most `sliding_window` tokens on sliding-window layers. Configs without `layer_types`
     # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer.
     sliding_window = getattr(config, "sliding_window", None)
     layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
         "sliding_attention" if sliding_window else "full_attention"
     ]
-    attended = 0
-    for layer_type in layer_types:
+    attn_score_flops = 0
+    for layer_type, head_dim in zip(layer_types, head_dims, strict=True):
         if layer_type == "full_attention":
-            attended += seq_len
+            attended = seq_len
         elif layer_type == "sliding_attention":
-            attended += min(seq_len, sliding_window)
-    attn_score_flops = 2 * 2 * config.num_attention_heads * head_dim * attended
+            attended = min(seq_len, sliding_window)
+        else:
+            continue
+        attn_score_flops += 2 * 2 * config.num_attention_heads * head_dim * attended
 
     forward_flops = weight_flops + attn_score_flops
     return 3 * forward_flops
