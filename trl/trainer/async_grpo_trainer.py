@@ -1185,9 +1185,9 @@ class AsyncRolloutLoop:
         reserved per rollout in flight, and the minimum time between two group starts. The trainer consumes `B` tokens
         (its last step's) every `t` seconds (the median of its last 10 step times, without the data wait). By Little's
         law, keeping the pipeline full takes `B / t` tokens per second times the groups' wall time (from start to
-        queue), weighted by their tokens. On top of that, the queue holds one step plus half a group, capped at the
-        mean room the groups have left under `max_staleness` and at least one step. The queue ceiling adds one step or
-        one group, whichever is larger. Until the trainer has measured `t`, the lookahead is two steps or one group,
+        queue), weighted by their tokens. On top of that, the queue holds one step plus one group, capped at the mean
+        room the groups have left under `max_staleness` and at least one step. The queue ceiling adds one step or one
+        group, whichever is larger. Until the trainer has measured `t`, the lookahead is two steps or one group,
         whichever is larger, and there is no queue ceiling. A rollout in flight is reserved at the tokens per rollout
         weighted by wall time, because long groups hold their tokens longer. Once `t` is measured, groups start at most
         twice as fast as the trainer consumes them, so the lookahead's jump from its cold-start value doesn't start
@@ -1200,7 +1200,7 @@ class AsyncRolloutLoop:
             return max(2 * step_tokens, group_tokens.mean()), math.inf, tokens_per_rollout, 0.0
         wall_steps = group_wall / step_time
         queue_room = max(1.0, np.maximum(0.0, self.config.max_staleness - 1 - wall_steps).mean())
-        queue_steps = min(1 + group_tokens.mean() / (2 * step_tokens), queue_room)
+        queue_steps = min(1 + group_tokens.mean() / step_tokens, queue_room)
         pipeline_steps = group_tokens @ wall_steps / group_tokens.sum()
         lookahead = step_tokens * (pipeline_steps + queue_steps)
         max_queued = step_tokens * queue_steps + max(step_tokens, group_tokens.mean())
@@ -1598,10 +1598,8 @@ class AsyncRolloutLoop:
                 lookahead, _, _, _ = self._token_limits()
                 step_tokens = self._step_tokens.value
                 wall_steps = np.array([wall for _, wall in self._group_stats]) / self._step_time.value
-                half_group_steps = np.mean([tokens for tokens, _ in self._group_stats]) / (2 * step_tokens)
-                min_staleness = math.ceil(
-                    max(np.percentile(wall_steps, 90) + 1, wall_steps.mean() + half_group_steps + 2)
-                )
+                group_steps = np.mean([tokens for tokens, _ in self._group_stats]) / step_tokens
+                min_staleness = math.ceil(max(np.percentile(wall_steps, 90) + 1, wall_steps.mean() + group_steps + 2))
                 if min_staleness > self.config.max_staleness and not self._warned_min_staleness:
                     self._warned_min_staleness = True
                     logger.warning(

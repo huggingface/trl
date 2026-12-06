@@ -4878,7 +4878,7 @@ class TestTokenAllowance(TrlTestCase):
                 await settled(worker, 2 * num_generations)
                 drain()
                 # Once it is measured, groups that take a small part of a step need few tokens in flight, so the
-                # lookahead is about the queue: one step plus half a group, room for 1.5 groups again
+                # lookahead is about the queue: one step plus one group, room for 2 groups
                 loop._consumed_tokens.value = 3 * group_tokens
                 loop._step_tokens.value = group_tokens
                 loop._step_time.value = 2.0
@@ -4886,10 +4886,10 @@ class TestTokenAllowance(TrlTestCase):
                 stop_event.set()
                 await worker
                 payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-                # Groups take a small part of a step, so a sample is never older than one step plus half a group
+                # Groups take a small part of a step, so a sample is never older than one step plus one group
                 assert [
                     p["rollout/staleness_min_feasible"] for p in payloads if "rollout/staleness_min_feasible" in p
-                ] == [3.0, 3.0]
+                ] == [4.0, 4.0]
 
         try:
             loop._loop.run_until_complete(run())
