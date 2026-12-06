@@ -129,11 +129,11 @@ class AsyncGRPOConfig(_BaseConfig):
         max_concurrent_rollouts (`int`, *optional*, defaults to `512`):
             Maximum number of rollouts running at once. Each one holds an environment, may run synchronous tool calls,
             and keeps a connection to the vLLM server, so set it to what those resources can take. Below it, the number
-            of rollouts in flight follows the vLLM server's KV-cache usage and `max_staleness`.
+            of rollouts in flight follows the vLLM server's KV-cache usage and how fast the trainer consumes samples.
         max_staleness (`int`, *optional*, defaults to `4`):
             Maximum number of weight update steps a rollout sample can lag behind the current model version before
-            being dropped. Generation is held to it: a new group of rollouts starts only while the tokens queued and in
-            flight fit in what the trainer consumes in `max(max_staleness, 1)` steps.
+            being dropped. It also caps how much finished work generation keeps queued, so that queued samples can
+            still be trained before they reach it.
         weight_sync_steps (`int`, *optional*, defaults to `1`):
             Number of training steps between weight synchronizations to the vLLM server.
         rollout_worker_timeout (`float`, *optional*, defaults to `300.0`):
@@ -383,15 +383,16 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Maximum number of rollouts running at once. Each one holds an environment, may run synchronous "
             "tool calls, and keeps a connection to the vLLM server, so set it to what those resources can take. Below "
-            "it, the number of rollouts in flight follows the vLLM server's KV-cache usage and `max_staleness`."
+            "it, the number of rollouts in flight follows the vLLM server's KV-cache usage and how fast the trainer "
+            "consumes samples."
         },
     )
     max_staleness: int = field(
         default=4,
         metadata={
             "help": "Maximum number of weight update steps a rollout sample can lag behind the current model version "
-            "before being dropped. Generation is held to it: a new group of rollouts starts only while the tokens "
-            "queued and in flight fit in what the trainer consumes in `max(max_staleness, 1)` steps."
+            "before being dropped. It also caps how much finished work generation keeps queued, so that queued samples "
+            "can still be trained before they reach it."
         },
     )
     weight_sync_steps: int = field(
