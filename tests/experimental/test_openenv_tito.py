@@ -19,6 +19,7 @@ import dataclasses
 import itertools
 import json
 import multiprocessing as mp
+import os
 import queue
 import random
 import threading
@@ -315,6 +316,66 @@ def test_harness_trainer_session_processes_produce_the_same_rows(tmp_path, vllm_
         assert processes <= {"harness-session-proc-0", "harness-session-proc-1"}
     else:
         assert processes == {"grpo-rollout-worker-child"}
+
+
+class HangingSession(Session):
+    def __init__(self, marker_dir):
+        super().__init__(captured_entry())
+        self.marker_dir = marker_dir
+
+    def wait_for_completion(self):
+        open(os.path.join(self.marker_dir, f"started-{os.getpid()}"), "w").close()
+        time.sleep(600)
+
+    def close(self):
+        open(os.path.join(self.marker_dir, f"closed-{os.getpid()}"), "w").close()
+
+
+class HangingSessionFactory:
+    """Picklable factory whose sessions hang in the agent loop, like a stuck sandbox call. The first group completes:
+    until one has, the rollout loop starts groups one at a time."""
+
+    def __init__(self, marker_dir, **kwargs):
+        self.marker_dir = marker_dir
+
+    def create(self, prompt, seed, **kwargs):
+        return HangingSession(self.marker_dir) if seed > 0 else Session(captured_entry())
+
+
+@require_vllm
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_harness_trainer_stops_session_processes_with_hung_sessions(tmp_path, vllm_server_url):
+    trainer = openenv_harness.HarnessAsyncGRPOTrainer(
+        model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+        harness_session_factory=partial(HangingSessionFactory, marker_dir=str(tmp_path)),
+        args=AsyncGRPOConfig(
+            output_dir=str(tmp_path / "out"),
+            num_generations=2,
+            max_steps=1,
+            vllm_server_base_url=vllm_server_url,
+            report_to="none",
+        ),
+        train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "task"}]] * 4}),
+        rollout_reward_fn=random_reward,
+        session_processes=2,
+    )
+    trainer.rollout_worker.start()
+    try:
+        deadline = time.monotonic() + 300
+        while len({path.name for path in tmp_path.glob("started-*")}) < 2:
+            assert time.monotonic() < deadline, "sessions never started in both session processes"
+            time.sleep(0.5)
+    finally:
+        trainer.rollout_worker.stop()
+    pids = {int(path.name.split("-")[1]) for path in tmp_path.glob("started-*")}
+    # Every hung session was closed, and no session process outlives the trainer.
+    assert {int(path.name.split("-")[1]) for path in tmp_path.glob("closed-*")} == pids
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
