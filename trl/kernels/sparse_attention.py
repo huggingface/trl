@@ -39,7 +39,16 @@ def sparse_attention(query, key, value, indices, scaling):
         `torch.Tensor`: `(1, tokens, query_heads, head_dim)`, as transformers' attention functions return it.
     """
     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
-    return SparseAttention.apply(q, k, v, indices[0].to(torch.int32).contiguous(), scaling).unsqueeze(0)
+    # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
+    indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
+    return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
+
+
+def _key_tile(x, max_bytes):
+    # Keys per tile: 16 to 64, at most `max_bytes` each for K and V, so head dim 256 in fp32 fits the 99 KiB of shared
+    # memory of A10G and L4 GPUs
+    keys = max_bytes // (x.shape[-1] * x.element_size())
+    return max(16, min(64, 1 << (keys.bit_length() - 1)))
 
 
 def _precision(x):
@@ -58,7 +67,7 @@ class SparseAttention(torch.autograd.Function):
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
         sparse_attention_fwd_kernel[(tokens, key_value_heads)](
             q, k, v, indices, out, lse, indices.shape[1], scaling, query_heads, key_value_heads, G=group,
-            GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=64, PREC=_precision(q),
+            GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 2**15), PREC=_precision(q),
             enable_fp_fusion=False,
         )  # fmt: skip
         ctx.save_for_backward(q, k, v, indices, out, lse)
@@ -80,7 +89,7 @@ class SparseAttention(torch.autograd.Function):
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
         sparse_attention_bwd_kernel[(tokens, key_value_heads)](
             q, k, v, indices, dout, lse, delta, dq, dk, dv, indices.shape[1], ctx.scaling, query_heads,
-            key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=32,
+            key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 2**14),
             PREC=_precision(q), enable_fp_fusion=False,
         )  # fmt: skip
         return dq, dk.to(k.dtype), dv.to(v.dtype), None, None
@@ -102,7 +111,7 @@ def sparse_attention_fwd_kernel(
     b_acc = tl.zeros([GP, D], dtype=tl.float32)
     for k0 in range(0, n_idx, BK):
         o_k = k0 + tl.arange(0, BK)
-        b_idx = tl.load(idx + i.to(tl.int64) * n_idx + o_k, mask=o_k < n_idx, other=-1)
+        b_idx = tl.load(idx + i.to(tl.int64) * n_idx + o_k)
         m_k = b_idx >= 0
         p_kv = (tl.where(m_k, b_idx, 0).to(tl.int64) * HKV + h)[:, None] * D + o_d[None, :]
         b_k = tl.load(k + p_kv, mask=m_k[:, None], other=0.0)
@@ -141,7 +150,7 @@ def sparse_attention_bwd_kernel(
     b_dq = tl.zeros([GP, D], dtype=tl.float32)
     for k0 in range(0, n_idx, BK):
         o_k = k0 + tl.arange(0, BK)
-        b_idx = tl.load(idx + i.to(tl.int64) * n_idx + o_k, mask=o_k < n_idx, other=-1)
+        b_idx = tl.load(idx + i.to(tl.int64) * n_idx + o_k)
         m_k = b_idx >= 0
         p_kv = (tl.where(m_k, b_idx, 0).to(tl.int64) * HKV + h)[:, None] * D + o_d[None, :]
         b_k = tl.load(k + p_kv, mask=m_k[:, None], other=0.0)
