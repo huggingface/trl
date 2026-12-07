@@ -17,7 +17,6 @@ import bisect
 import contextvars
 import copy
 import functools
-import gc
 import inspect
 import itertools
 import json
@@ -888,10 +887,6 @@ def _child_main(
         metrics_queue=metrics_queue,
     )
     child_ready_event.set()
-    # Hundreds of agent threads keep many live objects, and each gen-2 collection scans them all while holding the GIL,
-    # stalling the event loop. Move what setup built out of the collector and run gen-2 collections 10x less often.
-    gc.freeze()
-    gc.set_threshold(700, 10, 100)
     watcher = _spawn_stop_watcher(rollout_loop, stop_event)
     try:
         rollout_loop._run()
