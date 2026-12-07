@@ -392,7 +392,7 @@ A few consequences:
 - **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
 - **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
-- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.26.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path.
+- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.26.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path, and their attention runs a Triton kernel over the keys each query selects.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 

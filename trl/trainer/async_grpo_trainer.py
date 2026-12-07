@@ -59,7 +59,6 @@ from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
 from transformers import (
     AttentionInterface,
-    AutoConfig,
     AutoTokenizer,
     PreTrainedModel,
     PreTrainedTokenizerBase,
@@ -365,12 +364,6 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
 TREE_ATTENTION = "tree_fa3"
 
 
-def tree_attn_implementation(config) -> str:
-    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
-    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
-    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
-
-
 @cache
 def _flash_attn():
     from kernels import get_kernel
@@ -397,11 +390,13 @@ def tree_attention(
     scaling=None,
     sliding_window=None,
     softcap=None,
+    indices=None,
     **kwargs,
 ):
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
-    with `tree_kv_index`, in one varlen FlashAttention call.
+    with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
+    the keys each query selected along its path as `indices`, and attend to them alone.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -415,6 +410,11 @@ def tree_attention(
     ```
     """
     dtype = get_target_dtype(query, module) or query.dtype
+    if indices is not None:
+        from ..kernels.sparse_attention import sparse_attention
+
+        query, key, value = (x.to(dtype) for x in (query, key, value))
+        return sparse_attention(query, key, value, indices, scaling), None
     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
     out = _flash_attn().flash_attn_varlen_func(
         query,
@@ -3144,18 +3144,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
             model_revision = model_init_kwargs.get("revision")
-            config = AutoConfig.from_pretrained(
-                model, revision=model_revision, trust_remote_code=args.trust_remote_code
-            )
             model = create_model_from_path(
                 model,
                 device_map=None,
-                attn_implementation=tree_attn_implementation(config),
+                attn_implementation=TREE_ATTENTION,
                 **model_init_kwargs,
             )
         else:
             model_revision = None
-            model.set_attn_implementation(tree_attn_implementation(model.config))
+            model.set_attn_implementation(TREE_ATTENTION)
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
@@ -3227,12 +3224,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
                     "indexed attention layers tree packing routes along each sample's own path."
                 )
-        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
-        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
-        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
-        if self.explicit_attention_mask:
-            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
-            torch.backends.cuda.enable_cudnn_sdp(False)
+        modeling = sys.modules[type(model).forward.__module__]
+        if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
+            # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
+            build_mask = modeling.build_attention_mask_from_topk
+            modeling.build_attention_mask_from_topk = lambda config, **kwargs: (
+                None if config._attn_implementation == TREE_ATTENTION else build_mask(config, **kwargs)
+            )
+            _PATCHED.add((modeling, "topk_mask"))
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
@@ -3697,7 +3696,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
-        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3706,7 +3704,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
             score_ids=sampler_ids,
             fused_lm_head=True,
             **router_kwargs,
-            **mask_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
