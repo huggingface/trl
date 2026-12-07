@@ -652,6 +652,8 @@ class SDPOTrainer(_BaseTrainer):
                 if reward_processing_class.pad_token_id is None:
                     reward_processing_class.pad_token = reward_processing_class.eos_token
                 reward_func.config.get_text_config().pad_token_id = reward_processing_class.pad_token_id
+                # The reward model only scores, so it doesn't need a KV cache
+                reward_func.config.get_text_config().use_cache = False
                 reward_processing_classes[i] = reward_processing_class
         self.reward_processing_classes = reward_processing_classes
 
@@ -1035,6 +1037,7 @@ class SDPOTrainer(_BaseTrainer):
                 self.accelerator,
                 gather_deepspeed3_params=self.args.ds3_gather_for_generation,
                 generation_kwargs=self.generation_kwargs,
+                gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
             ) as unwrapped_model,
             torch.no_grad(),
             FSDP.summon_full_params(self.model_wrapped, recurse=False) if self.is_fsdp_enabled else nullcontext(),

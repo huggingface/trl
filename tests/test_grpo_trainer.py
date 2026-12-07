@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 import os
 from collections import defaultdict
@@ -33,6 +34,7 @@ from transformers import (
     AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
+    TrainerCallback,
 )
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -41,6 +43,7 @@ from trl import GRPOConfig, GRPOTrainer
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE, deepseekv3_v5_chat_template
 from trl.generation.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
+from trl.trainer.utils import shuffle_sequence_dict
 
 from .testing_utils import (
     TrlTestCase,
@@ -107,6 +110,19 @@ def lookup_tool(query: str) -> list:
         The matching items, as text content blocks.
     """
     return [{"type": "text", "text": "crate"}]
+
+
+def read_env_tool(name: str) -> str:
+    """
+    Reads an environment variable.
+
+    Args:
+        name: Name of the variable.
+
+    Returns:
+        The value of the variable.
+    """
+    return os.environ.get(name, "")
 
 
 def screenshot_tool() -> str:
@@ -544,7 +560,16 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
             pytest.param(
@@ -599,6 +624,9 @@ class TestGRPOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -1190,9 +1218,16 @@ class TestGRPOTrainer(TrlTestCase):
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize(
+        ("compute_dtype", "adapter_dtype"),
+        [
+            pytest.param(torch.bfloat16, torch.bfloat16, id="bf16"),
+            pytest.param(torch.float16, torch.float32, id="fp16"),
+        ],
+    )
     @require_peft
     @require_bitsandbytes
-    def test_train_peft_and_quantization(self):
+    def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = GRPOConfig(
@@ -1201,13 +1236,14 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            fp16=compute_dtype == torch.float16,
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",  # identifier, so that the trainer quantizes it
@@ -1227,13 +1263,13 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-        # Check that the peft params have changed, and that they are cast to bfloat16, as recommended by the QLoRA
-        # paper. The base model params are not checked: bitsandbytes casts the biases of a Linear4bit in-place during
-        # the forward pass, so some of them change in a way that is unrelated to training.
+        # Check that the peft params have changed, and that they are in bfloat16 in bf16, as recommended by the QLoRA
+        # paper, and in float32 in fp16. The base model params are not checked: bitsandbytes casts the biases of a
+        # Linear4bit in-place during the forward pass, so some of them change in a way that is unrelated to training.
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if "lora" in n:  # We expect the peft params to be different
-                assert param.dtype == torch.bfloat16, f"Parameter {n} is not in bfloat16."
+                assert param.dtype == adapter_dtype, f"Parameter {n} is not in {adapter_dtype}."
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
@@ -2115,19 +2151,6 @@ class TestGRPOTrainer(TrlTestCase):
 
         trainer._generate = generate_with_one_unscorable_token
 
-        # Snapshot the divergence metric as soon as it is produced. Reading `_metrics` after training is useless,
-        # because the dict is cleared on every log.
-        original_score = trainer._generate_and_score_completions
-        recorded_metrics = []
-
-        def record_metrics(inputs):
-            outputs = original_score(inputs)
-            for key in ["sampling/sampling_logp_difference/mean", "sampling/sampling_logp_difference/max"]:
-                recorded_metrics.extend((key, value) for value in trainer._metrics["train"][key])
-            return outputs
-
-        trainer._generate_and_score_completions = record_metrics
-
         # Capture the off-policy mask, the third consumer of the sampling logprobs.
         original_off_policy_mask = trainer.get_off_policy_mask
         off_policy_masks = []
@@ -2140,13 +2163,25 @@ class TestGRPOTrainer(TrlTestCase):
         trainer.get_off_policy_mask = record_off_policy_mask
 
         # Assert on every loss the trainer actually returns. The aggregate reported in `log_history` is not a
-        # reliable witness here, since it can stay finite while an individual step's loss carries NaN.
+        # reliable witness here, since it can stay finite while an individual step's loss carries NaN. Snapshot the
+        # divergence metric at the same time: reading `_metrics` after training is useless, because the dict is
+        # cleared on every log.
         original_compute_loss = trainer._compute_loss
         losses = []
+        recorded_metrics = []
 
         def record_loss(model, inputs):
             loss = original_compute_loss(model, inputs)
             losses.append(loss)
+            for key in [
+                "sampling/sampling_logp_difference/mean",
+                "sampling/sampling_logp_difference/max",
+                "sampling/raw_importance_sampling_ratio/min",
+                "sampling/raw_importance_sampling_ratio/mean",
+                "sampling/raw_importance_sampling_ratio/max",
+                "sampling/frac_modified_importance_sampling_ratio",
+            ]:
+                recorded_metrics.extend((key, value) for value in trainer._metrics["train"][key])
             return loss
 
         trainer._compute_loss = record_loss
@@ -2205,13 +2240,15 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
     @pytest.mark.parametrize("use_bias_correction_kl", [True, False])
-    def test_train_bias_correction_kl(self, use_bias_correction_kl):
+    def test_train_bias_correction_kl(self, use_bias_correction_kl, importance_sampling_level):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,  # set beta to non-zero value to test the case where the reference model is used
             use_bias_correction_kl=use_bias_correction_kl,
+            importance_sampling_level=importance_sampling_level,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
@@ -3530,6 +3567,168 @@ class TestGRPOTrainer(TrlTestCase):
             for i in range(8, 16):
                 assert mock_prepare.call_args_list[i].args[1] == expected_second_generation_batch
 
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_trims_completion_padding_per_batch(self):
+        # Completions of many lengths in one generation batch: the rows of each optimizer step are ordered by length,
+        # so each batch cut from the generation batch holds similar lengths and is padded to its own longest one only
+        def rollout_func(prompts, trainer):
+            lengths = [2 + 5 * i % 21 for i in range(len(prompts))]  # all different, so a length identifies a row
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4] * length for length in lengths],
+                "logprobs": [[-1.0] * length for length in lengths],
+            }
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            gradient_accumulation_steps=2,
+            steps_per_generation=4,  # 4 batches cut from each generation batch, so 2 optimizer steps per generation
+            pad_to_multiple_of=None,
+            max_steps=4,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            rollout_func=rollout_func,
+        )
+
+        shuffled_lengths = []
+
+        def shuffle(generation_batch):  # record each generation batch's rows before they are ordered
+            generation_batch = shuffle_sequence_dict(generation_batch)
+            shuffled_lengths.append(generation_batch["completion_mask"].sum(1).tolist())
+            return generation_batch
+
+        with (
+            patch("trl.trainer.grpo_trainer.shuffle_sequence_dict", side_effect=shuffle),
+            patch.object(GRPOTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss,
+        ):
+            trainer.train()
+
+        lengths = []
+        for call in compute_loss.call_args_list:
+            completion_mask = call.args[1]["completion_mask"]
+            assert completion_mask[:, -1].any()  # the last column is not padding in every row
+            lengths.append(completion_mask.sum(1).tolist())
+        # 2 generation batches of 12 rows, each giving 2 optimizer steps of 2 batches of 3 rows
+        for step in range(4):
+            step_lengths = lengths[2 * step] + lengths[2 * step + 1]
+            assert step_lengths == sorted(step_lengths)  # the rows of an optimizer step are ordered by length
+            unordered = shuffled_lengths[step // 2][6 * (step % 2) : 6 * (step % 2 + 1)]
+            assert sorted(step_lengths) == sorted(unordered)  # and are the rows the step gets without the ordering
+
+    @pytest.mark.parametrize("num_iterations", [1, 2])
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_orders_rows_within_optimizer_steps(self, num_iterations):
+        # 3 batches per optimizer step but 2 per generation batch, so some generation batches span two optimizer steps,
+        # and with 2 iterations a batch can train in a different optimizer step on each one: ordering the rows by
+        # length must not move a row to another optimizer step
+        def rollout_func(prompts, trainer):
+            lengths = [2 + 5 * i % 21 for i in range(len(prompts))]  # all different, so a length identifies a row
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4] * length for length in lengths],
+                "logprobs": [[-1.0] * length for length in lengths],
+            }
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            gradient_accumulation_steps=3,
+            steps_per_generation=2,
+            num_iterations=num_iterations,
+            pad_to_multiple_of=None,
+            max_steps=4,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            rollout_func=rollout_func,
+        )
+
+        shuffled_lengths = []
+
+        def shuffle(generation_batch):  # record each generation batch's rows before they are ordered
+            generation_batch = shuffle_sequence_dict(generation_batch)
+            shuffled_lengths.append(generation_batch["completion_mask"].sum(1).tolist())
+            return generation_batch
+
+        with (
+            patch("trl.trainer.grpo_trainer.shuffle_sequence_dict", side_effect=shuffle),
+            patch.object(GRPOTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss,
+        ):
+            trainer.train()
+
+        lengths = [call.args[1]["completion_mask"].sum(1).tolist() for call in compute_loss.call_args_list]
+        # Without the ordering, micro-step m trains on the rows of batch m % 2 of generation batch m // (2 * iterations)
+        unordered = [
+            shuffled_lengths[m // (2 * num_iterations)][3 * (m % 2) : 3 * (m % 2 + 1)] for m in range(len(lengths))
+        ]
+        for step in range(4):  # 3 micro-steps per optimizer step
+            step_lengths = sum(lengths[3 * step : 3 * (step + 1)], [])
+            assert sorted(step_lengths) == sorted(sum(unordered[3 * step : 3 * (step + 1)], []))
+
+    @pytest.mark.parametrize("loss_type", ["dapo", "grpo", "dr_grpo"])
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_ordering_rows_keeps_gradients(self, loss_type):
+        # These losses weigh every token (dapo, dr_grpo) or every sequence (grpo) of an optimizer step the same,
+        # whatever batch it trains in: ordering the rows by length and trimming the padding gives the same gradients
+        def rollout_func(prompts, trainer):
+            lengths = [2 + 5 * i % 21 for i in range(len(prompts))]
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4] * length for length in lengths],
+                "logprobs": [[-1.0] * length for length in lengths],
+            }
+
+        class GradientCapture(TrainerCallback):  # the gradients of the optimizer step, once accumulated
+            def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+                self.gradients = {name: param.grad.clone() for name, param in model.named_parameters()}
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        gradients = []
+        for ordered in (True, False):
+            capture = GradientCapture()
+            training_args = GRPOConfig(
+                output_dir=self.tmp_dir,
+                per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+                num_generations=3,  # reduce the number of generations to reduce memory usage
+                gradient_accumulation_steps=2,  # 2 batches of 3 rows, cut from one generation batch of 6 rows
+                loss_type=loss_type,
+                pad_to_multiple_of=None,
+                bf16=False,  # in bf16, batches of different shapes round differently (~1% on these gradients)
+                max_steps=1,
+                report_to="none",
+            )
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                rollout_func=rollout_func,
+                callbacks=[capture],
+            )
+            if ordered:
+                trainer.train()
+            else:  # keep the shuffled order
+                with patch("trl.trainer.grpo_trainer.permute_sequence_dict", side_effect=lambda batch, order: batch):
+                    trainer.train()
+            gradients.append(capture.gradients)
+
+        for name, gradient in gradients[0].items():
+            torch.testing.assert_close(gradient, gradients[1][name])
+
     def test_train_sequence_importance_sampling(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
@@ -3710,6 +3909,61 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+        strict=True,
+    )
+    @require_response_parsing
+    def test_train_with_async_tools_run_concurrently(self):
+        # Two completions call a tool that only returns once both calls are running. If the samples' async tools were
+        # awaited one after the other, the first call would time out and count as a failure.
+        barrier = asyncio.Barrier(2)
+
+        async def wait_for_other_call(x: int) -> int:
+            """
+            Returns its input once another call is running.
+
+            Args:
+                x: An integer.
+
+            Returns:
+                The same integer.
+            """
+            await asyncio.wait_for(barrier.wait(), timeout=1)
+            return x
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[wait_for_other_call],
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                '<tool_call>\n{"name": "wait_for_other_call", "arguments": {"x": 1}}\n</tool_call><|im_end|>',
+                '<tool_call>\n{"name": "wait_for_other_call", "arguments": {"x": 2}}\n</tool_call><|im_end|>',
+                "I don't know any tool<|im_end|>",
+            ],
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(2 / 3)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == 0
+
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
         reason="GLM4 tokenizer requires transformers>=5.0.0",
@@ -3809,6 +4063,46 @@ class TestGRPOTrainer(TrlTestCase):
         assert completions.num_rows == 3
         tool_messages = [message for row in completions["completion"] for message in row if message["role"] == "tool"]
         assert [message["content"] for message in tool_messages] == [[{"type": "text", "text": "crate"}]] * 2
+
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+        strict=True,
+    )
+    @require_response_parsing
+    def test_train_with_tools_log_completions_redacts_secrets(self, monkeypatch):
+        # A tool returns a credential from the environment: the logged completions must not contain it
+        monkeypatch.setenv("MY_SERVICE_API_KEY", "fake-secret-value")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            max_steps=1,
+            logging_steps=1,
+            log_completions=True,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[read_env_tool],
+        )
+
+        tool_call = '<tool_call>\n{"name": "read_env_tool", "arguments": {"name": "MY_SERVICE_API_KEY"}}\n</tool_call>'
+        script = ScriptedTurns(trainer.processing_class, first_turns=[tool_call + "<|im_end|>"])
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        completions = Dataset.from_parquet(os.path.join(self.tmp_dir, "completions", "completions_00001.parquet"))
+        tool_messages = [message for row in completions["completion"] for message in row if message["role"] == "tool"]
+        assert tool_messages
+        assert all(message["content"] == "<REDACTED>" for message in tool_messages)
+        assert "fake-secret-value" not in str(completions.to_list())
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
@@ -4709,6 +5003,22 @@ class TestGRPOTrainerVLM(TrlTestCase):
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
             # "trl-internal-testing/tiny-SmolVLMForConditionalGeneration", seems not to support bf16 properly
         ],
     )
@@ -4748,6 +5058,17 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -4922,6 +5243,50 @@ class TestGRPOTrainerVLM(TrlTestCase):
             if n in base_param_names:  # We expect the base model params to be the same
                 torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    def test_train_vlm_peft_model(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        lora_config = LoraConfig(target_modules=["q_proj", "v_proj"])
+        model = get_peft_model(model, lora_config)
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
