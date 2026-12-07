@@ -967,19 +967,3 @@ class VLLMClient:
             # The group's store holds a socket to the trainer, which the server would keep waiting on.
             self.communicator.group.store = None
             self.communicator = None
-
-
-# Example usage
-if __name__ == "__main__":
-    client = VLLMClient()
-    client.init_communicator(device="cuda")
-
-    # Generate completions
-    responses = client.generate(["Hello, AI!", "Tell me a joke"], n=4, max_tokens=32)
-    print("Responses:", responses)  # noqa
-
-    # Update model weights
-    from transformers import AutoModelForCausalLM
-
-    model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B").to("cuda")
-    client.update_model_params(model)
