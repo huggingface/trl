@@ -1691,11 +1691,19 @@ class GRPOTrainer(_BaseTrainer):
                 generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
                 # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
-                # holds similar lengths, so the trim below drops most of its padding, and each optimizer step still
-                # trains on the same rows
+                # holds similar lengths, so the trim below drops most of its padding. Rows only move between batches
+                # that train in the same optimizer step on every iteration over the buffer, so each optimizer step
+                # still trains on the same rows. Batch `b` trains at micro-step `start + i * steps_per_generation + b`
+                # on iteration `i`: two batches get the same sum of optimizer steps only when they share all of them,
+                # since a later batch never trains in an earlier optimizer step
                 lengths = generation_batch["completion_mask"].sum(dim=1)
-                steps = torch.arange(len(lengths), device=lengths.device) // (
-                    self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps
+                batch_index = (
+                    torch.arange(len(lengths), device=lengths.device) // self.args.per_device_train_batch_size
+                )
+                start = self._step - self._step % generate_every
+                steps = sum(
+                    (start + i * self.args.steps_per_generation + batch_index) // self.args.gradient_accumulation_steps
+                    for i in range(self.num_iterations)
                 )
                 keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
                 generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
