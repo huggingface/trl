@@ -28,8 +28,10 @@
 GRPO training of one agent expert in one of the two OpenEnv environments of `mopd_environments.py`: data-analysis
 tasks in OpenEnv's data_analysis_env (`--environment data`) or MBPP coding tasks in its coding_env (`--environment
 code`). The student, tasks, tools, prompts and turn limit are those of `mopd_environments.py`, so the two experts
-trained here are the teachers it fuses. The reward is the session's `get_reward`: 1.0 for a correct answer sent with
-`submit_answer` on data analysis, the share of the problem's hidden tests passed on coding. See README.md.
+trained here are the teachers it fuses. With `--environment both`, one model trains on both environments at once,
+half of the tasks from each: the mixed-RL baseline that MOPD is compared with. The reward is the session's
+`get_reward`: 1.0 for a correct answer sent with `submit_answer` on data analysis, the share of the problem's hidden
+tests passed on coding. See README.md.
 
 The script starts the environment server itself, so it must run as root on Linux (a container, or Hugging Face Jobs):
 
@@ -124,7 +126,10 @@ app = create_app(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GRPO training of one agent expert in one OpenEnv environment.")
     parser.add_argument(
-        "--environment", choices=["data", "code"], required=True, help="Which environment to train in."
+        "--environment",
+        choices=["data", "code", "both"],
+        required=True,
+        help="Which environment to train in. `both` trains one model on both, half of the tasks from each.",
     )
     parser.add_argument("--model", type=str, default="Qwen/Qwen3.5-2B", help="Model to train.")
     parser.add_argument("--max-steps", type=int, default=120, help="Number of training steps.")
@@ -274,9 +279,9 @@ def main() -> None:
     # Each step trains on 4 tasks with 8 episodes each
     wanted = args.max_steps * 4
 
-    if args.environment == "data":
+    if args.environment in ("data", "both"):
         env_url = start_env_server()
-    else:
+    if args.environment in ("code", "both"):
         coding_url = start_coding_server()
 
     class DataAnalysisSession:
@@ -372,22 +377,29 @@ def main() -> None:
             self.client = None
             return passed / len(self.tests)
 
-    if args.environment == "data":
-        tasks = start_tasks(env_url, load_train_tasks()[:wanted])
+    # With `both`, half of the tasks come from each environment, and each row names its environment. Each row carries
+    # the other environment's columns empty, so both kinds fit one dataset.
+    num_data = {"data": wanted, "code": 0, "both": wanted // 2}[args.environment]
+    num_code = wanted - num_data
+    rows = []
+    if num_data:
+        tasks = start_tasks(env_url, load_train_tasks()[:num_data])
         print(f"{len(tasks)} data-analysis training tasks ready", flush=True)
-        rows = [
+        rows += [
             {
                 "prompt": [{"role": "user", "content": task_prompt("train", tasks[i % len(tasks)])}],
                 "task_id": tasks[i % len(tasks)]["task_id"],
+                "tests": [],
+                "test_imports": [],
+                "environment": "data",
             }
-            for i in range(wanted)
+            for i in range(num_data)
         ]
-        environment_factory = DataAnalysisSession
-    else:
+    if num_code:
         mbpp = concatenate_datasets(
             [load_dataset("google-research-datasets/mbpp", "full", split=split) for split in ("train", "validation")]
         )
-        rows = [
+        rows += [
             {
                 "prompt": [
                     {
@@ -395,16 +407,22 @@ def main() -> None:
                         "content": CODING_TEMPLATE.format(task=row["text"], example_test=row["test_list"][0]),
                     }
                 ],
+                "task_id": "",
                 "tests": row["test_list"],
                 "test_imports": [row["test_setup_code"]] if row["test_setup_code"] else [],
+                "environment": "code",
             }
-            for row in (mbpp[i % len(mbpp)] for i in range(wanted))
+            for row in (mbpp[i % len(mbpp)] for i in range(num_code))
         ]
-        environment_factory = CodingSession
+    environment_factory = {
+        "data": {"data": DataAnalysisSession},
+        "code": {"code": CodingSession},
+        "both": {"data": DataAnalysisSession, "code": CodingSession},
+    }[args.environment]
     random.Random(0).shuffle(rows)
     dataset = Dataset.from_list(rows)
     max_completion_length = 8192
-    name = {"data": "Data", "code": "Code"}[args.environment]
+    name = {"data": "Data", "code": "Code", "both": "Data-Code"}[args.environment]
     output_dir = args.output_dir or f"{args.model.split('/')[-1]}-GRPO-{name}"
 
     trainer = GRPOTrainer(
