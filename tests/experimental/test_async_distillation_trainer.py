@@ -1237,6 +1237,29 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         )
         assert isinstance(trainer.model, transformers.Qwen3VLForConditionalGeneration)
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_init_vlm_with_per_sub_config_attn_implementation(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        assert trainer.model.config.get_text_config()._attn_implementation == attn_implementation
+
     def test_router_aux_loss_coef_on_a_dense_model_raises(self):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -1312,6 +1335,37 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         for record in log_history:
             assert math.isfinite(record["grad_norm"]), f"grad_norm={record['grad_norm']} leaked -inf into backward"
             assert math.isfinite(record["loss"])
+
+    def test_loss_weighs_every_token_of_the_step_equally(self):
+        # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
+        # holding them all, rather than each micro-batch's mean weighing the same
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir, dtype="bfloat16", teacher_top_k=TEACHER_TOP_K, report_to="none"
+            ),
+            train_dataset=dataset,
+        )
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        batches = []
+        for length in (10, 30):
+            batch = collator([[[_rollout_sample(length)]]])
+            batches.append({key: value.to(trainer.accelerator.device) for key, value in batch.items()})
+
+        batches, num_items_in_batch = trainer.get_batch_samples(iter(batches), 2, trainer.accelerator.device)
+        counts = [batch["global_n_tokens"][0] for batch in batches]
+        assert num_items_in_batch == sum(counts)
+
+        trainer.model.eval()
+        with torch.no_grad():
+            step_loss = sum(
+                trainer.compute_loss(trainer.model, batch, num_items_in_batch=num_items_in_batch) for batch in batches
+            )
+            # Alone, each micro-batch is its own window: its loss is the mean over its tokens
+            means = [trainer.compute_loss(trainer.model, batch) for batch in batches]
+        expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
+        torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
 
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):

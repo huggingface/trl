@@ -62,10 +62,10 @@ class DPODataCollatorWithPadding:
     DPO DataCollator class that pads the tokenized inputs to the maximum length of the batch.
 
     Args:
-        pad_token_id (`int` defaults to 0):
+        pad_token_id (`int`, *optional*, defaults to `0`):
             The tokenizer's pad_token_id.
-        is_encoder_decoder (`bool` or `None`, `optional`, defaults to `None`):
-            Whether you model has an encoder_decoder architecture.
+        is_encoder_decoder (`bool`, *optional*, defaults to `False`):
+            Whether your model has an encoder_decoder architecture.
     """
 
     pad_token_id: int = 0
@@ -756,8 +756,8 @@ def first_true_indices(bools: torch.Tensor, dtype=torch.long) -> torch.Tensor:
     Args:
         bools (`torch.Tensor`):
             An N-dimensional boolean tensor.
-        dtype (`torch.dtype`, *optional*):
-            The desired data type of the output tensor. Defaults to `torch.long`.
+        dtype (`torch.dtype`, *optional*, defaults to `torch.long`):
+            The desired data type of the output tensor.
 
     Returns:
         `torch.Tensor`:
@@ -992,15 +992,17 @@ def create_reference_model(
     Creates a static reference copy of a model. Note that model will be in `.eval()` mode.
 
     Args:
-        model ([`nn.Module`]): The model to be copied.
+        model (`torch.nn.Module`):
+            The model to be copied.
         num_shared_layers (`int`, *optional*):
             The number of initial layers that are shared between both models and kept frozen. Shared layers reference
             the same storage as the source model, so they are not duplicated in memory.
-        pattern (`str`, *optional*): The shared layers are selected with a string pattern
-            (e.g. "transformer.h.{layer}" for GPT2) and if a custom pattern is necessary it can be passed here.
+        pattern (`str`, *optional*):
+            The shared layers are selected with a string pattern (e.g. "transformer.h.{layer}" for GPT2) and if a
+            custom pattern is necessary it can be passed here.
 
     Returns:
-        [`nn.Module`]
+        `torch.nn.Module`
     """
     if is_deepspeed_zero3_enabled():
         raise ValueError(
