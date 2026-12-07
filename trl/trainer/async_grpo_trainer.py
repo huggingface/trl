@@ -458,9 +458,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through `shift_right_ignore_eos`. The functions of
-    the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise
-    they run unchanged.
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
+    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
+    version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -503,8 +503,10 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         tree_ops = mamba2
     elif layer_type == "indexed_attention" and all(name in names for name in indexed_attention):
         tree_ops = indexed_attention
-        if "shift_right_ignore_eos" in names:  # the n-gram embedding of Qwen4-Exp and Qwen4-MoE
-            tree_ops = {**tree_ops, "shift_right_ignore_eos": tree_shift_right_ignore_eos}
+        # The n-gram embedding of Qwen4-Exp and Qwen4-MoE
+        ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
+        if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
+            return False
     else:
         return False
     if (modeling, layer_type) in _PATCHED:
@@ -520,6 +522,14 @@ def patch_tree_ops(model, layer_type: str) -> bool:
 
     for name, tree_op in tree_ops.items():
         setattr(modeling, name, follow_tree(names[name], tree_op))
+    if layer_type == "indexed_attention":
+        for cls in ngrams:
+            cls._shift_right_ignore_eos = follow_tree(
+                cls._shift_right_ignore_eos,
+                lambda op, module, token_ids, shift, **tree: tree_shift_right_ignore_eos(
+                    op, token_ids, shift, module.eos_token_id, **tree
+                ),
+            )
     _PATCHED.add((modeling, layer_type))
     return True
 

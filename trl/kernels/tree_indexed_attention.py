@@ -62,9 +62,9 @@ class TreePaths:
 
 def tree_shift_right_ignore_eos(op, token_ids, shift, eos_token_id, **tree):
     """
-    Tree version of transformers' `shift_right_ignore_eos` (`op`, unused): the token `shift` steps back on each token's
-    path, or EOS where the walk passes the root or meets an EOS. `token_ids` is `(batch, context + n_tokens)`, the
-    context columns being EOS.
+    Tree version of the n-gram embedding's `_shift_right_ignore_eos` (`op`, unused): the token `shift` steps back on
+    each token's path, or EOS where the walk passes the root or meets an EOS. The context columns of `token_ids`
+    `(batch, context + n_tokens)` are EOS.
     """
     if shift == 0:
         return token_ids
