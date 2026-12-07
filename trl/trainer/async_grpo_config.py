@@ -65,8 +65,9 @@ class AsyncGRPOConfig(_BaseConfig):
         top_p (`float`, *optional*, defaults to `1.0`):
             Float that controls the cumulative probability of the top tokens to consider. Must be in (0, 1]. Set to 1.0
             to consider all tokens. Below `1.0`, `top_k` must be set too, and the vLLM server (>= 0.28) started with
-            `--return-sampling-mask --enable-scale-out`: the trainer renormalizes its log-probabilities over the
-            candidate set each token was sampled from, as the server does. An older vLLM keeps the whole vocabulary.
+            `--return-sampling-mask` (plus `--enable-scale-out` from vLLM 0.30): the trainer renormalizes its
+            log-probabilities over the candidate set each token was sampled from, as the server does. An older vLLM
+            keeps the whole vocabulary.
         top_k (`int`, *optional*, defaults to `0`):
             Number of highest probability vocabulary tokens to keep for top-k-filtering. If `0`, top-k-filtering is
             disabled and all tokens are considered. Any other value needs the server flags described under `top_p`.
@@ -141,7 +142,7 @@ class AsyncGRPOConfig(_BaseConfig):
         > Parameters that control the logging
 
         log_completions (`bool`, *optional*, defaults to `False`):
-            Whether to log a sample of (prompt, completion) pairs every `logging_steps` steps.
+            Whether to print, with `rich`, a sample of the (prompt, completion) pairs of each group once it is scored.
         num_completions_to_print (`int`, *optional*):
             Number of completions to print with `rich`. If `None`, all completions are logged.
 
@@ -184,11 +185,17 @@ class AsyncGRPOConfig(_BaseConfig):
     dtype: str = field(
         default="float32",
         metadata={
-            "help": "Dtype to load the model under. Defaults to 'float32', the precision the training-inference "
-            "mismatch results this trainer is measured against were obtained at. Under FSDP with mixed precision the "
-            "master weights and optimizer state are fp32 regardless (accelerate upcasts before sharding) and "
-            "checkpoints are written in the bf16/fp16 compute dtype. A `dtype` in `model_init_kwargs` takes "
-            "precedence.",
+            "help": "Data type to load the model under, one of `'auto'`, `'bfloat16'`, `'float16'` or `'float32'`. It "
+            "defaults to `'float32'` because the training-inference mismatch this trainer is measured against "
+            "([Defeating the Training-Inference Mismatch via FP16](https://huggingface.co/papers/2510.26788)) is "
+            "sensitive to the trainer's own precision. Closing that gap end to end also requires serving the vLLM "
+            "server in the same dtype (`vllm serve --dtype`); a mismatch is logged as a warning at train start. A "
+            "`dtype` in `model_init_kwargs` takes precedence. This only sets the dtype the weights are loaded in. "
+            "Under FSDP with mixed precision (`bf16=True` is the default), accelerate upcasts every trainable "
+            "parameter to fp32 before sharding, so the master weights and the optimizer state are fp32 whatever "
+            "`dtype` says, while the forward and backward run in bf16 or fp16. Checkpoints are then written in that "
+            "mixed-precision dtype, not in fp32. Without FSDP nothing upcasts: `dtype='bfloat16'` with `bf16=True` "
+            "keeps bf16 weights and optimizer states, which is pure bf16 training.",
             "choices": ["auto", "bfloat16", "float16", "float32"],
         },
     )
@@ -261,21 +268,26 @@ class AsyncGRPOConfig(_BaseConfig):
         default=1.0,
         metadata={
             "help": "Float that controls the cumulative probability of the top tokens to consider. Must be in (0, 1]. "
-            "Set to 1.0 to consider all tokens."
+            "Set to 1.0 to consider all tokens. Below `1.0`, `top_k` must be set too, and the vLLM server (>= 0.28) "
+            "started with `--return-sampling-mask` (plus `--enable-scale-out` from vLLM 0.30): the trainer "
+            "renormalizes its log-probabilities over the candidate set each token was sampled from, as the server "
+            "does. An older vLLM keeps the whole vocabulary."
         },
     )
     top_k: int = field(
         default=0,
         metadata={
             "help": "Number of highest probability vocabulary tokens to keep for top-k-filtering. If `0`, "
-            "top-k-filtering is disabled and all tokens are considered."
+            "top-k-filtering is disabled and all tokens are considered. Any other value needs the server flags "
+            "described under `top_p`."
         },
     )
     min_p: float | None = field(
         default=None,
         metadata={
             "help": "Minimum token probability, which will be scaled by the probability of the most likely token. It "
-            "must be a value between 0.0 and 1.0. Typical values are in the 0.01-0.2 range."
+            "must be a value between 0.0 and 1.0. Typical values are in the 0.01-0.2 range. Above `0.0`, `top_k` must "
+            "be set too, with the server flags described under `top_p`."
         },
     )
     chat_template_kwargs: dict | str | None = field(
@@ -324,8 +336,11 @@ class AsyncGRPOConfig(_BaseConfig):
     score_centering: bool = field(
         default=True,
         metadata={
-            "help": "Whether to train with score centering instead of the clipped objective: the importance-weighted "
-            "score of each sampled token minus its expectation under the vLLM sampler."
+            "help": "Whether to train with score centering ([paper](https://huggingface.co/papers/2609.20807)) "
+            "instead of the clipped objective: the importance-weighted score of each sampled token minus its "
+            "expectation under the vLLM sampler, so that a constant advantage does not pull the policy toward the "
+            "sampler. The expectation is taken over the `num_sampler_logprobs` most likely tokens at each position, "
+            "whose log-probabilities the sampler reports."
         },
     )
     vllm_importance_sampling_clip_min: float = field(
@@ -333,7 +348,7 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Lower bound C_min of the importance ratio between the policy and the vLLM sampler. Tokens whose "
             "ratio falls outside [`vllm_importance_sampling_clip_min`, `vllm_importance_sampling_clip_max`] are "
-            "dropped from the loss."
+            "dropped from the loss (masked importance sampling)."
         },
     )
     vllm_importance_sampling_clip_max: float = field(
@@ -344,7 +359,8 @@ class AsyncGRPOConfig(_BaseConfig):
         default=8,
         metadata={
             "help": "Number of top log-probabilities requested from the vLLM sampler for every generated token, used "
-            "by score centering."
+            "by score centering. More cover more of the sampler's probability mass but cost more to serialize; the "
+            "server's `--max-logprobs` bounds it."
         },
     )
     token_budget: int | None = field(
@@ -352,9 +368,12 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Maximum number of tokens forwarded in a single row (one DP rank's forward). A "
             "`TokenBudgetBatcher` forms attention-cost-balanced micro-batches whose rows each stay within this "
-            "budget, bounding peak memory independently of the sample count. If None (default), it is set to the "
-            "vLLM server's `max_model_len` (queried at train start), so no rollout sample can ever exceed the budget. "
-            "A sample longer than `token_budget` fits in no row and is dropped with a warning."
+            "budget, bounding peak memory independently of the sample count (the number of samples per row becomes "
+            "dynamic). The budget bounds unique tokens rather than raw ones, so tokens shared by several samples "
+            "count once, and it bounds the row's loss terms too. If `None` (default), it is set to the vLLM server's "
+            "`max_model_len` (queried at train start) — the cap on prompt + completion length — so no rollout sample "
+            "can ever exceed the budget. A sample longer than `token_budget` fits in no row and is dropped with a "
+            "warning."
         },
     )
 
@@ -391,8 +410,8 @@ class AsyncGRPOConfig(_BaseConfig):
     log_completions: bool = field(
         default=False,
         metadata={
-            "help": "Whether to log a sample of (prompt, completion) pairs every `logging_steps` steps. If `rich` is "
-            "installed, it prints the sample. If `wandb` logging is enabled, it logs it to `wandb`."
+            "help": "Whether to print, with `rich`, a sample of the (prompt, completion) pairs of each group once it "
+            "is scored."
         },
     )
     num_completions_to_print: int | None = field(
@@ -408,6 +427,12 @@ class AsyncGRPOConfig(_BaseConfig):
                 "`remove_unused_columns=True` is not supported: AsyncGRPO passes every dataset column to the reward "
                 "functions. Remove the columns you don't need from the dataset before passing it to the trainer, for "
                 "example with `dataset.remove_columns(...)`."
+            )
+
+        if self.vllm_importance_sampling_clip_min >= self.vllm_importance_sampling_clip_max:
+            raise ValueError(
+                f"`vllm_importance_sampling_clip_min` ({self.vllm_importance_sampling_clip_min}) must be less than "
+                f"`vllm_importance_sampling_clip_max` ({self.vllm_importance_sampling_clip_max})."
             )
 
         if self.score_centering and self.num_sampler_logprobs < 1:
