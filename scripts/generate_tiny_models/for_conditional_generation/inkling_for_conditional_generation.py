@@ -15,7 +15,7 @@
 import copy
 
 import torch
-from transformers import AutoProcessor, InklingConfig, InklingForConditionalGeneration
+from transformers import AutoProcessor, GenerationConfig, InklingConfig, InklingForConditionalGeneration
 
 from .._common import (
     check_dtype_pattern,
@@ -34,7 +34,9 @@ set_seed()
 
 MODEL_ID = "thinkingmachines/Inkling"
 
-processor = AutoProcessor.from_pretrained(MODEL_ID)
+# Revisions pin the Hub PRs adding the eos and pad tokens and a generation config (#8661).
+processor = AutoProcessor.from_pretrained(MODEL_ID, revision="refs/pr/26")
+generation_config = GenerationConfig.from_pretrained(MODEL_ID, revision="refs/pr/27")
 
 # The sub-configs are passed with the keys of the reference checkpoint, which `InklingConfig` converts the same way when
 # it loads the reference (`dense_mlp_idx`, `dense_intermediate_size`, `mtp_config`, ...).
@@ -111,12 +113,10 @@ config = InklingConfig(
 )
 model = InklingForConditionalGeneration(config)
 init_weights_tiny_model(model)
-# The reference tokenizer has no pad token, which smoke_test needs to batch its two conversations: set one on a copy, so
-# the pushed tokenizer stays as the reference's. The test runs before the cast to bfloat16 because the vision tower does
-# not cast the float32 `pixel_values` to the model dtype.
-smoke_processor = copy.deepcopy(processor)
-smoke_processor.tokenizer.pad_token = "<|endoftext|>"
-smoke_test(model, smoke_processor)
+# smoke_test pads its batch, which leaves padding enabled in the tokenizer: run it on a copy, so the pushed tokenizer
+# stays as the reference's. The test runs before the cast to bfloat16 because the vision tower does not cast the
+# float32 `pixel_values` to the model dtype.
+smoke_test(model, copy.deepcopy(processor))
 model = model.to(dtype=torch.bfloat16)
 # Restore float32 for the router parameters the reference keeps in fp32
 for layer in model.model.language_model.layers[2:]:
@@ -124,4 +124,4 @@ for layer in model.model.language_model.layers[2:]:
     layer.mlp.gate.global_scale.data = layer.mlp.gate.global_scale.data.float()
 check_dtype_pattern(MODEL_ID, model)
 print_config_diff(MODEL_ID, model)
-push_to_hub(model, processor, None, "tiny")
+push_to_hub(model, processor, generation_config, "tiny")
