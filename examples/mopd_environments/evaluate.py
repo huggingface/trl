@@ -29,7 +29,7 @@ model and the given models run the same tasks in the same job and are compared t
 with a 95% bootstrap interval over tasks, and the paired difference between every two models.
 
 ```sh
-hf jobs uv run --flavor a100-large --timeout 4h examples/mopd_environments/evaluate.py \
+hf jobs uv run --flavor a100-large --timeout 8h examples/mopd_environments/evaluate.py \
     --models mopd=<your-username>/Qwen3.5-2B-MOPD-Data-Code
 ```
 """

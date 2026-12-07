@@ -64,7 +64,7 @@ hf jobs uv run --flavor h200 --timeout 3h --secrets HF_TOKEN \
 [`evaluate.py`](evaluate.py) runs the base model and the given models on both domains in one job, with the same prompts, tools, turn limit and tool-result caps as training, against its own local environment servers. Each model is served with vLLM and runs every data-analysis task `--data-samples` times (16 by default) and every MBPP problem `--code-samples` times (2 by default). It reports each model's mean reward per domain with a 95% bootstrap interval over tasks, and the paired difference between every two models, task by task:
 
 ```sh
-hf jobs uv run --flavor a100-large --timeout 4h examples/mopd_environments/evaluate.py \
+hf jobs uv run --flavor a100-large --timeout 8h examples/mopd_environments/evaluate.py \
     --models data-expert=<data expert> code-expert=<coding expert> mopd=<student>
 ```
 
@@ -77,13 +77,15 @@ All models evaluated in the same `evaluate.py` job: mean reward with a 95% boots
 | Model | Data analysis (61 tasks x 16) | MBPP (257 x 2) |
 | --- | --- | --- |
 | Qwen3.5-2B | 0.204 [0.137, 0.278] | 0.408 [0.364, 0.455] |
-| Data expert | 0.241 [0.168, 0.320] | 0.496 [0.446, 0.545] |
-| Coding expert | 0.211 [0.148, 0.278] | 0.594 [0.543, 0.647] |
-| MOPD, both experts as teachers | 0.227 [0.154, 0.303] | 0.599 [0.550, 0.649] |
-| MOPD, Qwen3.5-9B as teacher | 0.334 [0.238, 0.433] | 0.688 [0.641, 0.735] |
+| Data expert ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Data)) | 0.241 [0.168, 0.320] | 0.496 [0.446, 0.545] |
+| Coding expert ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Code)) | 0.211 [0.148, 0.278] | 0.594 [0.543, 0.647] |
+| MOPD, both experts as teachers ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-MOPD-Data-Code)) | 0.227 [0.154, 0.303] | 0.599 [0.550, 0.649] |
+| MOPD, Qwen3.5-9B as teacher ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-MOPD-9B)) | 0.334 [0.238, 0.433] | 0.688 [0.641, 0.735] |
 
 ![Results](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/mopd_environments/results.png)
 
 - Each expert improves its own domain: the coding expert gains 19 points on MBPP over the base model (+0.186 [+0.139, +0.233] paired), and the data expert 4 points on data analysis (+0.037 [+0.009, +0.066]).
 - The MOPD student keeps both: it matches the coding expert on MBPP (+0.005 [-0.033, +0.043] paired) and the data expert on data analysis (-0.013 [-0.042, +0.014]).
 - The student can only learn what its teachers know, and with Qwen3.5-9B as teacher it beats each expert in its own domain: +9.4 points on MBPP over the coding expert (+0.094 [+0.053, +0.135]) and +9.3 on data analysis over the data expert (+0.093 [+0.053, +0.136]).
+
+The four models are also in [this collection](https://huggingface.co/collections/sergiopaniego/mopd-on-agents-with-trl-and-openenv-6b162d2d35f8a6a66b6d0cb2).

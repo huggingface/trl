@@ -34,7 +34,7 @@ trained here are the teachers it fuses. The reward is the session's `get_reward`
 The script starts the environment server itself, so it must run as root on Linux (a container, or Hugging Face Jobs):
 
 ```sh
-hf jobs uv run --flavor a100-large --timeout 3h --secrets HF_TOKEN \
+hf jobs uv run --flavor a100-large --timeout 6h --secrets HF_TOKEN \
     examples/mopd_environments/train_expert.py --environment data --push-to-hub
 ```
 """
