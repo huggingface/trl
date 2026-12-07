@@ -26,7 +26,7 @@ import torch.nn.functional as F
 import torch.utils.data
 import transformers
 from accelerate.logging import get_logger
-from accelerate.utils import broadcast_object_list, gather_object, is_peft_model, set_seed
+from accelerate.utils import DistributedType, broadcast_object_list, gather_object, is_peft_model, set_seed
 from datasets import Dataset
 from packaging.version import Version
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -1381,11 +1381,19 @@ class OnlineDPOTrainer(_BaseTrainer):
         if self.args.n_gpu > 1:
             loss = loss.mean()  # mean() to average on multi-gpu parallel training
 
-        # HF Trainer expects training_step to scale the loss by the gradient
-        # accumulation steps *before* backward; the previous code divided only the
-        # returned value (used for logging), so gradients were summed unscaled over
-        # the accumulation window and effectively multiplied by the number of steps.
+        # HF Trainer expects `training_step` to normalize the loss by the number of
+        # micro-batches in the accumulation window *before* the backward pass. Dividing
+        # only the returned value (which feeds the training-loss log) leaves the
+        # gradients summed over the window, so GA>1 runs saw an effective learning rate
+        # multiplied by GA and `max_grad_norm` clipping effectively relaxed.
         loss = loss / self.current_gradient_accumulation_steps
+
+        # `Trainer` runs `Accelerator` with GAS=1 (it divides the loss itself), so the
+        # non-DeepSpeed `Accelerator.backward` is a no-op here. DeepSpeed does use its own
+        # `gradient_accumulation_steps` config, so opt out of its scaling as `Trainer` does.
+        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+            kwargs["scale_wrt_gas"] = False
+
         self.accelerator.backward(loss, **kwargs)
 
         return loss.detach()
