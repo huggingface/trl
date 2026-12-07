@@ -433,6 +433,12 @@ class AsyncGRPOConfig(_BaseConfig):
                 "example with `dataset.remove_columns(...)`."
             )
 
+        if self.vllm_importance_sampling_clip_min >= self.vllm_importance_sampling_clip_max:
+            raise ValueError(
+                f"`vllm_importance_sampling_clip_min` ({self.vllm_importance_sampling_clip_min}) must be less than "
+                f"`vllm_importance_sampling_clip_max` ({self.vllm_importance_sampling_clip_max})."
+            )
+
         if self.score_centering and self.num_sampler_logprobs < 1:
             raise ValueError("`score_centering=True` needs `num_sampler_logprobs >= 1`.")
 

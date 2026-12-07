@@ -20,7 +20,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from functools import partial
 from itertools import takewhile
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -1275,7 +1275,7 @@ class GOLDTrainer(SFTTrainer):
             None,
         ),
         preprocess_logits_for_metrics: (Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None) = None,
-        peft_config: Optional["PeftConfig"] = None,
+        peft_config: "PeftConfig | None" = None,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = (args.model_init_kwargs or {}).get("revision") if isinstance(model, str) else None
@@ -1349,7 +1349,8 @@ class GOLDTrainer(SFTTrainer):
                 warnings.warn(
                     f"Cross-architecture VLM distillation detected: student is '{student_model_type}', "
                     f"teacher is '{teacher_model_type}'. Images will be processed separately through each "
-                    "model's processor, which may increase memory usage and computation time."
+                    "model's processor, which may increase memory usage and computation time.",
+                    stacklevel=2,
                 )
             if is_cross_architecture or args.use_uld_loss or args.xtoken_loss_type != "none":
                 self._teacher_processor = (
