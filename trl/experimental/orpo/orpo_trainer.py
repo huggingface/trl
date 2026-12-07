@@ -459,7 +459,7 @@ class ORPOTrainer(_BaseTrainer):
         )
 
     def tokenize_row(self, feature, model: PreTrainedModel | nn.Module | None = None) -> dict:
-        """Tokenize a single row from a ORPO specific dataset.
+        """Tokenize a single row from an ORPO-specific dataset.
 
         At this stage, we don't convert to PyTorch tensors yet; we just handle the truncation in case the prompt +
         chosen or prompt + rejected responses is/are too long. First we truncate the prompt; if we're still too long,

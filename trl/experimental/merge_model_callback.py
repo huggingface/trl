@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import os
 
 import torch
@@ -26,10 +25,6 @@ from ..trainer.utils import get_config_model_id
 if is_mergekit_available():
     from mergekit.config import MergeConfiguration
     from mergekit.merge import MergeOptions, run_merge
-
-
-# Logger for module-level logging
-logger = logging.getLogger(__name__)
 
 
 def upload_model_to_hf(folder_path: str, repo_id: str):

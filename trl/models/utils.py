@@ -291,7 +291,7 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
 
 
 def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
-    # Check if the model is already a FSDP model due to `Manual Wrapping` and if so, don't wrap it again
+    # Check if the model is already an FSDP model due to `Manual Wrapping` and if so, don't wrap it again
     if not isinstance(model, (FSDP, FSDPModule)):
         fsdp_plugin = accelerator.state.fsdp_plugin
         if fsdp_plugin.fsdp_version == 1:
