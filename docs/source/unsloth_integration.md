@@ -4,7 +4,7 @@ Unsloth is an open‑source framework for fine‑tuning and reinforcement learni
 
 The library provides a streamlined, Hugging Face compatible workflow for training, evaluation, inference and deployment and is fully compatible with [`SFTTrainer`].
 
-## Key Features
+## Key features
 
 - Training support for all transformer compatible models: Text-to-speech (TTS), multimodal, BERT, RL and more
 - Supports full fine-tuning, pretraining, LoRA, QLoRA, 8-bit training & more
@@ -71,7 +71,7 @@ trainer.train()
 
 The saved model is fully compatible with Hugging Face's transformers library. Learn more about unsloth in their [official repository](https://github.com/unslothai/unsloth).
 
-### Docker Install
+### Docker install
 
 ```sh
 docker run -d -e JUPYTER_PASSWORD="mypassword" \

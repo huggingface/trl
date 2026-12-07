@@ -134,7 +134,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
    VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
        --weight-transfer-config '{"backend": "nccl"}' \
        --logprobs-mode processed_logprobs \
-       --max-logprobs -1
+       --max-logprobs 100
    ```
 
 2. **Enable server mode in your training script**:
@@ -210,7 +210,7 @@ trainer = DistillationTrainer(
 trainer.train()
 ```
 
-## Agent Training
+## Agent training
 
 [`DistillationTrainer`] supports **agent training**: the student calls tools during generation and is distilled on the resulting trajectory. Tool-result tokens are masked out of the loss, so the student is only trained on the tokens it generated itself.
 
@@ -336,7 +336,7 @@ To mix several environments in one run, pass a dictionary mapping environment na
 > [!WARNING]
 > Async environment methods (tools or `get_reward`) are not supported yet, and the `train_dataset` is required: the environment cannot own the data as with [`GRPOTrainer`].
 
-### Multimodal Tool Responses
+### Multimodal tool responses
 
 Tools can return images alongside text by returning a list of content blocks. This is useful for VLM agent training where the tool provides visual feedback (e.g., screenshots, plots, camera captures).
 
@@ -356,7 +356,7 @@ def take_screenshot() -> list:
 
 The returned images are automatically injected into the conversation and passed to the VLM for subsequent generation turns.
 
-## Training Vision Language Models
+## Training vision language models
 
 [`DistillationTrainer`] supports distilling Vision-Language Models (VLMs) on multimodal datasets containing both text and images. Pass a VLM as both the student and the teacher, and provide a prompt-only dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision datasets](dataset_formats#vision-datasets) section.
 
