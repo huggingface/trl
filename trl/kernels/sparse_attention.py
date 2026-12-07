@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
@@ -44,11 +46,16 @@ def sparse_attention(query, key, value, indices, scaling):
     return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
 
 
-def _key_tile(x, max_bytes):
-    # Keys per tile: 16 to 64, at most `max_bytes` each for K and V, so head dim 256 in fp32 fits the 99 KiB of shared
-    # memory of A10G and L4 GPUs
-    keys = max_bytes // (x.shape[-1] * x.element_size())
-    return max(16, min(64, 1 << (keys.bit_length() - 1)))
+@cache
+def _shared_memory(device_index):
+    return triton.runtime.driver.active.utils.get_device_properties(device_index)["max_shared_mem"]
+
+
+def _key_tile(x, max_keys, share):
+    # Keys per tile, 16 to `max_keys`, so each K and V tile takes at most 1/`share` of the GPU's shared memory: from
+    # 228 KiB on H100 down to 64 KiB on MI300
+    keys = _shared_memory(x.device.index) // share // (x.shape[-1] * x.element_size())
+    return max(16, min(max_keys, triton.next_power_of_2(keys + 1) // 2))
 
 
 def _precision(x):
@@ -67,7 +74,7 @@ class SparseAttention(torch.autograd.Function):
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
         sparse_attention_fwd_kernel[(tokens, key_value_heads)](
             q, k, v, indices, out, lse, indices.shape[1], scaling, query_heads, key_value_heads, G=group,
-            GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 2**15), PREC=_precision(q),
+            GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 64, 3), PREC=_precision(q),
             enable_fp_fusion=False,
         )  # fmt: skip
         ctx.save_for_backward(q, k, v, indices, out, lse)
@@ -89,7 +96,7 @@ class SparseAttention(torch.autograd.Function):
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
         sparse_attention_bwd_kernel[(tokens, key_value_heads)](
             q, k, v, indices, dout, lse, delta, dq, dk, dv, indices.shape[1], ctx.scaling, query_heads,
-            key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 2**14),
+            key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 32, 6),
             PREC=_precision(q), enable_fp_fusion=False,
         )  # fmt: skip
         return dq, dk.to(k.dtype), dv.to(v.dtype), None, None
