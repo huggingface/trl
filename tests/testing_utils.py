@@ -102,7 +102,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-LlamaForSequenceClassification-3.2": "769052e57a412de8772065109aeb4d646985f5e6",
     "trl-internal-testing/tiny-LlavaForConditionalGeneration": "3738203c7cc82fe21eea97903905eda2c6263dba",
     "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "34b0eb03416a48ccfa394261b109c845e6fee0f1",
-    "trl-internal-testing/tiny-Mistral3ForConditionalGeneration": "refs/pr/3",
+    "trl-internal-testing/tiny-Mistral3ForConditionalGeneration": "c8a2133eb87de190e95d4c06fe3073773965a001",
     "trl-internal-testing/tiny-MistralForCausalLM-0.1": "d9e019faaeff83b77b8e047562a22325082a2a18",
     "trl-internal-testing/tiny-MistralForCausalLM-0.2": "49f9e51102f6800add4544c2a6b62f3ed895dd5b",
     "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "9a878a791b40e08c176aeaaa7c4ee2d9cc19d77b",
