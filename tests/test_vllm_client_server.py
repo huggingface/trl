@@ -76,7 +76,7 @@ VLLM_SERVE_TRL_ARGS = [
     "--logprobs-mode",
     "processed_logprobs",
     "--max-logprobs",
-    "-1",
+    "100",
     # vLLM's default 0.9 leaves a 24 GB GPU too little room for the weight-sync receive buffers
     "--gpu-memory-utilization",
     "0.5",
@@ -84,9 +84,6 @@ VLLM_SERVE_TRL_ARGS = [
 # From vLLM 0.30.0, the multimodal endpoints are only served with this flag, which earlier versions reject.
 if is_vllm_available(min_version="0.30.0"):
     VLLM_SERVE_TRL_ARGS.append("--enable-scale-out")
-# From vLLM 0.34.0, the KV cache is sized after warmup by default, which leaves too little of half a 24 GB GPU for it
-if is_vllm_available(min_version="0.34.0"):
-    VLLM_SERVE_TRL_ARGS.append("--disable-extensible-kv-cache")
 
 
 @require_requests

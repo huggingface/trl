@@ -206,7 +206,7 @@ class VLLMClient:
 
         ```
         $ VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-7B --weight-transfer-config '{"backend": "nccl"}' \
-              --logprobs-mode processed_logprobs --max-logprobs -1
+              --logprobs-mode processed_logprobs
         ...
         INFO:     Application startup complete.
         INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
