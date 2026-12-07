@@ -57,6 +57,7 @@ from trl.generation import weight_transfer as weight_transfer_module
 from trl.generation.weight_transfer import WeightTransferClient
 from trl.kernels.tree_indexed_attention import (
     tree_prepare_compression_groups,
+    tree_score_and_select_compression_indices,
     tree_select_compression_indices,
     tree_shift_right_ignore_eos,
 )
@@ -4573,6 +4574,23 @@ class TestTreeIndexedAttention(TrlTestCase):
             tail = path[len(path) - len(path) % group_size :]
             expected = sorted([p for j in best for p in members[j].tolist()] + tail)
             assert sorted(p for p in indices[0, token].tolist() if p >= 0) == expected
+
+    def test_chunked_scoring_selects_as_the_full_scores(self):
+        _, tree, _ = self._tree()
+        paths = tree["tree_paths"]
+        group_size, budget, heads, head_dim = 4, 8, 2, 16
+        groups = len(paths.groups(group_size)[0])
+        generator = torch.Generator().manual_seed(0)
+        # Positive queries and keys give positive scores without ties, so the best groups are unique
+        query = torch.rand(1, paths.n_tokens, heads, head_dim, generator=generator)
+        keys = torch.rand(1, groups, head_dim, generator=generator)
+        scores = (query @ keys.transpose(-1, -2).unsqueeze(1)).relu().sum(dim=-2) / math.sqrt(head_dim)
+
+        expected = tree_select_compression_indices(None, scores, None, budget, group_size, **tree)
+        # Chunks of 3 queries, so the row spans many chunks and ends with a partial one
+        with patch("trl.kernels.tree_indexed_attention._SCORES_PER_CHUNK", 3 * heads * groups):
+            indices = tree_score_and_select_compression_indices(None, query, keys, None, budget, group_size, **tree)
+        assert torch.equal(indices, expected)
 
     @require_torch_accelerator
     @require_triton
