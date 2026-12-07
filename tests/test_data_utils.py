@@ -462,6 +462,14 @@ class TestApplyChatTemplate(TrlTestCase):
                 reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
             ),
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
         pytest.param(
             "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
@@ -526,6 +534,7 @@ class TestApplyChatTemplate(TrlTestCase):
         ),
         pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
         pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
         pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
         pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
         pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
@@ -551,6 +560,14 @@ class TestApplyChatTemplate(TrlTestCase):
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.16.0"),
                 reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+            id="qwen4-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.26.0"),
+                reason="Qwen4 models were introduced in transformers-5.26.0",
             ),
         ),
         pytest.param(

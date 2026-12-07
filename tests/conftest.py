@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import gc
 import logging
 import os
@@ -254,6 +255,9 @@ def cleanup_gpu():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        if torch.version.cuda:
+            # Kernels that spill registers raise the CUDA stack limit (0), and the driver keeps that memory until reset (#8789)
+            ctypes.CDLL("libcuda.so.1").cuCtxSetLimit(0, ctypes.c_size_t(1024))
     if is_torch_xpu_available():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
