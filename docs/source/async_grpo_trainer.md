@@ -272,6 +272,8 @@ VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> 
 - `--api-server-count 8` keeps the top log-probabilities that score centering requests cheap to serve (see the warnings below).
 - `--max-model-len` is the maximum total sequence length (prompt and completion) you expect. A lower value reduces GPU memory usage on the server, freeing more memory for the KV cache and increasing throughput. A good starting point is the prompt length plus `max_completion_length` from your config. With tools, every turn adds up to `max_completion_length` tokens plus the tool results, so set it to the longest conversation you expect. If a turn's prompt plus `max_completion_length` is longer than `--max-model-len`, the server rejects the request and the run stops with the server's error. With `top_k` or `top_p`, the server instead stops that turn when it reaches `--max-model-len`, and only rejects a prompt that is already that long. It is also the default `token_budget`.
 
+Some models hold large weights that training never changes, such as the 41 GB n-gram table of Qwen4. Start the server with `--sleep-preserve-parameter-names '<pattern>'` (vLLM 0.32 or later) and it keeps its own copy of the weights whose name matches, which the trainer then leaves out of every weight sync. vLLM matches the pattern against its weight names and the trainer against the checkpoint's, so pick one that matches both, such as `'*.ple_embedding.*'` for Qwen4. On Qwen4-35B-A3B, this takes a weight sync from 22.6 s to 1.75 s.
+
 > [!WARNING]
 > Make sure that the server is using different GPUs than the trainer, otherwise you may run into NCCL errors. You can specify the GPUs to use with the `CUDA_VISIBLE_DEVICES` environment variable.
 
