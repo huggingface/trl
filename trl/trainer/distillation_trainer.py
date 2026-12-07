@@ -31,7 +31,7 @@ import pyarrow.parquet as pq
 import torch
 import transformers
 from accelerate.logging import get_logger
-from accelerate.utils import gather_object, is_peft_model, set_seed
+from accelerate.utils import align_module_device, gather_object, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader, Sampler
@@ -78,6 +78,7 @@ from .utils import (
     model_accepts_images,
     nanstd,
     pad,
+    permute_sequence_dict,
     print_prompt_completions_sample,
     redact_secrets,
     repeat_iterable_dataset,
@@ -277,7 +278,7 @@ class DistillationTrainer(_BaseTrainer):
         args ([`DistillationConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
-            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset is
+            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
             ignored. The format of the samples can be either:
 
             - [Standard](dataset_formats#standard): Each sample contains plain text.
@@ -287,9 +288,9 @@ class DistillationTrainer(_BaseTrainer):
             When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
-        processing_class ([`~transformers.PreTrainedTokenizerBase`], [`~transformers.ProcessorMixin`], *optional*):
+        processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. The padding side must be set to "left". If `None`, the
             processing class is loaded from the model's name with [`~transformers.AutoProcessor.from_pretrained`]. A
             padding token, `tokenizer.pad_token`, must be set. If the processing class has not set a padding token,
@@ -410,14 +411,6 @@ class DistillationTrainer(_BaseTrainer):
                 )
         # Non-quantized models do not have the `is_loaded_in_{8,4}bit` attributes, whereas quantized models do
         _is_quantized_model = getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False)
-
-        # Some models (SmolVLM/Idefics3) don't support `logits_to_keep` argument and error out if we pass it
-        # Inspect the forward method before we wrap the model with PEFT
-        self.model_kwarg_keys = (
-            inspect.signature(model.forward).parameters.keys()
-            if not hasattr(model, "get_base_model")
-            else inspect.signature(model.get_base_model().forward).parameters.keys()
-        )
 
         # Processing class
         if processing_class is None:
@@ -607,6 +600,7 @@ class DistillationTrainer(_BaseTrainer):
                     "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
                     "support will eventually be removed. See the Transformers response-parsing docs.",
                     FutureWarning,
+                    stacklevel=2,
                 )
         # In multi-turn training, the chat template *must* be prefix-preserving. If the tokenizer's original template
         # isn't, we replace it at initialization with a training-safe, prefix-preserving template.
@@ -744,13 +738,14 @@ class DistillationTrainer(_BaseTrainer):
         ):
             model.enable_input_require_grads()
 
-        # When using QLoRA, the PEFT adapter weights are converted to bf16 to follow the recommendations from the
-        # original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be done by
-        # passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
         # quantized models. See: https://github.com/huggingface/peft/issues/2889
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
         # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
         # represent, silently freezing it, see #7268.
-        if _is_quantized_model:
+        if _is_quantized_model and args.bf16:
             for name, param in model.named_parameters():
                 if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
@@ -1792,7 +1787,6 @@ class DistillationTrainer(_BaseTrainer):
         if is_peft_model(unwrapped_model):
             unwrapped_model = unwrapped_model.base_model.model
 
-        # Build model inputs - check if the model supports logits_to_keep (some models and VLMs don't)
         model_inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
 
         # For Qwen models:
@@ -1817,11 +1811,6 @@ class DistillationTrainer(_BaseTrainer):
         if image_position_ids is not None:
             model_inputs["image_position_ids"] = image_position_ids
 
-        # Only add logits_to_keep if the model supports it
-        if "logits_to_keep" in self.model_kwarg_keys:
-            # We add 1 to `logits_to_keep` because the last logits of the sequence is later excluded
-            model_inputs["logits_to_keep"] = logits_to_keep + 1
-
         model_inputs["use_cache"] = False  # only used in generation; set False to suppress warnings
 
         # `base_model` gives the backbone model (skipping `lm_head`) — text decoder for LMs, multimodal wrapper for
@@ -1836,7 +1825,7 @@ class DistillationTrainer(_BaseTrainer):
         last_hidden_state = backbone(**model_inputs).last_hidden_state
         # Exclude the last value: it corresponds to the next token pred
         last_hidden_state = last_hidden_state[:, :-1, :]  # (B, L-1, H)
-        # Only keep the last logits_to_keep. For model that support logits_to_keep, this is a no-op.
+        # Only keep the last logits_to_keep
         last_hidden_state = last_hidden_state[:, -logits_to_keep:, :]  # (B, logits_to_keep, H)
         return last_hidden_state
 
@@ -2174,8 +2163,32 @@ class DistillationTrainer(_BaseTrainer):
                 generation_batch = self._generate_and_score_completions(generation_batch)
                 generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
+                # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
+                # holds similar lengths, so the trim below drops most of its padding, and each optimizer step still
+                # trains on the same rows
+                lengths = generation_batch["completion_mask"].sum(dim=1)
+                steps = torch.arange(len(lengths), device=lengths.device) // (
+                    self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps
+                )
+                keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
+                generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
                 generation_batches = split_tensor_dict(generation_batch, self.args.gradient_accumulation_steps)
                 self._buffered_inputs = [unsplit_pixel_values_by_grid(batch) for batch in generation_batches]
+                # The generation batch is padded to its longest completion: drop each batch's trailing completion
+                # columns that are padding in all its rows, so that a batch is sized by its own longest completion
+                for batch in self._buffered_inputs:
+                    used = batch["completion_mask"].any(dim=0).nonzero()
+                    length = int(used[-1]) + 1 if len(used) else 1
+                    if self.pad_to_multiple_of is not None:
+                        length = -(-length // self.pad_to_multiple_of) * self.pad_to_multiple_of
+                    excess = batch["completion_ids"].size(1) - length
+                    if excess > 0:
+                        for key in ("completion_ids", "completion_mask", "tool_mask"):
+                            if key in batch:
+                                batch[key] = batch[key][:, :length]
+                        for key in ("token_type_ids", "mm_token_type_ids"):  # span the prompt and the completion
+                            if key in batch:
+                                batch[key] = batch[key][:, :-excess]
             inputs = self._buffered_inputs[self._step % self.args.gradient_accumulation_steps]
         else:
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
@@ -2297,46 +2310,48 @@ class DistillationTrainer(_BaseTrainer):
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
-            # The loss compares the student and teacher logits chunk by chunk, so both heads must share a device
-            if student_lm_head.weight.device != teacher_lm_head.weight.device:
-                raise ValueError(
-                    f"The student `lm_head` is on {student_lm_head.weight.device} but the teacher `lm_head` is on "
-                    f"{teacher_lm_head.weight.device}. Place both on the same device in their `device_map`."
-                )
-            # ZeRO-3 gathers the output heads in both passes of the chunked loss, so the loss also runs on the
-            # masked-out row
-            teacher_loss_mask = loss_mask[scored] if rows else torch.zeros_like(loss_mask[:1])
-            teacher_hidden_states = teacher_hidden_states.to(teacher_lm_head.weight.device)
+            # An offloaded head keeps its weights on meta until its accelerate hook loads them (#8761)
+            with align_module_device(teacher_lm_head):
+                # The loss compares the student and teacher logits chunk by chunk, so both heads must share a device
+                if student_lm_head.weight.device != teacher_lm_head.weight.device:
+                    raise ValueError(
+                        f"The student `lm_head` is on {student_lm_head.weight.device} but the teacher `lm_head` is on "
+                        f"{teacher_lm_head.weight.device}. Place both on the same device in their `device_map`."
+                    )
+                # ZeRO-3 gathers the output heads in both passes of the chunked loss, so the loss also runs on the
+                # masked-out row
+                teacher_loss_mask = loss_mask[scored] if rows else torch.zeros_like(loss_mask[:1])
+                teacher_hidden_states = teacher_hidden_states.to(teacher_lm_head.weight.device)
 
-            # Read the teacher's logit post-processing the same way as the student's, above
-            teacher_config = unwrapped_teacher.config.get_text_config()
-            teacher_logit_scale = getattr(teacher_config, "logit_scale", None)
-            if teacher_logit_scale is None:
-                teacher_logit_scale = getattr(teacher_config, "output_multiplier", None)
-            if teacher_logit_scale is None:
-                teacher_logit_scale = getattr(teacher_config, "lm_head_multiplier", None)
-            if teacher_logit_scale is None and getattr(teacher_config, "logits_scaling", None) is not None:
-                logits_scaling = teacher_config.logits_scaling
-                teacher_logit_scale = (
-                    logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
+                # Read the teacher's logit post-processing the same way as the student's, above
+                teacher_config = unwrapped_teacher.config.get_text_config()
+                teacher_logit_scale = getattr(teacher_config, "logit_scale", None)
+                if teacher_logit_scale is None:
+                    teacher_logit_scale = getattr(teacher_config, "output_multiplier", None)
+                if teacher_logit_scale is None:
+                    teacher_logit_scale = getattr(teacher_config, "lm_head_multiplier", None)
+                if teacher_logit_scale is None and getattr(teacher_config, "logits_scaling", None) is not None:
+                    logits_scaling = teacher_config.logits_scaling
+                    teacher_logit_scale = (
+                        logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
+                    )
+                teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
+                teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
+                    student_hidden_states[scored],
+                    teacher_hidden_states,
+                    student_lm_head.weight,
+                    teacher_lm_head.weight,
+                    teacher_loss_mask,
+                    self.beta,
+                    num_items_in_batch=denominator,
+                    student_lm_head_bias=student_lm_head.bias,
+                    teacher_lm_head_bias=teacher_lm_head.bias,
+                    student_logit_scale=student_logit_scale,
+                    teacher_logit_scale=teacher_logit_scale,
+                    student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
+                    teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
+                    temperature=self.temperature,
                 )
-            teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
-            teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
-                student_hidden_states[scored],
-                teacher_hidden_states,
-                student_lm_head.weight,
-                teacher_lm_head.weight,
-                teacher_loss_mask,
-                self.beta,
-                num_items_in_batch=denominator,
-                student_lm_head_bias=student_lm_head.bias,
-                teacher_lm_head_bias=teacher_lm_head.bias,
-                student_logit_scale=student_logit_scale,
-                teacher_logit_scale=teacher_logit_scale,
-                student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
-                teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
-                temperature=self.temperature,
-            )
             loss = loss + teacher_loss
             entropy_sum = entropy_sum + teacher_entropy_sum
             n_valid = n_valid + teacher_n_valid

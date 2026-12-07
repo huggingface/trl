@@ -22,7 +22,9 @@ import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 from io import BytesIO
+from itertools import compress
 from urllib.parse import urlparse
 
 import torch
@@ -204,7 +206,7 @@ class VLLMClient:
 
         ```
         $ VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-7B --weight-transfer-config '{"backend": "nccl"}' \
-              --logprobs-mode processed_logprobs --max-logprobs -1
+              --logprobs-mode processed_logprobs
         ...
         INFO:     Application startup complete.
         INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
@@ -290,6 +292,7 @@ class VLLMClient:
         self.group_port = group_port
         self.communicator = None
         self._updating_weights = False  # set while inside `weight_update`
+        self._preserved = []  # the server's `--sleep-preserve-parameter-names`, read in `init_communicator`
         self.check_server(connection_timeout)  # check server and fail after timeout
         self.model = self._get(f"{self.base_url}/v1/models")["data"][0]["id"]
 
@@ -785,16 +788,20 @@ class VLLMClient:
         Initializes the weight update group in a distributed setup for model synchronization.
 
         Args:
-            device (`torch.device`, `str`, or `int`, *optional*, defaults to `0`):
+            device (`torch.device`, `str` or `int`, *optional*, defaults to `0`):
                 Device of trainer main process. It's the device that will be used for the weights synchronization. Can
                 be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
         """
+        server_info = self.get_server_info()
         # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
-        if self.get_server_info()["weight_transfer_config"] is None:
+        if server_info["weight_transfer_config"] is None:
             raise RuntimeError(
                 f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
                 """`--weight-transfer-config '{"backend": "nccl"}'`."""
             )
+        # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
+        # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
+        self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
 
         # The trainer joins the vLLM workers as an extra rank; it is rank 0, so the workers are offset by one.
         world_size = self.get_world_size() + 1
@@ -892,15 +899,21 @@ class VLLMClient:
                 Iterator yielding the `(name, tensor)` pairs described by `metadata`. Each tensor is sent in the dtype
                 `metadata` declares.
         """
-        names, dtype_names, shapes = (list(field) for field in zip(*metadata, strict=True))
+        # Weights the server preserves are left out of the update (see `init_communicator`)
+        sent = [not any(fnmatchcase(name, pattern) for pattern in self._preserved) for name, _, _ in metadata]
+        names, dtype_names, shapes = (list(field) for field in zip(*compress(metadata, sent), strict=True))
         update_info = {"names": names, "dtype_names": dtype_names, "shapes": shapes}
         if not _HAS_STATEFUL_TRAINER_ENGINE:
             update_info["packed"] = True
         # The server sizes its receive buffers from the metadata, so each tensor is sent in the dtype it declares: a
         # tensor's dtype can change after its metadata is collected (bitsandbytes casts the biases of a 4-bit layer to
         # the compute dtype in the first forward pass)
-        dtypes = [getattr(torch, dtype_name) for dtype_name in dtype_names]
-        named_params = ((name, tensor.to(dtype)) for (name, tensor), dtype in zip(named_params, dtypes, strict=True))
+        dtypes = [getattr(torch, dtype_name) for _, dtype_name, _ in metadata]
+        named_params = (
+            (name, tensor.to(dtype))
+            for (name, tensor), dtype, keep in zip(named_params, dtypes, sent, strict=True)
+            if keep
+        )
 
         if not self._updating_weights:
             self._start_weight_update()
@@ -951,23 +964,6 @@ class VLLMClient:
         Closes the weight update group and cleans up the communication group.
         """
         if self.communicator is not None:
-            # The group holds a socket to the trainer, which the server would keep waiting on.
+            # The group's store holds a socket to the trainer, which the server would keep waiting on.
             self.communicator.group.store = None
-            self.communicator.group.socket = None
             self.communicator = None
-
-
-# Example usage
-if __name__ == "__main__":
-    client = VLLMClient()
-    client.init_communicator(device="cuda")
-
-    # Generate completions
-    responses = client.generate(["Hello, AI!", "Tell me a joke"], n=4, max_tokens=32)
-    print("Responses:", responses)  # noqa
-
-    # Update model weights
-    from transformers import AutoModelForCausalLM
-
-    model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B").to("cuda")
-    client.update_model_params(model)
