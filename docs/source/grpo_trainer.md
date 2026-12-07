@@ -192,6 +192,10 @@ While training and evaluating, we record the following metrics:
 - `sampling/importance_sampling_ratio/min`: The smallest importance sampling ratio used to correct the train-inference mismatch, **after** the constraint selected by `vllm_importance_sampling_mode` has been applied (clipped to `[C_min, C_max]` for `*_truncate` modes, set to zero for `*_mask` modes). Computed over completion tokens, or over sequences for the `sequence_*` modes. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
 - `sampling/importance_sampling_ratio/mean`: The average constrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
 - `sampling/importance_sampling_ratio/max`: The largest constrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/raw_importance_sampling_ratio/min`: The smallest importance sampling ratio, **before** the constraint selected by `vllm_importance_sampling_mode` has been applied. Computed over completion tokens, or over sequences for the `sequence_*` modes. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/raw_importance_sampling_ratio/mean`: The average unconstrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/raw_importance_sampling_ratio/max`: The largest unconstrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/frac_modified_importance_sampling_ratio`: The fraction of importance sampling ratios modified by the constraint selected by `vllm_importance_sampling_mode`, i.e. those outside `[C_min, C_max]` (clipped for `*_truncate` modes, set to zero for `*_mask` modes). Computed over completion tokens, or over sequences for the `sequence_*` modes. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
 - `policy_loss`: The policy gradient loss value (before any entropy bonus). Logged when `entropy_coef` is nonzero or `use_adaptive_entropy=True`.
 - `entropy`: Average entropy of token predictions across generated completions. (If `mask_truncated_completions=True`, masked sequences tokens are excluded.)
 - `entropy_coef`: The current entropy regularization coefficient. Logged when `entropy_coef` is nonzero or `use_adaptive_entropy=True`. Updated once per optimizer step when `use_adaptive_entropy=True`.
@@ -770,6 +774,9 @@ trainer = GRPOTrainer(
 )
 ```
 
+> [!WARNING]
+> Tools and environments run with the trainer's environment variables, and what they return becomes part of the completions. Don't give them credentials they don't need, and run code the model writes in a sandbox that doesn't hold your tokens. When completions are logged (`log_completions=True`), TRL replaces the values of environment variables named like credentials (`HF_TOKEN`, `*_API_KEY`, ...) and strings shaped like common tokens with `<REDACTED>` before they reach the console, Trackio, W&B, the completion files or the Hub. This is a safety net, not a guarantee: a secret that is split or encoded in the output is not caught.
+
 ### Environments
 
 You can also provide tools through `environment_factory`. In this mode, [`GRPOTrainer`] creates one environment instance per rollout and exposes the environment's public methods as tools.
@@ -990,7 +997,6 @@ All environments plug into the same `environment_factory` slot, so they are inte
 |---|---|---|
 | [OpenEnv](openenv) | The open environment standard (Gymnasium-style API, served over WebSocket or containerised execution), backed by Hugging Face and the community. | You're using a ready-made OpenEnv environment from the Hub, or defining your own against the open standard (e.g. Wordle, Sudoku, Catch). |
 | [OpenReward](openreward) | An integration with ORS-speaking environments (the [openreward.ai](https://openreward.ai) catalog or your own ORS server); tasks **and** rewards are served over HTTP. | You want to train against an ORS environment: the catalog (e.g. `Eigent/SETA`), one you self-host on your own infra, or a local server you're developing. |
-| [Harbor](harbor) | An integration with Harbor task suites: each task is an instruction, a real sandbox image (`docker`, `e2b`, ...), and an in-sandbox verifier. | You want to train against a Harbor task suite: a tree of tasks, each a self-contained sandbox plus verifier (e.g. a data-analysis agent that explores files in a sandbox and writes an answer a grader checks). |
 
 ## Training Vision Language Models
 

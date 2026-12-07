@@ -67,16 +67,26 @@ class MergeConfig:
         repository](https://github.com/arcee-ai/mergekit?tab=readme-ov-file#merge-methods).
 
     Attributes:
-        method (`str`): The merge method to use.
-        policy_model_path (`str` or `None`): Path to the policy model.
-        target_model_path (`str` or `None`): Path to the target model.
-        policy_model_weight (`float`): Weight for the policy model (for `linear` and `ties` methods).
-        target_model_weight (`float`): Weight for the target model (for `linear` and `ties` methods).
-        policy_model_density (`list[float]`): Density parameters for the policy model (for `ties` and `dare_ties`).
-        target_model_density (`list[float]`): Density parameters for the target model (for `ties` and `dare_ties`).
-        normalize (`float` or `None`): Normalization factor for the TIES method.
-        t_values (`float` or `None`): Interpolation factor for the SLERP method.
-        dtype (`str`): Data type to use for merging, e.g., `"float16"`.
+        method (`str`):
+            The merge method to use.
+        policy_model_path (`str` or `None`):
+            Path to the policy model.
+        target_model_path (`str` or `None`):
+            Path to the target model.
+        policy_model_weight (`float`):
+            Weight for the policy model (for `linear` and `ties` methods).
+        target_model_weight (`float`):
+            Weight for the target model (for `linear` and `ties` methods).
+        policy_model_density (`list[float]`):
+            Density parameters for the policy model (for `ties` and `dare_ties`).
+        target_model_density (`list[float]`):
+            Density parameters for the target model (for `ties` and `dare_ties`).
+        normalize (`float` or `None`):
+            Normalization factor for the TIES method.
+        t_values (`float` or `None`):
+            Interpolation factor for the SLERP method.
+        dtype (`str`):
+            Data type to use for merging, e.g., `"float16"`.
     """
 
     def __init__(self, method: str = "linear"):
@@ -273,8 +283,10 @@ def merge_models(config: "MergeConfiguration", out_path: str):
     Merge two models using mergekit
 
     Args:
-        config (`MergeConfiguration`): The merge configuration.
-        out_path (`str`): The output path for the merged model.
+        config (`MergeConfiguration`):
+            The merge configuration.
+        out_path (`str`):
+            The output path for the merged model.
     """
     if not is_mergekit_available():
         raise ImportError("merge_models requires the `mergekit` extra. To install, run `pip install mergekit`.")
