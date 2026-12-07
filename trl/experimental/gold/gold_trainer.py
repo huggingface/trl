@@ -1349,7 +1349,8 @@ class GOLDTrainer(SFTTrainer):
                 warnings.warn(
                     f"Cross-architecture VLM distillation detected: student is '{student_model_type}', "
                     f"teacher is '{teacher_model_type}'. Images will be processed separately through each "
-                    "model's processor, which may increase memory usage and computation time."
+                    "model's processor, which may increase memory usage and computation time.",
+                    stacklevel=2,
                 )
             if is_cross_architecture or args.use_uld_loss or args.xtoken_loss_type != "none":
                 self._teacher_processor = (

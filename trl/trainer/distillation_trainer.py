@@ -608,6 +608,7 @@ class DistillationTrainer(_BaseTrainer):
                     "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
                     "support will eventually be removed. See the Transformers response-parsing docs.",
                     FutureWarning,
+                    stacklevel=2,
                 )
         # In multi-turn training, the chat template *must* be prefix-preserving. If the tokenizer's original template
         # isn't, we replace it at initialization with a training-safe, prefix-preserving template.

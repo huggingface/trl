@@ -996,7 +996,8 @@ class AsyncRolloutLoop:
             self.tools = tools
 
         # `add_response_schema` sets the response template (transformers >= 5.13) or legacy schema for known chat
-        # templates, so tool calls can be parsed. Skip if one is already set; warn if it's a migratable legacy schema.
+        # templates, so tool calls can be parsed. Skip if one is already set (`AsyncGRPOTrainer` warns about a legacy
+        # schema, since this loop is built in the rollout process)
         has_template = getattr(processing_class, "response_template", None) is not None
         has_schema = getattr(processing_class, "response_schema", None) is not None
         if not has_template and not has_schema:
@@ -1006,13 +1007,6 @@ class AsyncRolloutLoop:
                 # Only tool calls need a parser: without tools, turns of an unknown template are decoded as plain text
                 if self.tools:
                     raise
-        elif has_schema and not has_template and _SUPPORTS_RESPONSE_TEMPLATE:
-            warnings.warn(
-                "The tokenizer has a legacy `response_schema` set but no `response_template`. The installed "
-                "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
-                "support will eventually be removed. See the Transformers response-parsing docs.",
-                FutureWarning,
-            )
 
         # The reward a rollout carries in `Rollout.reward` is the last reward column, set by a `generate_one` that
         # scores its own rollouts. The built-in `generate_one` leaves it at `None`.
@@ -3364,6 +3358,19 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "The provided chat template does not support tool calling. The template must be able to render a "
                     "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
                 )
+
+        # The rollout loop sets a response template when none is set, but keeps a legacy `response_schema`: warn here,
+        # in the user's process, if it can be migrated
+        has_template = getattr(processing_class, "response_template", None) is not None
+        has_schema = getattr(processing_class, "response_schema", None) is not None
+        if has_schema and not has_template and _SUPPORTS_RESPONSE_TEMPLATE:
+            warnings.warn(
+                "The tokenizer has a legacy `response_schema` set but no `response_template`. The installed "
+                "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
+                "support will eventually be removed. See the Transformers response-parsing docs.",
+                FutureWarning,
+                stacklevel=2,
+            )
 
         # Reward functions
         if reward_funcs is None:
