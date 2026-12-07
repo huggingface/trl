@@ -1382,10 +1382,10 @@ class AsyncRolloutLoop:
                     self._total_rollouts += 1
 
                     rollout = task.result()
-                    sequences, drifts = _chain_to_sequences(rollout)
-                    if rollout.turns:
+                    sequences, drifts, num_turns = self._chain_rollout(rollout)
+                    if num_turns:
                         self._push_rollout_metrics(
-                            turns=len(rollout.turns),
+                            turns=num_turns,
                             sequences=len(sequences),
                             completion_ids=rollout.completion_ids,
                             drifts=drifts,
@@ -1451,6 +1451,11 @@ class AsyncRolloutLoop:
                 self._groups_to_score.put_nowait(None)
             except asyncio.QueueFull:
                 pass
+
+    def _chain_rollout(self, rollout: Rollout) -> tuple[list[TrainingSequence], list[int], int]:
+        """Return a rollout's training rows, the held tokens each fork re-rendered, and its number of turns."""
+        sequences, drifts = _chain_to_sequences(rollout)
+        return sequences, drifts, len(rollout.turns)
 
     async def _score_loop(self, stop_event: asyncio.Event) -> None:
         t_idle_start = time.monotonic()

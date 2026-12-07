@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from accelerate import PartialState
@@ -253,6 +254,67 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
     assert sample.input_ids.tolist() == [1, 2, 3]
     assert sample.completion_mask.tolist() == [0, 1, 0]
     assert sample.advantage != 0
+
+
+class MultiTurnSession(Session):
+    def __init__(self, rows):
+        super().__init__(None)
+        self.rows = rows
+
+    def fetch_training_trace(self):
+        rows = [{**row, "metadata": {**row.get("metadata", {}), "node_id": str(i)}} for i, row in enumerate(self.rows)]
+        return TrainingTrace.from_entries(rows)
+
+
+class MultiTurnSessionFactory:
+    """Picklable stand-in for a Harbor factory: every session replays three turns, the last one re-rendering history,
+    and answers with the name of the process it ran in."""
+
+    def __init__(self, **kwargs):
+        pass
+
+    def create(self, prompt, **kwargs):
+        last = {**captured_entry(), **entry([1, 9, 4, 5, 6], [7], [-0.4])}
+        last["response"] = {"choices": [{"message": {"role": "assistant", "content": mp.current_process().name}}]}
+        return MultiTurnSession([entry([1], [2, 3], [-0.1, -0.2]), entry([1, 2, 3, 4], [5], [-0.3]), last])
+
+
+@require_vllm
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+@pytest.mark.parametrize("session_processes", [pytest.param(0, id="threads"), pytest.param(2, id="processes")])
+def test_harness_trainer_session_processes_produce_the_same_rows(tmp_path, vllm_server_url, session_processes):
+    trainer = openenv_harness.HarnessAsyncGRPOTrainer(
+        model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+        harness_session_factory=MultiTurnSessionFactory,
+        args=AsyncGRPOConfig(
+            output_dir=str(tmp_path),
+            num_generations=2,
+            max_steps=1,
+            temperature=0.8,
+            vllm_server_base_url=vllm_server_url,
+            report_to="none",
+        ),
+        train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "task"}]] * 4}),
+        rollout_reward_fn=random_reward,
+        session_processes=session_processes,
+    )
+    trainer.rollout_worker.start()
+    try:
+        samples = [trainer.rollout_queue.get(timeout=300) for _ in range(4)]
+    finally:
+        trainer.rollout_worker.stop()
+    rows = sorted((s.input_ids.tolist(), s.completion_mask.tolist(), s.old_log_probs.tolist()) for s in samples)
+    row = ([1, 2, 3, 4, 5], [0, 1, 1, 0, 1], np.float32([0, -0.1, -0.2, 0, -0.3]).tolist())
+    forked = ([1, 9, 4, 5, 6, 7], [0, 0, 0, 0, 0, 1], np.float32([0, 0, 0, 0, 0, -0.4]).tolist())
+    assert rows == [row, row, forked, forked]
+    processes = {s.completion[-1]["content"] for s in samples}
+    if session_processes:
+        assert processes <= {"harness-session-proc-0", "harness-session-proc-1"}
+    else:
+        assert processes == {"grpo-rollout-worker-child"}
 
 
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
