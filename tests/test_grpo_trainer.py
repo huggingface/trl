@@ -34,6 +34,7 @@ from transformers import (
     AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
+    TrainerCallback,
 )
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -42,6 +43,7 @@ from trl import GRPOConfig, GRPOTrainer
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE, deepseekv3_v5_chat_template
 from trl.generation.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
+from trl.trainer.utils import shuffle_sequence_dict
 
 from .testing_utils import (
     TrlTestCase,
@@ -3564,6 +3566,168 @@ class TestGRPOTrainer(TrlTestCase):
                 assert mock_prepare.call_args_list[i].args[1] == expected_first_generation_batch
             for i in range(8, 16):
                 assert mock_prepare.call_args_list[i].args[1] == expected_second_generation_batch
+
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_trims_completion_padding_per_batch(self):
+        # Completions of many lengths in one generation batch: the rows of each optimizer step are ordered by length,
+        # so each batch cut from the generation batch holds similar lengths and is padded to its own longest one only
+        def rollout_func(prompts, trainer):
+            lengths = [2 + 5 * i % 21 for i in range(len(prompts))]  # all different, so a length identifies a row
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4] * length for length in lengths],
+                "logprobs": [[-1.0] * length for length in lengths],
+            }
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            gradient_accumulation_steps=2,
+            steps_per_generation=4,  # 4 batches cut from each generation batch, so 2 optimizer steps per generation
+            pad_to_multiple_of=None,
+            max_steps=4,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            rollout_func=rollout_func,
+        )
+
+        shuffled_lengths = []
+
+        def shuffle(generation_batch):  # record each generation batch's rows before they are ordered
+            generation_batch = shuffle_sequence_dict(generation_batch)
+            shuffled_lengths.append(generation_batch["completion_mask"].sum(1).tolist())
+            return generation_batch
+
+        with (
+            patch("trl.trainer.grpo_trainer.shuffle_sequence_dict", side_effect=shuffle),
+            patch.object(GRPOTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss,
+        ):
+            trainer.train()
+
+        lengths = []
+        for call in compute_loss.call_args_list:
+            completion_mask = call.args[1]["completion_mask"]
+            assert completion_mask[:, -1].any()  # the last column is not padding in every row
+            lengths.append(completion_mask.sum(1).tolist())
+        # 2 generation batches of 12 rows, each giving 2 optimizer steps of 2 batches of 3 rows
+        for step in range(4):
+            step_lengths = lengths[2 * step] + lengths[2 * step + 1]
+            assert step_lengths == sorted(step_lengths)  # the rows of an optimizer step are ordered by length
+            unordered = shuffled_lengths[step // 2][6 * (step % 2) : 6 * (step % 2 + 1)]
+            assert sorted(step_lengths) == sorted(unordered)  # and are the rows the step gets without the ordering
+
+    @pytest.mark.parametrize("num_iterations", [1, 2])
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_orders_rows_within_optimizer_steps(self, num_iterations):
+        # 3 batches per optimizer step but 2 per generation batch, so some generation batches span two optimizer steps,
+        # and with 2 iterations a batch can train in a different optimizer step on each one: ordering the rows by
+        # length must not move a row to another optimizer step
+        def rollout_func(prompts, trainer):
+            lengths = [2 + 5 * i % 21 for i in range(len(prompts))]  # all different, so a length identifies a row
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4] * length for length in lengths],
+                "logprobs": [[-1.0] * length for length in lengths],
+            }
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            gradient_accumulation_steps=3,
+            steps_per_generation=2,
+            num_iterations=num_iterations,
+            pad_to_multiple_of=None,
+            max_steps=4,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            rollout_func=rollout_func,
+        )
+
+        shuffled_lengths = []
+
+        def shuffle(generation_batch):  # record each generation batch's rows before they are ordered
+            generation_batch = shuffle_sequence_dict(generation_batch)
+            shuffled_lengths.append(generation_batch["completion_mask"].sum(1).tolist())
+            return generation_batch
+
+        with (
+            patch("trl.trainer.grpo_trainer.shuffle_sequence_dict", side_effect=shuffle),
+            patch.object(GRPOTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss,
+        ):
+            trainer.train()
+
+        lengths = [call.args[1]["completion_mask"].sum(1).tolist() for call in compute_loss.call_args_list]
+        # Without the ordering, micro-step m trains on the rows of batch m % 2 of generation batch m // (2 * iterations)
+        unordered = [
+            shuffled_lengths[m // (2 * num_iterations)][3 * (m % 2) : 3 * (m % 2 + 1)] for m in range(len(lengths))
+        ]
+        for step in range(4):  # 3 micro-steps per optimizer step
+            step_lengths = sum(lengths[3 * step : 3 * (step + 1)], [])
+            assert sorted(step_lengths) == sorted(sum(unordered[3 * step : 3 * (step + 1)], []))
+
+    @pytest.mark.parametrize("loss_type", ["dapo", "grpo", "dr_grpo"])
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_ordering_rows_keeps_gradients(self, loss_type):
+        # These losses weigh every token (dapo, dr_grpo) or every sequence (grpo) of an optimizer step the same,
+        # whatever batch it trains in: ordering the rows by length and trimming the padding gives the same gradients
+        def rollout_func(prompts, trainer):
+            lengths = [2 + 5 * i % 21 for i in range(len(prompts))]
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4] * length for length in lengths],
+                "logprobs": [[-1.0] * length for length in lengths],
+            }
+
+        class GradientCapture(TrainerCallback):  # the gradients of the optimizer step, once accumulated
+            def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+                self.gradients = {name: param.grad.clone() for name, param in model.named_parameters()}
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        gradients = []
+        for ordered in (True, False):
+            capture = GradientCapture()
+            training_args = GRPOConfig(
+                output_dir=self.tmp_dir,
+                per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+                num_generations=3,  # reduce the number of generations to reduce memory usage
+                gradient_accumulation_steps=2,  # 2 batches of 3 rows, cut from one generation batch of 6 rows
+                loss_type=loss_type,
+                pad_to_multiple_of=None,
+                bf16=False,  # in bf16, batches of different shapes round differently (~1% on these gradients)
+                max_steps=1,
+                report_to="none",
+            )
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                rollout_func=rollout_func,
+                callbacks=[capture],
+            )
+            if ordered:
+                trainer.train()
+            else:  # keep the shuffled order
+                with patch("trl.trainer.grpo_trainer.permute_sequence_dict", side_effect=lambda batch, order: batch):
+                    trainer.train()
+            gradients.append(capture.gradients)
+
+        for name, gradient in gradients[0].items():
+            torch.testing.assert_close(gradient, gradients[1][name])
 
     def test_train_sequence_importance_sampling(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
