@@ -125,8 +125,8 @@ class SFTConfig(_BaseConfig):
 
             <Deprecated version="1.1.0">
 
-            Parameter `pad_token` is deprecated and will be removed in version v2.0.0. Set `tokenizer.pad_token`
-            directly and pass it as `processing_class` to the trainer instead.
+            Parameter `pad_token` is deprecated and will be removed in v2.0.0. Set `tokenizer.pad_token` directly and
+            pass it as `processing_class` to the trainer instead.
 
             </Deprecated>
 
@@ -207,8 +207,8 @@ class SFTConfig(_BaseConfig):
         default=1024,
         metadata={
             "help": "Maximum length of the tokenized sequence. Sequences longer than `max_length` are truncated from "
-            "the left or right depending on the `truncation_mode`. If `None`, no truncation is applied. When packing "
-            "is enabled, this value sets the sequence length."
+            "the left or right depending on `truncation_mode`. If `None`, no truncation is applied. When packing is "
+            "enabled, this value sets the sequence length."
         },
     )
     truncation_mode: str = field(
@@ -289,8 +289,10 @@ class SFTConfig(_BaseConfig):
     loss_type: str = field(
         default="nll",
         metadata={
-            "help": "Type of loss to use. Possible values are `'nll'` (standard negative log-likelihood) and `'dft'` "
-            "(Dynamic Fine-Tuning, https://huggingface.co/papers/2508.05629).",
+            "help": "Type of loss to use. Possible values are: `'nll'`: standard negative log-likelihood. `'dft'`: "
+            "Dynamic Fine-Tuning, as described in [this paper](https://huggingface.co/papers/2508.05629). "
+            "`'chunked_nll'`: deprecated alias of `'nll'`, which computes the loss the same way. It will be removed "
+            "in v2.0.0.",
             "choices": ["nll", "dft", "chunked_nll"],
         },
     )
