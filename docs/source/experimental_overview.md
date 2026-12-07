@@ -5,7 +5,7 @@ This directory contains a minimal, clearly separated space for fast iteration on
 > [!WARNING]
 > **Stability contract:** Anything under `trl.experimental` may change or be removed in *any* release (including patch versions) without prior deprecation. Do not rely on these APIs for production workloads.
 
-## Promotion Path (Simple)
+## Promotion path (simple)
 
 1. **Prototype outside the main repo:** Start development in your own fork or a separate repository to iterate quickly.
 2. **Experimental inclusion:** Once it’s ready for early users, move the idea into `trl.experimental.<feature>`.

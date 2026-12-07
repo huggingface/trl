@@ -88,26 +88,26 @@ class CPOTrainer(_BaseTrainer):
             The model to train, preferably an [`~transformers.AutoModelForSequenceClassification`].
         args ([`experimental.cpo.CPOConfig`]):
             The CPO config arguments to use for training.
-        data_collator ([`~transformers.DataCollator`]):
+        data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator
             ([`experimental.utils.DPODataCollatorWithPadding`]) will be used which will pad the sequences to the
             maximum length of the sequences in the batch, given a dataset of paired sequences.
         train_dataset ([`~datasets.Dataset`]):
             The dataset to use for training.
-        eval_dataset ([`~datasets.Dataset`]):
+        eval_dataset ([`~datasets.Dataset`], *optional*):
             The dataset to use for evaluation.
         processing_class ([`~transformers.PreTrainedTokenizerBase`], [`~transformers.BaseImageProcessor`], [`~transformers.FeatureExtractionMixin`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. If provided, will be used to automatically process the inputs
             for the model, and it will be saved along the model to make it easier to rerun an interrupted training or
             reuse the fine-tuned model.
-        model_init (`Callable[[], transformers.PreTrainedModel]`):
+        model_init (`Callable[[], transformers.PreTrainedModel]`, *optional*):
             The model initializer to use for training. If None is specified, the default model initializer will be
             used.
-        callbacks (`list[transformers.TrainerCallback]`):
+        callbacks (`list[transformers.TrainerCallback]`, *optional*):
             The callbacks to use for training.
-        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`):
+        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`, *optional*, defaults to `(None, None)`):
             The optimizer and scheduler to use for training.
-        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`):
+        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`, *optional*):
             The function to use to preprocess the logits before computing the metrics.
         peft_config ([`~peft.PeftConfig`], *optional*):
             The PEFT configuration to use for training. If you pass a PEFT configuration, the model will be wrapped in

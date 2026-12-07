@@ -119,7 +119,7 @@ $$
 
 Here  \\( x \\) is the prompt,  \\( y \\) is the completion,  \\( \pi_{\theta} \\) is the policy model being trained,  \\( \pi_{\mathrm{ref}} \\) is the reference model,  \\( \sigma \\) is the sigmoid function,  \\( \beta > 0 \\) controls the deviation from the reference model, and  \\( \mathrm{KL} \\) is the estimated KL divergence term. The weight  \\( w(y) \\) is `desirable_weight` for desirable completions and `undesirable_weight` for undesirable ones, used to counter an imbalance between the number of desirable and undesirable examples.
 
-#### Loss Types
+#### Loss types
 
 | `loss_type=` | Description |
 | --- | --- |
@@ -204,7 +204,7 @@ You can also continue training your [`~peft.PeftModel`]. For that, first load a 
 > [!TIP]
 > When training adapters, you typically use a higher learning rate than full fine-tuning since only new parameters are being learned.
 
-## Tool Calling with KTO
+## Tool calling with KTO
 
 The [`KTOTrainer`] fully supports fine-tuning models with _tool calling_ capabilities. In this case, each dataset example should include:
 
@@ -213,7 +213,7 @@ The [`KTOTrainer`] fully supports fine-tuning models with _tool calling_ capabil
 
 For details on the expected dataset structure, see the [Dataset Format — Tool Calling](dataset_formats#tool-calling) section.
 
-## Training Vision Language Models
+## Training vision language models
 
 [`KTOTrainer`] fully supports training Vision-Language Models (VLMs). To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision Dataset](dataset_formats#vision-dataset) section.
 
@@ -254,7 +254,7 @@ torchrun --nproc_per_node 8 trl/scripts/kto.py \
 
 ## Usage tips
 
-### For Mixture of Experts Models: Enabling the auxiliary loss
+### For mixture of experts models: Enabling the auxiliary loss
 
 MOEs are the most efficient if the load is about equally distributed between experts.  
 To ensure that we train MOEs similarly during preference-tuning, it is beneficial to add the auxiliary loss from the load balancer to the final loss.
