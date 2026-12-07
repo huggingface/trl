@@ -2429,6 +2429,23 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.14.0"),
+                        reason="Inkling models were introduced in transformers-5.14.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.25.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        reason="The SDPA position bias mask overflows under bfloat16 autocast, fixed in "
+                        "transformers-5.25.0 (huggingface/transformers#51481)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -2556,8 +2573,11 @@ class TestSFTTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
-            # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
-            elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
+            # Muse Spark Open and Inkling: no dataset here feeds `audio_tower`, which stays frozen.
+            elif "audio_tower" in n and model_id in (
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
+            ):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
             # gradient. Assert it stays frozen.
@@ -2818,6 +2838,23 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.14.0"),
+                        reason="Inkling models were introduced in transformers-5.14.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.25.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        reason="The SDPA position bias mask overflows under bfloat16 autocast, fixed in "
+                        "transformers-5.25.0 (huggingface/transformers#51481)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=pytest.mark.skipif(
@@ -2861,7 +2898,11 @@ class TestSFTTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Param {n} is not updated"
+            # Inkling: no dataset here feeds `audio_tower`, which stays frozen.
+            if model_id == "trl-internal-testing/tiny-InklingForConditionalGeneration" and "audio_tower" in n:
+                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+            else:
+                assert not torch.equal(param, new_param), f"Param {n} is not updated"
 
     @require_vision
     def test_train_vlm_prompt_completion_pad_to_multiple_of(self):
