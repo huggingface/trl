@@ -4872,10 +4872,10 @@ class TestTokenAllowance(TrlTestCase):
                 await settled(worker, num_generations)
                 sample_tokens = len(drain()[0].input_ids)
                 group_tokens = num_generations * sample_tokens
-                # Before the step time is measured, the lookahead is two steps: room for 1.5 groups starts two
+                # Before the step time is measured, the lookahead is `max_staleness` steps of 3/4 of a group each
                 loop._consumed_tokens.value = group_tokens
                 loop._step_tokens.value = group_tokens * 3 // 4
-                await settled(worker, 2 * num_generations)
+                await settled(worker, 3 * num_generations)
                 drain()
                 # Once it is measured, groups that take a small part of a step need few tokens in flight, so the
                 # lookahead is about the queue: one step plus one group, room for 2 groups
