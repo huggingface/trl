@@ -31,7 +31,7 @@ import pyarrow.parquet as pq
 import torch
 import transformers
 from accelerate.logging import get_logger
-from accelerate.utils import gather_object, is_peft_model, set_seed
+from accelerate.utils import align_module_device, gather_object, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader, Sampler
@@ -2298,46 +2298,48 @@ class DistillationTrainer(_BaseTrainer):
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
-            # The loss compares the student and teacher logits chunk by chunk, so both heads must share a device
-            if student_lm_head.weight.device != teacher_lm_head.weight.device:
-                raise ValueError(
-                    f"The student `lm_head` is on {student_lm_head.weight.device} but the teacher `lm_head` is on "
-                    f"{teacher_lm_head.weight.device}. Place both on the same device in their `device_map`."
-                )
-            # ZeRO-3 gathers the output heads in both passes of the chunked loss, so the loss also runs on the
-            # masked-out row
-            teacher_loss_mask = loss_mask[scored] if rows else torch.zeros_like(loss_mask[:1])
-            teacher_hidden_states = teacher_hidden_states.to(teacher_lm_head.weight.device)
+            # An offloaded head keeps its weights on meta until its accelerate hook loads them (#8761)
+            with align_module_device(teacher_lm_head):
+                # The loss compares the student and teacher logits chunk by chunk, so both heads must share a device
+                if student_lm_head.weight.device != teacher_lm_head.weight.device:
+                    raise ValueError(
+                        f"The student `lm_head` is on {student_lm_head.weight.device} but the teacher `lm_head` is on "
+                        f"{teacher_lm_head.weight.device}. Place both on the same device in their `device_map`."
+                    )
+                # ZeRO-3 gathers the output heads in both passes of the chunked loss, so the loss also runs on the
+                # masked-out row
+                teacher_loss_mask = loss_mask[scored] if rows else torch.zeros_like(loss_mask[:1])
+                teacher_hidden_states = teacher_hidden_states.to(teacher_lm_head.weight.device)
 
-            # Read the teacher's logit post-processing the same way as the student's, above
-            teacher_config = unwrapped_teacher.config.get_text_config()
-            teacher_logit_scale = getattr(teacher_config, "logit_scale", None)
-            if teacher_logit_scale is None:
-                teacher_logit_scale = getattr(teacher_config, "output_multiplier", None)
-            if teacher_logit_scale is None:
-                teacher_logit_scale = getattr(teacher_config, "lm_head_multiplier", None)
-            if teacher_logit_scale is None and getattr(teacher_config, "logits_scaling", None) is not None:
-                logits_scaling = teacher_config.logits_scaling
-                teacher_logit_scale = (
-                    logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
+                # Read the teacher's logit post-processing the same way as the student's, above
+                teacher_config = unwrapped_teacher.config.get_text_config()
+                teacher_logit_scale = getattr(teacher_config, "logit_scale", None)
+                if teacher_logit_scale is None:
+                    teacher_logit_scale = getattr(teacher_config, "output_multiplier", None)
+                if teacher_logit_scale is None:
+                    teacher_logit_scale = getattr(teacher_config, "lm_head_multiplier", None)
+                if teacher_logit_scale is None and getattr(teacher_config, "logits_scaling", None) is not None:
+                    logits_scaling = teacher_config.logits_scaling
+                    teacher_logit_scale = (
+                        logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
+                    )
+                teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
+                teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
+                    student_hidden_states[scored],
+                    teacher_hidden_states,
+                    student_lm_head.weight,
+                    teacher_lm_head.weight,
+                    teacher_loss_mask,
+                    self.beta,
+                    num_items_in_batch=denominator,
+                    student_lm_head_bias=student_lm_head.bias,
+                    teacher_lm_head_bias=teacher_lm_head.bias,
+                    student_logit_scale=student_logit_scale,
+                    teacher_logit_scale=teacher_logit_scale,
+                    student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
+                    teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
+                    temperature=self.temperature,
                 )
-            teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
-            teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
-                student_hidden_states[scored],
-                teacher_hidden_states,
-                student_lm_head.weight,
-                teacher_lm_head.weight,
-                teacher_loss_mask,
-                self.beta,
-                num_items_in_batch=denominator,
-                student_lm_head_bias=student_lm_head.bias,
-                teacher_lm_head_bias=teacher_lm_head.bias,
-                student_logit_scale=student_logit_scale,
-                teacher_logit_scale=teacher_logit_scale,
-                student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
-                teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
-                temperature=self.temperature,
-            )
             loss = loss + teacher_loss
             entropy_sum = entropy_sum + teacher_entropy_sum
             n_valid = n_valid + teacher_n_valid
