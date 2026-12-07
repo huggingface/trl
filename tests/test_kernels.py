@@ -889,3 +889,9 @@ class TestSparseAttention:
         output.sum().backward()
         assert torch.equal(output[0, 1], torch.zeros_like(output[0, 1]))
         assert torch.equal(query.grad[:, :, 1], torch.zeros_like(query.grad[:, :, 1]))
+
+    def test_rejects_more_than_one_row(self):
+        query, key, value = (torch.randn(2, 2, 4, 64, device=torch_device) for _ in range(3))
+        indices = torch.zeros(2, 4, 1, dtype=torch.long, device=torch_device)
+        with pytest.raises(ValueError, match="single packed row"):
+            sparse_attention(query, key, value, indices, 0.125)

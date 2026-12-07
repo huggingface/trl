@@ -40,6 +40,8 @@ def sparse_attention(query, key, value, indices, scaling):
     Returns:
         `torch.Tensor`: `(1, tokens, query_heads, head_dim)`, as transformers' attention functions return it.
     """
+    if query.shape[0] != 1:
+        raise ValueError(f"`sparse_attention` takes a single packed row, but got a batch of {query.shape[0]}.")
     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
     # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
     indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
@@ -88,14 +90,13 @@ class SparseAttention(torch.autograd.Function):
         key_value_heads = k.shape[1]
         group = query_heads // key_value_heads
         dout = dout.contiguous()
-        delta = (out.float() * dout.float()).sum(-1)
         dq = torch.empty_like(q)
         # Several queries select the same key: their contributions add up, in fp32
         dk = torch.zeros(k.shape, device=k.device, dtype=torch.float32)
         dv = torch.zeros(v.shape, device=v.device, dtype=torch.float32)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
         sparse_attention_bwd_kernel[(tokens, key_value_heads)](
-            q, k, v, indices, dout, lse, delta, dq, dk, dv, indices.shape[1], ctx.scaling, query_heads,
+            q, k, v, indices, out, dout, lse, dq, dk, dv, indices.shape[1], ctx.scaling, query_heads,
             key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 32, 6),
             PREC=_precision(q), enable_fp_fusion=False,
         )  # fmt: skip
@@ -142,7 +143,7 @@ def sparse_attention_fwd_kernel(
 
 @triton.jit(do_not_specialize=["n_idx"])
 def sparse_attention_bwd_kernel(
-    q, k, v, idx, do, lse, delta, dq, dk, dv, n_idx, scale, HQ, HKV, G: tl.constexpr, GP: tl.constexpr,
+    q, k, v, idx, o, do, lse, dq, dk, dv, n_idx, scale, HQ, HKV, G: tl.constexpr, GP: tl.constexpr,
     D: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
 ):  # fmt: skip
     i, h = tl.program_id(0), tl.program_id(1)
@@ -153,7 +154,8 @@ def sparse_attention_bwd_kernel(
     b_q = tl.load(q + p_q, mask=m_g[:, None], other=0.0)
     b_do = tl.load(do + p_q, mask=m_g[:, None], other=0.0)
     b_lse = tl.load(lse + i.to(tl.int64) * HQ + heads, mask=m_g, other=float("inf"))
-    b_delta = tl.load(delta + i.to(tl.int64) * HQ + heads, mask=m_g, other=0.0)
+    # The softmax backward's row term, from the output and its gradient
+    b_delta = tl.sum(tl.load(o + p_q, mask=m_g[:, None], other=0.0).to(tl.float32) * b_do.to(tl.float32), 1)
     b_dq = tl.zeros([GP, D], dtype=tl.float32)
     for k0 in range(0, n_idx, BK):
         o_k = k0 + tl.arange(0, BK)
