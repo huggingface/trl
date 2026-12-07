@@ -69,7 +69,7 @@ Some argument combinations are intentionally restricted in the current [`AsyncGR
 - PEFT adapters targeting `lm_head` are not supported.
 - Models with attention sinks are not supported. The only non-attention layers supported are the gated DeltaNet layers of hybrid models (Qwen3.5, Qwen3.6, Qwen3-Next, ...) and the Mamba2 layers of Nemotron-H hybrids (Nemotron 3), which need `transformers>=5.15.0`, and the short convolutions of LFM2, which need `transformers>=5.22.0`.
 - Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
-- Images are not supported, see [Training Vision Language Models](#training-vision-language-models).
+- Images are not supported, see [Training vision language models](#training-vision-language-models).
 
 Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn4`](https://huggingface.co/kernels-community/flash-attn4) on NVIDIA Blackwell GPUs and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs or on NVIDIA Blackwell GPUs.
 
@@ -104,7 +104,7 @@ A group whose rewards are all equal is dropped: with the default advantage it is
 
 ### Computing the loss
 
-The vLLM server's log-probabilities never match the trainer's exactly: different kernels, a different precision, and a policy a few steps behind (see [Dealing with the Training-Inference Mismatch](grpo_trainer#dealing-with-the-training-inference-mismatch)). The trainer uses the sampler's log-probabilities as the old policy, so a single importance ratio covers both the mismatch and the staleness:
+The vLLM server's log-probabilities never match the trainer's exactly: different kernels, a different precision, and a policy a few steps behind (see [Dealing with the training-inference mismatch](grpo_trainer#dealing-with-the-training-inference-mismatch)). The trainer uses the sampler's log-probabilities as the old policy, so a single importance ratio covers both the mismatch and the staleness:
 
 $$
 r_{i,t}(\theta) = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,< t})}{\pi_{\text{sampler}}(o_{i,t} \mid q, o_{i,< t})}.
@@ -128,7 +128,7 @@ $$
 
 where  \\( \epsilon_{\text{low}} \\) is `epsilon` and  \\( \epsilon_{\text{high}} \\) is `epsilon_high`.
 
-In both cases, the loss is normalized by the number of trained tokens in the micro-batch, counted across all processes, and averaged over the `gradient_accumulation_steps` micro-batches of a step.
+In both cases, the loss is normalized by the number of trained tokens in the whole optimizer step, counted across all processes and all its `gradient_accumulation_steps` micro-batches, so every trained token of a step weighs the same.
 
 ## Logged metrics
 
@@ -392,7 +392,7 @@ A few consequences:
 - **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
 - **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
-- **Qwen3.8-Flash-Next is supported** (transformers>=5.26.0): its n-gram shift, PLE short convolution and indexer selection follow each sample's path.
+- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.26.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 
@@ -744,7 +744,7 @@ Rewards are summed over `reward_funcs`, environments that define `get_reward`, a
 
 The base [`~transformers.Trainer`] resumes by skipping and replaying the batches it already trained on, which does not apply to a live rollout queue, so `ignore_data_skip` is always `True`. Instead, the index of the first prompt not yet trained on is saved to `rollout_state.json` alongside each checkpoint and restored on resume, so the worker fast-forwards to that prompt without replaying samples. It is the *trained* position, not the generator's: the worker runs ahead of training by the rollout queue depth, and those buffered samples are lost when the run ends, so resuming from the generator's position would skip prompts that were generated but never trained on. Streaming datasets ([`~datasets.IterableDataset`]) cannot be repositioned, so their worker restarts from the first prompt on resume.
 
-## Agent Training
+## Agent training
 
 Asynchronous GRPO supports **agent training**: the model calls tools during generation and learns from the outcome.
 
@@ -987,11 +987,11 @@ Every turn renders the whole conversation through the chat template and generate
 
 Every sample of a rollout gets the rollout's advantage. `rollout/fork_frac` and `rollout/drift_tokens_*` show how the turns were reconciled.
 
-### Environment Integrations
+### Environment integrations
 
 To train agents that run inside their own harness, such as coding agents in Harbor sandboxes, see [Training on harnesses](openenv#training-on-harnesses-training-real-coding-agents-harbor) in the OpenEnv guide.
 
-## Training Vision Language Models
+## Training vision language models
 
 Vision-language models (Qwen3.5, Qwen3.6, Qwen3-VL, ...) can be trained on **text-only** datasets. Pass the model id as usual; nothing else changes.
 

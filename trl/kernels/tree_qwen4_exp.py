@@ -125,29 +125,45 @@ class Qwen4ExpTree:
 
 def patch_tree_qwen4_exp(model) -> bool:
     """
-    Make Qwen4-Exp's n-gram shift, PLE short convolution and indexer token selection follow the tree of a tree-packed
-    forward. Given the tree of [`~packing.TreeRow.pack`], they read each token's own path; otherwise they run
-    unchanged.
+    Make Qwen4-Exp's and Qwen4-MoE's n-gram shift, PLE short convolution and indexer token selection follow the tree of
+    a tree-packed forward. Given the tree of [`~packing.TreeRow.pack`], they read each token's own path; otherwise they
+    run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
 
     Returns:
-        `bool`: whether the model is a Qwen4-Exp model.
+        `bool`: whether the model is a Qwen4-Exp or Qwen4-MoE model.
     """
-    if model.config.get_text_config().model_type != "qwen4_exp_text":
+    model_type = model.config.get_text_config().model_type
+    if model_type == "qwen4_exp_text":
+        from transformers.models.qwen4_exp import modeling_qwen4_exp as modeling
+
+        _patch_modeling(
+            modeling.Qwen4ExpTextModel,
+            modeling.Qwen4ExpTextNGramEmbedding,
+            modeling.Qwen4ExpTextPLELayer,
+            modeling.Qwen4ExpTextQSAIndexer,
+        )
+    elif model_type == "qwen4_moe_text":
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as modeling
+
+        _patch_modeling(
+            modeling.Qwen4MoeTextModel,
+            modeling.Qwen4MoeTextNGramEmbedding,
+            modeling.Qwen4MoeTextPLELayer,
+            modeling.Qwen4MoeTextQSAIndexer,
+        )
+    else:
         return False
-    _patch_modeling()
     return True
 
 
 @cache
-def _patch_modeling():
-    from transformers.models.qwen4_exp import modeling_qwen4_exp as modeling
+def _patch_modeling(text_model, ngram, ple, indexer):
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
-    text_model, ngram = modeling.Qwen4ExpTextModel, modeling.Qwen4ExpTextNGramEmbedding
-    ple, indexer = modeling.Qwen4ExpTextPLELayer, modeling.Qwen4ExpTextQSAIndexer
     model_forward, shift_right = text_model.forward, ngram._shift_right_ignore_eos
     short_conv = ple._short_conv
 
@@ -192,7 +208,7 @@ def _patch_modeling():
             [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
         )
         cos, sin = position_embeddings
-        q = modeling.apply_rotary_pos_emb(self.q_layernorm(q.reshape(hidden_shape)), cos=cos, sin=sin, unsqueeze_dim=2)
+        q = apply_rotary_pos_emb(self.q_layernorm(q.reshape(hidden_shape)), cos=cos, sin=sin, unsqueeze_dim=2)
         selected = tree_qwen4_exp.qsa_select_tokens(
             q,
             k.reshape(hidden_shape).squeeze(2),

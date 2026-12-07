@@ -213,7 +213,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-target-modules", default="all-linear", help="`all-linear`, or comma-separated names")
     p.add_argument("--output-dir", default=None)
     p.add_argument("--project", default="async-grpo-harbor")
-    p.add_argument("--trackio-space-id", default=None, help="host the trackio dashboard on a HF Space")
+    p.add_argument("--trackio-space-id", default=None, help="host the trackio dashboard on an HF Space")
     p.add_argument("--run-name", default=None)
     return p.parse_args()
 
