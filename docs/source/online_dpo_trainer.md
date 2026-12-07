@@ -75,7 +75,7 @@ When using a reward model, we may want the model to generate completions within 
 training_args = OnlineDPOConfig(..., max_new_tokens=128, missing_eos_penalty=1.0)
 ```
 
-### Logging Completions
+### Logging completions
 
 To better understand your model's behavior during training, you can log sample completions periodically using the [`LogCompletionsCallback`].
 
