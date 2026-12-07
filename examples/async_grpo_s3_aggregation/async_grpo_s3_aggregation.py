@@ -255,7 +255,7 @@ def main() -> None:
         max_concurrent_rollouts=a.concurrent_teams,
         vllm_server_base_url=a.vllm_url,
         bf16=True,
-        gradient_checkpointing=True,
+        activation_checkpointing=True,
         logging_steps=1,
         save_strategy="steps",
         save_steps=10,
