@@ -143,7 +143,7 @@ Only the following are required by TRL:
 
 Scale generation with `--tensor-parallel-size`. Data parallelism no longer helps dense models: since [vLLM PR #30739](https://github.com/vllm-project/vllm/pull/30739) (released in `0.14.0`), offline data parallel scaling for non-MoE models is not supported.
 
-### vLLM with Transformers Backend
+### vLLM with Transformers backend
 
 vLLM can use the **Transformers backend** for model implementations, which works for both LLMs and VLMs.
 To enable this, set `vllm_model_impl="transformers"` in your configuration or pass it via the command-line argument.
@@ -161,11 +161,11 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm 
     --enable-scale-out  # vLLM 0.30.0 and later, drop on earlier versions
 ```
 
-### Modes of Using vLLM During Training
+### Modes of using vLLM during training
 
 TRL supports **two modes** for integrating vLLM during training: **colocate mode** (default) and **server mode**.
 
-#### Colocate Mode
+#### Colocate mode
 
 In **colocate mode**, vLLM runs inside the trainer process and shares GPU memory with the training model.
 This avoids launching a separate server and can improve GPU utilization, but may lead to memory contention on the training GPUs. This is the default mode.
@@ -211,7 +211,7 @@ training_args = RLOOConfig(
 </hfoption>
 </hfoptions>
 
-#### Server Mode
+#### Server mode
 
 In **server mode**, vLLM runs as a separate process on dedicated GPUs and communicates with the trainer via HTTP.
 This setup is ideal if you have GPUs dedicated to inference.

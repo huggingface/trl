@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import functools
-import importlib.util
 import signal
 import warnings
 from collections.abc import Callable
@@ -21,8 +20,6 @@ from collections.abc import Callable
 import psutil
 import pytest
 import torch
-import transformers
-from packaging.version import Version
 from transformers import is_bitsandbytes_available, is_comet_available, is_wandb_available
 from transformers.testing_utils import backend_device_count, torch_device
 from transformers.utils import (
@@ -38,7 +35,6 @@ from transformers.utils import (
 
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
 from trl.import_utils import (
-    is_harbor_available,
     is_jmespath_available,
     is_math_verify_available,
     is_mergekit_available,
@@ -80,6 +76,8 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Gemma2ForCausalLM": "5b25f835b5ed059c0c282e79f7227f4a929ab235",
     "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "82a229b52bdddb50c4d1d79d723e48579a9b79f7",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "0dc1746b7f9f623b748e735ed5a4302eb4baf346",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "dc158b424cdfd51c8ac42fef90e81cf47cd47b7d",
+    "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "e6819c4484603f2eaa6922e16c051f2b4fceea25",
     "trl-internal-testing/tiny-GemmaForCausalLM": "08058fb469384b006af92d452849b0371f593a9a",
     "trl-internal-testing/tiny-Glm4MoeForCausalLM": "9c73ba05132e99afd6e5bc13468e1f72c10c7c1a",
     "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "9339c1e41517bf775383d28e286be70bcaef8334",
@@ -102,7 +100,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "c234f265b635252535f848a9609c50852614ac84",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "ca56c655e3da5ec96243a4b470faf767a3085783",
     "trl-internal-testing/tiny-LlamaForSequenceClassification-3.2": "769052e57a412de8772065109aeb4d646985f5e6",
-    "trl-internal-testing/tiny-LlavaForConditionalGeneration": "cd71a22c800134d15563aba02c2ab4d6368fbb9b",
+    "trl-internal-testing/tiny-LlavaForConditionalGeneration": "3738203c7cc82fe21eea97903905eda2c6263dba",
     "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "34b0eb03416a48ccfa394261b109c845e6fee0f1",
     "trl-internal-testing/tiny-Mistral3ForConditionalGeneration": "d9f67e86d81e78ba4d6493463a55b082ed670ff5",
     "trl-internal-testing/tiny-MistralForCausalLM-0.1": "d9e019faaeff83b77b8e047562a22325082a2a18",
@@ -136,10 +134,11 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "cf43fb018811873615cdc72180554037caf861dc",
     "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration": "de6ab9a29f6abaf816cf177b647ca89793c4aa98",
     "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": "52295e61bfae772c5db32892715bef185a953db1",
-    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "c21e64ab01a61fe5675253768d359262f6a19ab6",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "cea8b0bc1c755a5c7761acbb0d4b4ca820216643",
     "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": "20cf58a2b8a86f2e27d13d7d7db797b259f20dc4",
     "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "258c6174e4f85abfbbc6a81b54466d8a1b15cd5c",
     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": "158f7b462396e4e241e33fbc16f32ea47c253fe3",
+    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration": "0e09f18e51e451dfd5d54f9669139c0920614e17",
     "trl-internal-testing/tiny-RemoteForCausalLM": "e857b87273d2b5db9c3ee15a0229d715a2e307ce",
     "trl-internal-testing/tiny-SmolLM3ForCausalLM": "a93d8be3babaeb72402f6c9551689d1f9c2eb2ee",
     "trl-internal-testing/tiny-SmolVLMForConditionalGeneration": "df69fd5879c0ebef28b4da09f215fb81a71825e6",
@@ -149,7 +148,6 @@ MODEL_REVISIONS = {
 
 require_bitsandbytes = pytest.mark.skipif(not is_bitsandbytes_available(), reason="test requires bitsandbytes")
 require_comet = pytest.mark.skipif(not is_comet_available(), reason="test requires comet_ml")
-require_harbor = pytest.mark.skipif(not is_harbor_available(), reason="test requires harbor")
 require_kernels = pytest.mark.skipif(not is_kernels_available(), reason="test requires kernels")
 require_math_latex = pytest.mark.skipif(not is_math_verify_available(), reason="test requires math_verify")
 require_mergekit = pytest.mark.skipif(not is_mergekit_available(), reason="test requires mergekit")
@@ -186,14 +184,6 @@ require_no_cudnn_sdpa = pytest.mark.skipif(
 require_3_accelerators = pytest.mark.skipif(
     not (getattr(torch, torch_device, torch.cuda).device_count() >= 3),
     reason=f"test requires at least 3 {torch_device}s",
-)
-# Strict, so a release whose mamba-ssm kernel no longer needs einops fails loudly (#8721)
-xfail_mamba_ssm_without_einops = pytest.mark.xfail(
-    Version(transformers.__version__) >= Version("5.25.0")
-    and not Version(transformers.__version__).is_devrelease
-    and importlib.util.find_spec("einops") is None,
-    reason="transformers>=5.25.0 needs einops to load the mamba-ssm Hub kernel (huggingface/transformers#51587)",
-    strict=True,
 )
 
 
