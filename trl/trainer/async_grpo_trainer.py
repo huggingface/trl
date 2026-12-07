@@ -940,7 +940,6 @@ class AsyncRolloutLoop:
         self._produced_tokens = 0
         self._rollouts_unqueued = 0
         self._group_stats: deque[tuple[int, float]] = deque(maxlen=64)
-        self._last_admitted_at = 0.0
         self._warned_min_staleness = False
         self._heartbeat_value = heartbeat_value  # shared mp.Value('d'); wall-clock seconds
         self._failed_event = failed_event  # shared mp.Event
@@ -1178,55 +1177,22 @@ class AsyncRolloutLoop:
             finally:
                 await self.close()
 
-    def _token_limits(self) -> tuple[float, float, float, float]:
-        """The token limits on starting a new group, from the last 64 finished groups and the trainer's last steps.
+    def _fits_token_lookahead(self) -> bool:
+        """Whether a new group of rollouts fits in the token lookahead.
 
-        Returns the lookahead (the tokens queued and in flight), the ceiling on the tokens queued alone, the tokens
-        reserved per rollout in flight, and the minimum time between two group starts. The trainer consumes `B` tokens
-        (its last step's) every `t` seconds (the median of its last 10 step times, without the data wait). By Little's
-        law, keeping the pipeline full takes `B / t` tokens per second times the groups' wall time (from start to
-        queue); the 90th percentile of it, so slow groups in flight don't leave the queue empty. On top of that, the
-        queue holds one step plus one group, capped at the mean room the groups have left under `max_staleness` and at
-        least one step. The queue ceiling adds one step or one group, whichever is larger. Until the trainer has
-        measured `t`, the lookahead is `max_staleness` steps, and there is no queue ceiling: no policy version is
-        published before then, so nothing generated ages. A rollout in flight is reserved at the tokens per rollout
-        weighted by wall time, because long groups hold their tokens longer. Once `t` is measured, groups start at most
-        twice as fast as the trainer consumes them, so the lookahead's jump from its cold-start value doesn't start
-        many groups on the same policy version.
-        """
-        group_tokens, group_wall = np.array(self._group_stats).T
-        step_tokens, step_time = self._step_tokens.value, self._step_time.value
-        tokens_per_rollout = group_tokens @ group_wall / group_wall.sum() / self.config.num_generations
-        if not step_time:
-            return max(self.config.max_staleness, 1) * step_tokens, math.inf, tokens_per_rollout, 0.0
-        wall_steps = group_wall / step_time
-        queue_room = max(1.0, np.maximum(0.0, self.config.max_staleness - 1 - wall_steps).mean())
-        queue_steps = min(1 + group_tokens.mean() / step_tokens, queue_room)
-        pipeline_steps = np.percentile(wall_steps, 90)
-        lookahead = step_tokens * (pipeline_steps + queue_steps)
-        max_queued = step_tokens * queue_steps + max(step_tokens, group_tokens.mean())
-        min_gap_s = 0.5 * group_tokens.mean() / step_tokens * step_time
-        return lookahead, max_queued, tokens_per_rollout, min_gap_s
-
-    def _admission_limit(self) -> str | None:
-        """The token limit that keeps a new group of rollouts from starting, `"lookahead"` or `"queue_ceiling"`, or
-        `None` if the group fits.
-
-        Counts the tokens queued (produced minus consumed by the trainer), plus the rollouts in flight at the tokens
-        reserved per rollout, and paces group starts. Until a group has finished there is no estimate, so groups start
-        one at a time.
+        Generation may run `max(max_staleness - 1, 1)` training steps ahead of the trainer, counted in tokens: the
+        tokens queued (produced minus consumed by the trainer), plus the rollouts in flight at the mean tokens per
+        rollout over the last 64 finished groups, must stay under that many times the trainer's tokens per step. The
+        trainer publishes those as soon as each step's batch is packed. Before the first one, it uses
+        `gradient_accumulation_steps * num_processes * token_budget`, which assumes full rows and overshoots only until
+        the first batch is packed. Until a group has finished there is no mean, so groups start one at a time.
         """
         if not self._group_stats:
-            return "lookahead" if self._rollouts_unqueued else None
-        lookahead, max_queued, tokens_per_rollout, min_gap_s = self._token_limits()
+            return not self._rollouts_unqueued
+        tokens_per_rollout = np.mean([tokens for tokens, _ in self._group_stats]) / self.config.num_generations
         queued = self._produced_tokens - self._consumed_tokens.value
-        if queued >= max_queued:
-            return "queue_ceiling"
-        if queued + self._rollouts_unqueued * tokens_per_rollout >= lookahead:
-            return "lookahead"
-        if time.monotonic() - self._last_admitted_at < min_gap_s:
-            return "lookahead"
-        return None
+        lookahead = max(self.config.max_staleness - 1, 1) * self._step_tokens.value
+        return queued + self._rollouts_unqueued * tokens_per_rollout < lookahead
 
     async def _init_kv_cap(self) -> None:
         """Start the cap at `KV cache tokens / max_model_len`: as many requests as fit at full length."""
@@ -1318,13 +1284,12 @@ class AsyncRolloutLoop:
             while True:
                 # Wall-clock for cross-process comparison; parent uses time.time() in check_health.
                 self._heartbeat_value.value = time.time()
-                token_limit = None
+                lookahead_full = False
                 while len(rollout_tasks) < self._kv_cap and not stop_event.is_set():
                     starts_group = dispatched % self.config.num_generations == 0
-                    if starts_group:
-                        token_limit = self._admission_limit()
-                        if token_limit is not None:
-                            break
+                    if starts_group and not self._fits_token_lookahead():
+                        lookahead_full = True
+                        break
                     group_id, row_index, row = next(work_iter)
                     if row is None:  # rejected by filter_prompt: the trainer counts it as consumed
                         self._put_in_buffer(group_id)
@@ -1410,7 +1375,6 @@ class AsyncRolloutLoop:
                             admitted_at=time.monotonic(),
                         )
                         pending_completed[group_id] = 0
-                        self._last_admitted_at = pending_groups[group_id].admitted_at
 
                     task = asyncio.create_task(self.generate_one(prompt, tools, group_id=group_id))
                     rollout_tasks[task] = (group_id, name, environment, prompt, time.monotonic())
@@ -1428,14 +1392,15 @@ class AsyncRolloutLoop:
                 ):
                     t_gated = time.monotonic()
                     logger.info(
-                        f"generation reached the {token_limit.replace('_', ' ')}, waiting for the trainer to consume..."
+                        f"generation is {max(self.config.max_staleness - 1, 1)} steps ahead, waiting for the trainer to "
+                        "consume..."
                     )
                 now = time.monotonic()
-                for limit in ("lookahead", "queue_ceiling", "kv_cap", "max_concurrent"):
+                for limit in ("lookahead", "kv_cap", "max_concurrent"):
                     self._rates[f"rollout/blocked_by_{limit}_frac"][0] += (now - blocked_since) * (limit == blocked_by)
                     self._rates[f"rollout/blocked_by_{limit}_frac"][1] += now - blocked_since
-                if token_limit is not None:
-                    blocked_by = token_limit
+                if lookahead_full:
+                    blocked_by = "lookahead"
                 elif self._kv_cap < self.config.max_concurrent_rollouts:
                     blocked_by = "kv_cap"
                 else:
@@ -1596,28 +1561,17 @@ class AsyncRolloutLoop:
             tokens = sum(len(sample.input_ids) for sample in samples)
             self._group_stats.append((tokens, time.monotonic() - group.admitted_at))
             if self._step_time.value:
-                lookahead, _, _, _ = self._token_limits()
-                step_tokens = self._step_tokens.value
                 wall_steps = np.array([wall for _, wall in self._group_stats]) / self._step_time.value
-                group_steps = np.mean([tokens for tokens, _ in self._group_stats]) / step_tokens
-                min_staleness = math.ceil(max(np.percentile(wall_steps, 90) + 1, wall_steps.mean() + group_steps + 2))
+                min_staleness = max(math.ceil(np.percentile(wall_steps, 90)), 1)
                 if min_staleness > self.config.max_staleness and not self._warned_min_staleness:
                     self._warned_min_staleness = True
                     logger.warning(
-                        f"Groups take {wall_steps.mean():.1f} training steps on average from start to queue, so their "
-                        f"samples can't all be trained within `max_staleness={self.config.max_staleness}` steps: it "
-                        f"needs at least {min_staleness}. Raise `max_staleness`, lower `num_generations`, raise "
-                        "`gradient_accumulation_steps`, or shorten the rollouts."
+                        f"One group in ten takes more than {np.percentile(wall_steps, 90):.1f} training steps from "
+                        f"start to queue, so its samples can be older than `max_staleness={self.config.max_staleness}` "
+                        f"steps when trained, and be dropped. Raise `max_staleness` to at least {min_staleness}, "
+                        "lower `num_generations`, raise `gradient_accumulation_steps`, or shorten the rollouts."
                     )
-                self._push_metrics(
-                    {
-                        "rollout/lookahead_steps": lookahead / step_tokens,
-                        "rollout/group_wall_steps_p50": float(np.percentile(wall_steps, 50)),
-                        "rollout/group_wall_steps_p90": float(np.percentile(wall_steps, 90)),
-                        "rollout/group_wall_steps_p99": float(np.percentile(wall_steps, 99)),
-                        "rollout/staleness_min_feasible": float(min_staleness),
-                    }
-                )
+                self._push_metrics({"rollout/staleness_min_feasible": float(min_staleness)})
 
             t_idle_start = time.monotonic()
 
@@ -3947,6 +3901,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
         return loss
 
     def training_step(self, model, inputs, num_items_in_batch):
+        if self.accelerator.is_main_process and self._step_microbatches == 0 and self._rollout_dataset.step_tokens:
+            self.rollout_worker.step_tokens.value = self._rollout_dataset.step_tokens
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
         self._step_microbatches += 1
@@ -3982,8 +3938,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 self._active_step_times.append(step_s - self._rollout_dataset.wait_s)
                 self.rollout_worker.step_time.value = float(np.median(self._active_step_times))
             self._rollout_dataset.wait_s = 0.0
-            if self._rollout_dataset.step_tokens:
-                self.rollout_worker.step_tokens.value = self._rollout_dataset.step_tokens
             self._rollout_dataset.step_tokens = 0
             metrics["batch/groups_per_step"].append(float(len(self._trained_groups) - self._last_groups_trained))
             self._last_groups_trained = len(self._trained_groups)

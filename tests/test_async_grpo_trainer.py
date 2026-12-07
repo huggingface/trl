@@ -4868,28 +4868,28 @@ class TestTokenAllowance(TrlTestCase):
                 loop.vllm_server_url = str(server.make_url("")).rstrip("/")
                 stop_event = asyncio.Event()
                 worker = asyncio.create_task(loop._run_loops(stop_event))
-                # The first group starts in full and fills the lookahead until the trainer consumes it
+                # The first group starts in full, alone, since no group has finished yet
                 await settled(worker, num_generations)
                 sample_tokens = len(drain()[0].input_ids)
                 group_tokens = num_generations * sample_tokens
-                # Before the step time is measured, the lookahead is `max_staleness` steps of 3/4 of a group each
+                # The default max_staleness=4 lets generation run 3 steps ahead: at half a group per step, that is room
+                # for 1.5 groups, so the worker starts 2 and stops there
                 loop._consumed_tokens.value = group_tokens
-                loop._step_tokens.value = group_tokens * 3 // 4
-                await settled(worker, 3 * num_generations)
+                loop._step_tokens.value = group_tokens // 2
+                await settled(worker, 2 * num_generations)
                 drain()
-                # Once it is measured, groups that take a small part of a step need few tokens in flight, so the
-                # lookahead is about the queue: one step plus one group, room for 2 groups
+                # At one group per step, room for 3 groups
                 loop._consumed_tokens.value = 3 * group_tokens
                 loop._step_tokens.value = group_tokens
                 loop._step_time.value = 2.0
-                await settled(worker, 2 * num_generations)
+                await settled(worker, 3 * num_generations)
                 stop_event.set()
                 await worker
                 payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-                # Groups take a small part of a step, so a sample is never older than one step plus one group
+                # Groups take a small part of a step, so any max_staleness of at least 1 is feasible
                 assert [
                     p["rollout/staleness_min_feasible"] for p in payloads if "rollout/staleness_min_feasible" in p
-                ] == [4.0, 4.0]
+                ] == [1.0, 1.0, 1.0]
 
         try:
             loop._loop.run_until_complete(run())
