@@ -5149,9 +5149,9 @@ class TestReconciler(TrlTestCase):
         if mask == [0, 0, 0]:
             assert rows == []
         else:
-            assert rows[0].completion_mask == [0, 0] + (mask if mask is not None else [1, 1, 1])
-            assert rows[0].input_ids == [1, 2, 3, 4, 5]
-            assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
+            assert rows[0].completion_mask.tolist() == [0, 0] + (mask if mask is not None else [1, 1, 1])
+            assert rows[0].input_ids.tolist() == [1, 2, 3, 4, 5]
+            assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
 
     def test_common_prefix_len(self):
         assert _common_prefix_len([1, 2, 3], [1, 2, 3]) == 3  # identical
@@ -5164,10 +5164,10 @@ class TestReconciler(TrlTestCase):
     def test_single_turn(self):
         rows = _finalize([TurnRecord([1, 2, 3], [10, 11], [-0.1, -0.2])])
         assert len(rows) == 1
-        assert rows[0].input_ids == [1, 2, 3, 10, 11]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1]
-        assert rows[0].old_log_probs == [0.0, 0.0, 0.0, -0.1, -0.2]
-        assert rows[0].sampling_mask == [[], [], [], [], []]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1]
+        assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, 0.0, 0.0, -0.1, -0.2])
+        assert rows[0].sampling_mask is None
         assert rows[0].rollout_id == "r0"
 
     def test_sampling_mask_follows_the_sampled_tokens(self):
@@ -5176,8 +5176,8 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 11, 20], [30], [-0.3], output_sampling_mask=[[30, 31, 32]])
         rows = _finalize([turn1, turn2])
         assert len(rows) == 1
-        assert rows[0].input_ids == [1, 2, 3, 10, 11, 20, 30]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1, 0, 1]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 20, 30]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 0, 1]
         assert rows[0].sampling_mask == [[], [], [], [10, 12], [11], [], [30, 31, 32]]
 
     def test_clean_chain_stays_one_row(self):
@@ -5186,9 +5186,9 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 11, 20, 21], [30, 31], [-0.3, -0.4])
         rows = _finalize([turn1, turn2])
         assert len(rows) == 1
-        assert rows[0].input_ids == [1, 2, 3, 10, 11, 20, 21, 30, 31]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1, 0, 0, 1, 1]  # prompt=0 gen=1 tool=0 gen=1
-        assert rows[0].old_log_probs == [0.0, 0.0, 0.0, -0.1, -0.2, 0.0, 0.0, -0.3, -0.4]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 20, 21, 30, 31]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 0, 0, 1, 1]  # prompt=0 gen=1 tool=0 gen=1
+        assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, 0.0, 0.0, -0.1, -0.2, 0.0, 0.0, -0.3, -0.4])
 
     def test_rewrite_forks_into_two_rows(self):
         # Turn 2's prompt rewrites turn 1's answer, so turn 2 starts a new row. Every generated token is trained in
@@ -5197,10 +5197,10 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 99, 88, 77], [30, 31, 32], [-0.2] * 3)
         rows = _finalize([turn1, turn2])
         assert len(rows) == 2
-        assert rows[0].input_ids == [1, 2, 3, 10, 11, 12, 13]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1, 1, 1]
-        assert rows[1].input_ids == [1, 2, 3, 10, 99, 88, 77, 30, 31, 32]
-        assert rows[1].completion_mask == [0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 12, 13]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 1, 1]
+        assert rows[1].input_ids.tolist() == [1, 2, 3, 10, 99, 88, 77, 30, 31, 32]
+        assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
 
     def test_reports_the_drift_of_each_fork(self):
         turn1 = TurnRecord([1, 2, 3], [10, 11, 12, 13], [-0.2] * 4)
@@ -5217,10 +5217,10 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 12], [30, 31], [-0.3, -0.4])
         rows = _finalize([turn1, turn2])
         assert len(rows) == 2
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1]
-        assert rows[1].input_ids == [1, 2, 3, 10, 12, 30, 31]
-        assert rows[1].completion_mask == [0, 0, 0, 0, 0, 1, 1]
-        assert rows[1].old_log_probs == [0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1]
+        assert rows[1].input_ids.tolist() == [1, 2, 3, 10, 12, 30, 31]
+        assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 1, 1]
+        assert rows[1].old_log_probs.tolist() == pytest.approx([0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4])
 
 
 # The vLLM server's turns, opened by Qwen3's empty thinking block: a tool call continues the loop, an answer ends it
@@ -5425,9 +5425,9 @@ class TestRolloutLoop(TrlTestCase):
         rollout, rows = _run(turns=[_FINAL])
         assert len(rows) == 1
         n = len(rollout.completion_ids)
-        assert rows[0].input_ids[-n:] == rollout.completion_ids
-        assert rows[0].completion_mask == [0] * (len(rows[0].input_ids) - n) + [1] * n
-        assert rows[0].old_log_probs[-n:] == [-0.1] * n
+        assert rows[0].input_ids[-n:].tolist() == rollout.completion_ids
+        assert rows[0].completion_mask.tolist() == [0] * (len(rows[0].input_ids) - n) + [1] * n
+        assert rows[0].old_log_probs[-n:].tolist() == pytest.approx([-0.1] * n)
         assert [m["role"] for m in rollout.completion] == ["assistant"]
         assert rollout.tool_call_count == 0 and rollout.tool_failure_count == 0
 
