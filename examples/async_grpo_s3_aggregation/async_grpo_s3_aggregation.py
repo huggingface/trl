@@ -31,7 +31,7 @@ The paper's objective for information aggregation:
   sampler's logprob) and m_t = 1[0.2 <= rho_t <= 5.0]. Here the importance mask is
   `vllm_importance_sampling_clip_min/max` = 0.2 / 5.0 and PPO clipping is off (`epsilon` = 1, `epsilon_high` = 1e9,
   so the min of the clipped and unclipped terms is rho * A). `compute_advantages` divides A_g by |T_g| (the team's
-  trained tokens) and `TeamTrainer` undoes TRL's per-micro-batch token mean and divides by |B| (the update's teams),
+  trained tokens) and `TeamTrainer` undoes TRL's token mean over the update and divides by |B| (the update's teams),
   so the loss is Eq. 3 however teams are packed into micro-batches.
 - Not implemented: the KL penalty listed for aggregation in the paper's Table 4 (coefficient and reference model are
   not published).
@@ -192,10 +192,11 @@ class TeamRolloutLoop(AsyncRolloutLoop):
 
 
 class TeamTrainer(AsyncGRPOTrainer):
-    """Eq. 3 exactly, however teams are packed into micro-batches. TRL divides each micro-batch's loss sum by its
-    trained tokens and by `gradient_accumulation_steps`; the advantages, already over |T_g|, are scaled back by both
-    and divided by the update's team count |B|. The Trainer fetches all of an update's micro-batches before the first
-    forward, so |B| is known then: every team gives one row per agent, so it is the update's rows over `team_agents`."""
+    """Eq. 3 exactly, however teams are packed into micro-batches. TRL divides each micro-batch's loss sum by the
+    trained tokens of the whole update (`num_items_in_batch`); the advantages, already over |T_g|, are scaled back by
+    it and divided by the update's team count |B|. The Trainer fetches all of an update's micro-batches before the
+    first forward, so |B| is known then: every team gives one row per agent, so it is the update's rows over
+    `team_agents`."""
 
     loop_cls = TeamRolloutLoop
 
@@ -207,8 +208,7 @@ class TeamTrainer(AsyncGRPOTrainer):
         return batch_samples, num_items_in_batch
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        scale = inputs["global_n_tokens"][0] * self.current_gradient_accumulation_steps / self._update_teams
-        inputs = {**inputs, "advantages": inputs["advantages"] * scale}
+        inputs = {**inputs, "advantages": inputs["advantages"] * num_items_in_batch / self._update_teams}
         return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
 
 
@@ -255,7 +255,7 @@ def main() -> None:
         max_concurrent_rollouts=a.concurrent_teams,
         vllm_server_base_url=a.vllm_url,
         bf16=True,
-        gradient_checkpointing=True,
+        activation_checkpointing=True,
         logging_steps=1,
         save_strategy="steps",
         save_steps=10,

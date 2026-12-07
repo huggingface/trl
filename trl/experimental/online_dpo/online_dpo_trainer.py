@@ -276,6 +276,8 @@ class OnlineDPOTrainer(_BaseTrainer):
                     reward_processing_class_i.pad_token = reward_processing_class_i.eos_token
                 # Set pad token ID on reward model config
                 reward_func.config.get_text_config().pad_token_id = reward_processing_class_i.pad_token_id
+                # The reward model only scores, so it doesn't need a KV cache
+                reward_func.config.get_text_config().use_cache = False
             self.reward_processing_classes.append(reward_processing_class_i)
 
         # Handle reward_weights

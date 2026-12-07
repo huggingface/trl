@@ -1218,7 +1218,7 @@ class GRPOConfig(_BaseConfig):
                 "`vllm_importance_sampling_cap` is deprecated and will be removed in v2.0.0. "
                 "Use `vllm_importance_sampling_clip_max` instead.",
                 FutureWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
             self.vllm_importance_sampling_clip_max = self.vllm_importance_sampling_cap
 

@@ -641,7 +641,7 @@ class GOLDConfig(SFTConfig):
                 f"`num_generations={self.num_generations}` with `lmbda={self.lmbda}` means off-policy batches include "
                 f"{self.num_generations} copies of each sample; consider `lmbda=1.0` when `num_generations > 1`.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
         # Validate ULD parameters
