@@ -25,7 +25,7 @@ from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
-from transformers import AutoConfig, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -1436,6 +1436,50 @@ class TestDistillationTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_train_trims_completion_padding_per_batch(self):
+        # Completions of many lengths in one generation batch: its rows are ordered by length, so each batch cut from
+        # it holds similar lengths and is padded to its own longest one only
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            gradient_accumulation_steps=2,  # 2 batches cut from each generation batch
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            pad_to_multiple_of=None,
+            max_steps=2,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        def fake_generate(input_ids, **kwargs):
+            # The i-th completion ends with EOS at position i: 6 different lengths in each generation batch
+            completion_ids = torch.full((input_ids.shape[0], 8), 10, device=input_ids.device)
+            for i in range(input_ids.shape[0]):
+                completion_ids[i, i] = trainer.eos_token_ids[0]
+            return torch.cat([input_ids, completion_ids], dim=-1)
+
+        with (
+            patch.object(trainer.model, "generate", side_effect=fake_generate),
+            patch.object(DistillationTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss,
+        ):
+            trainer.train()
+
+        lengths = []
+        for call in compute_loss.call_args_list:
+            completion_mask = call.args[1]["completion_mask"]
+            assert completion_mask[:, -1].any()  # the last column is not padding in every row
+            lengths.append(completion_mask.sum(1).tolist())
+        for step in range(2):  # one generation batch of 2 batches per optimizer step
+            step_lengths = lengths[2 * step] + lengths[2 * step + 1]
+            assert step_lengths == sorted(step_lengths)  # the rows of an optimizer step are ordered by length
+            assert len(set(step_lengths)) == 6  # and they are all there
+
     @require_vllm
     @require_torch_accelerator
     def test_train_vllm(self):
@@ -2759,6 +2803,14 @@ class TestDistillationTrainerVLM(TrlTestCase):
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
             # "trl-internal-testing/tiny-SmolVLMForConditionalGeneration", seems not to support bf16 properly
         ],
     )
@@ -2920,6 +2972,103 @@ class TestDistillationTrainerVLM(TrlTestCase):
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    def test_train_vlm_peft(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model=model,
+            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+        )
+
+        # Self-distillation (teacher == student) gives ~zero divergence and thus ~zero gradient, which would make
+        # the params-changed check below vacuous. Diverge the teacher so the loss — and the update — clears fp noise.
+        torch.manual_seed(0)
+        with torch.no_grad():
+            for p in trainer.teacher_models[None].parameters():
+                p.add_(0.5 * torch.randn_like(p))
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    def test_train_vlm_peft_model(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        lora_config = LoraConfig(target_modules=["q_proj", "v_proj"])
+        model = get_peft_model(model, lora_config)
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model=model,
+            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # Self-distillation (teacher == student) gives ~zero divergence and thus ~zero gradient, which would make
+        # the params-changed check below vacuous. Diverge the teacher so the loss — and the update — clears fp noise.
+        torch.manual_seed(0)
+        with torch.no_grad():
+            for p in trainer.teacher_models[None].parameters():
+                p.add_(0.5 * torch.randn_like(p))
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
