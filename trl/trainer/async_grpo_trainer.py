@@ -44,6 +44,7 @@ from itertools import chain, repeat
 from multiprocessing.queues import Queue as MPQueue
 from multiprocessing.sharedctypes import Synchronized as MPValue
 from multiprocessing.synchronize import Event as MPEvent
+from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
 import numpy as np
@@ -57,7 +58,14 @@ from packaging.version import Version
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
-from transformers import AttentionInterface, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
+from transformers import (
+    AttentionInterface,
+    AutoConfig,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    TrainerCallback,
+)
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.masking_utils import AttentionMaskInterface
@@ -356,6 +364,12 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
 
 
 TREE_ATTENTION = "tree_fa3"
+
+
+def tree_attn_implementation(config) -> str:
+    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
+    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
+    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
 
 @cache
@@ -983,7 +997,8 @@ class AsyncRolloutLoop:
             self.tools = tools
 
         # `add_response_schema` sets the response template (transformers >= 5.13) or legacy schema for known chat
-        # templates, so tool calls can be parsed. Skip if one is already set; warn if it's a migratable legacy schema.
+        # templates, so tool calls can be parsed. Skip if one is already set (`AsyncGRPOTrainer` warns about a legacy
+        # schema, since this loop is built in the rollout process)
         has_template = getattr(processing_class, "response_template", None) is not None
         has_schema = getattr(processing_class, "response_schema", None) is not None
         if not has_template and not has_schema:
@@ -993,13 +1008,6 @@ class AsyncRolloutLoop:
                 # Only tool calls need a parser: without tools, turns of an unknown template are decoded as plain text
                 if self.tools:
                     raise
-        elif has_schema and not has_template and _SUPPORTS_RESPONSE_TEMPLATE:
-            warnings.warn(
-                "The tokenizer has a legacy `response_schema` set but no `response_template`. The installed "
-                "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
-                "support will eventually be removed. See the Transformers response-parsing docs.",
-                FutureWarning,
-            )
 
         # The reward a rollout carries in `Rollout.reward` is the last reward column, set by a `generate_one` that
         # scores its own rollouts. The built-in `generate_one` leaves it at `None`.
@@ -1077,10 +1085,10 @@ class AsyncRolloutLoop:
         processed log-probabilities: raw log-probabilities describe the unmodified policy, so they give the wrong
         importance ratios and centering weights.
 
-        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config) and
-        `--enable-scale-out` (the endpoint that returns the set). Checked once up front: without them the first rollout
-        would fail on a route that does not exist, after retrying it for minutes. An older vLLM cannot return the set
-        at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
+        With top-k/top-p, replay takes vLLM >= 0.28 started with `--return-sampling-mask` (recorded in its config),
+        plus `--enable-scale-out` from vLLM 0.30 (the endpoint that returns the set). Checked once up front: without
+        them the first rollout would fail on a route that does not exist, after retrying it for minutes. An older vLLM
+        cannot return the set at all, so it keeps the full-vocabulary normalization, with a warning about the bias.
         """
         if self.config.temperature != 1.0 or self.sampling_replay:
             async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
@@ -1113,8 +1121,8 @@ class AsyncRolloutLoop:
         if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
-                "its log-probabilities over. Start the vLLM server (>= 0.28) with "
-                "`--return-sampling-mask --enable-scale-out`."
+                "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
+                "`--enable-scale-out` from vLLM 0.30)."
             )
 
     async def setup(self) -> None:
@@ -2703,8 +2711,8 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
-def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
-    """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -2712,12 +2720,14 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
     building the manifest costs no all-gather.
     """
     is_peft = is_peft_model(model)
-    for name, param in model.named_parameters():
-        # Frozen parameters (a VLM's vision tower) never change, so they are never sent. Under PEFT the filter is
-        # inverted: the trainable parameters are the adapter tensors vLLM never sees, and it is the frozen base
-        # weights that move once the adapter has been merged into them.
-        if not is_peft and not param.requires_grad:
-            continue
+    # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+    persistent_buffers = (
+        (f"{module_name}.{name}" if module_name else name, buffer)
+        for module_name, module in model.named_modules()
+        for name, buffer in module.named_buffers(recurse=False)
+        if name not in module._non_persistent_buffers_set
+    )
+    for name, param in itertools.chain(model.named_parameters(), persistent_buffers):
         # Strip the prefixes DDP/FSDP1 and gradient checkpointing add, so the names match vLLM's
         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
         # When using PEFT, we need to recover the original parameter name
@@ -3129,15 +3139,18 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
             model_revision = model_init_kwargs.get("revision")
+            config = AutoConfig.from_pretrained(
+                model, revision=model_revision, trust_remote_code=args.trust_remote_code
+            )
             model = create_model_from_path(
                 model,
                 device_map=None,
-                attn_implementation=TREE_ATTENTION,
+                attn_implementation=tree_attn_implementation(config),
                 **model_init_kwargs,
             )
         else:
             model_revision = None
-            model.set_attn_implementation(TREE_ATTENTION)
+            model.set_attn_implementation(tree_attn_implementation(model.config))
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
@@ -3155,14 +3168,20 @@ class AsyncGRPOTrainer(_BaseTrainer):
             "mlp",
         }
         # Check tree attention compat
-        if layer_types not in (set(), {"linear_attention"}, {"conv"}, {"hybrid", "hybrid_sliding"}):
+        if layer_types not in (
+            set(),
+            {"linear_attention"},
+            {"conv"},
+            {"hybrid", "hybrid_sliding"},
+            {"linear_attention", "indexed_attention"},
+        ):
             raise ValueError(
                 f"{type(model).__name__} has {sorted(layer_types)} layers. Tree packing routes attention, "
-                "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions and Inkling 2's hybrid "
-                "layers along each sample's own path; any other recurrent or convolutional layer would scan across "
-                "samples."
+                "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions, Inkling 2's hybrid layers "
+                "and Qwen4-Exp's and Qwen4-MoE's indexed attention along each sample's own path; any other recurrent "
+                "or convolutional layer would scan across samples."
             )
-        if layer_types == {"linear_attention"} and Version(transformers.__version__) < Version("5.15.0"):
+        if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
             raise ValueError(
                 f"Tree packing of {type(model).__name__}'s linear attention layers requires transformers>=5.15.0: "
                 "before it, these layers do not call the module-level functions tree packing patches, so they would "
@@ -3174,6 +3193,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.26.0"):
+            raise ValueError(
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.26.0: "
+                "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
+                "computes along each sample's path, so its selection would read across samples."
+            )
+        recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:
             from ..kernels.tree_inkling2 import patch_tree_inkling2
 
@@ -3182,12 +3208,26 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
                     "hybrid layers tree packing routes along each sample's own path."
                 )
-        elif layer_types and not patch_tree_recurrent(model, *layer_types):
+        elif recurrent_types and not patch_tree_recurrent(model, *recurrent_types):
             raise ValueError(
-                f"{type(model).__name__}'s {sorted(layer_types)} layers don't run through the functions tree packing "
-                "patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan across "
-                "samples."
+                f"{type(model).__name__}'s {sorted(recurrent_types)} layers don't run through the functions tree "
+                "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
+                "across samples."
             )
+        if "indexed_attention" in layer_types:
+            from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
+
+            if not patch_tree_qwen4_exp(model):
+                raise ValueError(
+                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
+                    "indexed attention layers tree packing routes along each sample's own path."
+                )
+        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
+        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
+        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
+        if self.explicit_attention_mask:
+            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
+            torch.backends.cuda.enable_cudnn_sdp(False)
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
@@ -3326,6 +3366,19 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
                 )
 
+        # The rollout loop sets a response template when none is set, but keeps a legacy `response_schema`: warn here,
+        # in the user's process, if it can be migrated
+        has_template = getattr(processing_class, "response_template", None) is not None
+        has_schema = getattr(processing_class, "response_schema", None) is not None
+        if has_schema and not has_template and _SUPPORTS_RESPONSE_TEMPLATE:
+            warnings.warn(
+                "The tokenizer has a legacy `response_schema` set but no `response_template`. The installed "
+                "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
+                "support will eventually be removed. See the Transformers response-parsing docs.",
+                FutureWarning,
+                stacklevel=2,
+            )
+
         # Reward functions
         if reward_funcs is None:
             reward_funcs = []
@@ -3410,6 +3463,16 @@ class AsyncGRPOTrainer(_BaseTrainer):
             callbacks=callbacks,
             optimizers=optimizers,
         )
+
+        # With several GPUs visible and no distributed launcher, `Trainer` wraps the model in `nn.DataParallel`, whose
+        # replicas would all run the forward bound to the original model. Checked after `Trainer.__init__`, which sets
+        # `n_gpu` to 1 for a model split across devices with `device_map`.
+        if args.n_gpu > 1:
+            raise ValueError(
+                f"{type(self).__name__} does not support `nn.DataParallel`, which `Trainer` uses when several GPUs are "
+                "visible to a single process. Launch the script with `accelerate launch` or `torchrun`, or make a "
+                "single GPU visible with `CUDA_VISIBLE_DEVICES`."
+            )
 
         # Add tags to the model
         self.model.add_model_tags(self._tag_names)
@@ -3631,6 +3694,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             )
         )
 
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        batch_samples, _ = super().get_batch_samples(epoch_iterator, num_batches, device)
+        # The trained tokens of the whole accumulation window, across processes: the loss is normalized by it, so every
+        # token of an optimizer step weighs the same. Each micro-batch carries its own count, repeated per rank, so
+        # every rank sums the same total without communicating.
+        num_items_in_batch = sum((batch["global_n_tokens"][0] for batch in batch_samples), torch.tensor(0.0))
+        return batch_samples, num_items_in_batch.to(device)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         mask_bool = inputs["attention_mask"].bool()
         selected = inputs["token_index"] >= 0
@@ -3658,6 +3729,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
+        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3666,6 +3738,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             score_ids=sampler_ids,
             fused_lm_head=True,
             **router_kwargs,
+            **mask_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
@@ -3698,14 +3771,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
             per_token_loss2 = coef_2 * advantages
             per_token_loss = -torch.min(per_token_loss1, per_token_loss2) * ~is_masked
 
-        # DDP/FSDP averages gradients across ranks (world_size). To get correct per-token normalization we scale by
-        # 1/tokens_per_rank = world_size / global_n_tokens, so after DDP averaging the effective scale is 1/global_n_tokens.
-        loss = per_token_loss.sum()
-        global_n_tokens = inputs["global_n_tokens"][0]
-        world_size = self.accelerator.num_processes
-        tokens_per_rank = (global_n_tokens / world_size).clamp(min=1.0)
-        loss = loss / tokens_per_rank.to(torch.float32)
-        loss = loss / self.current_gradient_accumulation_steps
+        # `num_items_in_batch` counts the trained tokens of the whole accumulation window across processes (a direct
+        # call on one micro-batch is its own window), and DDP/FSDP averages gradients across processes, so every token
+        # of the step weighs 1/num_items_in_batch
+        if num_items_in_batch is None:
+            num_items_in_batch = inputs["global_n_tokens"][0]
+        normalizer = num_items_in_batch.clamp(min=1.0) / self.accelerator.num_processes
+        loss = per_token_loss.sum() / normalizer
 
         # The policy loss above is scaled for gradient accumulation (HF auto-scaling is off here), so scale aux too
         if self.aux_loss_enabled:
@@ -3794,7 +3866,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
             if self.aux_loss_enabled:
                 gathered_aux = self.accelerator.reduce(aux_loss.detach().to(torch.float32), reduction="sum")
-                self._metrics["train"]["aux_loss"].append((gathered_aux / world_size).item())
+                self._metrics["train"]["aux_loss"].append((gathered_aux / self.accelerator.num_processes).item())
 
         # Per-step accounting, accumulated across the micro-batches of one optimizer step and flushed in
         # `training_step`. The counts are batch-wide (the collator broadcasts one value per rank), so they are read off
@@ -3803,7 +3875,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         n_forward_tokens = float(inputs["global_n_forward_tokens"][0])
         mean_seq_len = float(inputs["mean_seq_len"][0])
         self._step_forward_tokens += n_forward_tokens
-        self._step_trained_tokens += float(global_n_tokens)
+        self._step_trained_tokens += float(inputs["global_n_tokens"][0])
         self._step_seq_len_weighted += mean_seq_len * n_forward_tokens
         self._step_samples += n_forward_tokens / mean_seq_len
         self._step_forward_s += self._last_forward_time_s
@@ -4071,6 +4143,11 @@ class AsyncGRPOTrainer(_BaseTrainer):
             config.save_pretrained(output_dir)
 
     def _save_checkpoint(self, model, trial):
+        if self.args.hub_model_id is None:
+            model_name = Path(self.args.output_dir).name
+        else:
+            model_name = self.args.hub_model_id.split("/")[-1]
+        self.create_model_card(model_name=model_name)
         if self.accelerator.is_main_process:
             checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
             checkpoint_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
