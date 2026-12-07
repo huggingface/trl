@@ -325,6 +325,7 @@ def main() -> None:
         temperature=args.temperature,
         top_p=1.0,
         top_k=-1,
+        score_centering=False,
         chat_template_kwargs={"enable_thinking": False},
         max_concurrent_rollouts=args.max_concurrent_rollouts,
         max_staleness=args.max_staleness,

@@ -148,10 +148,10 @@ def make_loop(vllm_server_url):
         config_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in config_fields}
         config_kwargs.setdefault("temperature", 0.8)
         config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
+        config_kwargs.setdefault("score_centering", False)
         config = AsyncGRPOConfig(
             max_completion_length=32,
             max_concurrent_rollouts=8,
-            score_centering=False,
             report_to="none",
             **config_kwargs,
         )
@@ -239,6 +239,7 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
             num_generations=2,
             max_steps=1,
             temperature=0.8,
+            score_centering=False,
             vllm_server_base_url=vllm_server_url,
             report_to="none",
         ),
@@ -258,6 +259,11 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
     with pytest.raises(ValueError, match="candidate set"):
         make_loop(top_p=0.95, top_k=512)
+
+
+def test_loop_owning_capture_rejects_score_centering(make_loop):
+    with pytest.raises(ValueError, match="score_centering=False"):
+        make_loop(score_centering=True)
 
 
 @pytest.mark.parametrize("temperature", [0.3, 0.8, 1.2])
