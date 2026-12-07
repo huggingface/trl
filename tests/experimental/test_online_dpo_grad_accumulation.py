@@ -80,29 +80,49 @@ class TestOnlineDPOGradientAccumulation(TrlTestCase):
             # adapter disabled), so the two calls of a step can be told apart by their order.
             if "policy" not in captured:
                 captured["policy"] = logprobs.detach()
+                captured["completion_ids"] = completion_ids.detach()
                 captured["completion_mask"] = completion_mask.detach()
             else:
                 captured["reference"] = logprobs.detach()
             return logprobs
 
-        def raw_loss_of_step(beta):
+        def raw_loss_of_step(trainer):
             logprobs = captured.pop("policy")
             ref_logprobs = captured.pop("reference")
+            completion_ids = captured["completion_ids"]
             completion_mask = captured["completion_mask"]
             batch_size = logprobs.shape[0] // 2
 
+            # `training_step` does not take the first completion of a pair as the chosen one: it ranks the
+            # two by reward and reorders both logprobs and the mask accordingly. Rebuild the same ordering,
+            # otherwise the reconstructed loss belongs to a different pair.
+            completions = trainer.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+            rewards = trainer._calculate_rewards_from_functions(
+                prompts=[""] * completion_ids.shape[0],
+                completions=completions,
+                completion_ids_list=[ids.tolist() for ids in completion_ids],
+            )
+            first_half, second_half = rewards.split(batch_size)
+            prefers_first = first_half >= second_half
+            batch_range = torch.arange(batch_size, device=logprobs.device)
+            chosen = batch_range + (~prefers_first * batch_size)
+            rejected = batch_range + (prefers_first * batch_size)
+            order = torch.cat((chosen, rejected))
+
             padding_mask = ~completion_mask.bool()
-            logprobs_sum = (logprobs * ~padding_mask).sum(1)
-            ref_logprobs_sum = (ref_logprobs * ~padding_mask).sum(1)
-            chosen, rejected = torch.split(logprobs_sum, batch_size)
+            logprobs_sum = (logprobs[order] * ~padding_mask[order]).sum(1)
+            ref_logprobs_sum = (ref_logprobs[order] * ~padding_mask[order]).sum(1)
+            chosen_logprobs, rejected_logprobs = torch.split(logprobs_sum, batch_size)
             ref_chosen, ref_rejected = torch.split(ref_logprobs_sum, batch_size)
 
-            logits = (chosen - rejected) - (ref_chosen - ref_rejected)
-            return -F.logsigmoid(beta * logits).mean().item()
+            logits = (chosen_logprobs - rejected_logprobs) - (ref_chosen - ref_rejected)
+            if trainer.args.loss_type == "sigmoid":
+                return -F.logsigmoid(trainer.beta * logits).mean().item()
+            return ((logits - 1 / (2 * trainer.beta)) ** 2).mean().item()
 
         def recording_backward(tensor, *args, **kwargs):
             # `tensor` is the loss the trainer decided to backprop; rebuild what it was before scaling.
-            raw = raw_loss_of_step(recording_backward.beta)
+            raw = raw_loss_of_step(recording_backward.trainer)
             records.append((tensor.detach().mean().item(), raw))
             return original_backward(tensor, *args, **kwargs)
 
@@ -120,7 +140,7 @@ class TestOnlineDPOGradientAccumulation(TrlTestCase):
             processing_class=self.tokenizer,
             reward_processing_classes=self.reward_tokenizer,
         )
-        recording_backward.beta = trainer.beta
+        recording_backward.trainer = trainer
 
         OnlineDPOTrainer._forward = spy_forward
         torch.Tensor.backward = recording_backward
