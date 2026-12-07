@@ -470,9 +470,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
-    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
-    version, otherwise they run unchanged.
+    `select_compression_indices`, or `score_and_select_compression_indices` which also scores them, and their n-gram
+    embedding shifts through its `_shift_right_ignore_eos` method. The functions of the model's family are wrapped:
+    given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -486,6 +486,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
     from ..kernels.tree_indexed_attention import (
         tree_prepare_compression_groups,
+        tree_score_and_select_compression_indices,
         tree_select_compression_indices,
         tree_shift_right_ignore_eos,
     )
@@ -515,6 +516,8 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         tree_ops = mamba2
     elif layer_type == "indexed_attention" and all(name in names for name in indexed_attention):
         tree_ops = indexed_attention
+        if "score_and_select_compression_indices" in names:  # the scoring of Qwen4-Exp and Qwen4-MoE
+            tree_ops = {**tree_ops, "score_and_select_compression_indices": tree_score_and_select_compression_indices}
         # The n-gram embedding of Qwen4-Exp and Qwen4-MoE
         ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
         if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
