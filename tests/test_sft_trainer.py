@@ -24,6 +24,7 @@ from packaging.version import Version
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
     AutoTokenizer,
     BitsAndBytesConfig,
     TrainingArguments,
@@ -59,13 +60,6 @@ if is_peft_available():
         TaskType,
         get_peft_model,
     )
-
-
-_HEAD_SIZE_NOT_MULTIPLE_OF_8 = pytest.mark.xfail(
-    reason="The tiny checkpoint's attention head size is not a multiple of 8, which Flash Attention kernels need, see #6857",
-    strict=True,
-    run=Version(torch.__version__) >= Version("2.13.0"),  # torch<2.13 leaks checkpoint hooks into later tests (#8302)
-)
 
 
 class TestDataCollatorForLanguageModeling(TrlTestCase):
@@ -370,6 +364,7 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
@@ -553,6 +548,14 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
         ],
     )
     def test_train_model(self, model_id):
@@ -572,9 +575,16 @@ class TestSFTTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            # Qwen4-Exp: the QSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
-            # Assert it stays frozen.
-            if model_id == "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration" and ".indexer." in n:
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            if (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -1989,6 +1999,19 @@ class TestSFTTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_tokenize_empty_tools(self):
+        # Llama 3 templates render tool boilerplate for `tools=[]`, so an empty tool list must tokenize like no tools
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        dataset = dataset.add_column("tools", [[]] * len(dataset))
+
+        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-LlamaForCausalLM-3.2", args=training_args, train_dataset=dataset
+        )
+
+        for processed in trainer.train_dataset:
+            assert "Environment: ipython" not in trainer.processing_class.decode(processed["input_ids"])
+
     def test_train_with_eval(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
@@ -2487,6 +2510,14 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
                 id="muse-spark",
                 marks=pytest.mark.skipif(
@@ -2528,9 +2559,16 @@ class TestSFTTrainer(TrlTestCase):
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
-            # Qwen4-Exp: the QSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
-            # Assert it stays frozen.
-            elif model_id == "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration" and ".indexer." in n:
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
@@ -2556,11 +2594,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                 ],
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-LlavaForConditionalGeneration",
-                id="llava",
-                marks=_HEAD_SIZE_NOT_MULTIPLE_OF_8,
-            ),
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param(
                 "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
@@ -2607,6 +2641,21 @@ class TestSFTTrainer(TrlTestCase):
                     pytest.mark.xfail(
                         raises=ValueError,
                         reason="Qwen4-Exp doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.26.0"),
+                        reason="Qwen4 models were introduced in transformers-5.26.0",
+                    ),
+                    pytest.mark.xfail(
+                        raises=ValueError,
+                        reason="Qwen4 doesn't support Flash Attention yet (huggingface/transformers#51369)",
                         strict=True,
                     ),
                 ],
@@ -2667,9 +2716,16 @@ class TestSFTTrainer(TrlTestCase):
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
-            # Qwen4-Exp: the QSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
-            # Assert it stays frozen.
-            elif model_id == "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration" and ".indexer." in n:
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
@@ -2713,7 +2769,7 @@ class TestSFTTrainer(TrlTestCase):
     @pytest.mark.xfail(
         Version(transformers.__version__) < Version("4.57.0"),
         reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
-        strict=False,
+        strict=True,
     )
     @require_vision
     def test_train_vlm_multi_image(self, model_id):
@@ -2723,7 +2779,7 @@ class TestSFTTrainer(TrlTestCase):
 
         training_args = SFTConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            per_device_train_batch_size=2,  # so that batches mix text-only and image+text examples
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             report_to="none",
@@ -2827,6 +2883,87 @@ class TestSFTTrainer(TrlTestCase):
         assert batch["input_ids"].shape[1] % 128 == 0
         trainer.train()
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    @require_vision
+    def test_train_vlm_peft(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+        ],
+    )
+    @require_peft
+    @require_vision
+    def test_train_vlm_peft_model(self, model_id):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
+        lora_config = LoraConfig(target_modules=["q_proj", "v_proj"])
+        model = get_peft_model(model, lora_config)
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed and the base model params have not changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n in base_param_names:  # We expect the base model params to be the same
+                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",

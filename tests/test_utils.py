@@ -1571,6 +1571,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
     pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
     pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+    pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
     pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
     pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
     pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
@@ -1583,7 +1584,7 @@ class TestAddFusedLMHead:
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_masked_labels(self, device):
         """Positions labelled `-100` are zero and the others match an unmasked run."""
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM").to(device)
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
         add_fused_lm_head(model, outputs=("log_probs", "entropy"))
         input_ids = torch.randint(0, model.config.vocab_size, (4, 16), device=device)
         labels = input_ids.masked_fill(torch.arange(16, device=device) < 8, -100)
@@ -1602,7 +1603,7 @@ class TestAddFusedLMHead:
     def test_support_ids_masked_labels(self, device):
         """With `support_ids`, valid positions are normalized over their support, and masked ones stay zero."""
         torch.manual_seed(0)
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM").to(device)
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
         add_fused_lm_head(model)
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=device)
         labels = input_ids.masked_fill(torch.arange(16, device=device) < 8, -100)
@@ -1623,7 +1624,9 @@ class TestAddFusedLMHead:
 
     def test_outputs(self):
         """Only the requested per-token fields are computed; the others are `None`."""
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM").to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=torch_device
+        )
         add_fused_lm_head(model, outputs=("log_probs", "is_top1"))
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=torch_device)
 
@@ -1634,7 +1637,9 @@ class TestAddFusedLMHead:
 
     def test_shift_labels(self):
         """Pre-shifted `shift_labels` score the same tokens as `labels`, without shifting."""
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM").to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=torch_device
+        )
         add_fused_lm_head(model, outputs=("log_probs", "entropy"))
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=torch_device)
         shift_labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
@@ -1649,7 +1654,7 @@ class TestAddFusedLMHead:
     # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_all_masked_labels_backward(self, device):
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM").to(device)
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
         add_fused_lm_head(model)
         input_ids = torch.randint(0, model.config.vocab_size, (2, 8), device=device)
 
@@ -1661,7 +1666,9 @@ class TestAddFusedLMHead:
         assert model.lm_head.weight.grad.count_nonzero() == 0
 
     def test_generate_unchanged(self):
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM").to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=torch_device
+        )
         input_ids = torch.randint(0, model.config.vocab_size, (2, 6), device=torch_device)
         expected = model.generate(input_ids, max_new_tokens=8, do_sample=False)
 
@@ -1670,8 +1677,9 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(model.generate(input_ids, max_new_tokens=8, do_sample=False), expected)
 
     def test_log_sum_sq_probs(self):
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32)
-        model = model.to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=torch_device)
         logits = model(input_ids=input_ids).logits[:, :-1]
         expected = torch.logsumexp(2 * logits, dim=-1) - 2 * torch.logsumexp(logits, dim=-1)
@@ -1683,8 +1691,9 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out["log_sum_sq_probs"], expected, rtol=1e-5, atol=1e-5)
 
     def test_output_multiplier(self):
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32)
-        model = model.to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
         model.config.output_multiplier = 0.5
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=torch_device)
         logps = (model(input_ids=input_ids).logits[:, :-1] * 0.5).log_softmax(-1)
@@ -1748,8 +1757,9 @@ class TestAddFusedLMHead:
 
     def test_cast_lm_head_to_fp32(self):
         """Under bf16 autocast, the projection runs in fp32 and matches an fp32 projection of the same hidden states."""
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32)
-        model = model.to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
         add_fused_lm_head(model, cast_lm_head_to_fp32=True)
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device=torch_device)
 
@@ -1800,8 +1810,8 @@ class TestAddFusedLMHead:
     def test_aux_loss_without_experts(self):
         """Hybrid checkpoints without experts (e.g. granite-4.0-h-350m) return no router logits: the aux loss is 0."""
         model = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", dtype=torch.float32
-        ).to(torch_device)
+            "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
         input_ids = torch.randint(0, model.config.vocab_size, (2, 12), device=torch_device)
 
         add_fused_lm_head(model)
@@ -1839,7 +1849,7 @@ class TestAddFusedLMHead:
     )
     @pytest.mark.parametrize("temperature", [1.0, 0.7])
     def test_forward(self, model_id, temperature):
-        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=torch_device)
         model.eval()
 
         B, S = 2, 8
@@ -1877,7 +1887,10 @@ class TestAddFusedLMHead:
                         reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
                     ),
                     pytest.mark.xfail(
-                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
                     ),
                 ],
             ),
@@ -1890,7 +1903,10 @@ class TestAddFusedLMHead:
                         reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
                     ),
                     pytest.mark.xfail(
-                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
                     ),
                 ],
             ),
@@ -1950,7 +1966,10 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
                 reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
             ),
             pytest.mark.xfail(
-                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                Version(transformers.__version__) < Version("5.24.0"),
+                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                "transformers-5.24.0 (huggingface/transformers#50595)",
+                strict=True,
             ),
         ],
     ),
@@ -1963,7 +1982,10 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
                 reason="DeepseekV3 SDPA attention is broken in transformers < 5.0.0",
             ),
             pytest.mark.xfail(
-                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16 (see transformers#50594)"
+                Version(transformers.__version__) < Version("5.24.0"),
+                reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                "transformers-5.24.0 (huggingface/transformers#50595)",
+                strict=True,
             ),
         ],
     ),
@@ -2029,6 +2051,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
     pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
     pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+    pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
     pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
     pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
     pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
@@ -2121,6 +2144,14 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         marks=pytest.mark.skipif(
             Version(transformers.__version__) < Version("5.16.0"),
             reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+        ),
+    ),
+    pytest.param(
+        "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+        id="qwen4-moe",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.26.0"),
+            reason="Qwen4 models were introduced in transformers-5.26.0",
         ),
     ),
     pytest.param(
@@ -2239,7 +2270,8 @@ class TestAddFusedLMHeadLoss:
             ref_grad = ref_param.grad
             assert (chunked_grad is None) == (ref_grad is None), f"grad presence mismatch on model.{name}"
             if ref_grad is not None:
-                atol = 1e-4 * ref_grad.abs().max().item()
+                # Hub Mamba kernels amplify the rounding difference of the fused loss (#8726)
+                atol = 1e-3 * ref_grad.abs().max().item()
                 torch.testing.assert_close(
                     chunked_grad, ref_grad, atol=atol, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
                 )
@@ -2288,6 +2320,14 @@ class TestAddFusedLMHeadLoss:
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.16.0"),
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
         ],
@@ -2340,8 +2380,9 @@ class TestAddFusedLMHeadLoss:
             ref_grad = ref_param.grad
             assert (chunked_grad is None) == (ref_grad is None), f"grad presence mismatch on model.{name}"
             if ref_grad is not None:
+                # Hub linear attention kernels amplify the rounding difference of the fused loss (#8726)
                 torch.testing.assert_close(
-                    chunked_grad, ref_grad, atol=1e-5, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
+                    chunked_grad, ref_grad, atol=1e-4, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
                 )
 
     def test_forward_without_fused_lm_head_matches_reference(self):

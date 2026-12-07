@@ -110,7 +110,7 @@ $$
 where  \\(\text{clip}(\cdot, 1 - \epsilon, 1 + \epsilon) \\) ensures that updates do not deviate excessively from the reference policy by bounding the policy ratio between  \\( 1 - \epsilon \\) and  \\( 1 + \epsilon \\).
 When  \\( \mu = 1 \\) (default in TRL), the clipped surrogate objective simplifies to the original objective.
 
-#### Loss Types
+#### Loss types
 
 Several formulations of the objective have been proposed in the literature. Initially, the objective of GRPO was defined as follows:
 
@@ -282,7 +282,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
 For more information, see [Speeding up training with vLLM](speeding_up_training#vllm-for-fast-generation-in-online-methods).
 
 
-#### Dealing with the Training-Inference Mismatch
+#### Dealing with the training-inference mismatch
 While vLLM greatly accelerates inference, it also decouples the inference engine from the training engine. In theory these engines are mathematically identical, in practice however they can produce different outputs due to precision effects and hardware specific optimizations. This divergence reflects the different optimization objectives of the two systems. Inference engines aim to maximize sampling throughput, typically measured in tokens per second, while maintaining acceptable sampling fidelity. Training frameworks instead focus on numerical stability and precision for gradient computation, often using higher precision formats like FP32 for master weights and optimizer states. These differing priorities and constraints introduce an inevitable, albeit subtle, mismatch between training and inference.
 
 This mismatch leads to a biased gradient update which has been observed to destabilize training ([[1]](https://fengyao.notion.site/off-policy-rl)[[2]](https://yingru.notion.site/When-Speed-Kills-Stability-Demystifying-RL-Collapse-from-the-Training-Inference-Mismatch-271211a558b7808d8b12d403fd15edda)[[3]](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/#true-on-policy-rl)[[4]](https://huggingface.co/papers/2510.26788)[[5]](https://huggingface.co/papers/2510.18855)). For simplicity, consider the REINFORCE policy gradient:
@@ -341,7 +341,7 @@ training_args = GRPOConfig(
 
 For a full training example, see [`examples/grpo_continuous_batching/grpo_continuous_batching.py`](https://github.com/huggingface/trl/blob/main/examples/grpo_continuous_batching/grpo_continuous_batching.py).
 
-### GRPO at scale: train a 70B+ Model on multiple nodes
+### GRPO at scale: train a 70B+ model on multiple nodes
 
 When training large models like **Qwen2.5-72B**, you need several key optimizations to make the training efficient and scalable across multiple GPUs and nodes. These include:
 
@@ -703,11 +703,11 @@ Typical language models have per-token entropies of 2–10 nats, so the default 
 
 When `use_adaptive_entropy=True`, the current entropy coefficient `entropy_coef` is saved alongside each checkpoint and restored on resume, so training is fully resumable.
 
-### Rapid Experimentation for GRPO
+### Rapid experimentation for GRPO
 
 RapidFire AI is an open-source experimentation engine that sits on top of TRL and lets you launch multiple GRPO configurations at once, even on a single GPU. Instead of trying configurations sequentially, RapidFire lets you **see all their learning curves earlier, stop underperforming runs, and clone promising ones with new settings in flight** without restarting. For more information, see [RapidFire AI Integration](rapidfire_integration).
 
-## Agent Training
+## Agent training
 
 GRPO supports **agent training**: the model calls tools during generation and learns from the outcome.
 
@@ -718,7 +718,7 @@ They compose — you can pass standalone `tools` alongside an `environment_facto
 
 ### Tools
 
-The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent:
+The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent. The async tool calls of all the completions run concurrently, so a slow tool (a remote API, for example) costs its latency once per turn rather than once per completion:
 
 ```python
 from trl import GRPOTrainer
@@ -947,7 +947,7 @@ trainer.train()
 
 The reward function still receives every example's environment through `reward_kwargs["environments"]`, so it can branch on the environment type (e.g. `isinstance(env, CodingEnv)`). Environment instances are reused across steps (reset between episodes), so an expensive `__init__` is paid once rather than every step. The `environment` field is consumed by the trainer and is **not** forwarded to `reset`.
 
-### Multimodal Tool Responses
+### Multimodal tool responses
 
 Tools can return images alongside text by returning a list of content blocks. This is useful for VLM agent training where the tool provides visual feedback (e.g., screenshots, plots, camera captures).
 
@@ -967,7 +967,7 @@ def take_screenshot() -> list:
 
 The returned images are automatically injected into the conversation and passed to the VLM for subsequent generation turns.
 
-### Supported Models
+### Supported models
 
 Tested with:
 
@@ -989,7 +989,7 @@ Tested with:
 > [!TIP]
 > Compatibility with all LLMs is not guaranteed. If you believe a model should be supported, feel free to open an issue on GitHub — or better yet, submit a pull request with the required changes.
 
-### Environment Integrations
+### Environment integrations
 
 All environments plug into the same `environment_factory` slot, so they are interchangeable at the TRL level — pick the one whose ecosystem fits your task:
 
@@ -997,13 +997,12 @@ All environments plug into the same `environment_factory` slot, so they are inte
 |---|---|---|
 | [OpenEnv](openenv) | The open environment standard (Gymnasium-style API, served over WebSocket or containerised execution), backed by Hugging Face and the community. | You're using a ready-made OpenEnv environment from the Hub, or defining your own against the open standard (e.g. Wordle, Sudoku, Catch). |
 | [OpenReward](openreward) | An integration with ORS-speaking environments (the [openreward.ai](https://openreward.ai) catalog or your own ORS server); tasks **and** rewards are served over HTTP. | You want to train against an ORS environment: the catalog (e.g. `Eigent/SETA`), one you self-host on your own infra, or a local server you're developing. |
-| [Harbor](harbor) | An integration with Harbor task suites: each task is an instruction, a real sandbox image (`docker`, `e2b`, ...), and an in-sandbox verifier. | You want to train against a Harbor task suite: a tree of tasks, each a self-contained sandbox plus verifier (e.g. a data-analysis agent that explores files in a sandbox and writes an answer a grader checks). |
 
-## Training Vision Language Models
+## Training vision language models
 
 GRPO supports training Vision-Language Models (VLMs) on multimodal datasets containing both text and images.
 
-### Supported Models
+### Supported models
 
 Tested with:
 
@@ -1016,7 +1015,7 @@ Tested with:
 > [!TIP]
 > Compatibility with all VLMs is not guaranteed. If you believe a model should be supported, feel free to open an issue on GitHub — or better yet, submit a pull request with the required changes.
 
-### Quick Start
+### Quick start
 
 Use [grpo\_vlm.py](https://github.com/huggingface/trl/blob/main/examples/grpo_visual_math/grpo_visual_math.py) to fine-tune a VLM. Example command for training on [`lmms-lab/multimodal-open-r1-8k-verified`](https://huggingface.co/datasets/lmms-lab/multimodal-open-r1-8k-verified):
 
@@ -1035,14 +1034,14 @@ torchrun --nproc_per_node 8 examples/grpo_visual_math/grpo_visual_math.py \
   --log_completions
 ```
 
-### Configuration Tips
+### Configuration tips
 
 - Use LoRA on vision-language projection layers
 - Enable 4-bit quantization to reduce memory usage
 - VLMs are memory-intensive — start with smaller batch sizes
 - Most models are compatible with vLLM (`server` and `colocate` modes)
 
-### Dataset Format
+### Dataset format
 
 Each training sample should include:
 
