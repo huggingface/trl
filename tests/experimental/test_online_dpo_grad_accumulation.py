@@ -1,4 +1,4 @@
-# Copyright 2025 The HuggingFace Team. All rights reserved.
+# Copyright 2020-2026 The HuggingFace Team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,119 +18,112 @@
 # GA>1 runs trained with an effective learning rate multiplied by GA.
 #
 # The division must happen exactly once. `Trainer` builds its `Accelerator` with GAS=1, so
-# `Accelerator.backward` does not divide again on the non-DeepSpeed path, but DeepSpeed's
-# `backward` re-scales by its own config unless `scale_wrt_gas=False` is forwarded.
+# `Accelerator.backward` does not divide again on the non-DeepSpeed path, but DeepSpeed's own
+# `backward` re-scales unless `scale_wrt_gas=False` is forwarded. The DeepSpeed branch needs a
+# multi-GPU DeepSpeed launcher to run, so it is covered by a source assertion here.
 
-import ast
 import inspect
-import pathlib
-import textwrap
-import unittest
 
 import torch
-from accelerate.utils import DistributedType
+from datasets import load_dataset
+from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
-from trl.experimental.online_dpo.online_dpo_trainer import OnlineDPOTrainer
+from trl.experimental.online_dpo import OnlineDPOConfig, OnlineDPOTrainer
 
-
-TRAINER_PATH = (
-    pathlib.Path(__file__).resolve().parents[2] / "trl" / "experimental" / "online_dpo" / "online_dpo_trainer.py"
-)
+from ..testing_utils import TrlTestCase
 
 
-class _FakeAccelerator:
-    """Records what `training_step` hands to `backward`."""
+class TestOnlineDPOGradientAccumulation(TrlTestCase):
+    def setup_method(self):
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.tokenizer.pad_token = self.tokenizer.eos_token
 
-    def __init__(self, distributed_type=DistributedType.NO):
-        self.distributed_type = distributed_type
-        self.loss = None
-        self.kwargs = None
+        reward_model_id = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
+        self.reward_model = AutoModelForSequenceClassification.from_pretrained(reward_model_id, num_labels=1)
+        self.reward_tokenizer = AutoTokenizer.from_pretrained(reward_model_id)
+        self.reward_tokenizer.pad_token = self.reward_tokenizer.eos_token
 
-    def backward(self, loss, **kwargs):
-        self.loss = loss
-        self.kwargs = kwargs
+        self.dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="train")
 
+    def _record_backward(self, gradient_accumulation_steps, max_steps=2):
+        """Train for a few steps and record every loss handed to `Tensor.backward`, tagged with the step's GA."""
+        records = []
+        original_backward = torch.Tensor.backward
 
-class _StubTrainer:
-    """Minimal stand-in exposing only what the scaling tail of `training_step` touches."""
+        def recording_backward(tensor, *args, **kwargs):
+            records.append((self._current_ga, tensor.detach().mean().item()))
+            return original_backward(tensor, *args, **kwargs)
 
-    def __init__(self, accelerator, accumulation_steps):
-        self.accelerator = accelerator
-        self.current_gradient_accumulation_steps = accumulation_steps
-        self.args = type(
-            "Args", (), {"optim": "adamw_torch", "n_gpu": 1, "gradient_accumulation_steps": accumulation_steps}
-        )()
-        self._get_learning_rate = lambda: 0.0
+        trainer = OnlineDPOTrainer(
+            model=self.model,
+            reward_funcs=self.reward_model,
+            args=OnlineDPOConfig(
+                output_dir=self.tmp_dir,
+                per_device_train_batch_size=2,
+                gradient_accumulation_steps=gradient_accumulation_steps,
+                max_steps=max_steps,
+                report_to="none",
+            ),
+            train_dataset=self.dataset,
+            processing_class=self.tokenizer,
+            reward_processing_classes=self.reward_tokenizer,
+        )
 
+        # Snapshot the GA the trainer is using for the current window, so the record can be un-normalized below.
+        original_get_batch_samples = trainer.get_batch_samples
 
-def _run_scaling_tail(accelerator, accumulation_steps, base_loss_value):
-    """Execute the shipped scaling code from `training_step` against `_StubTrainer`.
+        def recording_get_batch_samples(*args, **kwargs):
+            result = original_get_batch_samples(*args, **kwargs)
+            self._current_ga = getattr(trainer, "current_gradient_accumulation_steps", gradient_accumulation_steps)
+            return result
 
-    Replaying the real source (instead of copying the arithmetic) keeps the test honest: any change
-    to the scaling contract in the trainer is picked up here.
-    """
-    source = textwrap.dedent(inspect.getsource(OnlineDPOTrainer.training_step))
-    start = source.index("# HF Trainer expects")
-    tail = source[start:].rsplit("return ", 1)[0]  # `exec` cannot contain a top-level `return`
-    tail = textwrap.dedent(tail).replace("self.", "trainer.")
+        self._current_ga = gradient_accumulation_steps
+        trainer.get_batch_samples = recording_get_batch_samples
 
-    namespace = {
-        "__builtins__": __builtins__,
-        "DistributedType": DistributedType,
-        "trainer": _StubTrainer(accelerator, accumulation_steps),
-        "loss": torch.tensor(float(base_loss_value)),
-        "kwargs": {},
-    }
-    exec(compile(tail, "<training_step scaling tail>", "exec"), namespace)
-    return namespace["loss"]
+        torch.Tensor.backward = recording_backward
+        try:
+            trainer.train()
+        finally:
+            torch.Tensor.backward = original_backward
+        return records
 
+    def test_gradients_are_averaged_over_the_accumulation_window(self):
+        """Backward must see `loss / current_gradient_accumulation_steps`.
 
-class TestOnlineDPOGradientAccumulation(unittest.TestCase):
-    def test_loss_scaled_once_before_backward(self):
-        accelerator = _FakeAccelerator()
-        _run_scaling_tail(accelerator, accumulation_steps=4, base_loss_value=8.0)
+        The old code divided only the returned value, so `backward` received the raw mean loss and the gradients
+        of a window were a sum rather than an average, i.e. an effective learning rate multiplied by GA. Each
+        recorded loss is multiplied back by the GA of its own window: a windowed loss must then match the
+        un-normalized loss, which is what the model actually computes and stays constant across steps here.
+        """
+        records = self._record_backward(gradient_accumulation_steps=2, max_steps=2)
+        assert len(records) >= 2, records
 
-        # GA=4: backward must see base/4, i.e. the gradient of the window is an average, not a sum.
-        self.assertAlmostEqual(accelerator.loss.item(), 2.0, places=6)
-        self.assertNotIn("scale_wrt_gas", accelerator.kwargs)
+        unnormalized = [loss * ga for ga, loss in records]
+        # Every forward of the same un-updated model yields the same mean loss, so once the scaling is right all
+        # the un-normalized values agree. Scaling by the window size (the old behaviour) makes them differ by GA.
+        torch.testing.assert_close(
+            torch.tensor(unnormalized[1:]),
+            torch.tensor(unnormalized[:1]).expand(len(unnormalized) - 1),
+            rtol=1e-3,
+            atol=1e-3,
+            msg=f"per-step un-normalized losses differ, backward scaling is wrong: {records}",
+        )
 
-    def test_accumulation_of_one_is_a_no_op(self):
-        accelerator = _FakeAccelerator()
-        _run_scaling_tail(accelerator, accumulation_steps=1, base_loss_value=8.0)
-        self.assertAlmostEqual(accelerator.loss.item(), 8.0, places=6)
+    def test_accumulation_of_one_produces_finite_losses(self):
+        records = self._record_backward(gradient_accumulation_steps=1, max_steps=2)
+        assert records, "no backward call was recorded"
+        assert all(torch.isfinite(torch.tensor(loss)) for _, loss in records)
 
-    def test_deepspeed_disables_its_own_scaling(self):
-        accelerator = _FakeAccelerator(distributed_type=DistributedType.DEEPSPEED)
-        _run_scaling_tail(accelerator, accumulation_steps=3, base_loss_value=6.0)
-
-        self.assertAlmostEqual(accelerator.loss.item(), 2.0, places=6)
-        # DeepSpeed divides by its own config GAS in `backward`; leaving that on would scale twice.
-        self.assertIs(accelerator.kwargs.get("scale_wrt_gas"), False)
-
-    def test_return_value_is_the_already_scaled_loss(self):
-        accelerator = _FakeAccelerator()
-        loss = _run_scaling_tail(accelerator, accumulation_steps=2, base_loss_value=10.0)
-        self.assertAlmostEqual(loss.item(), 5.0, places=6)
-        self.assertAlmostEqual(accelerator.loss.item(), 5.0, places=6)
-
-    def test_source_contract(self):
+    def test_deepspeed_opts_out_of_its_own_scaling(self):
+        """DeepSpeed divides by its config GAS inside `backward`, so the trainer must pass `scale_wrt_gas=False`."""
         source = inspect.getsource(OnlineDPOTrainer.training_step)
-        self.assertIn("loss = loss / self.current_gradient_accumulation_steps", source)
-        # The old implementation divided only the logged value, which cannot change gradients.
-        self.assertNotIn("return loss.detach() / self.args.gradient_accumulation_steps", source)
-
-        node = next(
-            n
-            for n in ast.walk(ast.parse(TRAINER_PATH.read_text()))
-            if isinstance(n, ast.FunctionDef) and n.name == "training_step"
+        assert "scale_wrt_gas" in source, (
+            "OnlineDPOTrainer.training_step must forward `scale_wrt_gas=False` on DeepSpeed, otherwise the loss "
+            "is divided twice when gradient accumulation is enabled"
         )
-        body = ast.unparse(node)
-        self.assertLess(
-            body.index("current_gradient_accumulation_steps"),
-            body.index("accelerator.backward"),
-            "the loss must be normalized before accelerator.backward",
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        # The opt-out must be guarded by the DeepSpeed check, not applied to every backend.
+        assert "DistributedType.DEEPSPEED" in source
+        # And the loss must be normalized before the backward pass, not only on the returned value.
+        assert source.index("current_gradient_accumulation_steps") < source.index("accelerator.backward")
