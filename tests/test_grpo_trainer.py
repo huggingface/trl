@@ -5264,6 +5264,52 @@ class TestGRPOTrainerVLM(TrlTestCase):
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
+        "dataset_name, dataset_config",
+        [
+            pytest.param(
+                "trl-internal-testing/zen-image",
+                "conversational_prompt_only",
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/zen",
+                "standard_prompt_only",
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    def test_train_vlm_prompts_of_different_lengths(self, dataset_name, dataset_config):
+        dataset = load_dataset(dataset_name, dataset_config, split="train")
+        dataset = dataset.select([0, 6])  # two prompts of different token lengths
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.parametrize(
         "model_id",
         [
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
