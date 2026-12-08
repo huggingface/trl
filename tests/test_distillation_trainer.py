@@ -2848,6 +2848,15 @@ class TestDistillationTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 id="mistral-large4",
                 marks=pytest.mark.skipif(
