@@ -20,7 +20,7 @@ hf jobs uv run --flavor a100-large --timeout 8h --secrets HF_TOKEN \
     examples/mopd_environments/train_expert.py --environment code --push-to-hub
 ```
 
-Each expert trains 120 steps (about 4.5 hours for the data expert on one A100). MBPP has 464 training problems, so 120 steps are about one pass over them. Both domains reward writing Python, running it with a tool and reading the output, so RL in one environment also helps in the other: the data expert gains 9 points on MBPP.
+Each expert trains 120 steps (about 4.5 hours for the data expert on one A100). MBPP has 464 training problems, so 120 steps are about one pass over them. Both domains reward writing Python, running it with a tool and reading the output, so RL in one environment also helps in the other: the data expert gains 12 points on MBPP.
 
 ## 2. Fuse the experts with MOPD
 
@@ -59,13 +59,24 @@ hf jobs uv run --flavor h200 --timeout 3h --secrets HF_TOKEN \
     examples/mopd_environments/mopd_environments.py --push-to-hub
 ```
 
+## A baseline: one GRPO run on both environments
+
+The other way to get one model for both domains is to skip the experts and run RL on both environments at once. `GRPOTrainer` takes `environment_factory` as a dictionary too, and `--environment both` trains one model on half data-analysis and half coding tasks. With `--max-steps 240` it sees the same tasks and episodes as both experts together:
+
+```sh
+hf jobs uv run --flavor a100-large --timeout 16h --secrets HF_TOKEN \
+    examples/mopd_environments/train_expert.py --environment both --max-steps 240 --push-to-hub
+```
+
+It takes about 11 hours on one A100.
+
 ## Evaluate
 
 [`evaluate.py`](evaluate.py) runs the base model and the given models on both domains in one job, with the same prompts, tools, turn limit and tool-result caps as training, against its own local environment servers. Each model is served with vLLM and runs every data-analysis task `--data-samples` times (16 by default) and every MBPP problem `--code-samples` times (2 by default). It reports each model's mean reward per domain with a 95% bootstrap interval over tasks, and the paired difference between every two models, task by task:
 
 ```sh
 hf jobs uv run --flavor a100-large --timeout 8h examples/mopd_environments/evaluate.py \
-    --models data-expert=<data expert> code-expert=<coding expert> mopd=<student>
+    --models data-expert=<data expert> code-expert=<coding expert> mixed-grpo=<mixed model> mopd=<student>
 ```
 
 The data-analysis set is the 61 tasks of SmolDataEnvs `eval_verified` (checked answers, no data file shared with `train`), and the MBPP set is the 257 problems of its `sanitized` test split. Neither is used for training.
@@ -76,16 +87,18 @@ All models evaluated in the same `evaluate.py` job: mean reward with a 95% boots
 
 | Model | Data analysis (61 tasks x 16) | MBPP (257 x 2) |
 | --- | --- | --- |
-| Qwen3.5-2B | 0.204 [0.137, 0.278] | 0.408 [0.364, 0.455] |
-| Data expert ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Data)) | 0.241 [0.168, 0.320] | 0.496 [0.446, 0.545] |
-| Coding expert ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Code)) | 0.211 [0.148, 0.278] | 0.594 [0.543, 0.647] |
-| MOPD, both experts as teachers ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-MOPD-Data-Code)) | 0.227 [0.154, 0.303] | 0.599 [0.550, 0.649] |
-| MOPD, Qwen3.5-9B as teacher ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-MOPD-9B)) | 0.334 [0.238, 0.433] | 0.688 [0.641, 0.735] |
+| Qwen3.5-2B | 0.191 [0.130, 0.256] | 0.387 [0.342, 0.432] |
+| Data expert ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Data)) | 0.247 [0.173, 0.322] | 0.512 [0.464, 0.560] |
+| Coding expert ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Code)) | 0.201 [0.136, 0.273] | 0.548 [0.498, 0.600] |
+| GRPO on both environments ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-GRPO-Data-Code)) | 0.241 [0.169, 0.315] | 0.576 [0.527, 0.622] |
+| MOPD, both experts as teachers ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-MOPD-Data-Code)) | 0.253 [0.178, 0.333] | 0.575 [0.524, 0.624] |
+| MOPD, Qwen3.5-9B as teacher ([model](https://huggingface.co/sergiopaniego/Qwen3.5-2B-MOPD-9B)) | 0.323 [0.227, 0.421] | 0.687 [0.641, 0.732] |
 
 ![Results](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/mopd_environments/results.png)
 
-- Each expert improves its own domain: the coding expert gains 19 points on MBPP over the base model (+0.186 [+0.139, +0.233] paired), and the data expert 4 points on data analysis (+0.037 [+0.009, +0.066]).
-- The MOPD student keeps both: it matches the coding expert on MBPP (+0.005 [-0.033, +0.043] paired) and the data expert on data analysis (-0.013 [-0.042, +0.014]).
-- The student can only learn what its teachers know, and with Qwen3.5-9B as teacher it beats each expert in its own domain: +9.4 points on MBPP over the coding expert (+0.094 [+0.053, +0.135]) and +9.3 on data analysis over the data expert (+0.093 [+0.053, +0.136]).
+- Each expert improves its own domain: the coding expert gains 16 points on MBPP over the base model (+0.161 [+0.116, +0.204] paired), and the data expert 6 points on data analysis (+0.056 [+0.030, +0.084]).
+- The MOPD student keeps both: it is within noise of the data expert on data analysis (+0.006 [-0.024, +0.038] paired) and of the coding expert on MBPP (+0.027 [-0.009, +0.065]).
+- One GRPO run on both environments gets there too: the MOPD student and the mixed run are within noise of each other on data analysis (+0.012 [-0.008, +0.034]) and MBPP (-0.001 [-0.038, +0.038]). Here both domains reward the same habit, so mixing them costs nothing. MOPD lets each expert be trained on its own, with its own settings, and swapped without retraining the others.
+- The student can only learn what its teachers know, and with Qwen3.5-9B as teacher it beats every 2B model in the table: +7.6 points on data analysis over the data expert (+0.076 [+0.037, +0.120]) and +13.9 on MBPP over the coding expert (+0.139 [+0.099, +0.181]), and +8.2 and +11.2 over the mixed run (+0.082 [+0.044, +0.124], +0.112 [+0.072, +0.152]).
 
-The four models are also in [this collection](https://huggingface.co/collections/sergiopaniego/mopd-on-agents-with-trl-and-openenv-6b162d2d35f8a6a66b6d0cb2).
+The five models are also in [this collection](https://huggingface.co/collections/sergiopaniego/mopd-on-agents-with-trl-and-openenv-6b162d2d35f8a6a66b6d0cb2).
