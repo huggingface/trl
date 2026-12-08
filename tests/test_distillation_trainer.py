@@ -2835,8 +2835,9 @@ class TestDistillationTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
                 id="mistral3",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
