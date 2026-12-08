@@ -4512,10 +4512,11 @@ class TestTreeIndexedAttention(TrlTestCase):
         _, tree, token_paths = self._tree()
         paths = tree["tree_paths"]
 
-        expected_visible = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
+        expected_sees = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
         for token, path in enumerate(token_paths):
-            expected_visible[token, path] = True
-        assert torch.equal(paths.visible, expected_visible)
+            expected_sees[token, path] = True
+        tokens = torch.arange(paths.n_tokens)
+        assert torch.equal(paths.sees(tokens, tokens), expected_sees)
         assert paths.depth.tolist() == [len(path) - 1 for path in token_paths]
         assert paths.sources(5).tolist() == [
             [path[-1 - k] if k < len(path) else -1 for k in range(5)] for path in token_paths
