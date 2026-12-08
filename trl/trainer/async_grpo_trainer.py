@@ -85,6 +85,7 @@ from ..data_utils import is_conversational
 from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
+from ..kernels.tree_indexed_attention import TreePaths
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
@@ -248,7 +249,7 @@ class TreeRow:
                 - `tree_cu_seqlens_q` (`S + 1`), `tree_cu_seqlens_k` (`S + 1`): segment boundaries in the row, path
                   boundaries in `tree_kv_index`.
                 - `tree_segment_parents` (`S`), `tree_segment_depths` (`S`): the segment tree, for the recurrent layers
-                  patched by [`patch_tree_recurrent`].
+                  patched by [`patch_tree_ops`].
                 - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
                   per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
                 - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
@@ -360,6 +361,12 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
         "tree_segment_depths": row["tree_segment_depths"][:n_segments],
         "tree_level_sizes": level_sizes,
         "tree_n_chunks": n_chunks,
+        "tree_paths": TreePaths(
+            row["tree_cu_seqlens_q"][: n_segments + 1],
+            row["tree_segment_parents"][:n_segments],
+            row["tree_kv_index"][:n_kv],
+            row["tree_cu_seqlens_k"][: n_segments + 1],
+        ),
     }
 
 
@@ -442,28 +449,35 @@ def register_tree_attention() -> None:
 _PATCHED = set()
 
 
-def patch_tree_recurrent(model, layer_type: str) -> bool:
+def patch_tree_ops(model, layer_type: str) -> bool:
     """
-    Make the model's recurrent layers follow the tree of a tree-packed forward.
+    Make the model's recurrent and indexed attention layers follow the tree of a tree-packed forward.
 
     Transformers runs these layers through module-level functions shared by name across models, and passes the
     forward's keyword arguments down to them. `"linear_attention"` layers are gated DeltaNet (Qwen3.5, Qwen3-Next,
     OLMo-Hybrid, ...), through `causal_conv1d_fn` and `torch_chunk_gated_delta_rule`, or Mamba2 (Nemotron-H,
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
-    `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone. The functions of
-    the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise
-    they run unchanged.
+    `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
+    `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
+    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
+    version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
         layer_type (`str`):
-            The model's only non-attention layer type, `"linear_attention"` or `"conv"`.
+            The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
 
     Returns:
         `bool`: whether the model's modeling module has all the functions of a family of its layer type.
     """
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
+    from ..kernels.tree_indexed_attention import (
+        tree_prepare_compression_groups,
+        tree_select_compression_indices,
+        tree_shift_right_ignore_eos,
+    )
     from ..kernels.tree_mamba2 import tree_mamba2_chunk_scan, tree_mamba2_split_conv1d_scan_combined
 
     short_conv = {"causal_conv1d_fn": tree_causal_conv1d}
@@ -476,6 +490,10 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
         "mamba2_chunk_scan": tree_mamba2_chunk_scan,
         "mamba2_split_conv1d_scan_combined": tree_mamba2_split_conv1d_scan_combined,
     }
+    indexed_attention = {
+        "prepare_compression_groups": tree_prepare_compression_groups,
+        "select_compression_indices": tree_select_compression_indices,
+    }
     modeling = sys.modules[type(model).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
@@ -484,9 +502,15 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
         tree_ops = gated_deltanet
     elif layer_type == "linear_attention" and all(name in names for name in mamba2):
         tree_ops = mamba2
+    elif layer_type == "indexed_attention" and all(name in names for name in indexed_attention):
+        tree_ops = indexed_attention
+        # The n-gram embedding of Qwen4-Exp and Qwen4-MoE
+        ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
+        if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
+            return False
     else:
         return False
-    if modeling in _PATCHED:
+    if (modeling, layer_type) in _PATCHED:
         return True
 
     def follow_tree(op, tree_op):
@@ -499,7 +523,15 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
 
     for name, tree_op in tree_ops.items():
         setattr(modeling, name, follow_tree(names[name], tree_op))
-    _PATCHED.add(modeling)
+    if layer_type == "indexed_attention":
+        for cls in ngrams:
+            cls._shift_right_ignore_eos = follow_tree(
+                cls._shift_right_ignore_eos,
+                lambda op, module, token_ids, shift, **tree: tree_shift_right_ignore_eos(
+                    op, token_ids, shift, module.eos_token_id, **tree
+                ),
+            )
+    _PATCHED.add((modeling, layer_type))
     return True
 
 
@@ -3208,19 +3240,27 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
                     "hybrid layers tree packing routes along each sample's own path."
                 )
-        elif recurrent_types and not patch_tree_recurrent(model, *recurrent_types):
+        elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
                 f"{type(model).__name__}'s {sorted(recurrent_types)} layers don't run through the functions tree "
                 "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
                 "across samples."
             )
-        if "indexed_attention" in layer_types:
+        if "indexed_attention" in layer_types and Version(transformers.__version__) >= Version("5.27.0"):
+            if not patch_tree_ops(model, "indexed_attention"):
+                raise ValueError(
+                    f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
+                    "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
+                    "selection would read across samples."
+                )
+        elif "indexed_attention" in layer_types:
             from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
 
             if not patch_tree_qwen4_exp(model):
                 raise ValueError(
                     f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
-                    "indexed attention layers tree packing routes along each sample's own path."
+                    "indexed attention layers tree packing routes along each sample's own path before "
+                    "transformers 5.27.0."
                 )
         # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
         # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
