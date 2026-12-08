@@ -846,6 +846,8 @@ mistral_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v2.jinja").read_text(
 
 mistral_v3_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3.jinja").read_text(encoding="utf-8")
 
+mistral_7b_v0_3_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_7b_v0_3.jinja").read_text(encoding="utf-8")
+
 mistral_large_4_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4.jinja").read_text(encoding="utf-8")
 
 mistral_large_4_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4_v2.jinja").read_text(encoding="utf-8")
@@ -1543,6 +1545,10 @@ mistral_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_training.jinja"
 
 mistral_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3_training.jinja").read_text(encoding="utf-8")
 
+mistral_7b_v0_3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_7b_v0_3_training.jinja").read_text(
+    encoding="utf-8"
+)
+
 mistral_large_4_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4_training.jinja").read_text(
     encoding="utf-8"
 )
@@ -1907,6 +1913,9 @@ def get_training_chat_template(
 
     if chat_template == mistral_v3_chat_template:
         return mistral_v3_training_chat_template
+
+    if chat_template == mistral_7b_v0_3_chat_template:
+        return mistral_7b_v0_3_training_chat_template
 
     if chat_template == mistral_large_4_chat_template:
         return mistral_large_4_training_chat_template
