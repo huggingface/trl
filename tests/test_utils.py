@@ -2280,6 +2280,14 @@ class TestAddFusedLMHeadLoss:
         "model_id",
         [
             *_FUSED_LM_HEAD_VLM_MODEL_IDS,
+            pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.17.0"),
+                    reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
+                ),
+            ),
             # Forward only: its weights are FP8, and FP8 layers have no backward yet (huggingface/transformers#50031)
             pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
@@ -2323,6 +2331,14 @@ class TestAddFusedLMHeadLoss:
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.17.0"),
+                    reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 id="qwen4-moe",
                 marks=pytest.mark.skipif(
@@ -2360,7 +2376,28 @@ class TestAddFusedLMHeadLoss:
         torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(out.aux_loss, ref_out.aux_loss, atol=1e-5, rtol=1e-5)
 
-    @pytest.mark.parametrize("model_id", _FUSED_LM_HEAD_VLM_MODEL_IDS)
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            *_FUSED_LM_HEAD_VLM_MODEL_IDS,
+            pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.17.0"),
+                        reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.23.0"),
+                        reason="transformers < 5.23 loads the GLM-5.3-Flash mHC base and scale in bfloat16 "
+                        "(huggingface/transformers#50413)",
+                        strict=True,
+                    ),
+                ],
+            ),
+        ],
+    )
     def test_backward_matches_reference_vlm(self, model_id):
         ref_model, chunked_model, input_ids, labels, num_items = self._setup_vlm(model_id)
 
