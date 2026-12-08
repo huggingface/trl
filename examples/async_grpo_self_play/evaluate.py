@@ -30,15 +30,10 @@ import asyncio
 import json
 import os
 import random
-import sys
 from collections import Counter
 
 import aiohttp
-
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from games import (  # noqa: E402
+from games import (
     GAMES,
     INFOSETS,
     KuhnPoker,

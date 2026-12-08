@@ -58,17 +58,11 @@ import argparse
 import asyncio
 import os
 import random
-import sys
 from dataclasses import dataclass, field
 
 import numpy as np
 from datasets import Dataset
-from peft import LoraConfig
-
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from games import (  # noqa: E402
+from games import (
     GAMES,
     INFOSETS,
     KuhnPoker,
@@ -78,9 +72,10 @@ from games import (  # noqa: E402
     parse_move,
     play_game,
 )
+from peft import LoraConfig
 
-from trl import AsyncGRPOConfig, AsyncGRPOTrainer  # noqa: E402
-from trl.trainer.async_grpo_trainer import AsyncRolloutLoop, Rollout, TurnRecord  # noqa: E402
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl.trainer.async_grpo_trainer import AsyncRolloutLoop, Rollout, TurnRecord
 
 
 @dataclass
@@ -98,9 +93,9 @@ class SelfPlayConfig(AsyncGRPOConfig):
 
 
 class SelfPlayRolloutLoop(AsyncRolloutLoop):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._games_started: dict[int, int] = {}  # per group, how many of its games have started
+    async def setup(self) -> None:
+        self._calls: dict[int, int] = {}  # per group, how many `generate_one` calls have started
+        self._games: dict[tuple[int, int], asyncio.Future] = {}  # (group, game) -> the game, shared by its two calls
         self._group_exploiters: dict[int, dict | None] = {}  # per group, its exploiter (None for self-play)
         self._exploiter: dict[int, dict] | None = None  # per seat, the best response to the policy's measured strategy
         self._exploiter_version = -1  # policy version the exploiter was computed against
@@ -155,6 +150,18 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
         return ids[1:] if sampled[-1:] == ids[:1] else ids  # the reply already ends with the end-of-turn token
 
     async def generate_one(self, prompt, tools, group_id=0):
+        """Two consecutive calls of a group share one game, one call per seat, so `num_generations` is twice the number
+        of games in a group. The first of the two starts the game, and each returns its seat's rollout."""
+        call = self._calls.get(group_id, 0)
+        self._calls[group_id] = call + 1
+        key = (group_id, call // 2)
+        if key not in self._games:
+            self._games[key] = asyncio.ensure_future(self._play(prompt, group_id, call // 2))
+        game = self._games[key] if call % 2 == 0 else self._games.pop(key)
+        return (await game)[call % 2]
+
+    async def _play(self, prompt, group_id: int, game_index: int) -> list[Rollout]:
+        """Play one game and return one rollout per seat."""
         game_cls = GAMES[self.config.game]
         game = game_cls(deal=tuple(prompt[-1]["content"].split()[1:]))  # "deal Q K", or "game 3" (ignored)
         turns: dict[int, list[TurnRecord]] = {0: [], 1: []}
@@ -171,8 +178,6 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
             context[seat] = prompt_ids + turn.output_ids
             return self.tokenizer.decode(turn.output_ids, skip_special_tokens=True)
 
-        index = self._games_started.get(group_id, 0)
-        self._games_started[group_id] = index + 1
         if self.config.exploiter_frac:
             await self._update_exploiter()
             await self._first_exploiter.wait()  # the first games wait for the first measure instead of skipping it
@@ -180,7 +185,7 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
         # so all its games face the same opponent, and the policy alternates seats in them. Only its seat is trained.
         if group_id not in self._group_exploiters:  # no await before the assignment: one draw per group
             draw = random.Random(f"{self.config.seed}-{group_id}").random()
-            against = self._exploiter is not None and draw < self.config.exploiter_frac
+            against = draw < self.config.exploiter_frac
             self._group_exploiters[group_id] = self._exploiter if against else None
         exploiter = self._group_exploiters[group_id]
 
@@ -189,7 +194,7 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
 
         seats, players = (0, 1), {0: policy, 1: policy}
         if exploiter is not None:
-            seats = (index % 2,)
+            seats = (game_index % 2,)
             players[1 - seats[0]] = exploiter_player
         result = await play_game(game, players)
 
@@ -203,25 +208,36 @@ class SelfPlayRolloutLoop(AsyncRolloutLoop):
         if exploiter is not None:
             metrics["game/reward_vs_exploiter"] = result.rewards[seats[0]]
         self._push_metrics(metrics)
+        # A seat that isn't trained (the exploiter's) or never moved (the hand ended on the other seat's first move) gets
+        # no reward: it gives no training row and stays out of its seat's baseline.
         return [
             Rollout(
                 completion=[{"role": "assistant", "name": f"seat_{seat}", "content": "\n".join(result.moves[seat])}],
                 completion_ids=[token for turn in turns[seat] for token in turn.output_ids],
                 turns=turns[seat],
-                reward=result.rewards[seat],
+                reward=result.rewards[seat] if seat in seats and turns[seat] else None,
             )
-            for seat in seats
-            if turns[seat]  # a seat that never moved (the hand ended on the other seat's first move) isn't scored
+            for seat in (0, 1)
         ]
 
     def compute_advantages(self, group):
         """Standardize each seat's rewards within the group: seat 0 against seat 0, seat 1 against seat 1. A group plays
         either self-play or the exploiter, never both."""
+        del self._calls[group.group_id], self._group_exploiters[group.group_id]
         seats = np.array([completion[0]["name"] for completion in group.completions])
+        scored = ~np.isnan(group.rewards)
         advantages = np.zeros_like(group.rewards)
+        no_signal = True
         for seat in set(seats):
-            rewards = group.rewards[seats == seat]
-            advantages[seats == seat] = (rewards - rewards.mean()) / (rewards.std() + 1e-8)
+            mask = (seats == seat) & scored
+            if not mask.any():
+                continue
+            rewards = group.rewards[mask]
+            advantages[mask] = (rewards - rewards.mean()) / (rewards.std() + 1e-8)
+            no_signal = no_signal and bool(np.all(rewards == rewards[:1]))
+        # Every game of a group has the same deal, so once the seats play pure strategies they all end the same way and
+        # every advantage is 0, although the two seats' rewards differ and the trainer keeps the group.
+        self._push_metrics({"game/no_signal_groups": float(no_signal)})
         return advantages
 
 
@@ -235,7 +251,7 @@ def main() -> None:
     parser.add_argument("--model", default="Qwen/Qwen3.5-4B")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--vllm-url", default=os.environ.get("VLLM_URL", "http://127.0.0.1:8000"))
-    parser.add_argument("--games-per-group", type=int, default=8, help="num_generations: games of one dataset row")
+    parser.add_argument("--games-per-group", type=int, default=8, help="games of one dataset row")
     parser.add_argument("--groups", type=int, default=20000, help="dataset rows")
     parser.add_argument("--steps", type=int, default=80)
     parser.add_argument("--lr", type=float, default=1e-6)
@@ -269,7 +285,7 @@ def main() -> None:
         exploiter_frac=args.exploiter_frac,
         exploiter_steps=args.exploiter_steps,
         exploiter_samples=args.exploiter_samples,
-        num_generations=args.games_per_group,
+        num_generations=2 * args.games_per_group,  # one `generate_one` call per seat of each game
         max_completion_length=args.max_move_tokens,  # the reasoning and the move
         token_budget=args.token_budget,
         gradient_accumulation_steps=args.micro_batches,

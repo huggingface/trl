@@ -7,9 +7,10 @@ included), so it can't be learned by settling on one line of play, and whose str
 Tic-tac-toe, a game of perfect information, is there as a check, since a minimax player shows how far the policy is
 from perfect play.
 
-In a two-player game both seats play the same episode, and each seat gets its own reward. So the rollout loop's
-`generate_one` plays one game and returns **one rollout per seat**, each with the turns that seat sampled and its own
-reward, and each rollout is its own entry of the group, with its own advantage. For a cooperative team with a shared
+In a two-player game both seats play the same episode, and each seat gets its own reward. So two consecutive
+`generate_one` calls of a group share **one game**: the first one starts it, and each returns the rollout of its own
+seat, with the turns that seat sampled and its own reward. Each rollout is its own entry of the group, with its own
+advantage. For a cooperative team with a shared
 reward, see [`async_grpo_s3_aggregation`](../async_grpo_s3_aggregation). The same two games and a per-seat baseline
 are used in [SPIRAL](https://huggingface.co/papers/2506.24119), which trains on self-play in zero-sum games with
 role-conditioned advantage estimation.
@@ -19,15 +20,15 @@ role-conditioned advantage estimation.
 | File | What it does |
 | --- | --- |
 | [`games.py`](games.py) | The games (a small `Game` class each), fixed opponents (random, minimax for tic-tac-toe, Nash for Kuhn poker), and Kuhn poker's exploitability and average strategy. |
-| [`async_grpo_self_play.py`](async_grpo_self_play.py) | Training: a custom `AsyncRolloutLoop` whose `generate_one` plays a game and returns one rollout per seat. |
+| [`async_grpo_self_play.py`](async_grpo_self_play.py) | Training: a custom `AsyncRolloutLoop` whose `generate_one` calls share a game two by two, each returning one seat's rollout. |
 | [`evaluate.py`](evaluate.py) | Plays a served model against fixed opponents or another served model and, for Kuhn poker, measures its exploitability, and that of the average of the checkpoints so far. |
 
 ## How it maps onto AsyncGRPO
 
 ```mermaid
 flowchart LR
-    D["dataset row<br/>(the deal, in Kuhn poker)"] --> G["group: num_generations games"]
-    G --> C["one generate_one call<br/>= one game"]
+    D["dataset row<br/>(the deal, in Kuhn poker)"] --> G["group: num_generations / 2 games"]
+    G --> C["two generate_one calls<br/>= one game"]
     subgraph C2 [one game, one policy on both seats]
         S0["seat 0 chat"] -- "moves" --> E[(game)]
         S1["seat 1 chat"] -- "moves" --> E
@@ -42,7 +43,8 @@ flowchart LR
     A --> T["two training rows per game"]
 ```
 
-- **One `generate_one` call = one game = two rollouts.** Each seat has its own chat: the rules as the system message,
+- **Two `generate_one` calls = one game = two rollouts.** `num_generations` is twice the number of games of a group
+  (`--games-per-group`). Each seat has its own chat: the rules as the system message,
   then one user message per turn with what happened since its last move and its legal moves. A seat may reason before
   it moves, and its reply must end with its move in brackets (`[4]`, `[bet]`). A reply that doesn't end with a legal
   move is an illegal move, including one cut off by `--max-move-tokens` before its move. The chat
@@ -51,7 +53,7 @@ flowchart LR
 - **Rewards.** Zero-sum: in tic-tac-toe 1 for a win and -1 for a loss, in Kuhn poker the chips won or lost in the hand
   (1 or 2). A move that isn't legal ends the game with -2 for the player who made it and 0 for the other one, so an
   illegal game is not zero-sum.
-- **Groups and advantages.** A group is `num_generations` games of one dataset row. In Kuhn poker the row fixes the
+- **Groups and advantages.** A group is `--games-per-group` games of one dataset row. In Kuhn poker the row fixes the
   deal, so the games of a group differ only in the players' decisions, and `compute_advantages` standardizes each
   seat's reward against the same seat in the group's other games. A seat that holds the king or moves first is
   compared with seats in the same position, so the card it was dealt doesn't change its advantage. Its own decisions
@@ -109,13 +111,15 @@ CUDA_VISIBLE_DEVICES=1 python examples/async_grpo_self_play/async_grpo_self_play
 
 Without `--lora-r`, every weight is trained (drop `--enable-lora` and the LoRA flags from the server then). The loop
 logs how games end (`game/showdown`, `game/fold`, `game/illegal` for Kuhn poker, and `game/win`, `game/draw`,
-`game/illegal` for tic-tac-toe), `game/moves`, and `game/bets_and_calls` for Kuhn poker. `--seed` seeds the deals and
+`game/illegal` for tic-tac-toe), `game/moves`, and `game/bets_and_calls` for Kuhn poker. `game/no_signal_groups` is the share of groups in which
+every seat's rewards are equal, so every advantage is 0 and the group trains nothing. `--seed` seeds the deals and
 the trainer, but games run concurrently, so two runs with the same seed are not identical.
 
 `--exploiter-frac` (Kuhn poker only) plays a share of the groups against an exploiter: every `--exploiter-steps`
 steps, the loop measures the policy's strategy from `--exploiter-samples` replies at each information set and
 computes its exact best response. The opponent is drawn once per group, so a group is either all self-play or all
-against the exploiter, with the policy alternating seats, and only the policy's seat is trained in those games.
+against the exploiter, with the policy alternating seats, and only the policy's seat is trained in those games (the exploiter's seat gets no
+reward, so it has no training row).
 `game/vs_exploiter` and `game/reward_vs_exploiter` log how often and how well it plays against it.
 
 ## Evaluation
@@ -137,7 +141,7 @@ with the same `--history` file (the base model first) to get the exploitability 
 ## Results
 
 Qwen3.5-4B with a rank-32 LoRA adapter on two H200 (one for vLLM, one for the trainer), 80 steps at a constant
-learning rate of 1e-5, `--micro-batches 8` and 8 games per group, with the commands above. A run trains in 65 to 75
+learning rate of 1e-5, `--micro-batches 8` and 8 games per group, with the commands above. A run trains in 85 to 95
 minutes. Each checkpoint plays 256 games against each opponent, half from each seat, at temperature 1.
 
 The adapters, evaluations and Trackio logs of the six Kuhn poker runs below are on the Hub, one branch per run, in
@@ -151,56 +155,60 @@ The adapters, evaluations and Trackio logs of the six Kuhn poker runs below are 
 Nash" is the average chips per hand against a Nash player over 256 hands (standard error about 0.08), whose best
 possible average for any player is 0.
 
-Plain self-play (the two tables measure the same base model, so the gap between their base rows, 0.07 against Nash,
-is the noise of the measurement):
+Plain self-play (every run measures the same base model, so the spread of the base rows, 0.24 to 0.28, is the noise
+of the measurement):
 
 | Checkpoint | Exploitability ↓ (seeds 42 / 1 / 2) | Average strategy so far ↓ | Illegal replies ↓ | vs Nash ↑ |
 | --- | --- | --- | --- | --- |
-| base | 0.278 / 0.278 / 0.278 | same | 58% | -1.24 |
-| step 10 | 0.246 / 0.269 / 0.231 | 0.262 / 0.274 / 0.254 | 4% | -0.26 |
-| step 20 | 0.268 / 0.291 / 0.271 | 0.179 / 0.202 / 0.162 | 1% | -0.01 |
-| step 40 | 0.392 / 0.339 / 0.392 | 0.249 / 0.257 / 0.217 | 0% | -0.03 |
-| step 60 | 0.417 / 0.167 / 0.392 | 0.297 / 0.231 / 0.243 | 0% | 0.00 |
-| step 80 | 0.417 / 0.167 / 0.358 | 0.323 / 0.217 / 0.261 | 0% | -0.06 |
+| base | 0.278 / 0.278 / 0.271 | same | 56% | -1.29 |
+| step 10 | 0.234 / 0.259 / 0.255 | 0.256 / 0.269 / 0.263 | 4% | -0.13 |
+| step 20 | 0.297 / 0.315 / 0.325 | 0.173 / 0.201 / 0.202 | 1% | 0.00 |
+| step 40 | 0.620 / 0.417 / 0.401 | 0.284 / 0.288 / 0.288 | 0% | -0.01 |
+| step 60 | 0.415 / 0.417 / 0.417 | 0.295 / 0.325 / 0.325 | 0% | 0.03 |
+| step 80 | 0.329 / 0.417 / 0.417 | 0.299 / 0.345 / 0.345 | 0% | -0.07 |
 
 The policy learns the game first. The base model often reasons until it runs out of tokens, and more than half of
 its replies don't end with a legal move. By step 20 almost none do, and it stops losing to the Nash player.
 
-Its strategy then gets worse. After step 20, exploitability goes up in every seed (up to 0.48 at step 30) and the
-seeds jump between pure strategies, ending on different ones. Seed 42 bets with every card in both seats and calls a
-bet only with the king (0.42, close to a random player's 0.46). Seed 2 never bets first, and as the second player
-bets with the jack and the queen after a check (0.36). Seed 1 lands on never betting and calling only with the king (0.17). Where a run stops is
-largely luck, and over six runs (these three and an earlier batch with the same setup) five ended worse than the base
-model. The base model mixes, but not in the right amounts (it bluffs with the jack about three times out of four and
-calls with the queen about 43% of the time, where the equilibrium does both a third of the time), and training pushes
-each decision to always or never. Exact numbers move from run to run, since a pure strategy's exploitability only
-takes a few values.
+Its strategy then gets worse. After step 20, exploitability goes up in every seed (up to 0.62 at step 40) and the
+seeds jump between pure strategies. Seeds 1 and 2 end on the same one, betting with every card in both seats and
+calling a bet only with the king (0.42, close to a random player's 0.46). Seed 42 ends at 0.33, with the first player
+betting with the jack and the queen but checking the king. Over six runs (these three and an earlier batch with the
+same setup) five ended worse than the base model. The base model mixes, but not in the right amounts (it bluffs with
+the jack about three times out of four and calls with the queen about 45% of the time, where the equilibrium does both
+a third of the time), and training pushes each decision to always or never. Exact numbers move from run to run, since
+a pure strategy's exploitability only takes a few values.
 
 ![How often player 2 bluffs with the jack after a check and calls a bet with the queen, for the base model, each run after 80 steps of plain self-play, and the equilibrium. Two of the 12 decisions, exploitability counts all of them.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/kuhn_strategy_by_run.png)
 Each seat learns to beat the other seat as it currently plays, which in a game whose equilibrium mixes makes the pair
-chase each other between pure strategies.
+chase each other between pure strategies. Once the policy is pure, every game of a group, which shares one deal, ends
+the same way, so every advantage is 0 and the strategy stops changing. `game/no_signal_groups` goes from under 15% of
+the groups at steps 11 to 20 to 85 to 90% at steps 31 to 50, and to all of them from about step 50 in four of the six
+runs. The two runs that still had a few groups with different outcomes after step 50 (plain seed 42 and exploiter
+seed 42) are the two whose exploitability still changed after it.
 
 With `--exploiter-frac 0.3`, 30% of the groups play against the exact best response to the policy's strategy,
 measured every 5 steps:
 
 | Checkpoint | Exploitability ↓ (seeds 42 / 1 / 2) | Average strategy so far ↓ | Illegal replies ↓ | vs Nash ↑ |
 | --- | --- | --- | --- | --- |
-| base | 0.278 / 0.278 / 0.278 | same | 57% | -1.31 |
-| step 10 | 0.266 / 0.245 / 0.264 | 0.272 / 0.261 / 0.265 | 5% | -0.16 |
-| step 20 | 0.260 / 0.268 / 0.253 | 0.181 / 0.167 / 0.168 | 1% | -0.01 |
-| step 40 | 0.250 / 0.217 / 0.250 | 0.150 / 0.148 / 0.150 | 0% | -0.03 |
-| step 60 | 0.250 / 0.171 / 0.253 | 0.179 / 0.155 / 0.179 | 0% | 0.01 |
-| step 80 | 0.250 / 0.167 / 0.253 | 0.195 / 0.157 / 0.195 | 0% | -0.07 |
+| base | 0.246 / 0.278 / 0.238 | same | 58% | -1.33 |
+| step 10 | 0.259 / 0.229 / 0.260 | 0.253 / 0.254 / 0.249 | 4% | -0.12 |
+| step 20 | 0.284 / 0.267 / 0.260 | 0.163 / 0.176 / 0.159 | 1% | -0.01 |
+| step 40 | 0.252 / 0.167 / 0.251 | 0.172 / 0.148 / 0.161 | 0% | -0.07 |
+| step 60 | 0.415 / 0.167 / 0.251 | 0.219 / 0.154 / 0.187 | 0% | -0.02 |
+| step 80 | 0.380 / 0.167 / 0.168 | 0.257 / 0.157 / 0.185 | 0% | -0.17 |
 
-No seed drifts up. Seeds 42 and 2 end at 0.25, betting and calling only with the king, and seed 1 at 0.167 by never
-betting and calling only with the king, the same strategy plain seed 1 lands on. Both are pure, so neither is an
-equilibrium. The exploiter doesn't find a better strategy than plain self-play can reach by chance, but it keeps the
-strategy from getting worse: over six runs, five ended at or below the base model with it, against one without it.
+Seeds 1 and 2 end at 0.167 by never betting and calling only with the king. Seed 42 stays around 0.25 until step 40
+and then drifts up, to 0.42 at step 60 and 0.38 at step 80, with the second player betting every card after a check. These strategies are pure, so
+none is an equilibrium. The exploiter doesn't find a better strategy than plain self-play can reach by chance, but it
+keeps the strategy from getting worse most of the time: over six runs (these three and an earlier batch), five ended
+at or below the base model with it, against one without it.
 
 ![Exploitability during training, plain self-play and with the exploiter, three seeds each (mean and range). Left, each checkpoint on its own. Right, a checkpoint drawn at random among those so far at the start of each hand, the average strategy that `--history` measures.](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/async_grpo_self_play/kuhn_exploitability.png)
 
 The average of the checkpoints reaches its lowest point between steps 20 and 40 in every run, lower than the
-checkpoints around it: 0.16 to 0.20 in plain self-play and 0.14 to 0.15 with the exploiter. It goes up again later,
+checkpoints around it: 0.17 to 0.20 in plain self-play and 0.14 to 0.16 with the exploiter. It goes up again later,
 as the later checkpoints weigh in.
 
 ### Tic-tac-toe

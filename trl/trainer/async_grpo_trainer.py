@@ -704,8 +704,7 @@ class Rollout:
 @dataclass(slots=True)
 class RolloutGroup:
     """
-    The rollouts of one prompt, scored together. Each list has one entry per rollout: `num_generations` entries, or
-    more (or fewer) when [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`] returns a list of rollouts.
+    The `num_generations` rollouts of one prompt, scored together. Each list has one entry per rollout.
 
     Args:
         prompts (`list[list[dict[str, Any]]]`):
@@ -874,11 +873,10 @@ class AsyncRolloutLoop:
     subclass as the trainer's `loop_cls`. Each prompt goes through, in order:
 
     - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.filter_prompt`]: whether to generate for the prompt at all.
-    - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`]: one full rollout (or a list of them, one per
-      agent), which calls [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one_turn`] for each sampling request.
-    - The group (the entries of a prompt's `num_generations` `generate_one` calls) is scored: its rewards are the sum
-      of the trainer's `reward_funcs`, of environments that define `get_reward`, and of
-      [`~trainer.async_grpo_trainer.Rollout`]`.reward`. Then
+    - [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one`]: one full rollout, which calls
+      [`~trainer.async_grpo_trainer.AsyncRolloutLoop.generate_one_turn`] for each sampling request.
+    - The group of `num_generations` rollouts is scored: its rewards are the sum of the trainer's `reward_funcs`, of
+      environments that define `get_reward`, and of [`~trainer.async_grpo_trainer.Rollout`]`.reward`. Then
       [`~trainer.async_grpo_trainer.AsyncRolloutLoop.compute_advantages`] runs once per group.
 
     [`~trainer.async_grpo_trainer.AsyncRolloutLoop.setup`] and [`~trainer.async_grpo_trainer.AsyncRolloutLoop.close`]
@@ -1388,29 +1386,24 @@ class AsyncRolloutLoop:
                         raise task.exception()
                     self._total_rollouts += 1
 
-                    # `generate_one` may return several rollouts, e.g. one per player of a self-play game: each is
-                    # an entry of the group, with its own reward and advantage.
-                    result = task.result()
-                    rollouts = [result] if isinstance(result, Rollout) else result
+                    rollout = task.result()
+                    sequences, drifts = _chain_to_sequences(rollout)
+                    if rollout.turns:
+                        self._push_rollout_metrics(
+                            turns=len(rollout.turns),
+                            sequences=len(sequences),
+                            completion_ids=rollout.completion_ids,
+                            drifts=drifts,
+                            duration_s=time.monotonic() - t_dispatch,
+                        )
                     group = pending_groups[group_id]
-                    for rollout in rollouts:
-                        sequences, drifts = _chain_to_sequences(rollout)
-                        if rollout.turns:
-                            self._push_rollout_metrics(
-                                turns=len(rollout.turns),
-                                sequences=len(sequences),
-                                completion_ids=rollout.completion_ids,
-                                drifts=drifts,
-                                duration_s=time.monotonic() - t_dispatch,
-                            )
-                        group.prompts.append(prompt)
-                        group.completions.append(rollout.completion)
-                        group.completions_ids.append(rollout.completion_ids)
-                        group.completions_sequences.append(sequences)
-                        group.tool_call_counts.append(rollout.tool_call_count)
-                        group.tool_failure_counts.append(rollout.tool_failure_count)
-                        group.rollout_rewards.append(rollout.reward)
-                        self._total_completion_tokens += len(rollout.completion_ids)
+                    group.prompts.append(prompt)
+                    group.completions.append(rollout.completion)
+                    group.completions_ids.append(rollout.completion_ids)
+                    group.completions_sequences.append(sequences)
+                    group.tool_call_counts.append(rollout.tool_call_count)
+                    group.tool_failure_counts.append(rollout.tool_failure_count)
+                    group.rollout_rewards.append(rollout.reward)
                     # The environment owns the reward: score it now, while this rollout's environment still holds its
                     # final state and before returning it to the pool. `get_reward` may be async awaiting yields to
                     # in-flight requests instead of halting them. The env is returned to the pool only after scoring, so
@@ -1428,19 +1421,15 @@ class AsyncRolloutLoop:
                                 reward = await loop.run_in_executor(self._tool_pool, get_reward)
                             self._rates["env/reward_s"][0] += time.monotonic() - t0
                             self._rates["env/reward_s"][1] += 1
-                            group.env_rewards.extend([(env_type, reward)] * len(rollouts))
+                            group.env_rewards.append((env_type, reward))
                         else:
-                            group.env_rewards.extend([None] * len(rollouts))
+                            group.env_rewards.append(None)
                     if environment is not None:
                         self._environment_pool[name].append(environment)
+                    self._total_completion_tokens += len(rollout.completion_ids)
                     pending_completed[group_id] += 1
 
                     if pending_completed[group_id] == self.config.num_generations:
-                        # One reward kwarg per entry of the group, which can differ from `num_generations` entries
-                        # when `generate_one` returns several rollouts.
-                        group.reward_kwargs = {
-                            key: values[:1] * len(group.completions) for key, values in group.reward_kwargs.items()
-                        }
                         group.queued_at = time.monotonic()
                         t_blocked = None
                         while True:
@@ -1678,9 +1667,7 @@ class AsyncRolloutLoop:
             group_id += 1
             self._row_index += 1
 
-    async def generate_one(
-        self, prompt: Messages, tools: list[Callable], group_id: int = 0
-    ) -> Rollout | list[Rollout]:
+    async def generate_one(self, prompt: Messages, tools: list[Callable], group_id: int = 0) -> Rollout:
         """
         Generate one rollout for a prompt.
 
@@ -1689,13 +1676,6 @@ class AsyncRolloutLoop:
         contains, until the model stops calling tools or `max_tool_calling_iterations` is reached. Override it to
         generate differently, for example with an agent framework. Return every sampling request in `Rollout.turns`,
         since the training sequences are built from them, and set `Rollout.reward` to score the rollout here.
-
-        An override can also return a list of rollouts, for an episode in which several agents with different rewards
-        sample from the policy, such as the two players of a self-play game. Each rollout holds the turns of one agent
-        and is its own entry of the group, with its own reward and advantage, so the group of a prompt can hold more
-        (or fewer) entries than `num_generations`. The reward functions score each entry, and an environment's
-        `get_reward` is given to every rollout of the episode. Every entry gets the dataset prompt as its `prompts`
-        value, the one reward functions and `log_completions` see, not the messages each agent was shown.
 
         Args:
             prompt (`list[dict[str, Any]]`):
@@ -1707,8 +1687,7 @@ class AsyncRolloutLoop:
                 Identifier of the group the rollout belongs to.
 
         Returns:
-            [`~trainer.async_grpo_trainer.Rollout`] or `list[`[`~trainer.async_grpo_trainer.Rollout`]`]`: The finished
-            rollout, or one rollout per agent of the episode.
+            [`~trainer.async_grpo_trainer.Rollout`]: The finished rollout.
         """
         messages = list(prompt)  # a MESSAGE list, not a token list
         tool_dict = {tool.__name__: tool for tool in tools}
@@ -1946,7 +1925,7 @@ class AsyncRolloutLoop:
 
         Args:
             group ([`~trainer.async_grpo_trainer.RolloutGroup`]):
-                The rollouts of one prompt, with their total rewards in `group.rewards`.
+                The `num_generations` rollouts of one prompt, with their total rewards in `group.rewards`.
 
         Returns:
             `np.ndarray`: One advantage per rollout, in the order of `group.rewards`.

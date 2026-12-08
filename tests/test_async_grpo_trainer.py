@@ -5296,15 +5296,6 @@ class _SelfScoredLoop(_FixedRolloutLoop):
         return dataclasses.replace(rollout, reward=float(self.calls % 2))
 
 
-class _TwoPlayerLoop(AsyncRolloutLoop):
-    """Plays a game per call and returns one rollout per player: the first player wins, the second loses."""
-
-    async def generate_one(self, prompt, tools, group_id=0):
-        winner = Rollout([{"role": "assistant", "content": "win"}], [2], [TurnRecord([1], [2], [-0.1])], reward=1.0)
-        loser = Rollout([{"role": "assistant", "content": "lose"}], [3], [TurnRecord([1], [3], [-0.1])], reward=-1.0)
-        return [winner, loser]
-
-
 class _LifecycleLoop(_FixedRolloutLoop):
     async def setup(self):
         self.events.append("setup")
@@ -5370,52 +5361,6 @@ class TestCustomRolloutLoop(TrlTestCase):
         loop.calls = 0
         samples = [item for item in self._run(loop, 4) if isinstance(item, RolloutSample)]
         assert {round(sample.advantage, 4) for sample in samples} == {-1.0, 1.0}
-
-    def test_generate_one_can_return_one_rollout_per_player(self):
-        # One game per call: each player's rollout is its own entry of the group, with its own reward and advantage
-        loop = _rollout_loop(
-            _TwoPlayerLoop, num_generations=2, reward_funcs=[], vllm_server_base_url="http://127.0.0.1:9"
-        )
-        samples = [item for item in self._run(loop, 4) if isinstance(item, RolloutSample)]
-        group = [sample for sample in samples if sample.group_id == samples[0].group_id]
-        assert len(group) == 4  # 2 games x 2 players
-        by_player = {sample.completion[0]["content"]: round(sample.advantage, 4) for sample in group}
-        assert by_player == {"win": 1.0, "lose": -1.0}
-        assert all(sample.input_ids[-1] == (2 if sample.advantage > 0 else 3) for sample in group)
-
-    def test_reward_funcs_score_each_rollout_of_a_multi_rollout_call(self):
-        seen = []
-
-        def reward_from_text(completions, **kwargs):
-            seen.append({key: len(value) for key, value in kwargs.items()})
-            return [1.0 if completion[0]["content"] == "win" else 0.0 for completion in completions]
-
-        dataset = Dataset.from_dict({"prompt": [[{"role": "user", "content": "play"}]] * 2, "level": [1, 2]})
-        loop = _rollout_loop(
-            _TwoPlayerLoop,
-            dataset=dataset,
-            num_generations=2,
-            reward_funcs=[reward_from_text],
-            vllm_server_base_url="http://127.0.0.1:9",
-        )
-        samples = [item for item in self._run(loop, 4) if isinstance(item, RolloutSample)]
-        assert {sample.metrics["reward_trained"] for sample in samples} == {2.0, -1.0}  # funcs + Rollout.reward
-        assert seen[0]["prompts"] == seen[0]["level"] == 4  # one entry per rollout, not per call
-
-    def test_environment_reward_goes_to_each_rollout_of_a_multi_rollout_call(self):
-        class FiveRewardEnvironment(IncrementEnvironment):
-            def get_reward(self) -> float:
-                return 5.0
-
-        loop = _rollout_loop(
-            _TwoPlayerLoop,
-            environment_factory=FiveRewardEnvironment,
-            num_generations=2,
-            reward_funcs=[],
-            vllm_server_base_url="http://127.0.0.1:9",
-        )
-        samples = [item for item in self._run(loop, 4) if isinstance(item, RolloutSample)]
-        assert {sample.metrics["reward_trained"] for sample in samples} == {6.0, 4.0}  # 5.0 + each Rollout.reward
 
     def test_setup_runs_before_generation_and_close_after(self):
         loop = _rollout_loop(

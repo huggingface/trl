@@ -697,7 +697,7 @@ Generation, rewards, advantages and filtering run in the rollout process, in [`~
 | Method | Called | Default |
 |---|---|---|
 | `filter_prompt(row_index, row, epoch)` | once per prompt, before generation | admits every prompt |
-| `generate_one(prompt, tools, group_id)` | `num_generations` times per prompt | the multi-turn tool loop |
+| `generate_one(prompt, tools, group_id)` | once per rollout | the multi-turn tool loop |
 | `generate_one_turn(prompt_ids)` | once per sampling request | one vLLM request with the config's sampling settings |
 | `compute_advantages(group)` | once per group, after the rewards are summed into `group.rewards` | reward standardized within the group |
 | `setup()`, `close()` | when the loops start and stop | nothing |
@@ -737,18 +737,6 @@ class CurriculumTrainer(AsyncGRPOTrainer):
 ```
 
 For a larger example, [`async_grpo_s3_aggregation`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_s3_aggregation) trains a multi-agent team: its `generate_one` runs a whole team episode (several agents sampling through `generate_one_turn` and messaging each other) as one rollout, and its `compute_advantages` and `compute_loss` make every team count equally in the loss.
-
-When several agents with different rewards share an episode, such as the two players of a self-play game, `generate_one` can return a list of [`~trainer.async_grpo_trainer.Rollout`]s, one per agent, each with the turns that agent sampled and its own `reward`. Each rollout is its own entry of the group, so it gets its own advantage, and the group of a prompt can hold more (or fewer) entries than `num_generations`. [`async_grpo_self_play`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_self_play) trains a policy on tic-tac-toe and Kuhn poker this way, playing both seats:
-
-```python
-class SelfPlayRolloutLoop(AsyncRolloutLoop):
-    async def generate_one(self, prompt, tools, group_id=0):
-        result = await play_game(game, {0: policy, 1: policy})  # both seats sample through self.generate_one_turn
-        return [
-            Rollout(completion[seat], completion_ids[seat], turns=turns[seat], reward=result.rewards[seat])
-            for seat in (0, 1)
-        ]
-```
 
 Rewards are summed over `reward_funcs`, environments that define `get_reward`, and the `reward` a custom `generate_one` sets on its [`~trainer.async_grpo_trainer.Rollout`]: to score with a judge, pass an async reward function, or score inside `generate_one`. `compute_advantages` runs for every group, including one that is then dropped because all its scored rewards are equal; the drop looks at the rewards, not at the advantages. The loop is built in a spawned process, so define the subclass at module level and keep the training code under `if __name__ == "__main__":`. Create clients in `setup`, which runs on the loop's event loop, rather than overriding `__init__`. A prompt that `filter_prompt` rejects is skipped for that epoch and counts toward it, like a dropped group. If it rejects every prompt of an epoch, the loop raises.
 
