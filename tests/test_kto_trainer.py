@@ -1831,8 +1831,8 @@ class TestKTOTrainerVLM(TrlTestCase):
                 id="glm5.3-flash",
                 marks=[
                     pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.17.0"),
-                        reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
                     ),
                     pytest.mark.xfail(
                         Version(transformers.__version__) < Version("5.24.0"),

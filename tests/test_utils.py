@@ -2299,10 +2299,18 @@ class TestAddFusedLMHeadLoss:
             pytest.param(
                 "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 id="glm5.3-flash",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.17.0"),
-                    reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.21.0"),
+                        reason="transformers < 5.21 runs some dequantized FP8 layers of GLM-5.3-Flash on bfloat16 weights "
+                        "(huggingface/transformers#49548)",
+                        strict=True,
+                    ),
+                ],
             ),
             # Forward only: its weights are FP8, and FP8 layers have no backward yet (huggingface/transformers#50031)
             pytest.param(
@@ -2349,10 +2357,18 @@ class TestAddFusedLMHeadLoss:
             pytest.param(
                 "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 id="glm5.3-flash",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.17.0"),
-                    reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.21.0"),
+                        reason="transformers < 5.21 runs some dequantized FP8 layers of GLM-5.3-Flash on bfloat16 weights "
+                        "(huggingface/transformers#49548)",
+                        strict=True,
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
@@ -2401,13 +2417,13 @@ class TestAddFusedLMHeadLoss:
                 id="glm5.3-flash",
                 marks=[
                     pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.17.0"),
-                        reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
                     ),
                     pytest.mark.xfail(
                         Version(transformers.__version__) < Version("5.23.0"),
-                        reason="transformers < 5.23 loads the GLM-5.3-Flash mHC base and scale in bfloat16 "
-                        "(huggingface/transformers#50413)",
+                        reason="transformers < 5.23 cannot backpropagate through GLM-5.3-Flash in float32 "
+                        "(huggingface/transformers#49548, huggingface/transformers#50031, huggingface/transformers#50413)",
                         strict=True,
                     ),
                 ],
