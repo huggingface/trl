@@ -5847,16 +5847,12 @@ class TestSelectAdapterSync(TrlTestCase):
                 _server_info(SERVER_LORA_CONFIG), self._peft_model(r=8, rank_pattern={"q_proj": 64}), self._args()
             )
 
-    @pytest.mark.parametrize("max_staleness", [0, 1])
-    def test_too_few_adapter_slots_for_max_staleness_raises(self, max_staleness):
-        # `max_staleness + 1` versions stay servable (at least 2) and the next one is loaded before the oldest is
-        # unloaded, so the server has to hold `max_staleness + 2` (3 at `max_staleness=0`). One fewer and vLLM evicts a
-        # servable policy silently, every sync.
+    def test_too_few_adapter_slots_for_max_staleness_raises(self):
+        # `max_staleness + 1` versions stay servable and the next one is loaded before the oldest is unloaded, so the
+        # server has to hold `max_staleness + 2`. One fewer and vLLM evicts a servable policy silently, every sync.
         with pytest.raises(ValueError, match="--max-loras 3"):
             select_adapter_sync(
-                _server_info({"max_lora_rank": 32, "max_loras": 2}),
-                self._peft_model(),
-                self._args(max_staleness=max_staleness),
+                _server_info({"max_lora_rank": 32, "max_loras": 2}), self._peft_model(), self._args(max_staleness=1)
             )
 
     # --- behaviour changes proposed after the DP=2 runs; strict xfail so flipping the code flips these ------------
@@ -5993,7 +5989,7 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
     @pytest.mark.parametrize(
         ("max_staleness", "max_loras", "servable_after_five"),
         [
-            (0, 3, ["trl-policy-v4", "trl-policy-v5"]),
+            (0, 2, ["trl-policy-v5"]),
             (1, 3, ["trl-policy-v4", "trl-policy-v5"]),
             (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)]),
         ],
@@ -6019,7 +6015,7 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # The server never had to evict one itself: the `--max-loras` bound left room for the load-then-unload.
         assert server.evicted == []
         # The files lag the unload by one sync, so one more directory than the servable set survives on disk.
-        newest_deleted = 5 - len(servable_after_five) - 1
+        newest_deleted = 5 - (max_staleness + 1) - 1
         for version in range(1, 6):
             exists = os.path.isdir(os.path.join(trainer._lora_dir, f"trl-policy-v{version}"))
             assert exists is (version > newest_deleted), f"trl-policy-v{version}"
@@ -6029,7 +6025,7 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # moving it to the new one, so the next rollout request got a 404 ("The model `trl-policy-vN` does not
         # exist") and the run stopped.
         trainer = self._build(
-            server, self._lora_config(), lora_config={"max_lora_rank": 32, "max_loras": 3}, max_staleness=0
+            server, self._lora_config(), lora_config={"max_lora_rank": 32, "max_loras": 2}, max_staleness=0
         )
         named_at_unload = []
         server.on_unload = lambda name: named_at_unload.append(
