@@ -6144,17 +6144,21 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         trainer = self._build(
             server, self._lora_config(), lora_config={"max_lora_rank": 32, "max_loras": 2}, max_staleness=0
         )
+        # What the rollout worker names, and whether the server has it, at the moment each unload arrives
         named_at_unload = []
-        server.on_unload = lambda name: named_at_unload.append(
-            (name, f"trl-policy-v{trainer.rollout_worker._model_version}")
-        )
+
+        def on_unload(name):
+            named = f"trl-policy-v{trainer.rollout_worker._model_version}"
+            named_at_unload.append((name, named, named in server.loaded))
+
+        server.on_unload = on_unload
         for _ in range(4):
             trainer._sync_weight()
 
         assert named_at_unload, "no version was retired"
-        for unloaded, named in named_at_unload:
+        for unloaded, named, named_is_loaded in named_at_unload:
             assert unloaded != named
-            assert named in server.loaded
+            assert named_is_loaded
 
     # --- merged fallback ---------------------------------------------------------------------------------------
 
