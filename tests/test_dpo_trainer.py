@@ -1976,10 +1976,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) >= Version("5.24.0"),
-        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-    )
     @require_vision
     @require_kernels
     @pytest.mark.skipif(
@@ -1996,7 +1992,8 @@ class TestDPOTrainerVLM(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
-            model_init_kwargs={"attn_implementation": attn_implementation},
+            # On the language model only, which transformers does not check (#8862)
+            model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
         with pytest.raises(ValueError, match="Flash Attention"):

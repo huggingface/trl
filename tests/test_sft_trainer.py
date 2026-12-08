@@ -2585,6 +2585,23 @@ class TestSFTTrainer(TrlTestCase):
         "model_id",
         [
             pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.5.0"),
+                        reason="Gemma4 models were introduced in transformers-5.5.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version("5.24.0") <= Version(transformers.__version__) < Version("5.26.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        raises=ValueError,
+                        reason="transformers 5.24 and 5.25 refuse Flash Attention for Gemma 4 (huggingface/transformers#51558)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
                 id="lfm2.5-vl",
                 marks=[
@@ -2738,9 +2755,19 @@ class TestSFTTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) >= Version("5.24.0"),
-        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+                id="gemma4-26b-a4b",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+        ],
     )
     @require_vision
     @require_kernels
@@ -2748,7 +2775,7 @@ class TestSFTTrainer(TrlTestCase):
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
         reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
     )
-    def test_train_vlm_flash_attention_image_mask_raises(self):
+    def test_train_vlm_flash_attention_image_mask_raises(self, model_id):
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
@@ -2758,15 +2785,12 @@ class TestSFTTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
         training_args = SFTConfig(
             output_dir=self.tmp_dir,
-            model_init_kwargs={"attn_implementation": attn_implementation},
+            # On the language model only, which transformers does not check (#8862)
+            model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
         with pytest.raises(ValueError, match="Flash Attention"):
-            SFTTrainer(
-                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-                args=training_args,
-                train_dataset=dataset,
-            )
+            SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
     @pytest.mark.parametrize(
         "model_id",

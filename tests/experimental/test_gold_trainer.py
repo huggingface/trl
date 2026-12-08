@@ -3367,10 +3367,6 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
         torch.testing.assert_close(updates[0][name], updates[1][name], atol=1e-7, rtol=1e-4)
 
 
-@pytest.mark.skipif(
-    Version(transformers.__version__) >= Version("5.24.0"),
-    reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-)
 @require_vision
 @require_kernels
 @pytest.mark.skipif(
@@ -3386,7 +3382,8 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         attn_implementation = "kernels-community/flash-attn3"
     training_args = GOLDConfig(
         output_dir=str(tmp_path),
-        model_init_kwargs={"attn_implementation": attn_implementation},
+        # On the language model only, which transformers does not check (#8862)
+        model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
     with pytest.raises(ValueError, match="Flash Attention"):
@@ -3398,10 +3395,6 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         )
 
 
-@pytest.mark.skipif(
-    Version(transformers.__version__) >= Version("5.24.0"),
-    reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-)
 @require_vision
 @require_kernels
 @pytest.mark.skipif(
@@ -3417,7 +3410,8 @@ def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_datas
         attn_implementation = "kernels-community/flash-attn3"
     training_args = GOLDConfig(
         output_dir=str(tmp_path),
-        teacher_model_init_kwargs={"attn_implementation": attn_implementation},
+        # On the language model only, which transformers does not check (#8862)
+        teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
     with pytest.raises(ValueError, match="Flash Attention"):
