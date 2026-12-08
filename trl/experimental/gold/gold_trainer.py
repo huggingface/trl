@@ -2298,6 +2298,7 @@ class GOLDTrainer(SFTTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
             )
             if needs_padding_workaround:
