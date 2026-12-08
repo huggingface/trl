@@ -890,6 +890,10 @@ phi4_mini_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini.jinja").read_text(en
 
 phi4_mini_reasoning_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini_reasoning.jinja").read_text(encoding="utf-8")
 
+qwen2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2.jinja").read_text(encoding="utf-8")
+
+qwen2_base_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_base.jinja").read_text(encoding="utf-8")
+
 qwen2_5_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5.jinja").read_text(encoding="utf-8")
 
 qwen2_5_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_v2.jinja").read_text(encoding="utf-8")
@@ -1599,6 +1603,10 @@ phi4_mini_reasoning_training_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini_r
     encoding="utf-8"
 )
 
+qwen2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_training.jinja").read_text(encoding="utf-8")
+
+qwen2_base_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_base_training.jinja").read_text(encoding="utf-8")
+
 qwen2_5_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_training.jinja").read_text(encoding="utf-8")
 
 qwen2_5_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_v2_training.jinja").read_text(encoding="utf-8")
@@ -1719,7 +1727,7 @@ def get_training_chat_template(
                 "Pass only `processing_class`; `tokenizer` is a deprecated alias for backward compatibility."
             )
         warnings.warn(
-            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in TRL 2.0. "
+            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in v2.0.0. "
             "Use `processing_class` instead.",
             FutureWarning,
             stacklevel=2,
@@ -1950,6 +1958,12 @@ def get_training_chat_template(
 
     if chat_template == phi4_mini_reasoning_chat_template:
         return phi4_mini_reasoning_training_chat_template
+
+    if chat_template == qwen2_chat_template:
+        return qwen2_training_chat_template
+
+    if chat_template == qwen2_base_chat_template:
+        return qwen2_base_training_chat_template
 
     if chat_template == qwen2_5_chat_template:
         return qwen2_5_training_chat_template
