@@ -70,7 +70,7 @@ trainer.save_model()
 # Loading the fine-tuned model with `Mxfp4Config()` quantizes its experts to MXFP4, like the original checkpoint.
 if trainer.accelerator.is_main_process:
     model = AutoModelForCausalLM.from_pretrained(
-        training_args.output_dir, quantization_config=Mxfp4Config(), dtype=torch.bfloat16, device_map="cuda"
+        training_args.output_dir, quantization_config=Mxfp4Config(), dtype=torch.bfloat16, device_map="auto"
     )
     model.save_pretrained(f"{training_args.output_dir}-mxfp4")
     trainer.processing_class.save_pretrained(f"{training_args.output_dir}-mxfp4")
