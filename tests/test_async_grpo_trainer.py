@@ -4698,6 +4698,24 @@ class TestTreeIndexedAttention(TrlTestCase):
             ),
         ),
         pytest.param(
+            "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+            {},
+            id="gemma4-unified",
+            marks=[
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
+                ),
+                pytest.mark.xfail(
+                    Version(transformers.__version__) >= Version("5.27.0"),
+                    raises=ValueError,
+                    reason="From transformers 5.27.0, Gemma 4 Unified refuses Flash Attention on its language model "
+                    "even without images (huggingface/transformers#51880)",
+                    strict=True,
+                ),
+            ],
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
