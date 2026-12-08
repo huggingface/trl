@@ -44,7 +44,7 @@ from trl import (
 )
 from trl.trainer.utils import add_fused_lm_head
 
-from ..testing_utils import MODEL_REVISIONS, TrlTestCase, require_torch_multi_accelerator
+from ..testing_utils import MODEL_REVISIONS, TrlTestCase, require_peft, require_torch_multi_accelerator
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -246,6 +246,34 @@ class TestDistributed(TrlTestCase):
             os.environ.copy(),
         )
         # fmt: on
+
+    @require_peft
+    @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
+        deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
+        # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank, and the teacher sync
+        # would never have to gather them
+        deepspeed_config["zero_optimization"]["stage3_param_persistence_threshold"] = 0
+        deepspeed_config["zero_optimization"]["stage3_gather_16bit_weights_on_model_save"] = True
+        config_file = Path(self.tmp_dir) / "zero3.json"
+        config_file.write_text(json.dumps(deepspeed_config))
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                f"tests/{test_file}",
+                "-k",
+                "test_train_with_peft_model_and_ema_teacher_sync",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "ACCELERATE_USE_DEEPSPEED": "true", "ACCELERATE_DEEPSPEED_CONFIG_FILE": str(config_file)},
+        )
 
     @pytest.mark.parametrize(
         "config",

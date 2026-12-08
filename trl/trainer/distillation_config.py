@@ -15,6 +15,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 from .base_config import _BaseConfig
 
 
@@ -72,7 +74,9 @@ class DistillationConfig(_BaseConfig):
             Whether to shuffle the training dataset.
         pad_to_multiple_of (`int` or `str`, *optional*, defaults to `"auto"`):
             If set, the prompts ids and completions ids will be padded to a multiple of this value. `"auto"` pads to a
-            multiple of 128 on Neuron (AWS Trainium), which compiles once per input shape, and does not pad elsewhere.
+            multiple of 128 on Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on
+            NVIDIA GPUs of compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in
+            host memory. It does not pad elsewhere.
 
         > Parameters that control generation
 
@@ -205,7 +209,9 @@ class DistillationConfig(_BaseConfig):
     teacher_model_name_or_path: dict[str, str] | str | None = field(
         default=None,
         metadata={
-            "help": "Model name or path for the teacher model, or a mapping from teacher ID to model name or path."
+            "help": "Model name or path for the teacher model. Used when the teacher is loaded locally. A mapping "
+            "from teacher ID to model name or path uses several teachers, where the `teacher_id` column of each row "
+            "selects its teacher."
         },
     )
     teacher_model_revision: str | None = field(
@@ -215,8 +221,10 @@ class DistillationConfig(_BaseConfig):
     teacher_model_init_kwargs: dict[str, Any] | str | None = field(
         default=None,
         metadata={
-            "help": "Keyword arguments for `AutoModelForCausalLM.from_pretrained` when instantiating the teacher, or "
-            "a mapping from teacher ID to such kwargs."
+            "help": "Keyword arguments passed to `AutoModelForCausalLM.from_pretrained` when instantiating the "
+            "teacher model from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from "
+            "teacher ID to loading kwargs instead, e.g. `{'math': {'dtype': 'bfloat16'}, 'code': {'revision': "
+            "'main'}}`. Omitted teachers use the default loading kwargs."
         },
     )
     disable_dropout: bool = field(
@@ -237,8 +245,9 @@ class DistillationConfig(_BaseConfig):
     max_completion_length: int | None = field(
         default=512,
         metadata={
-            "help": "Maximum number of tokens to generate per completion. With `tools` or `environment_factory`, it "
-            "caps the whole multi-turn completion after the prompt (all model turns plus tool results)."
+            "help": "Maximum number of tokens to generate per completion during on-policy generation. With `tools` or "
+            "`environment_factory`, it caps the whole multi-turn completion after the prompt (all model turns plus "
+            "tool results)."
         },
     )
     ds3_gather_for_generation: bool = field(
@@ -257,9 +266,10 @@ class DistillationConfig(_BaseConfig):
     pad_to_multiple_of: int | str | None = field(
         default="auto",
         metadata={
-            "help": "If set, the prompts ids and completions ids will be padded to a multiple of this value. `'auto'` "
-            "pads to a multiple of 128 on Neuron (AWS Trainium), which compiles once per input shape, and does not "
-            "pad elsewhere."
+            "help": "If set, the prompts ids and completions ids will be padded to a multiple of this value. "
+            "`'auto'` pads to a multiple of 128 on Neuron (AWS Trainium), which compiles once per input shape, and "
+            "with SDPA attention on NVIDIA GPUs of compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a "
+            "graph per input shape in host memory. It does not pad elsewhere."
         },
     )
 
@@ -267,7 +277,8 @@ class DistillationConfig(_BaseConfig):
     temperature: float = field(
         default=1.0,
         metadata={
-            "help": "Temperature for sampling and loss computation. Higher values produce softer distributions."
+            "help": "Temperature for sampling during generation and for computing the distillation loss. Higher "
+            "values produce softer probability distributions."
         },
     )
     top_p: float = field(
@@ -339,7 +350,10 @@ class DistillationConfig(_BaseConfig):
     # Parameters that control the vLLM server (only used when `vllm_mode` is `"server"`)
     vllm_server_base_url: str | None = field(
         default=None,
-        metadata={"help": "Base URL for the student vLLM server."},
+        metadata={
+            "help": "Base URL for the student vLLM server. If provided, `vllm_server_host` and `vllm_server_port` are "
+            "ignored."
+        },
     )
     vllm_server_host: str = field(
         default="0.0.0.0",
@@ -376,9 +390,10 @@ class DistillationConfig(_BaseConfig):
     beta: float = field(
         default=1.0,
         metadata={
-            "help": "Interpolation coefficient for the Generalized JSD loss. 0.0 = forward KL, 0.5 = JSD, 1.0 = reverse "
-            "KL. Unlike GRPO's `beta` (a KL-penalty coefficient against a reference model), here it selects the "
-            "divergence itself; there is no reference-model KL penalty."
+            "help": "Interpolation coefficient for the Generalized Jensen-Shannon Divergence loss. When `0.0`, the "
+            "loss is the forward KL divergence. When `1.0`, the loss is the reverse KL divergence. When `0.5`, it is "
+            "the standard JSD. Unlike GRPO's `beta` (a KL-penalty coefficient against a reference model), here it "
+            "selects the divergence itself; there is no reference-model KL penalty."
         },
     )
     max_tool_calling_iterations: int | None = field(
@@ -422,8 +437,14 @@ class DistillationConfig(_BaseConfig):
             self.pad_to_multiple_of = (
                 None if self.pad_to_multiple_of.lower() in ("none", "null") else int(self.pad_to_multiple_of)
             )
-        if self.pad_to_multiple_of == "auto":
-            # Neuron compiles once per input shape, so padding bounds the number of compilations
+        # Neuron compiles once per input shape, so padding bounds the number of compilations. On GPUs where SDPA uses
+        # cuDNN, the trainer resolves "auto" once it knows the model's attention implementation (#8439)
+        cudnn_sdpa_gpu = (
+            torch.version.cuda is not None
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] in (9, 10)
+        )
+        if self.pad_to_multiple_of == "auto" and not cudnn_sdpa_gpu:
             self.pad_to_multiple_of = 128 if self.device.type == "neuron" else None
 
         if self.beta < 0.0 or self.beta > 1.0:

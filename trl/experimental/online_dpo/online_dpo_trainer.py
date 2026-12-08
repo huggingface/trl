@@ -49,6 +49,7 @@ from transformers.trainer_utils import EvalPrediction
 from transformers.training_args import OptimizerNames
 from transformers.utils import is_peft_available
 
+from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import (
     apply_chat_template,
     is_conversational,
@@ -140,7 +141,7 @@ class OnlineDPOTrainer(_BaseTrainer):
               using [`~transformers.AutoModelForCausalLM.from_pretrained`] with the keyword arguments in
               `args.model_init_kwargs`.
             - A [`~transformers.PreTrainedModel`] object. Only causal language models are supported.
-        ref_model ([`~transformers.PreTrainedModel`] or `torch.nn.Module` or `None`):
+        ref_model ([`~transformers.PreTrainedModel`] or `torch.nn.Module`, *optional*):
             The reference model to use for training. If None is specified, the reference model will be created from the
             model.
         reward_funcs (`RewardFunc | list[RewardFunc]`):
@@ -152,13 +153,13 @@ class OnlineDPOTrainer(_BaseTrainer):
             - A list of reward functions: Must all be of compatible types.
         args ([`experimental.online_dpo.OnlineDPOConfig`]):
             The online DPO config arguments to use for training.
-        data_collator ([`~transformers.DataCollator`]):
+        data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator
             ([`experimental.utils.DPODataCollatorWithPadding`]) will be used which will pad the sequences to the
             maximum length of the sequences in the batch, given a dataset of paired sequences.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
             The dataset to use for training.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             The dataset to use for evaluation.
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. If provided, will be used to automatically process the inputs
@@ -178,11 +179,11 @@ class OnlineDPOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function to use to compute the metrics. Must take a `EvalPrediction` and return a dictionary string to
             metric values.
-        callbacks (`list[transformers.TrainerCallback]`):
+        callbacks (`list[transformers.TrainerCallback]`, *optional*):
             The callbacks to use for training.
-        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`):
+        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`, *optional*, defaults to `(None, None)`):
             The optimizer and scheduler to use for training.
-        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`):
+        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`, *optional*):
             The function to use to preprocess the logits before computing the metrics.
     """
 
@@ -275,6 +276,8 @@ class OnlineDPOTrainer(_BaseTrainer):
                     reward_processing_class_i.pad_token = reward_processing_class_i.eos_token
                 # Set pad token ID on reward model config
                 reward_func.config.get_text_config().pad_token_id = reward_processing_class_i.pad_token_id
+                # The reward model only scores, so it doesn't need a KV cache
+                reward_func.config.get_text_config().use_cache = False
             self.reward_processing_classes.append(reward_processing_class_i)
 
         # Handle reward_weights
@@ -428,6 +431,17 @@ class OnlineDPOTrainer(_BaseTrainer):
         model.config.get_text_config().pad_token_id = self._tokenizer.pad_token_id
         model.generation_config.pad_token_id = self._tokenizer.pad_token_id
 
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
         # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
@@ -534,7 +548,13 @@ class OnlineDPOTrainer(_BaseTrainer):
                     # Feed identical seed for tp groups to ensure sampling results are the same across workers
                     "seed": self.accelerator.process_index // self.vllm_tensor_parallel_size,
                     # Latest vLLM v1 memory profiler is misled by the high default value (i.e., 32768)
-                    "max_num_batched_tokens": 4096,
+                    # vLLM < 0.35 crashes at warmup if this exceeds max_num_seqs * max_model_len (#8601)
+                    "max_num_batched_tokens": min(
+                        4096,
+                        self.args.per_device_train_batch_size
+                        * self.vllm_tensor_parallel_size
+                        * (args.max_length + args.max_new_tokens),
+                    ),
                     "enable_sleep_mode": self.args.vllm_enable_sleep_mode,
                 }
                 # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
@@ -568,6 +588,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 "min_p": 0.0 if self.min_p is None else self.min_p,
                 "max_tokens": args.max_new_tokens,
                 "detokenize": False,  # to avoid vllm to decode (we don't need it)
+                "stop_token_ids": self.eos_token_ids,
             }
             if args.generation_kwargs is not None:
                 generation_kwargs.update(args.generation_kwargs)
@@ -680,8 +701,10 @@ class OnlineDPOTrainer(_BaseTrainer):
         else:
             checkpointed_model.gradient_checkpointing_enable()
 
-        # transformers enables input gradients itself from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
-        if Version(transformers.__version__) < Version("5.0.0"):
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if Version(transformers.__version__) < Version("5.0.0") or (args.gradient_checkpointing_kwargs or {}).get(
+            "use_reentrant"
+        ):
             model.enable_input_require_grads()
         return model
 
@@ -754,7 +777,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 "structured_outputs_regex": self.structured_outputs_regex
                 if hasattr(self, "structured_outputs_regex")
                 else None,
-                "generation_kwargs": self.args.generation_kwargs,
+                "generation_kwargs": {"stop_token_ids": self.eos_token_ids, **(self.args.generation_kwargs or {})},
             }
             if has_images:
                 completion_ids = self.vllm_client.chat(messages=all_messages, **sampling_kwargs)["completion_ids"]
@@ -1078,6 +1101,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 self.accelerator,
                 gather_deepspeed3_params=self.args.ds3_gather_for_generation,
                 generation_kwargs=self.generation_kwargs,  # Override model.generation_config with generation_kwargs to fix transformers#42762
+                gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
             ) as unwrapped_model,
             torch.no_grad(),
             FSDP.summon_full_params(self.model_wrapped, recurse=False) if self.is_fsdp_enabled else nullcontext(),

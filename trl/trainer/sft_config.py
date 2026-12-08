@@ -16,6 +16,8 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 from .base_config import _BaseConfig
 
 
@@ -88,7 +90,9 @@ class SFTConfig(_BaseConfig):
             of this parameter.
         pad_to_multiple_of (`int` or `str`, *optional*, defaults to `"auto"`):
             If set, the sequences will be padded to a multiple of this value. `"auto"` pads to a multiple of 128 on
-            Neuron (AWS Trainium), which compiles once per input shape, and does not pad elsewhere.
+            Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA GPUs of
+            compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in host memory. It
+            does not pad elsewhere.
         eval_packing (`bool`, *optional*):
             Whether to pack the eval dataset. If `None`, uses the same value as `packing`.
 
@@ -121,8 +125,8 @@ class SFTConfig(_BaseConfig):
 
             <Deprecated version="1.1.0">
 
-            Parameter `pad_token` is deprecated and will be removed in version v2.0.0. Set `tokenizer.pad_token`
-            directly and pass it as `processing_class` to the trainer instead.
+            Parameter `pad_token` is deprecated and will be removed in v2.0.0. Set `tokenizer.pad_token` directly and
+            pass it as `processing_class` to the trainer instead.
 
             </Deprecated>
 
@@ -203,8 +207,8 @@ class SFTConfig(_BaseConfig):
         default=1024,
         metadata={
             "help": "Maximum length of the tokenized sequence. Sequences longer than `max_length` are truncated from "
-            "the left or right depending on the `truncation_mode`. If `None`, no truncation is applied. When packing "
-            "is enabled, this value sets the sequence length."
+            "the left or right depending on `truncation_mode`. If `None`, no truncation is applied. When packing is "
+            "enabled, this value sets the sequence length."
         },
     )
     truncation_mode: str = field(
@@ -248,8 +252,10 @@ class SFTConfig(_BaseConfig):
     pad_to_multiple_of: int | str | None = field(
         default="auto",
         metadata={
-            "help": "If set, the sequences will be padded to a multiple of this value. `'auto'` pads to a multiple of "
-            "128 on Neuron (AWS Trainium), which compiles once per input shape, and does not pad elsewhere."
+            "help": "If set, the sequences will be padded to a multiple of this value. `'auto'` pads to a multiple "
+            "of 128 on Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA "
+            "GPUs of compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in host "
+            "memory. It does not pad elsewhere."
         },
     )
     eval_packing: bool | None = field(
@@ -283,8 +289,10 @@ class SFTConfig(_BaseConfig):
     loss_type: str = field(
         default="nll",
         metadata={
-            "help": "Type of loss to use. Possible values are `'nll'` (standard negative log-likelihood) and `'dft'` "
-            "(Dynamic Fine-Tuning, https://huggingface.co/papers/2508.05629).",
+            "help": "Type of loss to use. Possible values are: `'nll'`: standard negative log-likelihood. `'dft'`: "
+            "Dynamic Fine-Tuning, as described in [this paper](https://huggingface.co/papers/2508.05629). "
+            "`'chunked_nll'`: deprecated alias of `'nll'`, which computes the loss the same way. It will be removed "
+            "in v2.0.0.",
             "choices": ["nll", "dft", "chunked_nll"],
         },
     )
@@ -308,8 +316,14 @@ class SFTConfig(_BaseConfig):
             self.pad_to_multiple_of = (
                 None if self.pad_to_multiple_of.lower() in ("none", "null") else int(self.pad_to_multiple_of)
             )
-        if self.pad_to_multiple_of == "auto":
-            # Neuron compiles once per input shape, so padding bounds the number of compilations
+        # Neuron compiles once per input shape, so padding bounds the number of compilations. On GPUs where SDPA uses
+        # cuDNN, the trainer resolves "auto" once it knows the model's attention implementation (#8439)
+        cudnn_sdpa_gpu = (
+            torch.version.cuda is not None
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] in (9, 10)
+        )
+        if self.pad_to_multiple_of == "auto" and not cudnn_sdpa_gpu:
             self.pad_to_multiple_of = 128 if self.device.type == "neuron" else None
         if self.loss_type == "chunked_nll":
             warnings.warn(
