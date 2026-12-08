@@ -39,6 +39,7 @@ import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator, PartialState
 from accelerate.logging import get_logger
+from accelerate.utils import align_module_device
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
@@ -139,10 +140,10 @@ def pad(
     Args:
         tensors (`list[torch.Tensor]`):
             List of input tensors to pad.
-        padding_value (`int`):
-            Value to use for padding. Default is 0.
-        padding_side (`str`):
-            Side on which to add padding. Must be 'left' or 'right'. Default is 'right'.
+        padding_value (`int`, *optional*, defaults to `0`):
+            Value to use for padding.
+        padding_side (`str`, *optional*, defaults to `"right"`):
+            Side on which to add padding. Must be `"left"` or `"right"`.
         pad_to_multiple_of (`int`, *optional*):
             If set will pad the sequence to a multiple of the provided value.
 
@@ -1169,7 +1170,26 @@ def shuffle_sequence_dict(seq_dict: dict[str, Sequence | None]) -> dict[str, Seq
     """
     # Determine batch size from the first non-None sequence
     batch_size = len(next(v for v in seq_dict.values() if v is not None))
-    permutation = torch.randperm(batch_size)
+    return permute_sequence_dict(seq_dict, torch.randperm(batch_size))
+
+
+def permute_sequence_dict(
+    seq_dict: dict[str, Sequence | None], permutation: torch.Tensor
+) -> dict[str, Sequence | None]:
+    """
+    Reorders all sequence-like values in a dictionary along the first dimension in unison, by `permutation`.
+
+    Example:
+    ```python
+    >>> x = torch.arange(6).reshape(3, 2)
+    >>> y = ["a", "b", "c"]
+    >>> permute_sequence_dict({"x": x, "y": y}, torch.tensor([2, 0, 1]))
+    {'x': tensor([[4, 5],
+                  [0, 1],
+                  [2, 3]]),
+     'y': ['c', 'a', 'b']}
+    ```
+    """
 
     def permute(v: Sequence | None) -> Sequence | None:
         if v is None:
@@ -1745,47 +1765,49 @@ def add_fused_lm_head(
             hidden_states = backbone_outputs.last_hidden_state
             labels = shift_labels
         lm_head = self.get_output_embeddings()
-        # With the model split across devices (`device_map`), the backbone can end on another device than the head
-        hidden_states = hidden_states.to(lm_head.weight.device)
-        labels = labels.to(lm_head.weight.device)
-        mask = labels != -100
-        autocast_ctx = nullcontext()
-        if cast_lm_head_to_fp32:
-            hidden_states = hidden_states.float()
-            autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
+        # An offloaded head keeps its weights on meta until its accelerate hook loads them (#8761)
+        with align_module_device(lm_head):
+            # With the model split across devices (`device_map`), the backbone can end on another device than the head
+            hidden_states = hidden_states.to(lm_head.weight.device)
+            labels = labels.to(lm_head.weight.device)
+            mask = labels != -100
+            autocast_ctx = nullcontext()
+            if cast_lm_head_to_fp32:
+                hidden_states = hidden_states.float()
+                autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
 
-        weight, bias = lm_head.weight, lm_head.bias
-        # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
-        # head once before splitting tokens so every projection uses compatible tensor types.
-        if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
-            if bias is not None:
-                bias = bias.full_tensor()
-        # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
-        # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
-        compact = _use_triton(hidden_states.device)
-        if support_ids is not None:
-            support_ids = support_ids.to(lm_head.weight.device)
-            support_ids = (
-                support_ids[mask] if compact else support_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-            )
-        if score_ids is not None:
-            score_ids = score_ids.to(lm_head.weight.device)
-            score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-        with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
-            per_token = _ChunkedLogProbFunction.apply(
-                hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
-                weight,
-                bias,
-                labels[mask] if compact else labels.clamp(min=0).reshape(-1),
-                temperature,
-                _CHUNKED_LOGPROB_CHUNK_SIZE,
-                final_logit_softcapping,
-                logit_scale,
-                outputs,
-                support_ids,
-                score_ids,
-            )
+            weight, bias = lm_head.weight, lm_head.bias
+            # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
+            # head once before splitting tokens so every projection uses compatible tensor types.
+            if isinstance(weight, DTensor):
+                weight = weight.full_tensor()
+                if bias is not None:
+                    bias = bias.full_tensor()
+            # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
+            # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
+            compact = _use_triton(hidden_states.device)
+            if support_ids is not None:
+                support_ids = support_ids.to(lm_head.weight.device)
+                support_ids = (
+                    support_ids[mask] if compact else support_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
+                )
+            if score_ids is not None:
+                score_ids = score_ids.to(lm_head.weight.device)
+                score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
+            with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
+                per_token = _ChunkedLogProbFunction.apply(
+                    hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
+                    weight,
+                    bias,
+                    labels[mask] if compact else labels.clamp(min=0).reshape(-1),
+                    temperature,
+                    _CHUNKED_LOGPROB_CHUNK_SIZE,
+                    final_logit_softcapping,
+                    logit_scale,
+                    outputs,
+                    support_ids,
+                    score_ids,
+                )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an
             # all-masked microbatch contribute a differentiable zero instead of failing in `backward()`.
