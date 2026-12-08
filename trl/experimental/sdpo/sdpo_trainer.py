@@ -988,11 +988,13 @@ class SDPOTrainer(_BaseTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **self.chat_template_kwargs,
             )
             prompt_ids = tokenized["input_ids"]
         else:
-            prompt_ids = self.processing_class(text=prompts)["input_ids"]
+            # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
         return prompt_ids
 
     def _tokenize_prompts(self, prompts: list[Any]) -> list[list[int]]:
