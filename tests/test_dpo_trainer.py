@@ -1830,10 +1830,18 @@ class TestDPOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 id="glm5.3-flash",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.17.0"),
-                    reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
-                ),
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.17.0"),
+                        reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="transformers < 5.24 cannot train the dequantized FP8 checkpoint "
+                        "(huggingface/transformers#50595, huggingface/transformers#50271)",
+                        strict=True,
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
