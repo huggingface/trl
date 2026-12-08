@@ -5165,12 +5165,32 @@ class TestGRPOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.23.0"),
-        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    @pytest.mark.parametrize(
+        "dataset_name, dataset_config",
+        [
+            pytest.param(
+                "trl-internal-testing/zen-image",
+                "conversational_prompt_only",
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/zen",
+                "standard_prompt_only",
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
     )
-    def test_train_vlm_prompts_of_different_lengths(self):
-        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+    def test_train_vlm_prompts_of_different_lengths(self, dataset_name, dataset_config):
+        dataset = load_dataset(dataset_name, dataset_config, split="train")
         dataset = dataset.select([0, 6])  # two prompts of different token lengths
 
         training_args = GRPOConfig(
