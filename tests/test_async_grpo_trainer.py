@@ -4569,10 +4569,19 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
             {},
             id="gemma4-unified",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.10.0"),
-                reason="Gemma4Unified models were introduced in transformers-5.10.0",
-            ),
+            marks=[
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
+                ),
+                pytest.mark.xfail(
+                    Version(transformers.__version__) >= Version("5.27.0"),
+                    raises=ValueError,
+                    reason="From transformers 5.27.0, Gemma 4 Unified refuses Flash Attention on its language model "
+                    "even without images (huggingface/transformers#51880)",
+                    strict=True,
+                ),
+            ],
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
