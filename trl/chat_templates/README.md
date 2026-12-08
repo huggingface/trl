@@ -249,6 +249,10 @@ Original Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.
 
 Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mistralai/Mistral-7B-Instruct-v0.2` and `mistralai/Mixtral-8x7B-Instruct-v0.1` since [f34bdf2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/f34bdf28eac2f42ef39caa783a0790ca99ba9bc8)). Same format as `mistral.jinja`, plus every system or `developer` message merged into the system prompt, consecutive messages of the same role merged, content given as a list of text parts, an empty user message added before a conversation that starts with an assistant message, and an empty conversation, a single message other than a user or system one, or an empty assistant message rejected. It ships its own `{% generation %}` markers and `response_template`, so `get_training_chat_template` uses it as is.
 
+### `mistral_v3.jinja`
+
+Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6e4b](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/dca6e4b60aca009ed25ffa70c9bb65e46960a573) until [1296dc8](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/1296dc8fd9b21e6424c9c305c06db9ae60c03ace) and by `mistralai/Mixtral-8x7B-Instruct-v0.1` from [e177272](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/e1772729e81114d6916dc5bb709738b07dae76e1) until [cdb3642](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/cdb3642376309383d09fcd55b4cc462f9dccefa9), and still by its re-uploads (e.g. `TheBloke/Mistral-7B-Instruct-v0.2-AWQ`). Same `[INST] ... [/INST]` format as `mistral.jinja`, without the system message, and without the space before the assistant content. Does not support tool calling.
+
 ### `mistral_large_4.jinja`
 
 Original Mistral Large 4 chat template (as shipped by `mistralai/Mistral-Large-4-1T-A52B` before [6c0166e](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/commit/6c0166e17ab8a3d504ff1553804abec9fb0993dc)). Same format as `mistral_medium_3_5.jinja`, without the default system prompt, with `reasoning_effort` set to `low`, `medium` or `high` (defaults to `high`), and with `response_format` (JSON object or JSON schema) written into the `[MODEL_SETTINGS]` block.
@@ -659,6 +663,10 @@ Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so
 ### `mistral_training.jinja`
 
 Patched Mistral template. Diff vs `mistral.jinja`: wraps the assistant turn (the space after `[/INST]`, the content and `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `mistral_v3_training.jinja`
+
+Patched earlier Mistral template. Diff vs `mistral_v3.jinja`: wraps the assistant turn (the content and `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_large_4_training.jinja`
 
