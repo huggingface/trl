@@ -1121,14 +1121,22 @@ class GRPOConfig(_BaseConfig):
                 "raw generation batch. Set both `cp_size=1` and `sp_size=1`, or disable `parallelism_config`."
             )
 
-        structured_outputs = self.vllm_structured_outputs_regex is not None or "structured_outputs" in (
-            self.generation_kwargs or {}
+        generation_kwargs = self.generation_kwargs or {}
+        top_k = generation_kwargs.get("top_k", self.top_k)
+        top_p = generation_kwargs.get("top_p", self.top_p)
+        min_p = generation_kwargs.get("min_p", self.min_p)
+        repetition_penalty = generation_kwargs.get("repetition_penalty", self.repetition_penalty)
+        presence_penalty = generation_kwargs.get("presence_penalty", 0.0)
+        frequency_penalty = generation_kwargs.get("frequency_penalty", 0.0)
+
+        structured_outputs = (
+            self.vllm_structured_outputs_regex is not None or generation_kwargs.get("structured_outputs") is not None
         )
         if (
             self.use_vllm
             and self.vllm_importance_sampling_correction
-            and self.top_k == 0
-            and (self.top_p < 1.0 or (self.min_p or 0.0) > 0.0 or structured_outputs)
+            and (top_k is None or top_k <= 0)
+            and (top_p < 1.0 or (min_p or 0.0) > 0.0 or structured_outputs)
         ):
             raise ValueError(
                 "`top_p < 1.0`, `min_p > 0.0` or structured outputs need `top_k > 0`: vLLM bounds the candidate set "
@@ -1136,12 +1144,20 @@ class GRPOConfig(_BaseConfig):
                 "`vllm_importance_sampling_correction=False`."
             )
 
-        if self.use_vllm and self.vllm_importance_sampling_correction and self.repetition_penalty != 1.0:
-            raise ValueError(
-                "`repetition_penalty != 1.0` needs `vllm_importance_sampling_correction=False`: vLLM applies the "
-                "penalty to the log-probs it returns and the trainer does not, so the importance sampling ratios are "
-                "biased."
-            )
+        if self.use_vllm and self.vllm_importance_sampling_correction:
+            if repetition_penalty != 1.0:
+                raise ValueError(
+                    "`repetition_penalty != 1.0` needs `vllm_importance_sampling_correction=False`: vLLM applies the "
+                    "penalty to the log-probs it returns and the trainer does not, so the importance sampling ratios "
+                    "are biased."
+                )
+            if presence_penalty != 0.0 or frequency_penalty != 0.0:
+                penalty_name = "presence_penalty" if presence_penalty != 0.0 else "frequency_penalty"
+                raise ValueError(
+                    f"`{penalty_name} != 0.0` needs `vllm_importance_sampling_correction=False`: vLLM applies the "
+                    "penalty to the log-probs it returns and the trainer does not, so the importance sampling ratios "
+                    "are biased."
+                )
 
         self.scale_rewards = {True: "group", False: "none"}.get(self.scale_rewards, self.scale_rewards)
 
@@ -1218,7 +1234,7 @@ class GRPOConfig(_BaseConfig):
                 "`vllm_importance_sampling_cap` is deprecated and will be removed in v2.0.0. "
                 "Use `vllm_importance_sampling_clip_max` instead.",
                 FutureWarning,
-                stacklevel=3,
+                stacklevel=2,
             )
             self.vllm_importance_sampling_clip_max = self.vllm_importance_sampling_cap
 
