@@ -55,6 +55,11 @@ from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
 from trl.generation import weight_transfer as weight_transfer_module
 from trl.generation.weight_transfer import WeightTransferClient
+from trl.kernels.tree_indexed_attention import (
+    tree_prepare_compression_groups,
+    tree_select_compression_indices,
+    tree_shift_right_ignore_eos,
+)
 from trl.trainer import async_grpo_trainer as async_grpo_trainer_module
 from trl.trainer.async_grpo_trainer import (
     TREE_ATTENTION,
@@ -76,6 +81,8 @@ from trl.trainer.async_grpo_trainer import (
     round_lora_rank,
     save_lora_adapter,
     select_adapter_sync,
+    tree_attn_implementation,
+    unpad_tree,
     validate_lora_for_vllm_sync,
 )
 from trl.trainer.base_trainer import _BaseTrainer
@@ -87,6 +94,7 @@ from .testing_utils import (
     require_peft,
     require_response_parsing,
     require_torch_accelerator,
+    require_triton,
     require_vllm,
 )
 
@@ -824,6 +832,7 @@ class InProcessWeightTransferClient:
         assert vllm_client.server_url == server.url
         self.server = server
         self.shapes = dict(zip(weight_update_info["names"], weight_update_info["shapes"], strict=True))
+        self.weights = server.model.state_dict()  # parameters and persistent buffers, sharing storage
 
     def init_weight_transfer(self):
         pass
@@ -835,7 +844,7 @@ class InProcessWeightTransferClient:
         with self.server.generate_lock, torch.no_grad():
             for name, tensor in iterator:
                 assert list(tensor.shape) == self.shapes[name], f"{name} does not match the manifest"
-                self.server.model.get_parameter(name).copy_(tensor)
+                self.weights[name].copy_(tensor)
 
     def resume(self):
         pass
@@ -1830,10 +1839,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @pytest.mark.xfail(
-        reason="The loss is normalized by each micro-batch's token count, not by `num_items_in_batch` (#7249)",
-        strict=True,
-    )
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_loss_normalizes_by_num_items_in_batch(self):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the loss must be reduced as
@@ -1866,6 +1871,41 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         torch.testing.assert_close(loss_global, loss_mean, rtol=1e-4, atol=1e-6)
         # Doubling the global count exactly halves the loss (sum / num_items is linear in 1/num_items).
         torch.testing.assert_close(loss_double, loss_mean / 2, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.usefixtures("stub_weight_transfer")
+    def test_loss_weighs_every_token_of_the_step_equally(self):
+        # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
+        # holding them all, rather than each micro-batch's mean weighing the same
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            # Tree attention runs on FlashAttention, which needs half precision
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16", report_to="none"),
+            train_dataset=dataset,
+        )
+        short = _tree_sample(list(range(1, 11)), n_prompt=8, advantage=1.0)
+        long = _tree_sample(list(range(1, 21)), n_prompt=8, advantage=-1.0)
+        collator = DataCollatorForRollout(pad_token_id=0)
+        batches = []
+        for sample in (short, long):
+            sample["old_log_probs"][8:] = -12.0  # near the tiny model's own log-probs, so no token is masked
+            batch = collator([[_tree_row([sample])]])
+            batches.append({key: value.to(trainer.accelerator.device) for key, value in batch.items()})
+
+        batches, num_items_in_batch = trainer.get_batch_samples(iter(batches), 2, trainer.accelerator.device)
+        counts = [batch["global_n_tokens"][0] for batch in batches]
+        assert num_items_in_batch == sum(counts)
+
+        trainer.model.eval()
+        with torch.no_grad():
+            step_loss = sum(
+                trainer.compute_loss(trainer.model, batch, num_items_in_batch=num_items_in_batch) for batch in batches
+            )
+            # Alone, each micro-batch is its own window: its loss is the mean over its tokens
+            means = [trainer.compute_loss(trainer.model, batch) for batch in batches]
+        expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
+        torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
 
     def test_train_vllm_top_k(self, make_vllm_server):
         """Test that with top_k, the log-probs are normalized over the candidate set vLLM sampled from."""
@@ -3546,20 +3586,30 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
         ],
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
-    def test_weight_sync_streams_the_text_tower_only(self, model_id):
+    def test_weight_sync_streams_every_weight(self, model_id):
         # The whole point of loading the full VLM: parameter names must match the vLLM server, which serves the
         # `*ForConditionalGeneration` architecture (`model.language_model.*`), not the text tower alone
-        # (`model.*`). Frozen vision weights never change, so they are not streamed at all.
+        # (`model.*`). The frozen vision weights are streamed too: vLLM's direct reload rejects an update that doesn't
+        # resend every weight it loaded.
         trainer = self._trainer(model_id)
         streamed = dict(trainer._streaming_iter())
 
-        assert streamed
-        assert streamed.keys() == {n for n, p in trainer.model.named_parameters() if p.requires_grad}
+        # Persistent buffers are checkpoint weights too, such as Gemma 4's `layer_scalar` (#8786)
+        persistent_buffers = {n for n, _ in trainer.model.named_buffers()} & trainer.model.state_dict().keys()
+        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()} | persistent_buffers
         assert any(name.startswith("model.language_model.") for name in streamed)
-        assert not any(".visual." in name or ".vision_tower." in name for name in streamed)
+        assert _vision_parameter_names(trainer.model) <= streamed.keys()
 
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
@@ -4420,12 +4470,145 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.22.0"),
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
 )
+_QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.26.0"),
+    reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
+)
+_QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.26.0"),
+    reason="Qwen4-MoE was introduced in transformers-5.26.0",
+)
 
 
 _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.24.0.dev0"),
     reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
 )
+
+
+class TestTreeIndexedAttention(TrlTestCase):
+    """The tree ops of indexed attention layers against each token's own path, read as one plain sequence."""
+
+    @staticmethod
+    def _tree():
+        # Two prompts, each with completions that share a prefix and fork, so paths cross several segments
+        samples = []
+        for group in range(2):
+            prompt = [1 + 100 * group + i for i in range(9)]
+            completions = [[1000 + 100 * i + j for j in range(7)] for i in range(3)]
+            completions += [completions[0][:3] + [2000 + 100 * i + j for j in range(5)] for i in range(2)]
+            samples += [_tree_sample(prompt + completion, len(prompt), advantage=1.0) for completion in completions]
+        batch = DataCollatorForRollout(pad_token_id=0)([[_tree_row(samples)]])
+        tree = unpad_tree(batch)
+        paths = tree["tree_paths"]
+        # Each token's path as packed positions, from its root to itself
+        token_paths = []
+        for segment in range(len(paths.parents)):
+            path = paths.kv_index[paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
+            own = int(paths.cu_q[segment + 1] - paths.cu_q[segment])
+            token_paths += [path[: len(path) - own + k + 1] for k in range(own)]
+        return batch["input_ids"][:, : paths.n_tokens], tree, token_paths
+
+    def test_paths_follow_each_token(self):
+        _, tree, token_paths = self._tree()
+        paths = tree["tree_paths"]
+
+        expected_visible = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
+        for token, path in enumerate(token_paths):
+            expected_visible[token, path] = True
+        assert torch.equal(paths.visible, expected_visible)
+        assert paths.depth.tolist() == [len(path) - 1 for path in token_paths]
+        assert paths.sources(5).tolist() == [
+            [path[-1 - k] if k < len(path) else -1 for k in range(5)] for path in token_paths
+        ]
+
+    @pytest.mark.parametrize("shift", [1, 2, 3])
+    def test_shift_right_ignore_eos_follows_each_path(self, shift):
+        input_ids, tree, token_paths = self._tree()
+        eos = 1001  # a token on some paths but not others, after a shared prefix
+        context = torch.full((1, 2), eos)
+
+        shifted = tree_shift_right_ignore_eos(None, torch.cat((context, input_ids), dim=1), shift, eos, **tree)
+
+        expected = []
+        for path in token_paths:
+            tokens = input_ids[0, path].tolist()
+            back = tokens[len(tokens) - 1 - shift : len(tokens) - 1] if len(tokens) > shift else [eos]
+            expected.append(eos if eos in back else back[0])
+        assert shifted[0, :2].tolist() == [eos, eos]
+        assert shifted[0, 2:].tolist() == expected
+
+    def test_compression_groups_are_each_paths_groups(self):
+        _, tree, token_paths = self._tree()
+        group_size = 4
+        last, members = tree["tree_paths"].groups(group_size)
+
+        # Every full group of every path, once
+        expected = {
+            tuple(path[k : k + group_size])
+            for path in token_paths
+            for k in range(0, len(path) - group_size + 1, group_size)
+        }
+        assert {tuple(group) for group in members.tolist()} == expected
+        assert len(members) == len(expected)
+        assert members[:, -1].tolist() == last.tolist()
+        states = torch.randn(1, len(token_paths), 8)
+        groups, tail = tree_prepare_compression_groups(None, states, None, group_size, **tree)
+        assert torch.equal(groups, states[:, members])
+        assert torch.equal(tail, torch.zeros(1, group_size, 8))
+
+    def test_selection_keeps_the_best_groups_of_each_path(self):
+        _, tree, token_paths = self._tree()
+        group_size, budget = 4, 8
+        last, members = tree["tree_paths"].groups(group_size)
+        # Distinct scores, so the best groups are unique
+        scores = torch.randperm(len(token_paths) * len(last), generator=torch.Generator().manual_seed(0)).float()
+        scores = scores.view(1, len(token_paths), len(last))
+
+        indices = tree_select_compression_indices(None, scores, None, budget, group_size, **tree)
+
+        for token, path in enumerate(token_paths):
+            on_path = [j for j in range(len(last)) if last[j].item() in path]
+            best = sorted(on_path, key=lambda j: -scores[0, token, j].item())[: budget // group_size]
+            tail = path[len(path) - len(path) % group_size :]
+            expected = sorted([p for j in best for p in members[j].tolist()] + tail)
+            assert sorted(p for p in indices[0, token].tolist() if p >= 0) == expected
+
+    @require_torch_accelerator
+    @require_triton
+    @pytest.mark.parametrize("dilation", [1, 2])
+    def test_causal_conv1d_follows_each_path(self, dilation):
+        from trl.kernels.tree_gated_delta_rule import tree_causal_conv1d
+
+        _, tree, token_paths = self._tree()
+        tree = {
+            key: value.to(torch_device) if isinstance(value, torch.Tensor) else value for key, value in tree.items()
+        }
+        channels, width = 8, 4
+        generator = torch.Generator().manual_seed(0)
+        x = torch.randn(1, channels, len(token_paths), generator=generator).to(torch_device).requires_grad_()
+        weight = torch.randn(channels, width, generator=generator).to(torch_device).requires_grad_()
+        bias = torch.randn(channels, generator=generator).to(torch_device).requires_grad_()
+        grad = torch.randn(1, channels, len(token_paths), generator=generator).to(torch_device)
+
+        output = tree_causal_conv1d(None, x, weight, bias, activation="silu", dilation=dilation, **tree)
+        output.backward(grad)
+        grads = [t.grad for t in (x, weight, bias)]
+
+        # Tap k reads the token k * dilation steps back on the path, none before its root
+        taps = [
+            [path[-1 - k * dilation] if k * dilation < len(path) else -1 for k in range(width)] for path in token_paths
+        ]
+        taps = torch.tensor(taps, device=torch_device)
+        reference_inputs = [t.detach().clone().requires_grad_() for t in (x, weight, bias)]
+        rx, rw, rb = reference_inputs
+        read = rx[0][:, taps.clamp_min(0)] * (taps >= 0)  # (channels, tokens, width)
+        reference = torch.nn.functional.silu((read * rw.flip(-1)[:, None, :]).sum(-1) + rb[:, None]).unsqueeze(0)
+        reference.backward(grad)
+
+        torch.testing.assert_close(output, reference)
+        for actual, expected in zip(grads, (t.grad for t in reference_inputs), strict=True):
+            torch.testing.assert_close(actual, expected)
 
 
 @require_torch_accelerator
@@ -4455,6 +4638,20 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             id="qwen3.6-moe",
             marks=_GATED_DELTANET_BEFORE_5_15,
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+            # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
+            {"dtype": torch.float32},
+            id="qwen4-exp",
+            marks=_QWEN4_EXP_BEFORE_5_26,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+            # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
+            {"dtype": torch.float32},
+            id="qwen4-moe",
+            marks=_QWEN4_MOE_BEFORE_5_26,
+        ),
         pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", {}, id="nemotron3-nano"),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", {}, id="lfm2", marks=_LFM2_CONV_BEFORE_5_22),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM-2.5", {}, id="lfm2.5", marks=_LFM2_CONV_BEFORE_5_22),
@@ -4482,7 +4679,42 @@ _INKLING2_BEFORE_5_24 = pytest.mark.skipif(
             ],
         ),
         pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", {}, id="gemma3"),
-        pytest.param("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", {}, id="gemma4"),
+        pytest.param(
+            "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            {},
+            id="gemma4",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.5.0"),
+                reason="Gemma4 models were introduced in transformers-5.5.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+            {},
+            id="gemma4-26b-a4b",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.5.0"),
+                reason="Gemma4 models were introduced in transformers-5.5.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+            {},
+            id="gemma4-unified",
+            marks=[
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
+                ),
+                pytest.mark.xfail(
+                    Version(transformers.__version__) >= Version("5.27.0"),
+                    raises=ValueError,
+                    reason="From transformers 5.27.0, Gemma 4 Unified refuses Flash Attention on its language model "
+                    "even without images (huggingface/transformers#51880)",
+                    strict=True,
+                ),
+            ],
+        ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
@@ -4566,6 +4798,9 @@ class TestTreePackingParity(TrlTestCase):
         for name, param in model.named_parameters():
             if name.endswith(("A_log", "dt_bias")):
                 param.data.fill_(-4.0)
+            # Some tiny models have all-zero weights (Qwen4-Exp's PLE short convolution), which would hide a leak there
+            elif not param.any():
+                torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
         # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
@@ -4595,9 +4830,12 @@ class TestTreePackingParity(TrlTestCase):
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
+        # Models whose attention selects its own keys (Qwen4-Exp) tree-pack under sdpa, and the reference is sdpa too
+        if tree_attn_implementation(model.config) == "sdpa":
+            reference = "sdpa"
         packed_loss, packed_grads = run([packed])
-        # Models that refuse Flash Attention take it on their language model (#8400)
-        (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(reference)
+        # Text-only inputs: Flash Attention goes on the language model, even if the full model refuses it (#8763)
+        model.get_decoder().set_attn_implementation(reference)
         with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
             alone_loss, alone_grads = run(alone)
 
@@ -5652,7 +5890,7 @@ class TestEpochStop(TrlTestCase):
         trainer, _ = self._train(fork_k=1)
 
         # The run stops long before the default `save_steps=500`, so this checkpoint comes from the epoch stop alone.
-        assert os.listdir(self.tmp_dir) == [f"checkpoint-{trainer.state.global_step}"]
+        assert sorted(os.listdir(self.tmp_dir)) == ["README.md", f"checkpoint-{trainer.state.global_step}"]
 
 
 @require_peft
@@ -6131,7 +6369,8 @@ def _tensors_handed_to_producer(info, stream):
     """Return the tensors `send_weights` passes to the packed NCCL producer.
 
     The producer itself is replaced so the test does not open an NCCL group. `model_update_group` is set only so
-    `send_weights` does not return before touching the iterator.
+    `send_weights` does not return before touching the iterator, and the update info is set as `init_weight_transfer`
+    sets it for a server that preserves no weight.
     """
     # `send_weights` logs through accelerate, which raises until a state exists, even for a debug record.
     PartialState()
@@ -6150,6 +6389,8 @@ def _tensors_handed_to_producer(info, stream):
 
     client = WeightTransferClient(_Server(), info)
     client.model_update_group = object()
+    client._sent = [True] * len(info["names"])
+    client._update_info = info
     sent = []
 
     def capture_iterator(*, iterator, trainer_args):

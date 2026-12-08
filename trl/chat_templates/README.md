@@ -175,19 +175,19 @@ Original Inkling chat template (as shipped by `thinkingmachines/Inkling`, `think
 
 ### `laguna.jinja`
 
-Original Laguna chat template (as shipped by `poolside/Laguna-XS.2`). Wraps turns in `<user>` / `<assistant>` tags and writes tool calls in the same format as `glm4moe.jinja` (`<tool_call>name\n<arg_key>key</arg_key>\n<arg_value>value</arg_value>\n</tool_call>`). The generation prompt pre-fills `<think>` with `enable_thinking=True` and `</think>` otherwise. Its own `{% generation %}` markers open before `<assistant>`, so they train the generation prompt: TRL swaps in `laguna_training.jinja`.
+Original Laguna chat template (as shipped by `poolside/Laguna-XS.2`). Wraps turns in `<user>` / `<assistant>` tags and writes tool calls in the same format as `glm4moe.jinja` (`<tool_call>name\n<arg_key>key</arg_key>\n<arg_value>value</arg_value>\n</tool_call>`). The generation prompt pre-fills `<think>` with `enable_thinking=True` and `</think>` otherwise. Its own `{% generation %}` markers open before `<assistant>`, so they train the generation prompt: TRL swaps in `laguna_training.jinja`. Response parsing uses `laguna_template`.
 
 ### `laguna_v2.jinja`
 
-Laguna-M.1 chat template (as shipped by `poolside/Laguna-M.1`). Same as `laguna.jinja`, except that it has no default system message.
+Laguna-M.1 chat template (as shipped by `poolside/Laguna-M.1`). Same as `laguna.jinja`, except that it has no default system message. Response parsing uses `laguna_template`.
 
 ### `laguna_v3.jinja`
 
-Laguna 2.1 chat template (as shipped by `poolside/Laguna-XS-2.1`). Same as `laguna.jinja`, without the newlines around the turns, the reasoning and the tool-call arguments (`<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>`), and without the tool-call format instructions in the system message. It renders the reasoning of assistant turns only with `enable_thinking=True`.
+Laguna 2.1 chat template (as shipped by `poolside/Laguna-XS-2.1`). Same as `laguna.jinja`, without the newlines around the turns, the reasoning and the tool-call arguments (`<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>`), and without the tool-call format instructions in the system message. It renders the reasoning of assistant turns only with `enable_thinking=True`. Response parsing uses `laguna_template`.
 
 ### `laguna_v4.jinja`
 
-Laguna 2.1 chat template (as shipped by `poolside/Laguna-S-2.1`). Same as `laguna_v3.jinja`, except that thinking is enabled by default and `preserve_thinking=True` also renders the reasoning with thinking disabled.
+Laguna 2.1 chat template (as shipped by `poolside/Laguna-S-2.1`). Same as `laguna_v3.jinja`, except that thinking is enabled by default and `preserve_thinking=True` also renders the reasoning with thinking disabled. Response parsing uses `laguna_template`.
 
 ### `lfm2.jinja`
 
@@ -232,6 +232,10 @@ Original Llama 3 chat template.
 ### `llama3_1.jinja` / `llama3_2.jinja`
 
 Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
+
+### `llama3_1_v2.jinja`
+
+Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedbcc3](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/bedbcc3b91b656331bf7569fa6661dad0cec360f) until [b2a4d0f](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/b2a4d0f33b41fcd59a6d31662cc63b8d53367e1e) (`meta-llama/Llama-3.1-70B-Instruct` and `meta-llama/Llama-3.1-405B-Instruct` went through the same revisions), and still by its re-uploads (e.g. `NousResearch/Meta-Llama-3.1-8B-Instruct`). Same as `llama3.jinja`, except that it always appends the generation prompt, whatever `add_generation_prompt` is. It renders no tools.
 
 ### `llava_next.jinja`
 
@@ -340,6 +344,14 @@ Original Phi-4-mini chat template (`microsoft/Phi-4-mini-instruct`, `microsoft/P
 ### `phi4_mini_reasoning.jinja`
 
 Original Phi-4-mini-reasoning chat template (`microsoft/Phi-4-mini-reasoning`). Same format as `phi4_mini.jinja`, with a fixed system prompt that any system message is appended to.
+
+### `qwen2.jinja`
+
+Original Qwen2 chat template, shipped by the Qwen2 and Qwen2-Math instruct checkpoints (`Qwen/Qwen2-7B-Instruct`, ...) and by the Qwen1.5 chat checkpoints (`Qwen/Qwen1.5-7B-Chat`, ...). Adds a default system prompt (`You are a helpful assistant.`) and does not support tool calling.
+
+### `qwen2_base.jinja`
+
+Qwen2 chat template shipped by the base checkpoints (`Qwen/Qwen2-7B`, `Qwen/Qwen1.5-7B`, `Qwen/Qwen2-Math-7B`, ...). Same as `qwen2.jinja`, except for the default system prompt (`You are a helpful assistant`, without the period).
 
 ### `qwen2_5.jinja`
 
@@ -630,6 +642,10 @@ Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so
 
 Patched Llama 3.1 template. Diff vs `llama3_1.jinja`: wrap the assistant output with `{% generation %}` / `{% endgeneration %}`, in both the plain-content branch and the tool-call branch, so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss. The `<|start_header_id|>assistant<|end_header_id|>\n\n` prompt cue stays outside the generation block, while the content or the tool call and its `<|eot_id|>` / `<|eom_id|>` sit inside. The rendered text is unchanged.
 
+### `llama3_1_v2_training.jinja`
+
+Patched launch Llama 3.1 template. Same diff as `llama3_training.jinja`, applied to `llama3_1_v2.jinja`. The generation prompt it always appends stays outside the generation block.
+
 ### `llama3_2_training.jinja`
 
 Patched Llama 3.2 template. Same diff as `llama3_1_training.jinja`, applied to `llama3_2.jinja`.
@@ -747,6 +763,16 @@ Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so
 Patched Phi-4-mini-reasoning template. Diff vs `phi4_mini_reasoning.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `qwen2_training.jinja`
+
+Patched Qwen2 template. Diff vs `qwen2.jinja`:
+
+Split the assistant message into its own branch and wrap its content and `<|im_end|>` with `{% generation %}` / `{% endgeneration %}`, so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss. The `\n` after `<|im_start|>assistant` stays outside the markers, since the generation prompt already ends with it.
+
+### `qwen2_base_training.jinja`
+
+Patched Qwen2 base template. Same diff as `qwen2_training.jinja`, applied to `qwen2_base.jinja`.
 
 ### `qwen2_5_training.jinja`
 
