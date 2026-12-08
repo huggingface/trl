@@ -4706,10 +4706,11 @@ class TestTreeIndexedAttention(TrlTestCase):
                     reason="Gemma4Unified models were introduced in transformers-5.10.0",
                 ),
                 pytest.mark.xfail(
-                    Version(transformers.__version__) >= Version("5.27.0"),
+                    Version("5.27.0") <= Version(transformers.__version__) < Version("5.28.0")
+                    and not Version(transformers.__version__).is_devrelease,
                     raises=ValueError,
-                    reason="From transformers 5.27.0, Gemma 4 Unified refuses Flash Attention on its language model "
-                    "even without images (huggingface/transformers#51880)",
+                    reason="transformers 5.27 refuses Flash Attention on the language model of Gemma 4 Unified even "
+                    "without images, fixed in huggingface/transformers#51880",
                     strict=True,
                 ),
             ],
