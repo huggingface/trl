@@ -336,14 +336,7 @@ class TestSFTTrainer(TrlTestCase):
         [
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",

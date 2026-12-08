@@ -554,7 +554,7 @@ class TestGRPOTrainer(TrlTestCase):
                 id="glm4-moe",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
+                    reason="GLM4 generation fails on `token_type_ids` in transformers<5.0.0",
                 ),
             ),
             pytest.param(
@@ -3974,7 +3974,7 @@ class TestGRPOTrainer(TrlTestCase):
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
-        reason="GLM4 tokenizer requires transformers>=5.0.0",
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
     )
     @require_response_parsing
     def test_train_with_tools_glm4moe(self):

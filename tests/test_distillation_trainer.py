@@ -654,7 +654,7 @@ class TestDistillationTrainer(TrlTestCase):
                 id="glm4-moe",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
+                    reason="GLM4 generation fails on `token_type_ids` in transformers<5.0.0",
                 ),
             ),
             pytest.param(
