@@ -77,6 +77,7 @@ from trl.chat_template_utils import (
     mistral_medium_3_5_chat_template,
     mistral_medium_3_5_v2_chat_template,
     mistral_v2_chat_template,
+    mistral_v3_chat_template,
     muse_glimmer_chat_template,
     muse_glimmer_v2_chat_template,
     muse_spark_v2_chat_template,
@@ -1327,6 +1328,9 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+            pytest.param(
+                ("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"
+            ),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
             pytest.param(
                 ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
@@ -1930,6 +1934,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
+        pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
