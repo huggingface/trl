@@ -164,7 +164,7 @@ def make_loop(vllm_server_url):
             reward_funcs=[],
             processing_class=tokenizer,
             eos_token_ids=[0],
-            rollout_buffer=queue.Queue(),
+            rollout_buffer=async_grpo_trainer.SPSCPriorityQueue(num_slots=64, slot_bytes=1 << 16),
             model_version_value=mp.Value("i", 0),
             consumed_tokens=mp.Value("q", 0),
             step_tokens=mp.Value("q", 10**12),
@@ -296,7 +296,7 @@ def test_invalid_capture_reaches_worker_failure_channel(make_loop, field, value)
     name, message, traceback = loop._exception_info_queue.get_nowait()
     assert name == "CaptureContractError" and message and "fetch_training_trace" in traceback
     assert session.closed.is_set()
-    assert loop.rollout_buffer.empty()
+    assert loop.rollout_buffer.qsize() == 0
 
 
 def test_producer_validation_error_is_fatal(make_loop):
@@ -331,7 +331,8 @@ def test_persistent_session_failures_stop_the_worker(make_loop):
         loop._run()
     assert loop._failed_event.is_set()
     # Only the ids of dropped groups, no samples
-    assert all(isinstance(item, int) for item in loop.rollout_buffer.queue)
+    items = [loop.rollout_buffer.get(timeout=1) for _ in range(loop.rollout_buffer.qsize())]
+    assert all(isinstance(item, int) for item in items)
 
 
 def test_timeout_preserves_verifier_reward_and_tokens(make_loop):
@@ -480,7 +481,7 @@ def test_harness_worker_produces_scored_training_samples(make_loop):
             await asyncio.wait_for(runner, timeout=5)
 
     loop._loop.run_until_complete(run())
-    rows = [loop.rollout_buffer.get_nowait() for _ in range(8)]
+    rows = [loop.rollout_buffer.get(timeout=1) for _ in range(8)]
     assert {row.group_id for row in rows} == {0}
     assert all(row.input_ids.tolist() == [1, 2, 3] and row.completion_mask.tolist() == [0, 1, 0] for row in rows)
     assert all(row.old_log_probs.tolist() == pytest.approx([0.0, -0.1, -0.2]) for row in rows)
@@ -529,7 +530,7 @@ def test_reconciliation_error_reaches_worker_failure_channel(make_loop, monkeypa
         loop._run()
     assert loop._failed_event.is_set()
     assert session.closed.is_set()
-    assert loop.rollout_buffer.empty()
+    assert loop.rollout_buffer.qsize() == 0
 
 
 @pytest.mark.parametrize("reward", [None, 0.0, 1.0])

@@ -64,6 +64,7 @@ from trl.trainer.async_grpo_trainer import (
     Rollout,
     RolloutGroup,
     RolloutSample,
+    SPSCPriorityQueue,
     TokenBudgetBatcher,
     TrainingSequence,
     TreeRow,
@@ -427,7 +428,7 @@ class _StubRolloutWorker:
         drop_every: int = 0,
         **kwargs,
     ):
-        self.rollout_buffer = queue.Queue()
+        self.rollout_buffer = SPSCPriorityQueue(num_slots=1024, slot_bytes=1 << 20)
         self.consumed_tokens = mp.Value("q", 0)
         self.step_tokens = mp.Value("q", 0)
         self.step_time = mp.Value("d", 0.0)
@@ -513,7 +514,8 @@ class _StubRolloutWorker:
 
     def _fill_queue(self):
         for _ in range(self._samples_per_weight_sync):
-            self.rollout_buffer.put(next(self._sample_iter))
+            item = next(self._sample_iter)
+            self.rollout_buffer.put_nowait(-math.inf if isinstance(item, int) else item.model_version, item)
 
     def start(self):
         self._fill_queue()
@@ -3837,7 +3839,7 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
         "reward_funcs": [str_length_reward],
         "processing_class": tokenizer,
         "eos_token_ids": [tokenizer.eos_token_id],
-        "rollout_buffer": mp.Queue(),
+        "rollout_buffer": SPSCPriorityQueue(num_slots=64, slot_bytes=1 << 16),
         "model_version_value": mp.Value("i", 0),
         "consumed_tokens": mp.Value("q", 0),
         "step_tokens": mp.Value("q", 10**12),
@@ -5638,6 +5640,11 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
         assert metrics["tools/call_frequency"] == [(4, 2), (1, 2)]
         assert metrics["tools/failure_frequency"] == [(4, 4), (0, 1)]
 
+    def test_dropped_group_id_comes_out_before_earlier_samples(self):
+        items, _ = self._score(_rollout_loop(), [two_reward, constant_reward])
+        assert items[0] == 1
+        assert [s.group_id for s in items[1:]] == [0, 0]
+
     def test_reward_zero_std_groups_and_duplicate_frac(self):
         # The first token of each completion is its reward, and 0 means the reward func cannot score it.
         def first_token_reward(completion_ids, **kwargs):
@@ -6289,3 +6296,51 @@ class TestStopWatcher:
         stop_event.set()
         watcher.join(timeout=5)
         assert not watcher.is_alive()
+
+
+def _put_rollout_samples(rollout_buffer, versions):
+    for group_id, version in enumerate(versions):
+        length = group_id + 1
+        sample = RolloutSample(
+            prompt=[{"role": "user", "content": "What color is the sky?"}],
+            completion=[{"role": "assistant", "content": "Blue."}],
+            input_ids=np.arange(length),
+            completion_mask=np.ones(length, dtype=np.int64),
+            old_log_probs=np.zeros(length, dtype=np.float32),
+            sampling_mask=[],
+            sampler_ids=np.full((length, 0), -1),
+            sampler_log_probs=np.full((length, 0), -np.inf, dtype=np.float32),
+            advantage=1.0,
+            model_version=version,
+            group_id=group_id,
+            metrics={},
+        )
+        rollout_buffer.put_nowait(version, sample)
+    rollout_buffer.put_nowait(-math.inf, len(versions))
+
+
+class TestSPSCPriorityQueue:
+    def test_oldest_version_comes_out_first_from_another_process(self):
+        rollout_buffer = SPSCPriorityQueue(num_slots=16, slot_bytes=1 << 16)
+        producer = mp.get_context("spawn").Process(target=_put_rollout_samples, args=(rollout_buffer, [2, 0, 1, 0]))
+        producer.start()
+        producer.join(timeout=60)
+        assert producer.exitcode == 0
+        items = [rollout_buffer.get(timeout=5) for _ in range(5)]
+        assert items[0] == 4
+        assert [(sample.model_version, sample.group_id) for sample in items[1:]] == [(0, 1), (0, 3), (1, 2), (2, 0)]
+        assert [sample.input_ids.tolist() for sample in items[1:]] == [[0, 1], [0, 1, 2, 3], [0, 1, 2], [0]]
+        assert rollout_buffer.qsize() == 0
+        rollout_buffer.close()
+
+    def test_full_queue_takes_a_put_once_a_get_frees_a_slot(self):
+        rollout_buffer = SPSCPriorityQueue(num_slots=2, slot_bytes=1 << 10)
+        rollout_buffer.put_nowait(0, 0)
+        rollout_buffer.put_nowait(0, 1)
+        with pytest.raises(queue.Full):
+            rollout_buffer.put_nowait(0, 2)
+        assert rollout_buffer.get(timeout=1) == 0
+        for item in range(2, 8):
+            rollout_buffer.put_nowait(0, item)
+            assert rollout_buffer.get(timeout=1) == item - 1
+        rollout_buffer.close()

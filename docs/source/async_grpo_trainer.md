@@ -313,7 +313,7 @@ If it's too low, generation slows down. A rollout keeps its slot while it runs t
 
 ### The rollout queue
 
-The worker pushes scored samples into a queue and the trainer pulls from it. Four metrics describe that queue:
+The worker pushes scored samples into a queue and the trainer pulls the oldest policy version first from it. The queue lives in shared memory under `/dev/shm`: the samples' arrays are copied in and out as raw bytes and only the rest of each sample is pickled. It holds up to 4096 samples of at most 16 MiB each, and over a long run it keeps about 4096 times the size of a typical sample in `/dev/shm`, so give containers enough of it (Docker's default is 64 MB). Four metrics describe that queue:
 
 - `rollout/queue_size`: how many samples are waiting.
 - `sample/time_in_queue_s`: how long a single sample waited before being trained on, the time part of its staleness.
