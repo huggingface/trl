@@ -757,15 +757,13 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_last_hidden_state`, bypassing `PeftModel.forward()` — so PEFT setups that live outside the backbone
         # weights are silently ignored. Fail loudly rather than train on a silently-wrong objective.
         if is_peft_model(model):
-            # When the LM head is targeted by a PEFT adapter (`"lm_head"` in `target_modules`), `lm_head.weight` is the
-            # frozen base weight and the trainable adapter lives in separate submodules the loss never sees, so the head
-            # adapter would receive no gradient.
-            output_embeddings = model.get_output_embeddings()
-            if isinstance(output_embeddings, BaseTunerLayer):
+            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
+                # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so
+                # an adapter on the LM head would be ignored and never trained.
                 raise ValueError(
-                    "Applying a PEFT adapter to `lm_head` is not supported. The distillation loss reads "
-                    "`lm_head.weight` directly, so the adapter on the head is ignored and never trained. Remove "
-                    "`'lm_head'` from your `target_modules`."
+                    "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                    "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                    "`target_modules`."
                 )
             # Prompt-learning methods (PromptTuning, PrefixTuning, P-Tuning) inject virtual tokens via
             # `PeftModel.forward()`, which the loss bypasses by calling the backbone directly, so virtual tokens are
