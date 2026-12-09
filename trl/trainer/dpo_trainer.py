@@ -869,14 +869,17 @@ class DPOTrainer(_BaseTrainer):
                 "forward pass of the reference model over the entire dataset is not supported for large "
                 "multimodal models. Set `precompute_ref_log_probs=False`."
             )
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
-        # transformers 5.24.0 on, loading them with Flash Attention raises
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
-            and Version(transformers.__version__) < Version("5.24.0")
-            and model.config.model_type
-            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
             and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
         ):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "

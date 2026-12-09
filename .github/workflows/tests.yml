@@ -264,6 +264,7 @@ jobs:
         run: |
           source .venv/bin/activate
           # Oldest supported Python, so every pin is exactly the pyproject floor
+          # sentencepiece: only for transformers<5.0.0, where Llama fast tokenizers can convert from tokenizer.model
           uv pip install \
             ".[dev]" \
             "accelerate==1.12.0" \
@@ -278,6 +279,7 @@ jobs:
             "psutil==5.9.4" \
             "pyarrow==21.0.0" \
             "pyyaml==6.0.1" \
+            "sentencepiece" \
             "torch==2.6.0" \
             "transformers==4.56.2"
 
