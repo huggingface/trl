@@ -486,6 +486,14 @@ class TestApplyChatTemplate(TrlTestCase):
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
         pytest.param(
+            "trl-internal-testing/tiny-MistralForCausalLM-0.3",
+            id="mistral0.3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="Mistral 7B v0.3 tokenizer requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
             id="nemotron3-nano",
             marks=pytest.mark.skipif(

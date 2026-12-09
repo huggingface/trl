@@ -1336,6 +1336,15 @@ class TestSupportsToolCalling:
                 ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
                 id="smolvlm-v1",
             ),
+            # TemplateError: requires tool call ids of 9 alphanumeric characters
+            pytest.param(
+                "trl-internal-testing/tiny-MistralForCausalLM-0.3",
+                id="mistral0.3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral 7B v0.3 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
             # Silently drops both tool_calls and tool messages
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
