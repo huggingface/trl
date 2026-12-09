@@ -2582,8 +2582,8 @@ class TestComputeFlopsPerToken(TrlTestCase):
                 1,
                 id="nemotron3-nano",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.13.0"),
-                    reason="Nemotron-H layers are named `full_attention` and `linear_attention` from transformers-5.13.0",
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Nemotron-H's config has `layer_types` from transformers-5.5.0",
                 ),
             ),
             pytest.param(

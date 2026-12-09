@@ -1928,6 +1928,9 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # `input_linear`), so the routed experts below can't be told apart
     if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
         return None
+    # Nemotron-H's config has no `layer_types` before transformers 5.5, so its attention layers can't be told apart
+    if config.model_type == "nemotron_h" and Version(transformers.__version__) < Version("5.5.0"):
+        return None
 
     # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
     # first dimension, and a token only goes through `num_experts_per_tok` of them.
