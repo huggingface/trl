@@ -1087,6 +1087,19 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
 
     @pytest.mark.usefixtures("stub_weight_transfer")
+    def test_init_model_init_kwargs_attn_implementation(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir, model_init_kwargs={"attn_implementation": "eager"}, report_to="none"
+            ),
+            reward_funcs=str_length_reward,
+            train_dataset=dataset,
+        )
+        assert trainer.model.config._attn_implementation == TREE_ATTENTION
+
+    @pytest.mark.usefixtures("stub_weight_transfer")
     def test_logps_match_plain_forward(self):
         # The fused LM head scores the completion tokens like a plain forward of the model, at the sampling temperature
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
