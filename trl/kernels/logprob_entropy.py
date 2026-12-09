@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .chunked_logprob import _device_ctx
+from .utils import _device_ctx
 
 
 _BLOCK_SIZE = 1024

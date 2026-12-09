@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .chunked_logprob import _device_ctx
+from .utils import _device_ctx
 
 
 def sparse_attention(query, key, value, indices, scaling):

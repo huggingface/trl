@@ -55,7 +55,6 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from .chunked_logprob import _device_ctx
 from .tree_gated_delta_rule import (
     IS_NVIDIA_HOPPER,
     TRITON_ABOVE_3_4_0,
@@ -69,6 +68,7 @@ from .tree_gated_delta_rule import (
     tree_causal_conv1d,
     tree_plan,
 )
+from .utils import _device_ctx
 
 
 def tree_mamba2_chunk_scan(

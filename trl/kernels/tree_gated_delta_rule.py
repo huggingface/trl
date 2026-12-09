@@ -57,8 +57,8 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
-from .chunked_logprob import _device_ctx
 from .tree_paths import tree_path_sources
+from .utils import _device_ctx
 
 
 def tree_plan(tree):

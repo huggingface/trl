@@ -15,13 +15,14 @@
 # Python < 3.14 evaluates annotations at definition time, and `tl` (for `tl.constexpr`) only exists with Triton
 from __future__ import annotations
 
-import contextlib
 import math
 from functools import partial
 
 import torch
 from packaging.version import Version
 from transformers.utils import is_triton_available
+
+from .utils import _device_ctx
 
 
 if is_triton_available():
@@ -46,14 +47,6 @@ def _jit(fn):
 
 # Read once at import: Dynamo warns when it traces a call to the `lru_cache`-wrapped `is_triton_available`
 _TRITON_AVAILABLE = is_triton_available()
-
-
-def _device_ctx(device: torch.device):
-    # Only guard eager launches: Inductor emits its own device guards, and tracing a device switch inside an
-    # `autograd.Function` leaks side-effecting exchange nodes into the Dynamo graph.
-    if torch.compiler.is_compiling() or device.type not in ("cuda", "xpu"):
-        return contextlib.nullcontext()
-    return torch.get_device_module(device).device(device)
 
 
 def _use_triton(device: torch.device) -> bool:

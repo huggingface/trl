@@ -22,16 +22,8 @@ import torch
 from transformers.utils import is_triton_available
 
 from ..trainer.utils import maybe_gather_lm_head_ctx
-from .chunked_logprob import (
-    _BLOCK_SIZE,
-    _MM_OUT_DTYPE,
-    _addmm_fp32,
-    _device_ctx,
-    _jit,
-    _torch_transform,
-    _transform,
-    _use_triton,
-)
+from .chunked_logprob import _BLOCK_SIZE, _MM_OUT_DTYPE, _addmm_fp32, _jit, _torch_transform, _transform, _use_triton
+from .utils import _device_ctx
 
 
 if is_triton_available():
