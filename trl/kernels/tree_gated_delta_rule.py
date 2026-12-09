@@ -58,7 +58,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from .tree_paths import tree_path_sources
-from .utils import _device_ctx
+from .utils import device_ctx
 
 
 def tree_plan(tree):
@@ -120,7 +120,7 @@ class TreeConv1d(torch.autograd.Function):
         out = x.new_empty(1, tokens, channels)
         grid = (triton.cdiv(tokens, 64), triton.cdiv(channels, 64))
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with _device_ctx(x.device):
+        with device_ctx(x.device):
             tree_conv_fwd_kernel[grid](
                 x, weight, bias, sources, out, tokens, x.stride(1), C=channels, W=weight.shape[-1], BT=64, BC=64,
                 HAS_BIAS=bias is not None, SILU=silu, enable_fp_fusion=False,
@@ -139,7 +139,7 @@ class TreeConv1d(torch.autograd.Function):
         dw = x.new_empty(grid[0], channels, width, dtype=torch.float32)
         db = x.new_empty(grid[0], channels, dtype=torch.float32)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with _device_ctx(x.device):
+        with device_ctx(x.device):
             tree_conv_bwd_kernel[grid](
                 x, weight, bias, sources, dout, dpre, dw, db, tokens, x.stride(1), C=channels, W=width, BT=64, BC=64,
                 HAS_BIAS=bias is not None, SILU=ctx.silu, enable_fp_fusion=False,
@@ -357,7 +357,7 @@ class TreeGatedDeltaRule(torch.autograd.Function):
         q, k, v, g, beta = [x.contiguous() for x in (q, k, v, g, beta)]
         q_rstd, k_rstd = None, None
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
-        with _device_ctx(q.device):
+        with device_ctx(q.device):
             if normalize:
                 q, q_rstd = l2norm_fwd(q)
                 k, k_rstd = l2norm_fwd(k)
@@ -392,7 +392,7 @@ class TreeGatedDeltaRule(torch.autograd.Function):
         tree, scale = ctx.tree, ctx.scale
         do = do.contiguous()
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
-        with _device_ctx(q.device):
+        with device_ctx(q.device):
             w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
             h, v_new = forward_states(k, w, u, g, tree)
             dv = chunk_bwd_dv_local(q, k, do, g=g, scale=scale, **layout)

@@ -17,7 +17,7 @@ import contextlib
 import torch
 
 
-def _device_ctx(device: torch.device):
+def device_ctx(device: torch.device):
     # Only guard eager launches: Inductor emits its own device guards, and tracing a device switch inside an
     # `autograd.Function` leaks side-effecting exchange nodes into the Dynamo graph.
     if torch.compiler.is_compiling() or device.type not in ("cuda", "xpu"):

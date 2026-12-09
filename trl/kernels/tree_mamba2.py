@@ -68,7 +68,7 @@ from .tree_gated_delta_rule import (
     tree_causal_conv1d,
     tree_plan,
 )
-from .utils import _device_ctx
+from .utils import device_ctx
 
 
 def tree_mamba2_chunk_scan(
@@ -140,7 +140,7 @@ class TreeSSD(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, x, dt, g, D, tree):
         q, k, x, dt, g = [t.contiguous() for t in (q, k, x, dt, g)]
-        with _device_ctx(q.device):
+        with device_ctx(q.device):
             out, g = ssd_forward(q, k, x, dt, g, D, tree)
         ctx.save_for_backward(q, k, x, dt, g, D)
         ctx.tree = tree
@@ -149,7 +149,7 @@ class TreeSSD(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do):
         q = ctx.saved_tensors[0]
-        with _device_ctx(q.device):
+        with device_ctx(q.device):
             return *ssd_backward(*ctx.saved_tensors, do.contiguous(), ctx.tree), None
 
 
@@ -158,7 +158,7 @@ class TreeMamba2Mixer(torch.autograd.Function):
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, zxbcdt, conv_w, conv_b, dt_bias, A, D, norm_w, out_w, out_b, act, dt_limit, P, G, eps, tree):
         ctx.meta = act, dt_limit, P, G, eps, tree
-        with _device_ctx(zxbcdt.device):
+        with device_ctx(zxbcdt.device):
             q, k, x, dt, g, z = scan_inputs(zxbcdt, conv_w, conv_b, dt_bias, A, act, dt_limit, P, G, tree)
             y, _ = ssd_forward(q, k, x, dt, g, D, tree)
             y = y.flatten(2)
@@ -175,7 +175,7 @@ class TreeMamba2Mixer(torch.autograd.Function):
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
         dout = dout.contiguous()
         z = zxbcdt[..., : y.shape[-1]]
-        with _device_ctx(zxbcdt.device):
+        with device_ctx(zxbcdt.device):
             normed, _ = gated_rmsnorm(y, z, norm_w, G, eps)
             d_out_w = dout.flatten(0, 1).T @ normed.flatten(0, 1)
             d_out_b = dout.flatten(0, 1).sum(0) if ctx.has_out_b else None

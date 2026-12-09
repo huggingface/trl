@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .utils import _device_ctx
+from .utils import device_ctx
 
 
 _BLOCK_SIZE = 1024
@@ -180,7 +180,7 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         expected_logit = torch.empty_like(logprobs)
 
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with _device_ctx(logits.device):
+        with device_ctx(logits.device):
             _forward_kernel[(n_rows,)](
                 logits,
                 index,
@@ -237,7 +237,7 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         else:
             grad_entropy = grad_entropy.contiguous()
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with _device_ctx(logits.device):
+        with device_ctx(logits.device):
             _backward_kernel[(n_rows, triton.cdiv(n_cols, _BLOCK_SIZE))](
                 logits,
                 index,

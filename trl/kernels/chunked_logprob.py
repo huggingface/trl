@@ -22,7 +22,7 @@ import torch
 from packaging.version import Version
 from transformers.utils import is_triton_available
 
-from .utils import _device_ctx
+from .utils import device_ctx
 
 
 if is_triton_available():
@@ -565,7 +565,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     chunk.copy_(torch.where(in_tile, z, chunk))
                 # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                 fold = partial(_forward_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _forward_tile
-                with _device_ctx(device):
+                with device_ctx(device):
                     fold(
                         tile,
                         tile.stride(0),
@@ -706,7 +706,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         if _use_triton(hidden.device)
                         else _backward_tile
                     )
-                    with _device_ctx(hidden.device):
+                    with device_ctx(hidden.device):
                         fold(
                             tile,
                             tile.stride(0),

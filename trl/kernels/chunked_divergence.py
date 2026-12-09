@@ -23,7 +23,7 @@ from transformers.utils import is_triton_available
 
 from ..trainer.utils import maybe_gather_lm_head_ctx
 from .chunked_logprob import _BLOCK_SIZE, _MM_OUT_DTYPE, _addmm_fp32, _jit, _torch_transform, _transform, _use_triton
-from .utils import _device_ctx
+from .utils import device_ctx
 
 
 if is_triton_available():
@@ -665,7 +665,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = partial(_stats_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _stats_tile
-                    with _device_ctx(device):
+                    with device_ctx(device):
                         fold(
                             s_tile,
                             s_tile.stride(0),
@@ -697,7 +697,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = partial(_ratio_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _ratio_tile
-                    with _device_ctx(device):
+                    with device_ctx(device):
                         fold(
                             s_tile,
                             s_tile.stride(0),
@@ -732,7 +732,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                             _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                         fold = partial(_jsd_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _jsd_tile
-                        with _device_ctx(device):
+                        with device_ctx(device):
                             fold(
                                 s_tile,
                                 s_tile.stride(0),
@@ -845,7 +845,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         if _use_triton(student_hidden.device)
                         else _backward_tile
                     )
-                    with _device_ctx(student_hidden.device):
+                    with device_ctx(student_hidden.device):
                         fold(
                             s_tile,
                             s_tile.stride(0),
