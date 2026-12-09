@@ -49,7 +49,11 @@ _TRITON_AVAILABLE = is_triton_available()
 
 
 def _device_ctx(device: torch.device):
-    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    # Only guard eager launches: Inductor emits its own device guards, and tracing a device switch inside an
+    # `autograd.Function` leaks side-effecting exchange nodes into the Dynamo graph.
+    if torch.compiler.is_compiling() or device.type not in ("cuda", "xpu"):
+        return contextlib.nullcontext()
+    return torch.get_device_module(device).device(device)
 
 
 def _use_triton(device: torch.device) -> bool:
@@ -661,7 +665,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         chunk_size = ctx.chunk_size
         needs_hidden_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
         N = hidden.shape[0]
-        with _device_ctx(hidden.device), maybe_gather_lm_head_ctx(weight, bias):
+        with maybe_gather_lm_head_ctx(weight, bias):
             vocab = weight.shape[0]
             # Always accumulate in fp32, even when the inputs are not
             grad_hidden = (
@@ -709,31 +713,32 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         if _use_triton(hidden.device)
                         else _backward_tile
                     )
-                    fold(
-                        tile,
-                        tile.stride(0),
-                        targets[token_start:token_end],
-                        log_z[token_start:token_end],
-                        support_log_z[token_start:token_end],
-                        logprobs[token_start:token_end],
-                        entropy[token_start:token_end],
-                        grad_logprobs[token_start:token_end] if grad_logprobs is not None else log_z,
-                        grad_entropy[token_start:token_end] if grad_entropy is not None else log_z,
-                        score_max[token_start:token_end],
-                        score_log_z[token_start:token_end],
-                        score_argmax[token_start:token_end],
-                        grad_score_sum[token_start:token_end] if grad_score is not None else log_z,
-                        grad_score_other[token_start:token_end] if grad_score is not None else log_z,
-                        support_mask,
-                        support_mask.stride(0),
-                        start,
-                        end - start,
-                        HAS_LOGPROB_GRAD=grad_logprobs is not None,
-                        HAS_ENTROPY_GRAD=grad_entropy is not None,
-                        HAS_SCORE_GRAD=grad_score is not None,
-                        BLOCK_SIZE=_BLOCK_SIZE,
-                        **ctx.kernel_args,
-                    )
+                    with _device_ctx(hidden.device):
+                        fold(
+                            tile,
+                            tile.stride(0),
+                            targets[token_start:token_end],
+                            log_z[token_start:token_end],
+                            support_log_z[token_start:token_end],
+                            logprobs[token_start:token_end],
+                            entropy[token_start:token_end],
+                            grad_logprobs[token_start:token_end] if grad_logprobs is not None else log_z,
+                            grad_entropy[token_start:token_end] if grad_entropy is not None else log_z,
+                            score_max[token_start:token_end],
+                            score_log_z[token_start:token_end],
+                            score_argmax[token_start:token_end],
+                            grad_score_sum[token_start:token_end] if grad_score is not None else log_z,
+                            grad_score_other[token_start:token_end] if grad_score is not None else log_z,
+                            support_mask,
+                            support_mask.stride(0),
+                            start,
+                            end - start,
+                            HAS_LOGPROB_GRAD=grad_logprobs is not None,
+                            HAS_ENTROPY_GRAD=grad_entropy is not None,
+                            HAS_SCORE_GRAD=grad_score is not None,
+                            BLOCK_SIZE=_BLOCK_SIZE,
+                            **ctx.kernel_args,
+                        )
                     if grad_score is not None:
                         tile.scatter_add_(1, local, sparse_grad.to(tile.dtype))
                     if grad_hidden is not None:

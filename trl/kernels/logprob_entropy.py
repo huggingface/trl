@@ -12,18 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
-
 import torch
 import triton
 import triton.language as tl
 
+from .chunked_logprob import _device_ctx
+
 
 _BLOCK_SIZE = 1024
-
-
-def _device_ctx(device: torch.device):
-    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
 
 
 @triton.jit

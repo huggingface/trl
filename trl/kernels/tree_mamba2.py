@@ -55,6 +55,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from .chunked_logprob import _device_ctx
 from .tree_gated_delta_rule import (
     IS_NVIDIA_HOPPER,
     TRITON_ABOVE_3_4_0,
@@ -139,14 +140,17 @@ class TreeSSD(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, x, dt, g, D, tree):
         q, k, x, dt, g = [t.contiguous() for t in (q, k, x, dt, g)]
-        out, g = ssd_forward(q, k, x, dt, g, D, tree)
+        with _device_ctx(q.device):
+            out, g = ssd_forward(q, k, x, dt, g, D, tree)
         ctx.save_for_backward(q, k, x, dt, g, D)
         ctx.tree = tree
         return out
 
     @staticmethod
     def backward(ctx, do):
-        return *ssd_backward(*ctx.saved_tensors, do.contiguous(), ctx.tree), None
+        q = ctx.saved_tensors[0]
+        with _device_ctx(q.device):
+            return *ssd_backward(*ctx.saved_tensors, do.contiguous(), ctx.tree), None
 
 
 class TreeMamba2Mixer(torch.autograd.Function):
@@ -154,10 +158,11 @@ class TreeMamba2Mixer(torch.autograd.Function):
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, zxbcdt, conv_w, conv_b, dt_bias, A, D, norm_w, out_w, out_b, act, dt_limit, P, G, eps, tree):
         ctx.meta = act, dt_limit, P, G, eps, tree
-        q, k, x, dt, g, z = scan_inputs(zxbcdt, conv_w, conv_b, dt_bias, A, act, dt_limit, P, G, tree)
-        y, _ = ssd_forward(q, k, x, dt, g, D, tree)
-        y = y.flatten(2)
-        normed, rstd = gated_rmsnorm(y, z, norm_w, G, eps)
+        with _device_ctx(zxbcdt.device):
+            q, k, x, dt, g, z = scan_inputs(zxbcdt, conv_w, conv_b, dt_bias, A, act, dt_limit, P, G, tree)
+            y, _ = ssd_forward(q, k, x, dt, g, D, tree)
+            y = y.flatten(2)
+            normed, rstd = gated_rmsnorm(y, z, norm_w, G, eps)
         ctx.save_for_backward(zxbcdt, conv_w, conv_b, dt_bias, A, D, norm_w, out_w, y, rstd)
         ctx.has_out_b = out_b is not None
         return F.linear(normed, out_w, out_b)
@@ -170,20 +175,21 @@ class TreeMamba2Mixer(torch.autograd.Function):
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
         dout = dout.contiguous()
         z = zxbcdt[..., : y.shape[-1]]
-        normed, _ = gated_rmsnorm(y, z, norm_w, G, eps)
-        d_out_w = dout.flatten(0, 1).T @ normed.flatten(0, 1)
-        d_out_b = dout.flatten(0, 1).sum(0) if ctx.has_out_b else None
-        dy, dz, d_norm_w = gated_rmsnorm_bwd(dout @ out_w, y, z, norm_w, rstd, G)
-        with torch.enable_grad():
-            leaves = [t.detach().requires_grad_() for t in (zxbcdt, conv_w, conv_b, dt_bias, A)]
-            q, k, x, dt, g, _ = scan_inputs(*leaves, act, dt_limit, P, G, tree)
-        gc = chunk_local_cumsum_scalar(g.detach(), scale=1.4426950408889634, **layout)
-        dq, dk, dx, ddt, dg, dD = ssd_backward(
-            q.detach(), k.detach(), x.detach(), dt.detach(), gc, D, dy.view_as(x), tree
-        )
-        dzxbcdt, d_conv_w, d_conv_b, d_dt_bias, dA = torch.autograd.grad(
-            (q, k, x, dt, g), leaves, (dq, dk, dx, ddt, dg)
-        )
+        with _device_ctx(zxbcdt.device):
+            normed, _ = gated_rmsnorm(y, z, norm_w, G, eps)
+            d_out_w = dout.flatten(0, 1).T @ normed.flatten(0, 1)
+            d_out_b = dout.flatten(0, 1).sum(0) if ctx.has_out_b else None
+            dy, dz, d_norm_w = gated_rmsnorm_bwd(dout @ out_w, y, z, norm_w, rstd, G)
+            with torch.enable_grad():
+                leaves = [t.detach().requires_grad_() for t in (zxbcdt, conv_w, conv_b, dt_bias, A)]
+                q, k, x, dt, g, _ = scan_inputs(*leaves, act, dt_limit, P, G, tree)
+            gc = chunk_local_cumsum_scalar(g.detach(), scale=1.4426950408889634, **layout)
+            dq, dk, dx, ddt, dg, dD = ssd_backward(
+                q.detach(), k.detach(), x.detach(), dt.detach(), gc, D, dy.view_as(x), tree
+            )
+            dzxbcdt, d_conv_w, d_conv_b, d_dt_bias, dA = torch.autograd.grad(
+                (q, k, x, dt, g), leaves, (dq, dk, dx, ddt, dg)
+            )
         dzxbcdt[..., : y.shape[-1]] += dz
         d_out_b = d_out_b.to(out_w.dtype) if d_out_b is not None else None
         grads = dzxbcdt, d_conv_w, d_conv_b, d_dt_bias, dA, dD.to(D.dtype), d_norm_w, d_out_w.to(out_w.dtype), d_out_b

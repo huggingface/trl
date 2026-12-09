@@ -22,7 +22,16 @@ import torch
 from transformers.utils import is_triton_available
 
 from ..trainer.utils import maybe_gather_lm_head_ctx
-from .chunked_logprob import _BLOCK_SIZE, _MM_OUT_DTYPE, _addmm_fp32, _jit, _torch_transform, _transform, _use_triton
+from .chunked_logprob import (
+    _BLOCK_SIZE,
+    _MM_OUT_DTYPE,
+    _addmm_fp32,
+    _device_ctx,
+    _jit,
+    _torch_transform,
+    _transform,
+    _use_triton,
+)
 
 
 if is_triton_available():
@@ -664,22 +673,23 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = partial(_stats_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _stats_tile
-                    fold(
-                        s_tile,
-                        s_tile.stride(0),
-                        t_tile,
-                        t_tile.stride(0),
-                        s_max[sl],
-                        s_sum[sl],
-                        s_x_sum[sl],
-                        t_max[sl],
-                        t_sum[sl],
-                        t_weighted_gap[sl],
-                        t_at_s_max[sl],
-                        end - start,
-                        BLOCK_SIZE=_BLOCK_SIZE,
-                        **kernel_args,
-                    )
+                    with _device_ctx(device):
+                        fold(
+                            s_tile,
+                            s_tile.stride(0),
+                            t_tile,
+                            t_tile.stride(0),
+                            s_max[sl],
+                            s_sum[sl],
+                            s_x_sum[sl],
+                            t_max[sl],
+                            t_sum[sl],
+                            t_weighted_gap[sl],
+                            t_at_s_max[sl],
+                            end - start,
+                            BLOCK_SIZE=_BLOCK_SIZE,
+                            **kernel_args,
+                        )
                 s_log_z = torch.log1p(s_sum[sl])
                 t_log_z = torch.log1p(t_sum[sl])
                 # Center the student-teacher logit difference under the teacher. Close distributions need
@@ -695,24 +705,25 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = partial(_ratio_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _ratio_tile
-                    fold(
-                        s_tile,
-                        s_tile.stride(0),
-                        t_tile,
-                        t_tile.stride(0),
-                        s_max[sl],
-                        t_max[sl],
-                        t_log_z,
-                        s_log_z,
-                        center[sl],
-                        correction[sl],
-                        near[sl],
-                        s_centered_gap[sl],
-                        t_at_s_max[sl],
-                        end - start,
-                        BLOCK_SIZE=_BLOCK_SIZE,
-                        **kernel_args,
-                    )
+                    with _device_ctx(device):
+                        fold(
+                            s_tile,
+                            s_tile.stride(0),
+                            t_tile,
+                            t_tile.stride(0),
+                            s_max[sl],
+                            t_max[sl],
+                            t_log_z,
+                            s_log_z,
+                            center[sl],
+                            correction[sl],
+                            near[sl],
+                            s_centered_gap[sl],
+                            t_at_s_max[sl],
+                            end - start,
+                            BLOCK_SIZE=_BLOCK_SIZE,
+                            **kernel_args,
+                        )
                 correction[sl] = torch.where(
                     near[sl], torch.log1p(correction[sl]), torch.log1p(s_sum[sl]) - torch.log1p(t_sum[sl])
                 )
@@ -729,26 +740,27 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                             _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                         fold = partial(_jsd_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _jsd_tile
-                        fold(
-                            s_tile,
-                            s_tile.stride(0),
-                            t_tile,
-                            t_tile.stride(0),
-                            s_max[sl],
-                            t_max[sl],
-                            s_log_z,
-                            t_log_z,
-                            center[sl],
-                            correction[sl],
-                            jsd_max_ratio[sl],
-                            jsd[sl],
-                            kl_student[sl],
-                            end - start,
-                            log_beta,
-                            log1m_beta,
-                            BLOCK_SIZE=_BLOCK_SIZE,
-                            **kernel_args,
-                        )
+                        with _device_ctx(device):
+                            fold(
+                                s_tile,
+                                s_tile.stride(0),
+                                t_tile,
+                                t_tile.stride(0),
+                                s_max[sl],
+                                t_max[sl],
+                                s_log_z,
+                                t_log_z,
+                                center[sl],
+                                correction[sl],
+                                jsd_max_ratio[sl],
+                                jsd[sl],
+                                kl_student[sl],
+                                end - start,
+                                log_beta,
+                                log1m_beta,
+                                BLOCK_SIZE=_BLOCK_SIZE,
+                                **kernel_args,
+                            )
 
         s_log_z = torch.log1p(s_sum)
         t_log_z = torch.log1p(t_sum)
@@ -841,25 +853,26 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         if _use_triton(student_hidden.device)
                         else _backward_tile
                     )
-                    fold(
-                        s_tile,
-                        s_tile.stride(0),
-                        t_tile,
-                        t_tile.stride(0),
-                        s_max[sl],
-                        t_max[sl],
-                        s_log_z[sl],
-                        t_log_z[sl],
-                        center[sl],
-                        correction[sl],
-                        aux[sl],
-                        grad_divergence[sl],
-                        end - start,
-                        *ctx.log_betas,
-                        MODE=ctx.mode,
-                        BLOCK_SIZE=_BLOCK_SIZE,
-                        **ctx.kernel_args,
-                    )
+                    with _device_ctx(student_hidden.device):
+                        fold(
+                            s_tile,
+                            s_tile.stride(0),
+                            t_tile,
+                            t_tile.stride(0),
+                            s_max[sl],
+                            t_max[sl],
+                            s_log_z[sl],
+                            t_log_z[sl],
+                            center[sl],
+                            correction[sl],
+                            aux[sl],
+                            grad_divergence[sl],
+                            end - start,
+                            *ctx.log_betas,
+                            MODE=ctx.mode,
+                            BLOCK_SIZE=_BLOCK_SIZE,
+                            **ctx.kernel_args,
+                        )
                     grad_tile = s_tile.to(s_dtype)
                     if grad_hidden is not None:
                         _addmm_fp32(grad_hidden[sl], grad_tile, student_weight[start:end].to(s_dtype))
