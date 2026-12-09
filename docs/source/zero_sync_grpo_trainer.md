@@ -50,13 +50,13 @@ Some argument combinations are intentionally restricted in the current [`experim
 - Generation always runs on the trainer's own continuous batching engine, in the training process. There is no vLLM.
 - Prompts from the dataset must be in [conversational](dataset_formats#conversational) format. With an `environment_factory`, the dataset may have no `prompt` column, and `reset()` provides it.
 - Reward functions must be Python callables. Reward models given as a model id or a [`~transformers.PreTrainedModel`] are not supported, see [Using a custom reward function](#using-a-custom-reward-function).
-- The trainer needs `transformers>=5.19.0`.
+- The trainer needs `transformers>=5.27.0`.
 - The model generates and trains in one dtype. With `bf16=True`, the default, a model id is loaded in bf16, and a model passed as an instance must already be in bf16. The optimizer keeps fp32 copies of the parameters, see [Configuring the generation engine](#configuring-the-generation-engine). `fp16=True` is not supported.
 - Every process holds the whole model, or its share of it with `tp_size`, see [Scaling](#scaling). With `tp_size > 1`, the number of processes must currently equal `tp_size`: transformers' device mesh has no dimension for plain replicas of a tensor-parallel model (its `dp_replicate_size` wraps the model in FSDP). FSDP and DeepSpeed are not supported, and neither are context and sequence parallelism (`cp_size > 1` or `sp_size > 1` in `parallelism_config`).
 - `use_liger_kernel=True` is not supported.
 - PEFT is not supported.
 - Models with linear attention layers (Qwen3.5, Qwen3.6, Qwen3-Next, ...) need flash attention, see [Packed training](#packed-training).
-- Images are not supported, see [Training Vision Language Models](#training-vision-language-models).
+- Images are not supported, see [Training vision language models](#training-vision-language-models).
 
 ## Looking deeper into the Zero-Sync GRPO method
 
@@ -89,7 +89,7 @@ A group whose rewards are all equal is dropped: with the default advantage it is
 
 ### Computing the loss
 
-The engine's log-probabilities never match the trainer's exactly: the engine decodes with different kernels than the training forward, and a rollout's tokens can come from a policy a few steps behind (see [Dealing with the Training-Inference Mismatch](grpo_trainer#dealing-with-the-training-inference-mismatch)). The trainer uses the sampler's log-probabilities as the old policy, so a single importance ratio covers both the mismatch and the staleness:
+The engine's log-probabilities never match the trainer's exactly: the engine decodes with different kernels than the training forward, and a rollout's tokens can come from a policy a few steps behind (see [Dealing with the training-inference mismatch](grpo_trainer#dealing-with-the-training-inference-mismatch)). The trainer uses the sampler's log-probabilities as the old policy, so a single importance ratio covers both the mismatch and the staleness:
 
 $$
 r_{i,t}(\theta) = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,< t})}{\pi_{\text{sampler}}(o_{i,t} \mid q, o_{i,< t})}.
@@ -103,7 +103,7 @@ $$
 
 where  \\( \epsilon_{\text{low}} \\) is `epsilon` and  \\( \epsilon_{\text{high}} \\) is `epsilon_high`.
 
-The loss is normalized by the number of trained tokens in the micro-batch, counted across all replicas, and averaged over the `gradient_accumulation_steps` micro-batches of a step.
+The loss is normalized by the number of trained tokens in the whole optimizer step, counted across all replicas and all its `gradient_accumulation_steps` micro-batches, so every trained token of a step weighs the same.
 
 ## Logged metrics
 
@@ -210,7 +210,7 @@ Units:
 - `perf/rollout_wait_s`: The time training waited for the engine to finish a step's samples. See [The rollout buffer](#the-rollout-buffer).
 - `perf/fwd_bwd_forwarded_tokens_per_s`, `perf/wall_clock_forwarded_tokens_per_s`: The number of forwarded tokens per second, over the forward and backward passes or over the whole step.
 - `perf/wall_clock_trained_tokens_per_s`: The number of trained tokens per second, over the whole step.
-- `perf/fwd_bwd_mfu`, `perf/wall_clock_mfu`: The model FLOPs utilization of the training devices, over the forward and backward passes or over the whole step. The whole step includes the time the same devices spend generating. Logged only when the peak compute of the training device at the training precision is known, and when the FLOPs estimate supports the model's architecture (such as Llama, Qwen2, Qwen3, Qwen3-MoE or Qwen3-VL).
+- `perf/fwd_bwd_mfu`, `perf/wall_clock_mfu`: The model FLOPs utilization of the training devices, over the forward and backward passes or over the whole step. The whole step includes the time the same devices spend generating. Logged only when the peak compute of the training device at the training precision is known, and when the FLOPs estimate supports the model's architecture (such as Llama, Mistral, Gemma 3, GPT-OSS, Qwen3 or DeepSeek-V3).
 
 ### Engine metrics
 
@@ -597,7 +597,7 @@ Rewards are summed over `reward_funcs`, environments that define `get_reward`, a
 
 The generation engine runs in a background thread that is not a daemon, so a crash in the training step kills the main thread while the process stays alive with no progress and no traceback on screen. The trainer stops the engine on exit to avoid this, but if you build your own loop on top of continuous batching, a run that appears to hang is usually a training-side error that already happened: check the log rather than the GPU.
 
-## Agent Training
+## Agent training
 
 Zero-Sync GRPO supports **agent training**: the model calls tools during generation and learns from the outcome.
 
@@ -669,6 +669,9 @@ trainer = ZeroSyncGRPOTrainer(
 ### Environments
 
 You can also provide tools through `environment_factory`. In this mode, [`experimental.zero_sync_grpo.ZeroSyncGRPOTrainer`] creates one environment instance per rollout and exposes the environment's public methods as tools.
+
+> [!NOTE]
+> The trainer keeps one environment instance per running rollout, reused between rollouts, so up to `max_concurrent_rollouts` instances exist at once on each replica (see [Scaling](#scaling)). If each instance opens a session on a remote environment server (as with [OpenEnv](openenv)), that server must accept that many concurrent sessions, summed over the replicas. See [Server concurrency](openenv#server-concurrency).
 
 When you use an `environment_factory`, the environment owns the data: there is no external `train_dataset`. On each rollout, `reset()` produces the task — self-sampling from a corpus the environment holds, or generating a state procedurally — and returns the prompt. `max_steps` sets the training length. The following is a minimal example of an environment that self-samples a target and exposes an `increment` method (exposed as a tool).
 
@@ -834,7 +837,7 @@ Every turn renders the whole conversation through the chat template and generate
 
 Every sample of a rollout gets the rollout's advantage. `rollout/fork_frac` and `rollout/drift_tokens_*` show how the turns were reconciled.
 
-## Training Vision Language Models
+## Training vision language models
 
 Vision-language models (Qwen3.5, Qwen3.6, Qwen3-VL, ...) can be trained on **text-only** datasets. Pass the model id as usual; nothing else changes.
 

@@ -14,6 +14,7 @@
 
 import asyncio
 import dataclasses
+import json
 import math
 import os
 import threading
@@ -22,6 +23,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -35,6 +37,7 @@ from trl.experimental.zero_sync_grpo import ZeroSyncGRPOConfig, ZeroSyncGRPOTrai
 from trl.experimental.zero_sync_grpo.zero_sync_grpo_trainer import (
     Rollout,
     RolloutGroup,
+    RolloutSample,
     TrainingSequence,
     TurnRecord,
     _chain_to_sequences,
@@ -111,6 +114,50 @@ def first_none_reward(completions, **kwargs):
 def str_length_reward(completions, **kwargs):
     """Reward function that rewards longer completions, whatever their format."""
     return [float(len(str(completion))) for completion in completions]
+
+
+def record(key: str, value):
+    """Append `value` under `key` to the file `TRL_TEST_RECORD` names."""
+    with open(os.environ["TRL_TEST_RECORD"], "a") as f:
+        f.write(json.dumps([key, value]) + "\n")
+
+
+class CounterEnvironment:
+    def reset(self, **kwargs):
+        record("reset_counter", kwargs)
+        return "Count."
+
+    def increment(self, step: int) -> int:
+        """
+        Increment the internal counter.
+
+        Args:
+            step: Value to add to the counter.
+
+        Returns:
+            The updated counter value.
+        """
+        record("increment", step)
+        return step
+
+
+class EchoEnvironment:
+    def reset(self, **kwargs):
+        record("reset_echo", kwargs)
+        return "Echo."
+
+    def shout(self, text: str) -> str:
+        """
+        Shout the given text.
+
+        Args:
+            text: Text to shout.
+
+        Returns:
+            The text in upper case.
+        """
+        record("shout", text)
+        return text.upper()
 
 
 class IncrementEnvironment:
@@ -484,34 +531,6 @@ class TestRolloutLoopEnvironments(TrlTestCase):
         return loop
 
     def test_multiple_environments_expose_only_their_own_tools(self):
-        class CounterEnvironment:
-            def reset(self, **kwargs): ...
-
-            def increment(self, step: int) -> int:
-                """Increment the counter.
-
-                Args:
-                    step: Value to add.
-
-                Returns:
-                    The updated value.
-                """
-                return step
-
-        class EchoEnvironment:
-            def reset(self, **kwargs): ...
-
-            def shout(self, text: str) -> str:
-                """Shout the text.
-
-                Args:
-                    text: Text to shout.
-
-                Returns:
-                    The text in upper case.
-                """
-                return text.upper()
-
         loop = self._make_loop({"counter": CounterEnvironment, "echo": EchoEnvironment})
         try:
             assert loop._multi_environment is True
@@ -600,20 +619,6 @@ class TestRolloutLoopEnvironments(TrlTestCase):
     def test_unknown_environment_raises(self):
         # An example whose `environment` field doesn't match any configured environment should fail with a clear error
         # rather than a bare KeyError mid-rollout. The check fires before any generation, so no engine is needed here.
-        class CounterEnvironment:
-            def reset(self, **kwargs): ...
-
-            def increment(self, step: int) -> int:
-                """Increment the counter.
-
-                Args:
-                    step: Value to add.
-
-                Returns:
-                    The updated value.
-                """
-                return step
-
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         dataset = dataset.map(lambda example: {"environment": "unknown"})
 
@@ -645,6 +650,15 @@ class _EvenRowsLoop(_FixedRolloutLoop):
 class _RejectAllLoop(_FixedRolloutLoop):
     def filter_prompt(self, row_index, row, epoch):
         return False
+
+
+class _FirstRowOnlyLoop(ZeroSyncRolloutLoop):
+    def filter_prompt(self, row_index, row, epoch):
+        return row_index == 0
+
+
+class _FirstRowOnlyTrainer(ZeroSyncGRPOTrainer):
+    loop_cls = _FirstRowOnlyLoop
 
 
 class _SelfScoredLoop(_FixedRolloutLoop):
@@ -731,34 +745,8 @@ class TestCustomRolloutLoop(TrlTestCase):
         assert loop.events[-1] == "close"
         assert "generate" in loop.events[1:-1]
 
-    def test_each_rollout_gets_the_tools_of_its_environment(self):
-        class CounterEnvironment:
-            def reset(self, **kwargs): ...
-
-            def increment(self, step: int) -> int:
-                """Increment the counter.
-
-                Args:
-                    step: Value to add.
-
-                Returns:
-                    The updated value.
-                """
-                return step
-
-        class EchoEnvironment:
-            def reset(self, **kwargs): ...
-
-            def shout(self, text: str) -> str:
-                """Shout the text.
-
-                Args:
-                    text: Text to shout.
-
-                Returns:
-                    The text in upper case.
-                """
-                return text.upper()
+    def test_each_rollout_gets_the_tools_of_its_environment(self, monkeypatch):
+        monkeypatch.setenv("TRL_TEST_RECORD", os.path.join(self.tmp_dir, "record.jsonl"))
 
         class ToolsLoop(_FixedRolloutLoop):
             async def generate_one(self, prompt, tools, group_id=0):
@@ -846,6 +834,20 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[2].input_ids.tolist() == seq_b2.input_ids
 
         assert all(s.model_version == 7 for s in samples)
+
+    def test_candidate_sets_are_laid_end_to_end(self):
+        seq_a = TrainingSequence(
+            [1, 2, 10, 11], [0, 0, 1, 1], [0, 0, -0.1, -0.2], [[], [], [10, 12], [11]], [{}] * 4, "c0"
+        )
+        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c1")
+        group = _group([[seq_a], [seq_b]], completions_ids=[[10, 11], [20]])
+
+        samples = asyncio.run(_rollout_loop(reward_funcs=[two_reward])._score_group(group))
+
+        assert samples[0].sampling_mask.dtype == samples[0].sampling_mask_counts.dtype == np.int64
+        assert samples[0].sampling_mask.tolist() == [10, 12, 11]
+        assert samples[0].sampling_mask_counts.tolist() == [0, 0, 2, 1]
+        assert samples[1].sampling_mask.tolist() == [] and samples[1].sampling_mask_counts.tolist() == [0, 0, 0]
 
     def test_async_callable_class_reward_func_is_awaited(self):
         seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
@@ -963,6 +965,24 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
         assert loop._rates["completions/duplicate_frac"] == [1, 8]
 
 
+def _rollout_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0) -> RolloutSample:
+    return RolloutSample(
+        prompt=[],
+        completion=[],
+        input_ids=np.array(tokens, dtype=np.int64),
+        completion_mask=np.array([0] * n_prompt + [1] * (len(tokens) - n_prompt), dtype=np.int64),
+        old_log_probs=np.array([0.0] * n_prompt + [-0.5] * (len(tokens) - n_prompt), dtype=np.float32),
+        sampling_mask=np.zeros(0, dtype=np.int64),
+        sampling_mask_counts=np.zeros(len(tokens), dtype=np.int64),
+        sampler_ids=np.full((len(tokens), 0), -1, dtype=np.int64),
+        sampler_log_probs=np.full((len(tokens), 0), -np.inf, dtype=np.float32),
+        advantage=advantage,
+        model_version=0,
+        group_id=0,
+        metrics={"reward": 0.0},
+    )
+
+
 @require_torch_accelerator
 class TestZeroSyncGRPOTrainer(TrlTestCase):
     def test_init_minimal(self):
@@ -973,6 +993,17 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             reward_funcs=str_length_reward,
             train_dataset=dataset,
         )
+
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = ZeroSyncGRPOTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            reward_funcs=str_length_reward,
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
 
     def test_train(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -987,7 +1018,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1018,11 +1049,11 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
         "model_id, expect_coef, expect_aux_loss",
         [
             # MoE whose forward returns an auxiliary loss: the architecture's own coefficient is applied
-            ("trl-internal-testing/tiny-Qwen3MoeForCausalLM", 0.001, True),
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", 0.001, True, id="qwen3-moe"),
             # MoE that balances its experts with a router bias: it declares no coefficient, so the term stays off
-            ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", 0.0, False),
+            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", 0.0, False, id="deepseek-v3"),
             # Dense model: no coefficient to inherit
-            ("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", 0.0, False),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", 0.0, False, id="qwen2.5"),
         ],
     )
     def test_router_aux_loss_coef_defaults_to_the_architecture(self, model_id, expect_coef, expect_aux_loss):
@@ -1128,7 +1159,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1188,7 +1219,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
 
     def test_train_model(self):
         # The engine decodes from the instance's own weights, so it keeps the checkpoint dtype
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/small-Qwen2ForCausalLM-2.5", dtype="auto")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="auto")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = ZeroSyncGRPOConfig(
@@ -1230,17 +1261,16 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
         training_args = ZeroSyncGRPOConfig(
             output_dir=self.tmp_dir,
             model_init_kwargs={"dtype": torch.float16},
-            # Keeps the fp16 model's completions diverse: once they all match, every group is dropped and no step completes
-            learning_rate=1e-3,
+            learning_rate=1e-3,  # smaller fp16 updates round to zero
+            max_steps=1,  # later steps can collapse the model and hang training (#8420)
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_concurrent_rollouts=3,  # keep few rollouts generating, the test model is tiny
-            max_steps=2,
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1258,6 +1288,53 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             # Check the torch dtype
             assert new_param.dtype == torch.float16
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_train_raises_when_every_group_is_dropped(self):
+        # Equal rewards drop every group (#8423)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = ZeroSyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_concurrent_rollouts=3,  # keep few rollouts generating, the test model is tiny
+            report_to="none",
+        )
+        trainer = ZeroSyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=constant_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # The rollout loop runs in the training process, so its error is raised as is
+        with pytest.raises(RuntimeError, match=f"The last {len(dataset)} generated groups were all dropped"):
+            trainer.train()
+
+    def test_train_with_a_filter_rejecting_most_prompts(self):
+        # Prompts rejected by `filter_prompt` are not dropped groups (#8423)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = ZeroSyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            num_train_epochs=2,  # the filter leaves one group per epoch, so one step
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_concurrent_rollouts=3,  # keep few rollouts generating, the test model is tiny
+            report_to="none",
+        )
+        trainer = _FirstRowOnlyTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.global_step == 2
 
     @pytest.mark.xfail(
         raises=ValueError,
@@ -1279,7 +1356,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1311,7 +1388,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=[str_length_reward, unique_letters_reward],
             args=training_args,
             train_dataset=dataset,
@@ -1344,7 +1421,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=[str_length_reward, constant_reward, async_unique_letters_reward, AsyncCallableReward()],
             args=training_args,
             train_dataset=dataset,
@@ -1377,7 +1454,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
         )
 
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=[str_length_reward, all_none_reward],  # One applicable, one non applicable
             args=training_args,
             train_dataset=dataset,
@@ -1415,7 +1492,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=distance_to_value_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1446,7 +1523,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=wrong_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1466,11 +1543,11 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_concurrent_rollouts=3,  # keep few rollouts generating, the test model is tiny
             max_steps=2,
-            gradient_checkpointing=True,
             report_to="none",
         )
+        assert training_args.gradient_checkpointing
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1502,7 +1579,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1519,6 +1596,70 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_loss_normalizes_by_num_items_in_batch(self):
+        # When `num_items_in_batch` is passed (as under gradient accumulation), the loss must be reduced as
+        # sum / num_items_in_batch rather than the local per-microbatch mean.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = ZeroSyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=ZeroSyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        trainer.current_gradient_accumulation_steps = 1
+
+        sample = _rollout_sample(list(range(1, 13)), n_prompt=8, advantage=1.0)
+        sample.old_log_probs[8:] = -12.0  # near the tiny model's own log-probs, so no token is masked
+        batch = trainer._prepare_inputs([sample])
+
+        # Number of valid (non-masked) completion tokens in the local batch.
+        num_valid = batch["completion_mask"].sum()
+
+        trainer.model.eval()
+        with torch.no_grad():
+            loss_mean = trainer.compute_loss(trainer.model, batch)  # num_items_in_batch=None -> local mean
+            loss_global = trainer.compute_loss(trainer.model, batch, num_items_in_batch=num_valid)
+            loss_double = trainer.compute_loss(trainer.model, batch, num_items_in_batch=num_valid * 2)
+
+        # With num_items_in_batch equal to the local valid-token count, sum/N equals the local mean.
+        torch.testing.assert_close(loss_global, loss_mean, rtol=1e-4, atol=1e-6)
+        # Doubling the global count exactly halves the loss (sum / num_items is linear in 1/num_items).
+        torch.testing.assert_close(loss_double, loss_mean / 2, rtol=1e-4, atol=1e-6)
+
+    def test_loss_weighs_every_token_of_the_step_equally(self):
+        # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
+        # holding them all, rather than each micro-batch's mean weighing the same
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = ZeroSyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=ZeroSyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        short = _rollout_sample(list(range(1, 11)), n_prompt=8, advantage=1.0)
+        long = _rollout_sample(list(range(1, 21)), n_prompt=8, advantage=-1.0)
+        batches = []
+        for sample in (short, long):
+            sample.old_log_probs[8:] = -12.0  # near the tiny model's own log-probs, so no token is masked
+            batches.append([sample])
+
+        batches, num_items_in_batch = trainer.get_batch_samples(iter(batches), 2, trainer.accelerator.device)
+        counts = [sum(int(sample.completion_mask.sum()) for sample in batch) for batch in batches]
+        assert num_items_in_batch == sum(counts)
+
+        trainer.model.eval()
+        with torch.no_grad():
+            step_loss = sum(
+                trainer.compute_loss(
+                    trainer.model, trainer._prepare_inputs(batch), num_items_in_batch=num_items_in_batch
+                )
+                for batch in batches
+            )
+            # Alone, each micro-batch is its own window: its loss is the mean over its tokens
+            means = [trainer.compute_loss(trainer.model, trainer._prepare_inputs(batch)) for batch in batches]
+        expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
+        torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
+
     def test_warning_raised_all_rewards_none(self, caplog):
         """Test that a proper warning is raised when all rewards are None."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -1534,7 +1675,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=first_none_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1562,7 +1703,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1594,7 +1735,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             chat_template_kwargs={"enable_thinking": False},
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen3ForCausalLM",
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1687,7 +1828,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
-            environment_factory={"counter": IncrementEnvironment},
+            environment_factory={"counter": CounterEnvironment},
         )
 
         # The rollout loop runs in the training process, so its error is raised as is
@@ -1760,17 +1901,13 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
     def test_environment_owned_data_requires_max_steps(self):
         # When the environment owns the data and no external `train_dataset` is provided, `max_steps` must set the
         # training length.
-        class DummyEnvironment:
-            def reset(self, **kwargs):
-                return "Guess the 5-letter word."
-
         training_args = ZeroSyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")  # max_steps unset
         with pytest.raises(ValueError, match="max_steps"):
             ZeroSyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 reward_funcs=str_length_reward,
                 args=training_args,
-                environment_factory=DummyEnvironment,
+                environment_factory=GuessTheWordEnvironment,
             )
 
     @require_response_parsing
@@ -1877,7 +2014,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         trainer = FixedTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=two_reward,
             args=ZeroSyncGRPOConfig(
                 output_dir=self.tmp_dir,
@@ -1905,7 +2042,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1936,7 +2073,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -1979,7 +2116,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = ZeroSyncGRPOTrainer(
-            model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=counting_reward_func,
             args=training_args,
             train_dataset=dataset,

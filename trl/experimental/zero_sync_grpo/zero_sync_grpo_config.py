@@ -59,7 +59,9 @@ class ZeroSyncGRPOConfig(_BaseConfig):
             Additional keyword arguments to pass to the `apply_chat_template` function when generating completions.
         max_tool_calling_iterations (`int`, *optional*):
             Maximum number of tool-calling turns when training an agent. If `None`, there is no limit and generation
-            stops when the model generates a response turn with no tool calls.
+            stops when the model generates a response turn with no tool calls. When the limit is reached, the tool
+            calls of the last generated turn are not executed and the completion ends with that turn, so a final tool
+            call (for example one that submits an answer) is never executed.
 
         > Parameters that control the generation engine
 
@@ -108,7 +110,7 @@ class ZeroSyncGRPOConfig(_BaseConfig):
         > Parameters that control the logging
 
         log_completions (`bool`, *optional*, defaults to `False`):
-            Whether to log a sample of (prompt, completion) pairs every `logging_steps` steps.
+            Whether to print, with `rich`, a sample of the (prompt, completion) pairs of each group once it is scored.
         num_completions_to_print (`int`, *optional*):
             Number of completions to print with `rich`. If `None`, all completions are logged.
 
@@ -219,7 +221,9 @@ class ZeroSyncGRPOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Maximum number of tool-calling turns when training an agent. If `None`, there is no limit and "
-            "generation stops when the model generates a response turn with no tool calls."
+            "generation stops when the model generates a response turn with no tool calls. When the limit is "
+            "reached, the tool calls of the last generated turn are not executed and the completion ends with that "
+            "turn, so a final tool call (for example one that submits an answer) is never executed."
         },
     )
 
@@ -231,7 +235,6 @@ class ZeroSyncGRPOConfig(_BaseConfig):
             "always forced to `True`: the engine's logprobs are the behavior-policy logprobs of the completions."
         },
     )
-
     kv_cache_during_step: str = field(
         default="release",
         metadata={
@@ -270,7 +273,7 @@ class ZeroSyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Lower bound C_min of the importance ratio between the policy and the engine that sampled. "
             "Tokens whose ratio falls outside [`importance_sampling_clip_min`, `importance_sampling_clip_max`] are "
-            "dropped from the loss."
+            "dropped from the loss (masked importance sampling)."
         },
     )
     importance_sampling_clip_max: float = field(
@@ -284,15 +287,19 @@ class ZeroSyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Maximum number of rollouts in flight at once. A rollout that finishes is replaced immediately by "
             "the next one, so the decode batch stays full instead of emptying and refilling once per optimizer step. "
-            "Set it as high as the KV cache holds: past that, rollouts crowd the cache and decode slows."
+            "The cost of a decode step is mostly reading the weights and the per-layer all-reduces, which do not "
+            "depend on how many sequences are decoded, so a fuller batch is close to free throughput. Set it as high "
+            "as the KV cache holds: past that, rollouts crowd the cache and decode slows. Completions lag the policy "
+            "by roughly this many rollouts divided by the batch trained on per step."
         },
     )
+
     # Parameters that control the logging
     log_completions: bool = field(
         default=False,
         metadata={
-            "help": "Whether to log a sample of (prompt, completion) pairs every `logging_steps` steps. If `rich` is "
-            "installed, it prints the sample. If `wandb` logging is enabled, it logs it to `wandb`."
+            "help": "Whether to print, with `rich`, a sample of the (prompt, completion) pairs of each group once it "
+            "is scored."
         },
     )
     num_completions_to_print: int | None = field(
@@ -308,6 +315,12 @@ class ZeroSyncGRPOConfig(_BaseConfig):
                 "`remove_unused_columns=True` is not supported: ZeroSyncGRPO passes every dataset column to the reward "
                 "functions. Remove the columns you don't need from the dataset before passing it to the trainer, for "
                 "example with `dataset.remove_columns(...)`."
+            )
+
+        if self.importance_sampling_clip_min >= self.importance_sampling_clip_max:
+            raise ValueError(
+                f"`importance_sampling_clip_min` ({self.importance_sampling_clip_min}) must be less than "
+                f"`importance_sampling_clip_max` ({self.importance_sampling_clip_max})."
             )
 
         if self.fp16:

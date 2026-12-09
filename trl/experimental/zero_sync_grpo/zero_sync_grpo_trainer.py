@@ -29,13 +29,16 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import chain, repeat
+from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
 import numpy as np
 import torch
+import transformers
 from accelerate.logging import get_logger
 from accelerate.parallelism_config import ParallelismConfig
 from datasets import Dataset, IterableDataset
+from packaging.version import Version
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.utils.data import DataLoader
@@ -54,11 +57,13 @@ from transformers.utils import is_flash_attn_2_available, is_flash_attn_3_availa
 from ...chat_template_utils import (
     _SUPPORTS_RESPONSE_TEMPLATE,
     add_response_schema,
+    get_chat_template_end_of_turn_token_id,
     get_training_chat_template,
     is_chat_template_prefix_preserving,
     parse_response,
     supports_tool_calling,
 )
+from ...data_utils import is_conversational
 from ...import_utils import is_jmespath_available
 from ...trainer.base_trainer import _BaseTrainer
 from ...trainer.utils import (
@@ -75,6 +80,7 @@ from ...trainer.utils import (
     nanmax,
     nanmin,
     print_prompt_completions_sample,
+    redact_secrets,
 )
 from .zero_sync_grpo_config import ZeroSyncGRPOConfig
 
@@ -262,8 +268,8 @@ class _SampleBuilder:
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
-        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[] for _ in ids])
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{} for _ in ids])
+        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
+        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
@@ -393,7 +399,8 @@ class RolloutSample:
     input_ids: np.ndarray
     completion_mask: np.ndarray
     old_log_probs: np.ndarray
-    sampling_mask: list[list[int]]
+    sampling_mask: np.ndarray  # (sampling_mask_counts.sum(),), the sampler's candidate sets of the tokens, end to end
+    sampling_mask_counts: np.ndarray  # (len(input_ids),), the size of each token's candidate set
     sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's most likely next tokens by position, padded with -1
     sampler_log_probs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     advantage: float
@@ -436,8 +443,11 @@ class ZeroSyncRolloutLoop:
         tools: list[Callable] | None = None,
         environment_factory: Callable[[], object] | dict[str, Callable[[], object]] | None = None,
         score_queue_maxsize: int = 16,
+        max_dropped_groups: int | None = None,
     ):
         self.config = config
+        self._max_dropped_groups = max_dropped_groups
+        self._dropped_in_a_row = 0
         self.prompts: Iterator[list[dict[str, Any]]] | None = None  # the epoch's prompt batches, set by the trainer
         self._epoch, self._row_index = 0, 0
         self.reward_funcs = reward_funcs
@@ -509,7 +519,8 @@ class ZeroSyncRolloutLoop:
             self.tools = tools
 
         # `add_response_schema` sets the response template (transformers >= 5.13) or legacy schema for known chat
-        # templates, so tool calls can be parsed. Skip if one is already set; warn if it's a migratable legacy schema.
+        # templates, so tool calls can be parsed. Skip if one is already set (`ZeroSyncGRPOTrainer` warns about a legacy
+        # schema, since this loop is built when generation starts)
         has_template = getattr(processing_class, "response_template", None) is not None
         has_schema = getattr(processing_class, "response_schema", None) is not None
         if not has_template and not has_schema:
@@ -519,13 +530,6 @@ class ZeroSyncRolloutLoop:
                 # Only tool calls need a parser: without tools, turns of an unknown template are decoded as plain text
                 if self.tools:
                     raise
-        elif has_schema and not has_template and _SUPPORTS_RESPONSE_TEMPLATE:
-            warnings.warn(
-                "The tokenizer has a legacy `response_schema` set but no `response_template`. The installed "
-                "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
-                "support will eventually be removed. See the Transformers response-parsing docs.",
-                FutureWarning,
-            )
 
         # The reward a rollout carries in `Rollout.reward` is the last reward column, set by a `generate_one` that
         # scores its own rollouts. The built-in `generate_one` leaves it at `None`.
@@ -883,14 +887,23 @@ class ZeroSyncRolloutLoop:
 
             if self.config.log_completions and samples:
                 print_prompt_completions_sample(
-                    prompts=[s.prompt for s in samples],
-                    completions=[s.completion for s in samples],
+                    prompts=redact_secrets([s.prompt for s in samples]),
+                    completions=redact_secrets([s.completion for s in samples]),
                     rewards={"reward": [s.metrics["reward_trained"] for s in samples]},
                     advantages=[s.advantage for s in samples],
                     step=self._total_groups_scored,
                     num_samples=self.config.num_completions_to_print,
                 )
             self._total_groups_scored += 1
+
+            # No weight update while every group is dropped: raise rather than let the epoch end without a step (#8423)
+            self._dropped_in_a_row = 0 if samples else self._dropped_in_a_row + 1
+            if self._max_dropped_groups is not None and self._dropped_in_a_row >= self._max_dropped_groups:
+                raise RuntimeError(
+                    f"The last {self._dropped_in_a_row} generated groups were all dropped, because the rewards of each "
+                    "group were equal, so no batch can reach the trainer. Check that the reward functions return "
+                    "different rewards for different completions."
+                )
 
             for item in samples:
                 self._put_in_buffer(item)
@@ -1314,7 +1327,10 @@ class ZeroSyncRolloutLoop:
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=seq.sampling_mask,
+                        sampling_mask=np.fromiter(chain.from_iterable(seq.sampling_mask), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(
+                            map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
+                        ),
                         sampler_ids=sampler_ids,
                         sampler_log_probs=sampler_log_probs,
                         advantage=float(advantage),
@@ -1539,6 +1555,12 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         tools: list[Callable] | None = None,
         environment_factory: EnvironmentFactory | dict[str, EnvironmentFactory] | None = None,
     ):
+        if not Version(transformers.__version__) >= Version("5.27.0"):
+            raise ImportError(
+                "ZeroSyncGRPOTrainer requires transformers>=5.27.0. "
+                "Please upgrade with `pip install --upgrade transformers`."
+            )
+
         # Args
         if args is None:
             model_name = model if isinstance(model, str) else get_config_model_id(model.config)
@@ -1614,17 +1636,6 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
-        if self._is_vlm:
-            # Train the text model only. It is located through the text config, since module names differ across
-            # architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
-            text_model = next(
-                module
-                for module in model.modules()
-                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
-            )
-            model.requires_grad_(False)
-            text_model.requires_grad_(True)
-            model.get_output_embeddings().requires_grad_(True)
 
         # The ranks a model is not split across hold replicas of it, which train on their own prompts and have to
         # agree on the update. Their gradients are summed over a group holding one rank per replica: the ranks that
@@ -1713,15 +1724,21 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         model.config.get_text_config().pad_token_id = processing_class.pad_token_id
         model.generation_config.pad_token_id = processing_class.pad_token_id
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
-        eos_token_ids = model.generation_config.eos_token_id
-        if eos_token_ids is None:
-            eos_token_ids = []
-        elif isinstance(eos_token_ids, int):
-            eos_token_ids = [eos_token_ids]
-        if processing_class.eos_token_id not in eos_token_ids:
-            eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
-        self.eos_token_ids = eos_token_ids
+        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
+        # output head are left as they are. The text model is located through the text config, since module names
+        # differ across architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm:
+            text_model = next(
+                module
+                for module in model.modules()
+                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
+            )
+            trained = {
+                id(param) for module in (text_model, model.get_output_embeddings()) for param in module.parameters()
+            }
+            for param in model.parameters():
+                if id(param) not in trained:
+                    param.requires_grad_(False)
 
         if tools or environment_factory:
             # jmespath is only needed by the legacy `response_schema` parser, which is all transformers < 5.13 ships.
@@ -1737,6 +1754,19 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                     "The provided chat template does not support tool calling. The template must be able to render a "
                     "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
                 )
+
+        # The rollout loop sets a response template when none is set, but keeps a legacy `response_schema`: warn here,
+        # in the user's process, if it can be migrated
+        has_template = getattr(processing_class, "response_template", None) is not None
+        has_schema = getattr(processing_class, "response_schema", None) is not None
+        if has_schema and not has_template and _SUPPORTS_RESPONSE_TEMPLATE:
+            warnings.warn(
+                "The tokenizer has a legacy `response_schema` set but no `response_template`. The installed "
+                "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
+                "support will eventually be removed. See the Transformers response-parsing docs.",
+                FutureWarning,
+                stacklevel=2,
+            )
 
         # Reward functions
         if reward_funcs is None:
@@ -1757,6 +1787,8 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                 "`get_reward` method, or a `loop_cls` whose `generate_one` sets `Rollout.reward`."
             )
 
+        # None for a streaming dataset or environment-owned data
+        self._num_prompts = len(train_dataset) if isinstance(train_dataset, Dataset) else None
         if train_dataset is None:
             # A dataset is optional when an environment owns the data and returns the prompt from `reset()`; then
             # `max_steps` sets the length. Build a placeholder dataset of empty prompts to feed the rollout loop,
@@ -1782,6 +1814,27 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
             )
 
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
+        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        eos_token_ids = model.generation_config.eos_token_id
+        if eos_token_ids is None:
+            eos_token_ids = []
+        elif isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if processing_class.eos_token_id not in eos_token_ids:
+            eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
+        self.eos_token_ids = eos_token_ids
+
         # Vision dataset detection
         dataset_sample = next(iter(train_dataset))
         if "image" in dataset_sample or "images" in dataset_sample:
@@ -1806,6 +1859,16 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             callbacks=callbacks,
             optimizers=optimizers,
         )
+
+        # With several GPUs visible and no distributed launcher, `Trainer` wraps the model in `nn.DataParallel`, whose
+        # replicas would all run the forward bound to the original model. Checked after `Trainer.__init__`, which sets
+        # `n_gpu` to 1 for a model split across devices with `device_map`.
+        if args.n_gpu > 1:
+            raise ValueError(
+                f"{type(self).__name__} does not support `nn.DataParallel`, which `Trainer` uses when several GPUs are "
+                "visible to a single process. Launch the script with `accelerate launch` or `torchrun`, or make a "
+                "single GPU visible with `CUDA_VISIBLE_DEVICES`."
+            )
 
         # Add tags to the model
         self.model.add_model_tags(self._tag_names)
@@ -1960,6 +2023,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                 model_version_fn=lambda: self.state.global_step,
                 tools=self.tools,
                 environment_factory=self.environment_factory,
+                max_dropped_groups=self._num_prompts,
                 **self._rollout_loop_kwargs,
             )
 
@@ -2354,6 +2418,19 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                 local = param.data.to_local() if isinstance(param.data, DTensor) else param.data
                 torch.distributed.broadcast(local, src=owner * self.tp_size + shard, group=self._replica_group)
 
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        batch_samples, _ = super().get_batch_samples(epoch_iterator, num_batches, device)
+        # The trained tokens of the whole accumulation window, across processes: the loss is normalized by it, so every
+        # token of an optimizer step weighs the same. Every rank of a tensor parallel group holds its replica's
+        # micro-batches, so a replica counts `tp_size` times, as in `compute_loss`. The replicas sum their counts over
+        # gloo, like the ready counts: once the epoch runs out, the engine is decoding again.
+        num_items_in_batch = torch.tensor(
+            float(sum(int(sample.completion_mask.sum()) for samples in batch_samples for sample in samples))
+        )
+        if self._replica_cpu_group is not None:
+            torch.distributed.all_reduce(num_items_in_batch, group=self._replica_cpu_group)
+        return batch_samples, (num_items_in_batch * self.tp_size).to(device)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         completion_mask = inputs["completion_mask"]
 
@@ -2405,14 +2482,13 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         per_token_loss2 = coef_2 * advantages
         per_token_loss = -torch.min(per_token_loss1, per_token_loss2) * ~is_masked
 
-        # DDP/FSDP averages gradients across ranks (world_size). To get correct per-token normalization we scale by
-        # 1/tokens_per_rank = world_size / global_n_tokens, so after DDP averaging the effective scale is 1/global_n_tokens.
-        loss = per_token_loss.sum()
-        global_n_tokens = global_counts[0]
-        world_size = self.accelerator.num_processes
-        tokens_per_rank = (global_n_tokens / world_size).clamp(min=1.0)
-        loss = loss / tokens_per_rank.to(torch.float32)
-        loss = loss / self.current_gradient_accumulation_steps
+        # `num_items_in_batch` counts the trained tokens of the whole accumulation window across processes (a direct
+        # call on one micro-batch is its own window), and DDP/FSDP averages gradients across processes, so every token
+        # of the step weighs 1/num_items_in_batch
+        if num_items_in_batch is None:
+            num_items_in_batch = global_counts[0]
+        normalizer = num_items_in_batch.clamp(min=1.0) / self.accelerator.num_processes
+        loss = per_token_loss.sum() / normalizer
 
         # The policy loss above is scaled for gradient accumulation (HF auto-scaling is off here), so scale aux too
         if self.aux_loss_enabled:
@@ -2496,14 +2572,14 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
 
             if self.aux_loss_enabled:
                 gathered_aux = self.accelerator.reduce(aux_loss.detach().to(torch.float32), reduction="sum")
-                self._metrics["train"]["aux_loss"].append((gathered_aux / world_size).item())
+                self._metrics["train"]["aux_loss"].append((gathered_aux / self.accelerator.num_processes).item())
 
         # Per-step accounting, accumulated across the micro-batches of one optimizer step and flushed in
         # `training_step`. The counts are batch-wide, each replica counted once.
         n_forward_tokens = float(global_counts[1]) / self.tp_size
         mean_seq_len = float(global_counts[1] / global_counts[2])
         self._step_forward_tokens += n_forward_tokens
-        self._step_trained_tokens += float(global_n_tokens) / self.tp_size
+        self._step_trained_tokens += float(global_counts[0]) / self.tp_size
         self._step_seq_len_weighted += mean_seq_len * n_forward_tokens
         self._step_samples += n_forward_tokens / mean_seq_len
         self._step_forward_s += self._last_forward_time_s
@@ -2560,7 +2636,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:
@@ -2607,6 +2683,14 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         logs.update(metrics)
         super().log(logs, start_time)
         self._metrics[mode].clear()
+
+    def _save_checkpoint(self, model, trial):
+        if self.args.hub_model_id is None:
+            model_name = Path(self.args.output_dir).name
+        else:
+            model_name = self.args.hub_model_id.split("/")[-1]
+        self.create_model_card(model_name=model_name)
+        super()._save_checkpoint(model, trial)
 
     def _inner_training_loop(self, *args, **kwargs):
         try:
