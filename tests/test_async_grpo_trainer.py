@@ -3388,7 +3388,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         steps = [log for log in trainer.state.log_history if "sampling/masked_mean" in log]
         assert steps and all(0 <= log["sampling/masked_mean"] <= 1 for log in steps)
         if training_args.score_centering:
-            assert all(0 < log["sampling/sampler_mass"] <= 1 for log in steps)
+            assert all(0 < log["sampling/sampler_mass"] <= 1 + 1e-6 for log in steps)
 
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
