@@ -2828,7 +2828,7 @@ class TestSFTTrainer(TrlTestCase):
 
         training_args = SFTConfig(
             output_dir=self.tmp_dir,
-            chat_template_path="Qwen/Qwen2.5-VL-3B-Instruct",
+            chat_template_path="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             report_to="none",
