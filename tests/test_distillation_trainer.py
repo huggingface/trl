@@ -3104,30 +3104,19 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
         assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
 
-    def test_text_only_teacher_in_a_vision_batch(self):
-        # A batch can mix image rows with text rows, and each teacher can end up owning only one kind. The text-only
-        # teacher must not receive the other teacher's images.
-        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        text_dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        dataset = Dataset.from_list(
-            [
-                {
-                    **example,
-                    "images": [example["image"], example["image"]] if idx % 2 == 0 else [],
-                    "prompt": example["prompt"] if idx % 2 == 0 else text_dataset[idx]["prompt"],
-                    "teacher_id": "a" if idx % 2 == 0 else "b",
-                }
-                for idx, example in enumerate(dataset)
-            ]
-        )
+    def test_train_vlm_multi_image(self):
+        dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([2, 7])  # a two-image example and a text-only one
+        dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
+
         model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
+            per_device_train_batch_size=2,  # both rows in one batch, so each teacher owns one of them
             max_steps=1,
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
-            shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
+            shuffle_dataset=False,
             report_to="none",
         )
         trainer = DistillationTrainer(
@@ -3139,7 +3128,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         trainer.train()
 
         assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
-        # Each teacher scored its own rows
+        # The text-only teacher of the batch gets no image tensor, and both teachers still score their own row
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
 
