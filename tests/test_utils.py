@@ -1552,6 +1552,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+    pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",
@@ -2040,6 +2041,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+    pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",
@@ -2066,6 +2068,22 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         marks=pytest.mark.skipif(
             Version(transformers.__version__) < Version("5.5.0"),
             reason="Gemma4 models were introduced in transformers-5.5.0",
+        ),
+    ),
+    pytest.param(
+        "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+        id="gemma4-26b-a4b",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.5.0"),
+            reason="Gemma4 models were introduced in transformers-5.5.0",
+        ),
+    ),
+    pytest.param(
+        "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+        id="gemma4-unified",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.10.0"),
+            reason="Gemma4Unified models were introduced in transformers-5.10.0",
         ),
     ),
     pytest.param(
@@ -2395,6 +2413,19 @@ class TestAddFusedLMHeadLoss:
             ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
             out = chunked_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
         torch.testing.assert_close(out.logits, ref_out.logits, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+
+    def test_forward_matches_reference_with_offloaded_lm_head(self):
+        """An LM head offloaded to the CPU, whose weights stay on meta outside its forward, scores like one on device."""
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        ref_model, _, input_ids, labels, num_items = self._setup(model_id)
+        offloaded_model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=torch.float32, device_map={"model": torch_device, "lm_head": "cpu"}
+        )
+        add_fused_lm_head(offloaded_model)
+        with torch.no_grad():
+            ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+            out = offloaded_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
 
     @require_peft
