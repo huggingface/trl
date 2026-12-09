@@ -304,8 +304,7 @@ class TreeRow:
             index = packed[self._nodes(end)[trained - 1]]
             shift_labels[index] = sample["input_ids"][trained]
             owner[index], owner_token[index] = i, trained
-            sizes = np.fromiter(map(len, sample["sampling_mask"]), dtype=np.int64, count=len(sample["sampling_mask"]))
-            counts[index] = sizes[trained]
+            counts[index] = sample["sampling_mask_counts"][trained]
             sampler_ids[index, : sample["sampler_ids"].shape[1]] = sample["sampler_ids"][trained]
             sampler_log_probs[index, : sample["sampler_ids"].shape[1]] = sample["sampler_log_probs"][trained]
             token_index.append(index)
@@ -314,15 +313,18 @@ class TreeRow:
             segment_id.append(np.full(len(trained), i))
         kv_index = np.concatenate(paths)
         sampled = np.flatnonzero(counts)
+        set_ends = [np.cumsum(sample["sampling_mask_counts"]) for sample in self.samples]
         candidates = (
-            self.samples[i]["sampling_mask"][p]
-            for i, p in zip(owner[sampled].tolist(), owner_token[sampled].tolist(), strict=True)
+            self.samples[i]["sampling_mask"][set_ends[i][p] - n : set_ends[i][p]]
+            for i, p, n in zip(
+                owner[sampled].tolist(), owner_token[sampled].tolist(), counts[sampled].tolist(), strict=True
+            )
         )
         return {
             "input_ids": torch.tensor(np.concatenate(input_ids)),
             "position_ids": torch.tensor(np.concatenate(position_ids)),
             "shift_labels": torch.tensor(shift_labels),
-            "sampling_mask": torch.tensor(list(chain.from_iterable(candidates)), dtype=torch.long),
+            "sampling_mask": torch.from_numpy(np.concatenate([np.zeros(0, dtype=np.int64), *candidates])),
             "sampling_mask_counts": torch.from_numpy(counts),
             "sampler_ids": torch.from_numpy(sampler_ids),
             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
@@ -664,8 +666,8 @@ class _SampleBuilder:
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
-        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[] for _ in ids])
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{} for _ in ids])
+        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
+        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
@@ -795,7 +797,8 @@ class RolloutSample:
     input_ids: np.ndarray
     completion_mask: np.ndarray
     old_log_probs: np.ndarray
-    sampling_mask: list[list[int]]
+    sampling_mask: np.ndarray  # (sampling_mask_counts.sum(),), the sampler's candidate sets of the tokens, end to end
+    sampling_mask_counts: np.ndarray  # (len(input_ids),), the size of each token's candidate set
     sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's most likely next tokens by position, padded with -1
     sampler_log_probs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     advantage: float
@@ -2054,7 +2057,10 @@ class AsyncRolloutLoop:
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=seq.sampling_mask,
+                        sampling_mask=np.fromiter(chain.from_iterable(seq.sampling_mask), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(
+                            map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
+                        ),
                         sampler_ids=sampler_ids,
                         sampler_log_probs=sampler_log_probs,
                         advantage=float(advantage),
@@ -2327,8 +2333,8 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompt-groups consumed: trained (accumulated in the collator, which runs on the
-    main process just before the model forward), dropped because all its scored rewards were equal, or rejected by
+    An epoch is counted in distinct prompt-groups consumed: trained (recorded on the main process once their
+    micro-batch's training step returns), dropped because all its scored rewards were equal, or rejected by
     `filter_prompt`. This is fork-independent: all generations of a prompt and all forked rows of a conversation share
     one `group_id`, so a conversation forking into many rows still counts once. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
@@ -2507,6 +2513,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "completion_mask": sample.completion_mask,
                 "old_log_probs": sample.old_log_probs,
                 "sampling_mask": sample.sampling_mask,
+                "sampling_mask_counts": sample.sampling_mask_counts,
                 "sampler_ids": sample.sampler_ids,
                 "sampler_log_probs": sample.sampler_log_probs,
                 "advantage": sample.advantage,
@@ -2638,9 +2645,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     pad_token_id: int
     num_processes: int = 1
     return_tensors: str = "pt"
-    # Distinct prompt-group ids: exactly the prompt-groups that get trained
-    groups_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `groups_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -2662,7 +2667,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["attention_mask"] = pad([torch.ones_like(p["input_ids"]) for p in packed], padding_value=0)
 
         all_examples = [example for row in rows for example in row.samples]
-        self.groups_trained.update(example["group_id"] for example in all_examples)
 
         # Repeated per rank so that DataLoaderDispatcher (dispatch_batches=True) slices correctly on dim=0
         n_trained_tokens = sum(p["token_index"].numel() for p in packed)
@@ -2670,6 +2674,9 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["global_n_tokens"] = torch.full((self.num_processes,), float(n_trained_tokens))
         batch["global_n_forward_tokens"] = torch.full((self.num_processes,), float(n_forward_tokens))
         batch["mean_seq_len"] = torch.full((self.num_processes,), n_forward_tokens / len(all_examples))
+        # The trainer records these groups once this micro-batch is trained: the dataloader collates one ahead.
+        group_ids = sorted({example["group_id"] for example in all_examples})
+        batch["global_group_ids"] = torch.tensor(group_ids).repeat(self.num_processes, 1)
 
         self._log_metrics(rows=rows, all_examples=all_examples, padded=batch["attention_mask"])
         return batch
@@ -3717,7 +3724,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 collate_fn=DataCollatorForRollout(
                     self.processing_class.pad_token_id,
                     num_processes,
-                    groups_trained=self._trained_groups,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -3915,6 +3921,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_groups.update(inputs["global_group_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output

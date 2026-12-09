@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -83,9 +84,12 @@ class TestRLOOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
                 id="glm4-moe",
-                marks=pytest.mark.skipif(
+                marks=pytest.mark.xfail(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
                 ),
             ),
             pytest.param(
@@ -107,6 +111,7 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -631,6 +636,44 @@ class TestRLOOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_resume_from_checkpoint_inside_generation_block(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        generations = []
+
+        def recording_reward(prompts, completions, trainer_state, **kwargs):
+            generations.append((trainer_state.global_step, prompts[0][0]["content"]))
+            return str_length_reward(completions)
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            num_iterations=2,  # a generation block spans two steps, so checkpoint-1 falls inside one
+            max_steps=3,
+            save_steps=1,
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        uninterrupted = generations.copy()
+        generations.clear()
+
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-1"))
+        # The resumed run regenerates the interrupted block first, then matches the uninterrupted run
+        assert generations[1:] == uninterrupted[1:]
 
     @require_peft
     def test_peft_init_is_seeded(self):
@@ -2528,10 +2571,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) >= Version("5.24.0"),
-        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-    )
     @require_vision
     @require_kernels
     @pytest.mark.skipif(
@@ -2548,7 +2587,8 @@ class TestRLOOTrainerVLM(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
         training_args = RLOOConfig(
             output_dir=self.tmp_dir,
-            model_init_kwargs={"attn_implementation": attn_implementation},
+            # On the language model only, which transformers does not check (#8862)
+            model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
         with pytest.raises(ValueError, match="Flash Attention"):
