@@ -49,6 +49,7 @@ from transformers import (
     PreTrainedTokenizerBase,
     TrainerCallback,
 )
+from transformers.configuration_utils import get_head_shapes
 from transformers.distributed.configuration_utils import DistributedConfig
 from transformers.generation import ContinuousBatchingConfig
 from transformers.generation.continuous_batching import ContinuousBatchingManager
@@ -1593,10 +1594,13 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             if "attn_implementation" not in model_init_kwargs:
                 # Training packs the samples of a micro-batch in one flat row whose boundaries travel as the flash
                 # varlen kwargs; sdpa reads them from the position ids instead. Linear attention layers (hybrid
-                # models like Qwen3.5) scan the row with varlen kernels and have no sdpa path.
-                if is_flash_attn_3_available(kernels_fallback_ok=True):
+                # models like Qwen3.5) scan the row with varlen kernels and have no sdpa path. The flash kernels take
+                # head dims up to 256, so models with larger heads, like Gemma 4's full-attention layers, use sdpa.
+                head_dim = get_head_shapes(model.config.get_text_config())[1]
+                head_dim = max(head_dim) if isinstance(head_dim, list) else head_dim
+                if head_dim <= 256 and is_flash_attn_3_available(kernels_fallback_ok=True):
                     model.set_attn_implementation("flash_attention_3")
-                elif is_flash_attn_2_available(kernels_fallback_ok=True):
+                elif head_dim <= 256 and is_flash_attn_2_available(kernels_fallback_ok=True):
                     model.set_attn_implementation("flash_attention_2")
                 elif "linear_attention" in (getattr(model.config.get_text_config(), "layer_types", None) or []):
                     raise ValueError("Packed training on a hybrid model requires flash attention")
@@ -1977,6 +1981,11 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             # the training collectives run, so captured and eager collectives are never in flight together and the
             # NCCL default, which is also the safe setting, can stay.
             cb_kwargs.setdefault("disable_nccl_graph_mixing", False)
+        # The engine switches an sdpa model to flash attention, whose kernels take head dims up to 256, and it decodes
+        # through the model training runs: a model with larger heads, like Gemma 4, stays on sdpa
+        head_dim = get_head_shapes(model.config.get_text_config())[1]
+        if (max(head_dim) if isinstance(head_dim, list) else head_dim) > 256:
+            cb_kwargs.setdefault("auto_switch_to_flash", False)
         # The engine decodes in its own thread, from the very tensors the optimizer updates, and the trainer pauses
         # it for its step (`_pause_generation`): the engine waits for its in-flight step on the device before it
         # reports itself paused, so the forward and backward have the device to themselves. Under tensor parallelism

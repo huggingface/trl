@@ -23,6 +23,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from unittest.mock import patch
 
+import accelerate
 import numpy as np
 import pytest
 import torch
@@ -31,7 +32,7 @@ from accelerate import PartialState
 from datasets import Dataset, DatasetDict, load_dataset
 from packaging.version import Version
 from torch.distributed.tensor import DTensor
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
 from trl.experimental.zero_sync_grpo import ZeroSyncGRPOConfig, ZeroSyncGRPOTrainer, ZeroSyncRolloutLoop
 from trl.experimental.zero_sync_grpo.zero_sync_grpo_trainer import (
@@ -1045,6 +1046,51 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.skipif(
+        Version(accelerate.__version__) < Version("1.17.0"),
+        reason="Gemma 4's forward returns the paged cache, which accelerate's fp32 output conversion fails on before "
+        "accelerate 1.17.0 (see huggingface/accelerate#4584)",
+    )
+    def test_train_head_dim_above_256(self):
+        # Like released Gemma 4 checkpoints, whose full-attention layers have a head dim of 512: above what the flash
+        # attention kernels take, so the model generates and trains with sdpa
+        model_id = "trl-internal-testing/tiny-Gemma4ForConditionalGeneration"
+        config = AutoConfig.from_pretrained(model_id)
+        config_dict = config.to_dict()
+        config_dict["text_config"]["per_layer_config"]["1"]["head_dim"] = 512  # layer 1 is the full-attention layer
+        model_path = os.path.join(self.tmp_dir, "model")
+        AutoModelForImageTextToText.from_config(type(config).from_dict(config_dict)).save_pretrained(model_path)
+        AutoProcessor.from_pretrained(model_id).save_pretrained(model_path)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = ZeroSyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_concurrent_rollouts=3,  # keep few rollouts generating, the test model is tiny
+            max_steps=2,
+            report_to="none",
+        )
+        trainer = ZeroSyncGRPOTrainer(
+            model=model_path,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        assert trainer.model.config._attn_implementation == "sdpa"
+
+        previous_trainable_params = {
+            n: param.clone() for n, param in trainer.model.named_parameters() if param.requires_grad
+        }
+
+        trainer.train()
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
     @pytest.mark.parametrize(
         "model_id, expect_coef, expect_aux_loss",
         [
@@ -1752,6 +1798,11 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.skipif(
+        Version(accelerate.__version__) < Version("1.17.0"),
+        reason="Qwen3-MoE's forward returns the paged cache, which accelerate's fp32 output conversion fails on before "
+        "accelerate 1.17.0 (see huggingface/accelerate#4584)",
+    )
     @require_response_parsing
     @pytest.mark.parametrize("tools", [[multiply_tool], [async_multiply_tool]])
     def test_train_with_tools(self, tools: list[Callable]):
@@ -1835,6 +1886,11 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="not among the environments"):
             trainer.train()
 
+    @pytest.mark.skipif(
+        Version(accelerate.__version__) < Version("1.17.0"),
+        reason="Qwen3-MoE's forward returns the paged cache, which accelerate's fp32 output conversion fails on before "
+        "accelerate 1.17.0 (see huggingface/accelerate#4584)",
+    )
     @require_response_parsing
     def test_train_with_environment_factory(self):
         # The engine samples from the model, so unlike AsyncGRPO's test no tool call is scripted: this checks that

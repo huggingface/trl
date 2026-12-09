@@ -299,7 +299,7 @@ These metrics are recorded when the loop scores a group, not when its samples ar
 
 The samples of a micro-batch are packed back to back in one row rather than padded to the longest, which on mixed lengths would waste up to a third of the forward on pad tokens. Position ids restart at each sample and the boundaries are passed as the flash varlen kwargs, so attention stays within a sample; each token keeps its own sample's advantage and behavior log-probability, so the loss is unchanged.
 
-Unless `model_init_kwargs` sets one, the attention implementation is flash attention when it is available and `sdpa` otherwise, which builds the block-diagonal mask from the position ids. Models with linear attention layers require flash attention, whose kernels read the sample boundaries from the varlen kwargs.
+Unless `model_init_kwargs` sets one, the attention implementation is flash attention when it is available and `sdpa` otherwise, which builds the block-diagonal mask from the position ids. Models with a head dim above 256, like Gemma 4, use `sdpa` too, since the flash attention kernels stop at 256. Models with linear attention layers require flash attention, whose kernels read the sample boundaries from the varlen kwargs.
 
 Measured on Qwen3-4B with `tp_size=4` and batch 256 on GSM8K: 6.98 to 5.82 s/step against padding.
 
