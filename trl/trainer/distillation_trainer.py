@@ -2035,9 +2035,9 @@ class DistillationTrainer(_BaseTrainer):
         # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
         elif (
             images is not None
-            and "image_grid_thw" not in forward_kwargs
             and forward_kwargs["pixel_values"].ndim == 5
-            and forward_kwargs["pixel_values"].size(0) not in (len(images), sum(num_images))
+            and "pixel_attention_mask" not in forward_kwargs
+            and "image_sizes" not in forward_kwargs
         ):
             num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
