@@ -32,6 +32,7 @@ from .testing_utils import require_torch_accelerator, require_triton
 if is_triton_available():
     from trl.kernels import selective_log_softmax_and_entropy
     from trl.kernels.chunked_logprob import _addmm_fp32
+    from trl.kernels.sparse_attention import sparse_attention
 
 
 def reference(logits, index, temperature, row_mask):
@@ -833,3 +834,64 @@ class TestHeadLossNumerics:
         # Disjoint distributions approach the binary entropy of the mixture weight.
         expected = torch.tensor(-beta * math.log(beta) - (1 - beta) * math.log1p(-beta), device=device)
         torch.testing.assert_close(loss.sum(), expected, atol=0, rtol=1e-5)
+
+
+@require_torch_accelerator
+@require_triton
+class TestSparseAttention:
+    @staticmethod
+    def random_indices(tokens, keys, generator):
+        # Each query picks up to `keys` distinct earlier positions (itself included), in any order, `-1` for the rest
+        indices = torch.full((tokens, keys), -1, dtype=torch.long)
+        for i in range(tokens):
+            picked = torch.randperm(i + 1, generator=generator)[: torch.randint(1, keys + 1, (), generator=generator)]
+            indices[i, : len(picked)] = picked
+        return indices.unsqueeze(0)
+
+    @pytest.mark.parametrize(
+        ("query_heads", "key_value_heads", "head_dim"),
+        [(16, 2, 256), (4, 2, 64), (2, 2, 128)],
+        ids=["qwen4", "gqa", "mha"],
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_matches_masked_sdpa(self, query_heads, key_value_heads, head_dim, dtype):
+        generator = torch.Generator().manual_seed(0)
+        tokens, keys = 200, 70
+        indices = self.random_indices(tokens, keys, generator).to(torch_device)
+        query, key, value = (
+            torch.randn(1, heads, tokens, head_dim, generator=generator).to(torch_device, dtype).requires_grad_()
+            for heads in (query_heads, key_value_heads, key_value_heads)
+        )
+        grad = torch.randn(1, tokens, query_heads, head_dim, generator=generator).to(torch_device, dtype)
+        scaling = head_dim**-0.5
+
+        output = sparse_attention(query, key, value, indices, scaling)
+        output.backward(grad)
+        grads = [x.grad for x in (query, key, value)]
+
+        mask = torch.zeros(tokens, tokens + 1, dtype=torch.bool, device=torch_device)
+        mask.scatter_(1, indices[0].masked_fill(indices[0] < 0, tokens), True)
+        ref_query, ref_key, ref_value = (x.detach().double().requires_grad_() for x in (query, key, value))
+        reference = F.scaled_dot_product_attention(
+            ref_query, ref_key, ref_value, attn_mask=mask[:, :tokens], scale=scaling, enable_gqa=True
+        ).transpose(1, 2)
+        reference.backward(grad.double())
+
+        tolerance = {"atol": 2e-2, "rtol": 2e-2} if dtype == torch.bfloat16 else {"atol": 2e-4, "rtol": 2e-4}
+        torch.testing.assert_close(output.double(), reference, **tolerance)
+        for actual, expected in zip(grads, (ref_query.grad, ref_key.grad, ref_value.grad), strict=True):
+            torch.testing.assert_close(actual.double(), expected, **tolerance)
+
+    def test_query_without_keys_outputs_zeros(self):
+        query, key, value = (torch.randn(1, 2, 4, 64, device=torch_device, requires_grad=True) for _ in range(3))
+        indices = torch.tensor([[[0, -1], [-1, -1], [1, 2], [3, -1]]], device=torch_device)
+        output = sparse_attention(query, key, value, indices, 0.125)
+        output.sum().backward()
+        assert torch.equal(output[0, 1], torch.zeros_like(output[0, 1]))
+        assert torch.equal(query.grad[:, :, 1], torch.zeros_like(query.grad[:, :, 1]))
+
+    def test_rejects_more_than_one_row(self):
+        query, key, value = (torch.randn(2, 2, 4, 64, device=torch_device) for _ in range(3))
+        indices = torch.zeros(2, 4, 1, dtype=torch.long, device=torch_device)
+        with pytest.raises(ValueError, match="single packed row"):
+            sparse_attention(query, key, value, indices, 0.125)
