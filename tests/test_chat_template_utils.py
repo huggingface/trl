@@ -1139,14 +1139,7 @@ class TestSupportsToolCalling:
                     reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
@@ -1797,22 +1790,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 ),
             ],
         ),
-        pytest.param(
-            "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-            id="glm4-moe",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
-        pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template),
-            id="glm4.7",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template), id="glm4.7"),
         pytest.param(
             ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_chat_template),
             id="glm5",

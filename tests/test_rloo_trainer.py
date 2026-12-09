@@ -83,9 +83,12 @@ class TestRLOOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
                 id="glm4-moe",
-                marks=pytest.mark.skipif(
+                marks=pytest.mark.xfail(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
                 ),
             ),
             pytest.param(
