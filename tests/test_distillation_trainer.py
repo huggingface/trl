@@ -2940,14 +2940,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         [
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
             pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
-                id="idefics3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.12.0"),
-                    reason="Idefics3 was removed in transformers-5.12.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param(
