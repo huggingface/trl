@@ -410,8 +410,8 @@ class TestPackingAwareBatching:
         assert collator.metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
         assert "batch/row_fill_frac" not in collator.metrics  # no budget passed, so nothing to fill
 
-        # The prompts behind this micro-batch, accumulated for `_EpochStopCallback` to count epochs with.
-        assert collator.prompts_trained == {7, 8}
+        # The prompts behind this micro-batch, recorded by the trainer once it is trained.
+        assert batch["global_prompt_ids"].tolist() == [[7, 8], [7, 8]]
 
     def test_collator_packs_teacher_id_per_token_for_mopd(self):
         # Packing concatenates samples from different teachers into one row, so compute_loss can only attribute a
@@ -1048,6 +1048,19 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         )
         assert trainer.eos_token_ids == [1, 107]
         assert trainer.model.generation_config.eos_token_id == [1, 107]
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    def test_init_vlm_refusing_flash_attention_over_images(self):
+        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+            train_dataset=dataset,
+        )
+        assert trainer.model.get_decoder().config._attn_implementation.startswith("kernels-community/")
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.11.0"),

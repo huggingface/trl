@@ -1552,6 +1552,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+    pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",
@@ -2040,6 +2041,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+    pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",
@@ -2066,6 +2068,22 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         marks=pytest.mark.skipif(
             Version(transformers.__version__) < Version("5.5.0"),
             reason="Gemma4 models were introduced in transformers-5.5.0",
+        ),
+    ),
+    pytest.param(
+        "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+        id="gemma4-26b-a4b",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.5.0"),
+            reason="Gemma4 models were introduced in transformers-5.5.0",
+        ),
+    ),
+    pytest.param(
+        "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+        id="gemma4-unified",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.10.0"),
+            reason="Gemma4Unified models were introduced in transformers-5.10.0",
         ),
     ),
     pytest.param(
