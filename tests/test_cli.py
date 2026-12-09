@@ -242,6 +242,13 @@ class TestCLI(TrlTestCase):
         # Verify that output directory was created
         assert os.path.exists(output_dir)
 
+    def test_vllm_serve_bounds_logprobs(self):
+        from trl.scripts.vllm_serve import ScriptArguments, build_command
+
+        command = build_command(ScriptArguments(model="Qwen/Qwen3-0.6B"))
+
+        assert command[command.index("--max-logprobs") + 1] == "100"
+
     def test_vllm_serve_config_file(self):
         """
         Test `trl vllm-serve --config config.yaml` must not raise "the following arguments are required: --model" when
