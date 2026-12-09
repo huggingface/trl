@@ -2060,6 +2060,19 @@ class TestSFTTrainer(TrlTestCase):
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
 
+    def test_evaluate_dict_with_packing(self):
+        # Each split of a dict passed to `evaluate` is prepared once: preparing a packed split again would re-pack it
+        # and merge the boundaries between its sequences, changing the loss.
+        train_dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=128, report_to="none")
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
+        )
+
+        metrics = trainer.evaluate(eval_dataset=train_dataset)
+        dict_metrics = trainer.evaluate(eval_dataset={"data1": train_dataset})
+        assert dict_metrics["eval_data1_loss"] == metrics["eval_loss"]
+
     def test_train_with_metric_for_best_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
