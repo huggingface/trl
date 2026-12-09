@@ -34,7 +34,7 @@ from datasets import Dataset, load_dataset
 from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerControl
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, TrainerControl
 from transformers.testing_utils import torch_device
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
@@ -410,8 +410,8 @@ class TestPackingAwareBatching:
         assert collator.metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
         assert "batch/row_fill_frac" not in collator.metrics  # no budget passed, so nothing to fill
 
-        # The prompts behind this micro-batch, accumulated for `_EpochStopCallback` to count epochs with.
-        assert collator.prompts_trained == {7, 8}
+        # The prompts behind this micro-batch, recorded by the trainer once it is trained.
+        assert batch["global_prompt_ids"].tolist() == [[7, 8], [7, 8]]
 
     def test_collator_packs_teacher_id_per_token_for_mopd(self):
         # Packing concatenates samples from different teachers into one row, so compute_loss can only attribute a
@@ -1050,6 +1050,19 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         assert trainer.model.generation_config.eos_token_id == [1, 107]
 
     @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    def test_init_vlm_refusing_flash_attention_over_images(self):
+        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+            train_dataset=dataset,
+        )
+        assert trainer.model.get_decoder().config._attn_implementation.startswith("kernels-community/")
+
+    @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.11.0"),
         reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
     )
@@ -1580,6 +1593,7 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
         data_parallel_size=1,
         weight_transfer=_StubWeightTransfer,
         rollout_worker=_StubRolloutWorker,
+        model=None,
         **config_kwargs,
     ):
         """Build a trainer against `fake`, configured to look like a server started with the given flags.
@@ -1609,11 +1623,38 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             patch.object(async_distillation_trainer_module, "AsyncRolloutWorker", rollout_worker),
         ):
             return AsyncDistillationTrainer(
-                model=self.model_id, args=args, train_dataset=dataset, peft_config=peft_config
+                model=self.model_id if model is None else model,
+                args=args,
+                train_dataset=dataset,
+                peft_config=peft_config,
             )
 
     def test_train_peft_config(self, fake_vllm):
         trainer = self._build(fake_vllm, self._lora_config())
+        previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for name, param in previous_params.items():
+            new_param = trainer.model.get_parameter(name)
+            if "lora_" in name:
+                assert not torch.equal(param, new_param), f"Adapter parameter {name} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {name} has changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_train_vlm_peft_model(self, fake_vllm):
+        from peft import get_peft_model
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", dtype="float32"
+        )
+        model = get_peft_model(model, self._lora_config())
+        trainer = self._build(fake_vllm, None, model=model)
         previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
 
         trainer.train()
@@ -1784,7 +1825,8 @@ def _tensors_handed_to_producer(info, stream):
     """Return the tensors `send_weights` passes to the packed NCCL producer.
 
     The producer itself is replaced so the test does not open an NCCL group. `model_update_group` is set only so
-    `send_weights` does not return before touching the iterator.
+    `send_weights` does not return before touching the iterator, and the update info is set as `init_weight_transfer`
+    sets it for a server that preserves no weight.
     """
     # `send_weights` logs through accelerate, which raises until a state exists, even for a debug record.
     PartialState()
@@ -1803,6 +1845,8 @@ def _tensors_handed_to_producer(info, stream):
 
     client = WeightTransferClient(_Server(), info)
     client.model_update_group = object()
+    client._sent = [True] * len(info["names"])
+    client._update_info = info
     sent = []
 
     def capture_iterator(*, iterator, trainer_args):

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -83,9 +84,12 @@ class TestRLOOTrainer(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
                 id="glm4-moe",
-                marks=pytest.mark.skipif(
+                marks=pytest.mark.xfail(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
                 ),
             ),
             pytest.param(
@@ -107,6 +111,7 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -631,6 +636,44 @@ class TestRLOOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_resume_from_checkpoint_inside_generation_block(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        generations = []
+
+        def recording_reward(prompts, completions, trainer_state, **kwargs):
+            generations.append((trainer_state.global_step, prompts[0][0]["content"]))
+            return str_length_reward(completions)
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            num_iterations=2,  # a generation block spans two steps, so checkpoint-1 falls inside one
+            max_steps=3,
+            save_steps=1,
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        uninterrupted = generations.copy()
+        generations.clear()
+
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-1"))
+        # The resumed run regenerates the interrupted block first, then matches the uninterrupted run
+        assert generations[1:] == uninterrupted[1:]
 
     @require_peft
     def test_peft_init_is_seeded(self):
@@ -1484,8 +1527,8 @@ class TestRLOOTrainer(TrlTestCase):
     @require_vllm
     @require_torch_accelerator
     def test_vllm_weight_sync_skips_ref_adapter_modules_to_save(self):
-        # With a pretrained adapter, RLOO adds a "ref" copy of the adapter. Its copy of the `modules_to_save` head must
-        # not reach vLLM, which only knows `lm_head.weight`.
+        # With a pretrained adapter and `beta != 0`, RLOO adds a "ref" copy of the adapter. Its copy of the
+        # `modules_to_save` head must not reach vLLM, which only knows `lm_head.weight`.
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.bfloat16
         )
@@ -2363,6 +2406,22 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+                id="gemma4-26b-a4b",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+                id="gemma4-unified",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -2388,6 +2447,22 @@ class TestRLOOTrainerVLM(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
+            pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                id="mistral-large4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
             pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
             pytest.param(
@@ -2461,24 +2536,24 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
-            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
-            # gradient. Assert it stays frozen.
+            # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
+            # reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
                 model_id
                 in (
                     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 )
                 and ".indexer." in n
             ):
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) >= Version("5.24.0"),
-        reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-    )
     @require_vision
     @require_kernels
     @pytest.mark.skipif(
@@ -2495,7 +2570,8 @@ class TestRLOOTrainerVLM(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
         training_args = RLOOConfig(
             output_dir=self.tmp_dir,
-            model_init_kwargs={"attn_implementation": attn_implementation},
+            # On the language model only, which transformers does not check (#8862)
+            model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
         with pytest.raises(ValueError, match="Flash Attention"):
@@ -2567,6 +2643,52 @@ class TestRLOOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "dataset_name, dataset_config",
+        [
+            pytest.param(
+                "trl-internal-testing/zen-image",
+                "conversational_prompt_only",
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/zen",
+                "standard_prompt_only",
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    def test_train_vlm_prompts_of_different_lengths(self, dataset_name, dataset_config):
+        dataset = load_dataset(dataset_name, dataset_config, split="train")
+        dataset = dataset.select([0, 6])  # two prompts of different token lengths
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
 
     @pytest.mark.parametrize(
         "model_id",
@@ -2814,6 +2936,22 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.5.0"),
                     reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+                id="gemma4-26b-a4b",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+                id="gemma4-unified",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
                 ),
             ),
             pytest.param(

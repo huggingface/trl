@@ -85,15 +85,15 @@ class AsyncDistillationConfig(_BaseConfig):
             each generation or scoring request, and each weight-sync call. Waiting for the server and weight-sync calls
             raise when it runs out; a generation or scoring request that times out is retried.
         teacher_server_urls (`dict[str, str]`, *optional*, defaults to `{"default": "http://localhost:8001"}`):
-            Teacher vLLM server(s), each started with `vllm serve <teacher-model> --logprobs-mode processed_logprobs
-            --max-logprobs -1`. Every teacher is static: this trainer never streams weight updates to any of them, so a
-            teacher needs neither `VLLM_SERVER_DEV_MODE` nor a weight-transfer backend, only those two flags, which
-            make its scoring exact (see `teacher_temperature` and `teacher_top_k`). Every teacher must share the
-            student's tokenizer: completions are sent as raw token ids, and the ids a teacher reports back are used
-            directly to index the student's own vocabulary in `compute_loss`. A teacher with a different vocabulary
-            trains against the wrong tokens, silently if its vocabulary is no larger than the student's. Scoring is a
-            teacher-forced request against the student's own completion tokens (`max_tokens=1`,
-            `prompt_logprobs=teacher_top_k`, `temperature=teacher_temperature`), the same request
+            Teacher vLLM server(s), each started with `vllm serve <teacher-model> --logprobs-mode processed_logprobs`.
+            Every teacher is static: this trainer never streams weight updates to any of them, so a teacher needs
+            neither `VLLM_SERVER_DEV_MODE` nor a weight-transfer backend, only that flag, which makes its scoring exact
+            (see `teacher_temperature` and `teacher_top_k`). Every teacher must share the student's tokenizer:
+            completions are sent as raw token ids, and the ids a teacher reports back are used directly to index the
+            student's own vocabulary in `compute_loss`. A teacher with a different vocabulary trains against the wrong
+            tokens, silently if its vocabulary is no larger than the student's. Scoring is a teacher-forced request
+            against the student's own completion tokens (`max_tokens=1`, `prompt_logprobs=teacher_top_k`,
+            `temperature=teacher_temperature`), the same request
             [`~trl.generation.vllm_client.VLLMClient.get_sequence_logprobs`] issues for the synchronous server-teacher
             trainers. Because of that throwaway token, a teacher needs a `--max-model-len` larger than the student's,
             or the longest completions cannot be scored. A single entry scores every sample (plain single-teacher
@@ -134,7 +134,8 @@ class AsyncDistillationConfig(_BaseConfig):
             production on-policy-distillation setups in adjacent RL frameworks use a sparse teacher support in roughly
             the same range (miles defaults to `16`, EasyOPD to `64`), so raising this towards `16`–`64` is reasonable
             once training for real. Anything above `20` requires the teacher's server to have been started with
-            `--max-logprobs -1`, which lifts vLLM's default per-token logprob cap.
+            `--max-logprobs teacher_top_k`. Avoid `-1`: on vLLM 0.34 and later, it makes the extensible KV cache
+            reserve memory for full-vocabulary prompt logprobs.
         add_tail_bucket (`bool`, *optional*, defaults to `True`):
             Whether to append a tail bucket representing the remaining probability mass outside `teacher_top_k`, to
             avoid a trivially small divergence when `teacher_top_k` is small.
@@ -299,7 +300,7 @@ class AsyncDistillationConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Teacher vLLM server(s), each started with `vllm serve <model> --logprobs-mode "
-            "processed_logprobs --max-logprobs -1`; every teacher is static, no weights are ever streamed to any of "
+            "processed_logprobs`; every teacher is static, no weights are ever streamed to any of "
             "them. Defaults to a single teacher at 'http://localhost:8001'. A single entry scores every sample "
             "(plain single-teacher on-policy distillation). Multiple entries enable MOPD: each row's `teacher_id` "
             "column selects which entry scores it."
@@ -329,7 +330,7 @@ class AsyncDistillationConfig(_BaseConfig):
         metadata={
             "help": "Number of per-position candidate tokens requested from the teacher's `prompt_logprobs`, used "
             "to approximate its distribution without transmitting the full vocabulary over HTTP. Above 20, the "
-            "teacher's server must have been started with `--max-logprobs -1`."
+            "teacher's server must have been started with `--max-logprobs teacher_top_k`."
         },
     )
     add_tail_bucket: bool = field(

@@ -39,6 +39,7 @@ import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator, PartialState
 from accelerate.logging import get_logger
+from accelerate.utils import align_module_device
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
@@ -1764,47 +1765,49 @@ def add_fused_lm_head(
             hidden_states = backbone_outputs.last_hidden_state
             labels = shift_labels
         lm_head = self.get_output_embeddings()
-        # With the model split across devices (`device_map`), the backbone can end on another device than the head
-        hidden_states = hidden_states.to(lm_head.weight.device)
-        labels = labels.to(lm_head.weight.device)
-        mask = labels != -100
-        autocast_ctx = nullcontext()
-        if cast_lm_head_to_fp32:
-            hidden_states = hidden_states.float()
-            autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
+        # An offloaded head keeps its weights on meta until its accelerate hook loads them (#8761)
+        with align_module_device(lm_head):
+            # With the model split across devices (`device_map`), the backbone can end on another device than the head
+            hidden_states = hidden_states.to(lm_head.weight.device)
+            labels = labels.to(lm_head.weight.device)
+            mask = labels != -100
+            autocast_ctx = nullcontext()
+            if cast_lm_head_to_fp32:
+                hidden_states = hidden_states.float()
+                autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
 
-        weight, bias = lm_head.weight, lm_head.bias
-        # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
-        # head once before splitting tokens so every projection uses compatible tensor types.
-        if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
-            if bias is not None:
-                bias = bias.full_tensor()
-        # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
-        # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
-        compact = _use_triton(hidden_states.device)
-        if support_ids is not None:
-            support_ids = support_ids.to(lm_head.weight.device)
-            support_ids = (
-                support_ids[mask] if compact else support_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-            )
-        if score_ids is not None:
-            score_ids = score_ids.to(lm_head.weight.device)
-            score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-        with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
-            per_token = _ChunkedLogProbFunction.apply(
-                hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
-                weight,
-                bias,
-                labels[mask] if compact else labels.clamp(min=0).reshape(-1),
-                temperature,
-                _CHUNKED_LOGPROB_CHUNK_SIZE,
-                final_logit_softcapping,
-                logit_scale,
-                outputs,
-                support_ids,
-                score_ids,
-            )
+            weight, bias = lm_head.weight, lm_head.bias
+            # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
+            # head once before splitting tokens so every projection uses compatible tensor types.
+            if isinstance(weight, DTensor):
+                weight = weight.full_tensor()
+                if bias is not None:
+                    bias = bias.full_tensor()
+            # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
+            # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
+            compact = _use_triton(hidden_states.device)
+            if support_ids is not None:
+                support_ids = support_ids.to(lm_head.weight.device)
+                support_ids = (
+                    support_ids[mask] if compact else support_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
+                )
+            if score_ids is not None:
+                score_ids = score_ids.to(lm_head.weight.device)
+                score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
+            with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
+                per_token = _ChunkedLogProbFunction.apply(
+                    hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
+                    weight,
+                    bias,
+                    labels[mask] if compact else labels.clamp(min=0).reshape(-1),
+                    temperature,
+                    _CHUNKED_LOGPROB_CHUNK_SIZE,
+                    final_logit_softcapping,
+                    logit_scale,
+                    outputs,
+                    support_ids,
+                    score_ids,
+                )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an
             # all-masked microbatch contribute a differentiable zero instead of failing in `backward()`.
@@ -1866,16 +1869,24 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose attention `compute_flops_per_token` describes: full attention in every layer. The weights are
-# counted from the model itself, so any MLP or experts layout works.
+# Model types whose attention `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention
+# in every layer. The weights are counted from the model itself, so any MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
+    "beam",
+    "deepseek_v3",
     "gemma",
+    "gemma2",
+    "gemma3_text",
     "glm4_moe",
+    "gpt_oss",
     "granite",
     "granitemoe",
     "llama",
+    "ministral",
+    "mistral",
     "mixtral",
     "olmo2",
+    "phi3",
     "phimoe",
     "qwen2",
     "qwen2_moe",
@@ -1894,7 +1905,7 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     Supports the model types in `_FLOPS_PER_TOKEN_MODEL_TYPES`. Every weight a token goes through costs 2 FLOPs (a
     multiply and an add), counted from the model's own parameters. Backward is assumed to cost 2× the forward pass, so
     total training FLOPs = 3 × forward FLOPs. The attention-score term uses the non-causal convention (every token
-    attends to the full `seq_len`, matching PaLM / Megatron / nanoGPT).
+    attends to the full `seq_len`, or to the window on sliding-window layers, matching PaLM / Megatron / nanoGPT).
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -1930,7 +1941,22 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # Attention score (Q·Kᵀ and attn·V). `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2
     # doesn't. Derive it when missing, like transformers' own modeling code does.
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-    attn_score_flops = config.num_hidden_layers * 2 * 2 * config.num_attention_heads * head_dim * seq_len
+    # A token attends to at most `sliding_window` tokens on sliding-window layers. Configs without `layer_types`
+    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer.
+    sliding_window = getattr(config, "sliding_window", None)
+    layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
+        "sliding_attention" if sliding_window else "full_attention"
+    ]
+    attended = 0
+    for layer_type in layer_types:
+        if layer_type == "full_attention":
+            attended += seq_len
+        elif layer_type == "sliding_attention":
+            attended += min(seq_len, sliding_window)
+    # MLA (DeepSeek-V3) scores with `qk_head_dim` and mixes values of `v_head_dim`
+    qk_head_dim = getattr(config, "qk_head_dim", head_dim)
+    v_head_dim = getattr(config, "v_head_dim", head_dim)
+    attn_score_flops = 2 * config.num_attention_heads * (qk_head_dim + v_head_dim) * attended
 
     forward_flops = weight_flops + attn_score_flops
     return 3 * forward_flops

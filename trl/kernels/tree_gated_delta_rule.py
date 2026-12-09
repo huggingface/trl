@@ -95,19 +95,24 @@ def tree_chunk_gated_delta_rule(chunk, query, key, value, g, beta, use_qk_l2norm
     return TreeGatedDeltaRule.apply(query, key, value, g, beta, plan, scale, use_qk_l2norm_in_kernel), None
 
 
-def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, **tree):
+def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, dilation=1, **tree):
     """
     Tree version of transformers' `causal_conv1d_fn` (`conv`, unused): depthwise causal convolution over a packed tree
-    `(1, channels, tokens)`. The window of a token runs back along its own root path, into its parent segments.
+    `(1, channels, tokens)`. The window of a token runs back along its own root path, into its parent segments, its
+    taps `dilation` steps apart.
     """
-    cu_seqlens = tree["tree_cu_seqlens_q"]
-    sources = tree_path_sources(cu_seqlens, tree["tree_segment_parents"], hidden_states.shape[-1], weight.shape[-1])
-    return TreeConv1d.apply(hidden_states, weight, bias, sources.int(), cu_seqlens, activation in ("silu", "swish"))
+    cu_seqlens, width = tree["tree_cu_seqlens_q"], weight.shape[-1]
+    sources = tree_path_sources(
+        cu_seqlens, tree["tree_segment_parents"], hidden_states.shape[-1], (width - 1) * dilation + 1
+    )[:, ::dilation]
+    return TreeConv1d.apply(
+        hidden_states, weight, bias, sources.int().contiguous(), cu_seqlens, activation in ("silu", "swish"), dilation
+    )
 
 
 class TreeConv1d(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, sources, cu_seqlens, silu):
+    def forward(ctx, x, weight, bias, sources, cu_seqlens, silu, dilation):
         x = x.transpose(1, 2)
         x = x if x.stride(-1) == 1 else x.contiguous()
         tokens, channels = x.shape[1], x.shape[2]
@@ -119,7 +124,7 @@ class TreeConv1d(torch.autograd.Function):
             HAS_BIAS=bias is not None, SILU=silu, enable_fp_fusion=False,
         )  # fmt: skip
         ctx.save_for_backward(x, weight, bias, sources, cu_seqlens)
-        ctx.silu = silu
+        ctx.silu, ctx.dilation = silu, dilation
         return out.transpose(1, 2)
 
     @staticmethod
@@ -138,19 +143,22 @@ class TreeConv1d(torch.autograd.Function):
         )  # fmt: skip
         dx = torch.empty_like(dout)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
+        dilation = ctx.dilation
         tree_conv_bwd_dx_kernel[grid](
-            dpre, weight, sources, dx, tokens, C=channels, W=width, BT=64, BC=64, enable_fp_fusion=False
+            dpre, weight, sources, dx, tokens, C=channels, W=width, DIL=dilation, BT=64, BC=64, enable_fp_fusion=False
         )
-        rows = (cu_seqlens[:-1, None] + torch.arange(width - 1, device=dx.device)).flatten().long()
-        valid = rows < cu_seqlens[1:].repeat_interleave(width - 1)
+        # The first taps of each segment read along the path, into its parents, not `k * dilation` rows back
+        span = (width - 1) * dilation
+        rows = (cu_seqlens[:-1, None] + torch.arange(span, device=dx.device)).flatten().long()
+        valid = rows < cu_seqlens[1:].repeat_interleave(span)
         rows = rows.clamp(max=tokens - 1)
         for k in range(1, width):
             target = sources[rows, k].long()
-            cross = valid & (target >= 0) & (target != rows - k)
+            cross = valid & (target >= 0) & (target != rows - k * dilation)
             contribution = dpre[0, rows] * weight[:, width - 1 - k] * cross[:, None]
             dx[0].index_add_(0, target.clamp(min=0), contribution.to(dx.dtype))
         d_bias = db.sum(0).to(bias.dtype) if bias is not None else None
-        return dx.transpose(1, 2), dw.sum(0).to(weight.dtype), d_bias, None, None, None
+        return dx.transpose(1, 2), dw.sum(0).to(weight.dtype), d_bias, None, None, None, None
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -210,14 +218,16 @@ def tree_conv_bwd_kernel(
 
 
 @triton.jit(do_not_specialize=["T"])
-def tree_conv_bwd_dx_kernel(dpre, w, src, dx, T, C: tl.constexpr, W: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr):
+def tree_conv_bwd_dx_kernel(
+    dpre, w, src, dx, T, C: tl.constexpr, W: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr
+):
     i_t, i_c = tl.program_id(0), tl.program_id(1)
     o_t = i_t * BT + tl.arange(0, BT)
     o_c = i_c * BC + tl.arange(0, BC)
     m_t, m_c = o_t < T, o_c < C
     acc = tl.zeros([BT, BC], dtype=tl.float32)
     for k in tl.static_range(W):
-        t = o_t + k
+        t = o_t + k * DIL
         reads = tl.load(src + t.to(tl.int64) * W + k, mask=t < T, other=-1) == o_t
         m = reads[:, None] & m_c[None, :]
         b_d = tl.load(dpre + t.to(tl.int64)[:, None] * C + o_c[None, :], mask=m, other=0.0).to(tl.float32)
