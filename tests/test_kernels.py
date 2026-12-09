@@ -902,6 +902,7 @@ class TestSparseAttention:
             sparse_attention(query, key, value, indices, 0.125)
 
 
+@require_torch_accelerator
 @require_triton
 @pytest.mark.skipif(torch.version.cuda is None, reason="reads the stack limit through the CUDA driver API")
 @pytest.mark.skipif(
