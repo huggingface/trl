@@ -255,15 +255,6 @@ filterwarnings = [
     # Remove once: no supported peft version emits it
     "ignore:`is_gradient_checkpointing` is deprecated:FutureWarning",
 
-    # The cutlass DSL deprecates `cutlass.utils.LayoutEnum`, which the CuTe DSL kernels of flashinfer and quack still
-    # use (upstream, not actionable in TRL)
-    # Triggered in the vLLM (latest) job when vLLM imports these kernels
-    # Tracking issue: https://github.com/huggingface/trl/issues/8541
-    # Upstream fix (quack, merged, unreleased as of quack-kernels 0.6.5): https://github.com/Dao-AILab/quack/commit/167f408675b5d3b948483d7949ac0de62cea1fcf
-    # Upstream PR (flashinfer, draft): https://github.com/flashinfer-ai/flashinfer/pull/3938
-    # Remove once: no supported vLLM version pins a flashinfer or quack that emits it
-    "ignore:cutlass.utils.LayoutEnum is deprecated:DeprecationWarning",
-
     # Triton 3.9 (torch 2.15) warns on the first compile of a kernel launched without `enable_fp_fusion`, announcing
     # that FP fusion turns off by default in Triton 3.10. TRL's own kernels pass the option; the remaining launches are
     # upstream, not actionable in TRL: torch (Dynamo/Inductor under `torch.compile`, native Triton ops) and the Hub
