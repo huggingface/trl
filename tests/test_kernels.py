@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import math
 from unittest.mock import patch
 
@@ -30,7 +31,9 @@ from .testing_utils import require_torch_accelerator, require_triton
 
 
 if is_triton_available():
-    from trl.kernels import selective_log_softmax_and_entropy
+    import triton
+
+    from trl.kernels import selective_log_softmax_and_entropy, tree_gated_delta_rule
     from trl.kernels.chunked_logprob import _addmm_fp32
     from trl.kernels.sparse_attention import sparse_attention
 
@@ -895,3 +898,38 @@ class TestSparseAttention:
         indices = torch.zeros(2, 4, 1, dtype=torch.long, device=torch_device)
         with pytest.raises(ValueError, match="single packed row"):
             sparse_attention(query, key, value, indices, 0.125)
+
+
+@require_triton
+@pytest.mark.skipif(torch.version.cuda is None, reason="reads the stack limit through the CUDA driver API")
+class TestTreeGatedDeltaRule:
+    def test_autotune_keeps_cuda_stack_limit(self, monkeypatch):
+        # A config that spills registers raises the CUDA stack limit, which the driver keeps for the whole process (#8832)
+        for kernel in vars(tree_gated_delta_rule).values():
+            if isinstance(kernel, triton.runtime.autotuner.Autotuner):
+                monkeypatch.setattr(kernel, "cache", {})  # autotune again, launching every config
+        cuda = ctypes.CDLL("libcuda.so.1")
+        torch.cuda.synchronize()
+        assert cuda.cuCtxSetLimit(0, ctypes.c_size_t(1024)) == 0  # CU_LIMIT_STACK_SIZE
+        # A root segment of 100 tokens with two children, in Qwen3.5's Gated DeltaNet dimensions
+        tree = {
+            "tree_cu_seqlens_q": torch.tensor([0, 100, 160, 200], dtype=torch.int32, device="cuda"),
+            "tree_segment_parents": torch.tensor([-1, 0, 0], dtype=torch.int32, device="cuda"),
+            "tree_segment_depths": torch.tensor([0, 1, 1], device="cuda"),
+            "tree_level_sizes": [1, 2],
+            "tree_n_chunks": 4,
+        }
+        query, key = (
+            torch.randn(1, 200, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2)
+        )
+        value = torch.randn(1, 200, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        g = -torch.rand(1, 200, 4, device="cuda", requires_grad=True)
+        beta = torch.rand(1, 200, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        output, _ = tree_gated_delta_rule.tree_chunk_gated_delta_rule(
+            None, query, key, value, g, beta, use_qk_l2norm_in_kernel=True, **tree
+        )
+        output.float().sum().backward()
+        torch.cuda.synchronize()
+        limit = ctypes.c_size_t()
+        assert cuda.cuCtxGetLimit(ctypes.byref(limit), 0) == 0
+        assert limit.value == 1024
