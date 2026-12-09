@@ -30,8 +30,7 @@ receives live weight updates from the trainer (`--weight-transfer-config`).
 
 CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen2.5-1.5B-Instruct \
     --port 8001 \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 
 CUDA_VISIBLE_DEVICES=1 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-0.5B-Instruct --gpu-memory-utilization 0.9 \
     --port 8000 \

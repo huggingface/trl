@@ -60,7 +60,6 @@ from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
 from transformers import (
     AttentionInterface,
-    AutoConfig,
     AutoTokenizer,
     PreTrainedModel,
     PreTrainedTokenizerBase,
@@ -85,6 +84,7 @@ from ..data_utils import is_conversational
 from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
+from ..kernels.tree_indexed_attention import TreePaths
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
@@ -257,7 +257,7 @@ class TreeRow:
                 - `tree_cu_seqlens_q` (`S + 1`), `tree_cu_seqlens_k` (`S + 1`): segment boundaries in the row, path
                   boundaries in `tree_kv_index`.
                 - `tree_segment_parents` (`S`), `tree_segment_depths` (`S`): the segment tree, for the recurrent layers
-                  patched by [`patch_tree_recurrent`].
+                  patched by [`patch_tree_ops`].
                 - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
                   per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
                 - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
@@ -313,8 +313,7 @@ class TreeRow:
             index = packed[self._nodes(end)[trained - 1]]
             shift_labels[index] = sample["input_ids"][trained]
             owner[index], owner_token[index] = i, trained
-            sizes = np.fromiter(map(len, sample["sampling_mask"]), dtype=np.int64, count=len(sample["sampling_mask"]))
-            counts[index] = sizes[trained]
+            counts[index] = sample["sampling_mask_counts"][trained]
             sampler_ids[index, : sample["sampler_ids"].shape[1]] = sample["sampler_ids"][trained]
             sampler_log_probs[index, : sample["sampler_ids"].shape[1]] = sample["sampler_log_probs"][trained]
             token_index.append(index)
@@ -323,15 +322,18 @@ class TreeRow:
             segment_id.append(np.full(len(trained), i))
         kv_index = np.concatenate(paths)
         sampled = np.flatnonzero(counts)
+        set_ends = [np.cumsum(sample["sampling_mask_counts"]) for sample in self.samples]
         candidates = (
-            self.samples[i]["sampling_mask"][p]
-            for i, p in zip(owner[sampled].tolist(), owner_token[sampled].tolist(), strict=True)
+            self.samples[i]["sampling_mask"][set_ends[i][p] - n : set_ends[i][p]]
+            for i, p, n in zip(
+                owner[sampled].tolist(), owner_token[sampled].tolist(), counts[sampled].tolist(), strict=True
+            )
         )
         return {
             "input_ids": torch.tensor(np.concatenate(input_ids)),
             "position_ids": torch.tensor(np.concatenate(position_ids)),
             "shift_labels": torch.tensor(shift_labels),
-            "sampling_mask": torch.tensor(list(chain.from_iterable(candidates)), dtype=torch.long),
+            "sampling_mask": torch.from_numpy(np.concatenate([np.zeros(0, dtype=np.int64), *candidates])),
             "sampling_mask_counts": torch.from_numpy(counts),
             "sampler_ids": torch.from_numpy(sampler_ids),
             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
@@ -369,16 +371,16 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
         "tree_segment_depths": row["tree_segment_depths"][:n_segments],
         "tree_level_sizes": level_sizes,
         "tree_n_chunks": n_chunks,
+        "tree_paths": TreePaths(
+            row["tree_cu_seqlens_q"][: n_segments + 1],
+            row["tree_segment_parents"][:n_segments],
+            row["tree_kv_index"][:n_kv],
+            row["tree_cu_seqlens_k"][: n_segments + 1],
+        ),
     }
 
 
 TREE_ATTENTION = "tree_fa3"
-
-
-def tree_attn_implementation(config) -> str:
-    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
-    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
-    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
 
 @cache
@@ -407,11 +409,13 @@ def tree_attention(
     scaling=None,
     sliding_window=None,
     softcap=None,
+    indices=None,
     **kwargs,
 ):
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
-    with `tree_kv_index`, in one varlen FlashAttention call.
+    with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
+    the keys each query selected along its path as `indices`, and attend to them alone.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -425,6 +429,11 @@ def tree_attention(
     ```
     """
     dtype = get_target_dtype(query, module) or query.dtype
+    if indices is not None:
+        from ..kernels.sparse_attention import sparse_attention
+
+        query, key, value = (x.to(dtype) for x in (query, key, value))
+        return sparse_attention(query, key, value, indices, scaling), None
     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
     out = _flash_attn().flash_attn_varlen_func(
         query,
@@ -451,28 +460,35 @@ def register_tree_attention() -> None:
 _PATCHED = set()
 
 
-def patch_tree_recurrent(model, layer_type: str) -> bool:
+def patch_tree_ops(model, layer_type: str) -> bool:
     """
-    Make the model's recurrent layers follow the tree of a tree-packed forward.
+    Make the model's recurrent and indexed attention layers follow the tree of a tree-packed forward.
 
     Transformers runs these layers through module-level functions shared by name across models, and passes the
     forward's keyword arguments down to them. `"linear_attention"` layers are gated DeltaNet (Qwen3.5, Qwen3-Next,
     OLMo-Hybrid, ...), through `causal_conv1d_fn` and `torch_chunk_gated_delta_rule`, or Mamba2 (Nemotron-H,
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
-    `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone. The functions of
-    the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise
-    they run unchanged.
+    `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
+    `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
+    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
+    version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
         layer_type (`str`):
-            The model's only non-attention layer type, `"linear_attention"` or `"conv"`.
+            The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
 
     Returns:
         `bool`: whether the model's modeling module has all the functions of a family of its layer type.
     """
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
+    from ..kernels.tree_indexed_attention import (
+        tree_prepare_compression_groups,
+        tree_select_compression_indices,
+        tree_shift_right_ignore_eos,
+    )
     from ..kernels.tree_mamba2 import tree_mamba2_chunk_scan, tree_mamba2_split_conv1d_scan_combined
 
     short_conv = {"causal_conv1d_fn": tree_causal_conv1d}
@@ -485,6 +501,10 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
         "mamba2_chunk_scan": tree_mamba2_chunk_scan,
         "mamba2_split_conv1d_scan_combined": tree_mamba2_split_conv1d_scan_combined,
     }
+    indexed_attention = {
+        "prepare_compression_groups": tree_prepare_compression_groups,
+        "select_compression_indices": tree_select_compression_indices,
+    }
     modeling = sys.modules[type(model).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
@@ -493,9 +513,15 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
         tree_ops = gated_deltanet
     elif layer_type == "linear_attention" and all(name in names for name in mamba2):
         tree_ops = mamba2
+    elif layer_type == "indexed_attention" and all(name in names for name in indexed_attention):
+        tree_ops = indexed_attention
+        # The n-gram embedding of Qwen4-Exp and Qwen4-MoE
+        ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
+        if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
+            return False
     else:
         return False
-    if modeling in _PATCHED:
+    if (modeling, layer_type) in _PATCHED:
         return True
 
     def follow_tree(op, tree_op):
@@ -508,7 +534,15 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
 
     for name, tree_op in tree_ops.items():
         setattr(modeling, name, follow_tree(names[name], tree_op))
-    _PATCHED.add(modeling)
+    if layer_type == "indexed_attention":
+        for cls in ngrams:
+            cls._shift_right_ignore_eos = follow_tree(
+                cls._shift_right_ignore_eos,
+                lambda op, module, token_ids, shift, **tree: tree_shift_right_ignore_eos(
+                    op, token_ids, shift, module.eos_token_id, **tree
+                ),
+            )
+    _PATCHED.add((modeling, layer_type))
     return True
 
 
@@ -641,8 +675,8 @@ class _SampleBuilder:
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
-        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[] for _ in ids])
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{} for _ in ids])
+        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
+        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
@@ -772,7 +806,8 @@ class RolloutSample:
     input_ids: np.ndarray
     completion_mask: np.ndarray
     old_log_probs: np.ndarray
-    sampling_mask: list[list[int]]
+    sampling_mask: np.ndarray  # (sampling_mask_counts.sum(),), the sampler's candidate sets of the tokens, end to end
+    sampling_mask_counts: np.ndarray  # (len(input_ids),), the size of each token's candidate set
     sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's most likely next tokens by position, padded with -1
     sampler_log_probs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     advantage: float
@@ -2031,7 +2066,10 @@ class AsyncRolloutLoop:
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=seq.sampling_mask,
+                        sampling_mask=np.fromiter(chain.from_iterable(seq.sampling_mask), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(
+                            map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
+                        ),
                         sampler_ids=sampler_ids,
                         sampler_log_probs=sampler_log_probs,
                         advantage=float(advantage),
@@ -2304,8 +2342,8 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompt-groups consumed: trained (accumulated in the collator, which runs on the
-    main process just before the model forward), dropped because all its scored rewards were equal, or rejected by
+    An epoch is counted in distinct prompt-groups consumed: trained (recorded on the main process once their
+    micro-batch's training step returns), dropped because all its scored rewards were equal, or rejected by
     `filter_prompt`. This is fork-independent: all generations of a prompt and all forked rows of a conversation share
     one `group_id`, so a conversation forking into many rows still counts once. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
@@ -2484,6 +2522,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "completion_mask": sample.completion_mask,
                 "old_log_probs": sample.old_log_probs,
                 "sampling_mask": sample.sampling_mask,
+                "sampling_mask_counts": sample.sampling_mask_counts,
                 "sampler_ids": sample.sampler_ids,
                 "sampler_log_probs": sample.sampler_log_probs,
                 "advantage": sample.advantage,
@@ -2637,9 +2676,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     pad_token_id: int
     num_processes: int = 1
     return_tensors: str = "pt"
-    # Distinct prompt-group ids: exactly the prompt-groups that get trained
-    groups_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `groups_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -2661,7 +2698,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["attention_mask"] = pad([torch.ones_like(p["input_ids"]) for p in packed], padding_value=0)
 
         all_examples = [example for row in rows for example in row.samples]
-        self.groups_trained.update(example["group_id"] for example in all_examples)
 
         # Repeated per rank so that DataLoaderDispatcher (dispatch_batches=True) slices correctly on dim=0
         n_trained_tokens = sum(p["token_index"].numel() for p in packed)
@@ -2669,6 +2705,9 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["global_n_tokens"] = torch.full((self.num_processes,), float(n_trained_tokens))
         batch["global_n_forward_tokens"] = torch.full((self.num_processes,), float(n_forward_tokens))
         batch["mean_seq_len"] = torch.full((self.num_processes,), n_forward_tokens / len(all_examples))
+        # The trainer records these groups once this micro-batch is trained: the dataloader collates one ahead.
+        group_ids = sorted({example["group_id"] for example in all_examples})
+        batch["global_group_ids"] = torch.tensor(group_ids).repeat(self.num_processes, 1)
 
         self._log_metrics(rows=rows, all_examples=all_examples, padded=batch["attention_mask"])
         return batch
@@ -3170,18 +3209,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
             model_revision = model_init_kwargs.get("revision")
-            config = AutoConfig.from_pretrained(
-                model, revision=model_revision, trust_remote_code=args.trust_remote_code
-            )
             model = create_model_from_path(
                 model,
                 device_map=None,
-                attn_implementation=tree_attn_implementation(config),
+                attn_implementation=TREE_ATTENTION,
                 **model_init_kwargs,
             )
         else:
             model_revision = None
-            model.set_attn_implementation(tree_attn_implementation(model.config))
+            model.set_attn_implementation(TREE_ATTENTION)
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
@@ -3239,26 +3275,36 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
                     "hybrid layers tree packing routes along each sample's own path."
                 )
-        elif recurrent_types and not patch_tree_recurrent(model, *recurrent_types):
+        elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
                 f"{type(model).__name__}'s {sorted(recurrent_types)} layers don't run through the functions tree "
                 "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
                 "across samples."
             )
-        if "indexed_attention" in layer_types:
+        if "indexed_attention" in layer_types and Version(transformers.__version__) >= Version("5.27.0"):
+            if not patch_tree_ops(model, "indexed_attention"):
+                raise ValueError(
+                    f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
+                    "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
+                    "selection would read across samples."
+                )
+        elif "indexed_attention" in layer_types:
             from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
 
             if not patch_tree_qwen4_exp(model):
                 raise ValueError(
                     f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
-                    "indexed attention layers tree packing routes along each sample's own path."
+                    "indexed attention layers tree packing routes along each sample's own path before "
+                    "transformers 5.27.0."
                 )
-        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
-        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
-        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
-        if self.explicit_attention_mask:
-            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
-            torch.backends.cuda.enable_cudnn_sdp(False)
+        modeling = sys.modules[type(model).forward.__module__]
+        if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
+            # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
+            build_mask = modeling.build_attention_mask_from_topk
+            modeling.build_attention_mask_from_topk = lambda config, **kwargs: (
+                None if config._attn_implementation == TREE_ATTENTION else build_mask(config, **kwargs)
+            )
+            _PATCHED.add((modeling, "topk_mask"))
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
@@ -3715,7 +3761,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 collate_fn=DataCollatorForRollout(
                     self.processing_class.pad_token_id,
                     num_processes,
-                    groups_trained=self._trained_groups,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -3760,7 +3805,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
-        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3769,7 +3813,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
             score_ids=sampler_ids,
             fused_lm_head=True,
             **router_kwargs,
-            **mask_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
@@ -3915,6 +3958,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_groups.update(inputs["global_group_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
