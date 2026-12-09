@@ -231,7 +231,7 @@ Original Llama 3 chat template.
 
 ### `llama3_1.jinja` / `llama3_2.jinja`
 
-Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
+Llama 3.1 / 3.2 chat templates (Llama 3.1 launched with `llama3_1_v2.jinja`). Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
 
 ### `llama3_1_v2.jinja`
 
@@ -359,7 +359,7 @@ Qwen2 chat template shipped by the base checkpoints (`Qwen/Qwen2-7B`, `Qwen/Qwen
 
 ### `qwen2_5.jinja`
 
-Original Qwen2.5 chat template.
+Qwen2.5 chat template (as shipped by `Qwen/Qwen2.5-7B-Instruct` and the other Qwen2.5 instruct checkpoints since [acbd965](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/commit/acbd96531cda22292a3ceaa67e984955d3965282)).
 
 ### `qwen2_5_v2.jinja`
 
