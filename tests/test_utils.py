@@ -2578,6 +2578,7 @@ class TestComputeFlopsPerToken(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
+            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),  # MLA
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
@@ -2591,9 +2592,15 @@ class TestComputeFlopsPerToken(TrlTestCase):
     )
     def test_matches_forward_flops(self, model_id):
         # The estimate is 3 × the FLOPs of the forward pass. Eager attention runs the full `seq_len × seq_len` scores
-        # (the non-causal convention), and eager experts only run the routed ones.
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, attn_implementation="eager", experts_implementation="eager", device_map=torch_device
+        # (the non-causal convention), and eager experts only run the routed ones. Loaded like the trainers load
+        # models, the FP8 checkpoint of DeepSeek-V3 is dequantized, in bfloat16 so that every layer shares a dtype,
+        # and runs plain matmuls.
+        model = create_model_from_path(
+            model_id,
+            dtype=torch.bfloat16,
+            attn_implementation="eager",
+            experts_implementation="eager",
+            device_map=torch_device,
         )
         seq_len = 64
         input_ids = torch.randint(0, model.config.vocab_size, (1, seq_len), device=torch_device)

@@ -1869,9 +1869,10 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose attention `compute_flops_per_token` describes: full attention in every layer. The weights are
-# counted from the model itself, so any MLP or experts layout works.
+# Model types whose attention `compute_flops_per_token` describes: full or multi-head latent attention in every
+# layer. The weights are counted from the model itself, so any MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
+    "deepseek_v3",
     "gemma",
     "glm4_moe",
     "granite",
@@ -1933,7 +1934,10 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # Attention score (Q·Kᵀ and attn·V). `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2
     # doesn't. Derive it when missing, like transformers' own modeling code does.
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-    attn_score_flops = config.num_hidden_layers * 2 * 2 * config.num_attention_heads * head_dim * seq_len
+    # MLA (DeepSeek-V3) scores with `qk_head_dim` and mixes values of `v_head_dim`
+    qk_head_dim = getattr(config, "qk_head_dim", head_dim)
+    v_head_dim = getattr(config, "v_head_dim", head_dim)
+    attn_score_flops = config.num_hidden_layers * 2 * config.num_attention_heads * (qk_head_dim + v_head_dim) * seq_len
 
     forward_flops = weight_flops + attn_score_flops
     return 3 * forward_flops
