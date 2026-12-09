@@ -2319,10 +2319,18 @@ class _TrainBeginCallback(TrainerCallback):
         self._trainer = trainer
         self._fired = False
 
-    def on_train_begin(self, _args, _state, _control, **_kwargs):
+    def on_train_begin(self, args, _state, _control, **_kwargs):
         if self._fired:
             return
         self._fired = True
+        model = self._trainer.model
+        text_config = self._trainer.accelerator.unwrap_model(model).config.get_text_config()
+        if (
+            isinstance(model, torch.nn.parallel.DistributedDataParallel)
+            and args.gradient_checkpointing
+            and (getattr(text_config, "num_loops", 1) > 1 or bool(getattr(text_config, "loop_loss_weights", None)))
+        ):
+            model._set_static_graph()
         if self._trainer.accelerator.is_main_process and self._trainer.weight_transfer is not None:
             self._trainer.weight_transfer.init_weight_transfer()
         self._trainer._sync_weight()
