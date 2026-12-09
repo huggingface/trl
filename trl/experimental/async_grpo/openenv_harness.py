@@ -27,7 +27,7 @@ import traceback
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -52,7 +52,6 @@ from ...trainer.async_grpo_trainer import (
     AsyncGRPOTrainer,
     AsyncRolloutLoop,
     Rollout,
-    TrainingSequence,
     TurnRecord,
     _chain_to_sequences,
 )
@@ -80,16 +79,6 @@ class HarnessRolloutOutcome:
     tool_failure_count: int
     tool_calls_by_name: dict[str, int]
     timed_out: bool
-
-
-@dataclass(frozen=True)
-class _ChainedRollout(Rollout):
-    """`Rollout` whose turns a session process reconciled into training rows: `input_ids`, `completion_mask` and
-    `old_log_probs` arrays."""
-
-    rows: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
-    drifts: list[int] = field(default_factory=list)
-    num_turns: int = 0
 
 
 def _tools_to_schema(tools: list) -> list[dict] | None:
@@ -342,23 +331,18 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         self._session_futures[task_id] = (future, index)
         self._session_load[index] += 1
         self._session_tasks[index].put((task_id, prompt, group_id, self._request_model))
-        rollout, metrics = await future
-        if rollout is None:
+        payload, metrics = await future
+        if payload is None:
             return self._EMPTY_ROLLOUT, metrics
-        if isinstance(rollout, str):
-            raise RuntimeError(f"Harness session process failed:\n{rollout}")
-        return dataclasses.replace(rollout, completion_ids=rollout.completion_ids.tolist()), metrics
-
-    def _chain_rollout(self, rollout):
-        if isinstance(rollout, _ChainedRollout):
-            sequences = [
-                TrainingSequence(
-                    ids.tolist(), mask.tolist(), logps.tolist(), [[]] * len(ids), [{}] * len(ids), rollout.rollout_id
-                )
-                for ids, mask, logps in rollout.rows
-            ]
-            return sequences, rollout.drifts, rollout.num_turns
-        return super()._chain_rollout(rollout)
+        if isinstance(payload, str):
+            raise RuntimeError(f"Harness session process failed:\n{payload}")
+        turns = [
+            TurnRecord(
+                t.prompt_ids.tolist(), t.output_ids.tolist(), t.output_log_probs.tolist(), t.output_mask.tolist()
+            )
+            for t in payload.turns
+        ]
+        return dataclasses.replace(payload, completion_ids=payload.completion_ids.tolist(), turns=turns), metrics
 
     def _run_session(self, prompt, group_id=0):
         """Return a rollout and its metrics from a pool thread.
@@ -520,32 +504,24 @@ class _SessionProcess:
         self._stop_event = threading.Event()
 
     def run(self, results, task_id, prompt, group_id, request_model) -> None:
-        """Run one session and put its training rows on `results`, not its turns: each turn repeats the history."""
+        """Run one session and put on `results` its training rows as one turn each, not its turns: each turn repeats
+        the history. A row's turn prompts with the row up to its first trained token, so the rollout loop rebuilds the
+        same rows."""
         try:
             self._request_model = request_model
             rollout, metrics = self._run_session(prompt, group_id)
             if rollout is self._EMPTY_ROLLOUT:
                 payload = None
             else:
-                sequences, drifts = _chain_to_sequences(rollout)
-                payload = _ChainedRollout(
-                    rollout.completion,
-                    np.asarray(rollout.completion_ids, dtype=np.int32),
-                    [],
-                    rollout.tool_call_count,
-                    rollout.tool_failure_count,
-                    rollout.reward,
-                    rollout.rollout_id,
-                    rows=[
-                        (
-                            np.asarray(seq.input_ids, dtype=np.int32),
-                            np.asarray(seq.completion_mask, dtype=np.int8),
-                            np.asarray(seq.old_log_probs, dtype=np.float32),
-                        )
-                        for seq in sequences
-                    ],
-                    drifts=drifts,
-                    num_turns=len(rollout.turns),
+                turns = []
+                for seq in _chain_to_sequences(rollout)[0]:
+                    ids = np.asarray(seq.input_ids, dtype=np.int32)
+                    mask = np.asarray(seq.completion_mask, dtype=np.int8)
+                    logps = np.asarray(seq.old_log_probs, dtype=np.float32)
+                    start = int(mask.argmax())
+                    turns.append(TurnRecord(ids[:start], ids[start:], logps[start:], mask[start:]))
+                payload = dataclasses.replace(
+                    rollout, completion_ids=np.asarray(rollout.completion_ids, dtype=np.int32), turns=turns
                 )
         except Exception:
             payload, metrics = traceback.format_exc(), None
@@ -684,10 +660,11 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
         session_processes (`int`, *optional*, defaults to `0`):
-            Number of processes that run the sessions, each on `ceil(max_concurrent_rollouts / session_processes)`
-            threads, so the sessions' Python work is spread over that many cores instead of one. Each process sends
-            back the rollout's training rows, not its turns. All sessions of a group run in the same process. If `0`,
-            the sessions run on threads of the rollout process. Needs an agent-owned loop (no `harness_adapter`).
+            Number of processes that run the sessions, each session on a thread of its process, so the sessions' Python
+            work is spread over that many cores instead of one. Each process sends back the rollout's training rows as
+            one turn each, not its turns, so `rollout/turns_mean` counts rows. All sessions of a group run in the same
+            process. If `0`, the sessions run on threads of the rollout process. Needs an agent-owned loop (no
+            `harness_adapter`).
     """
 
     loop_cls = _HarnessRolloutLoop
