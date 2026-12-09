@@ -34,7 +34,7 @@ from datasets import Dataset, load_dataset
 from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerControl
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, TrainerControl
 from transformers.testing_utils import torch_device
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
@@ -1593,6 +1593,7 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
         data_parallel_size=1,
         weight_transfer=_StubWeightTransfer,
         rollout_worker=_StubRolloutWorker,
+        model=None,
         **config_kwargs,
     ):
         """Build a trainer against `fake`, configured to look like a server started with the given flags.
@@ -1622,11 +1623,38 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             patch.object(async_distillation_trainer_module, "AsyncRolloutWorker", rollout_worker),
         ):
             return AsyncDistillationTrainer(
-                model=self.model_id, args=args, train_dataset=dataset, peft_config=peft_config
+                model=self.model_id if model is None else model,
+                args=args,
+                train_dataset=dataset,
+                peft_config=peft_config,
             )
 
     def test_train_peft_config(self, fake_vllm):
         trainer = self._build(fake_vllm, self._lora_config())
+        previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for name, param in previous_params.items():
+            new_param = trainer.model.get_parameter(name)
+            if "lora_" in name:
+                assert not torch.equal(param, new_param), f"Adapter parameter {name} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {name} has changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_train_vlm_peft_model(self, fake_vllm):
+        from peft import get_peft_model
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", dtype="float32"
+        )
+        model = get_peft_model(model, self._lora_config())
+        trainer = self._build(fake_vllm, None, model=model)
         previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
 
         trainer.train()
