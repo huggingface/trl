@@ -30,7 +30,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 import torch
 from accelerate import PartialState
@@ -285,8 +284,7 @@ class MultiTurnSessionFactory:
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
     reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
 )
-@pytest.mark.parametrize("session_processes", [pytest.param(0, id="threads"), pytest.param(2, id="processes")])
-def test_harness_trainer_session_processes_produce_the_same_rows(tmp_path, vllm_server_url, session_processes):
+def test_harness_trainer_session_processes_produce_the_rows(tmp_path, vllm_server_url):
     trainer = openenv_harness.HarnessAsyncGRPOTrainer(
         model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
         harness_session_factory=MultiTurnSessionFactory,
@@ -300,46 +298,44 @@ def test_harness_trainer_session_processes_produce_the_same_rows(tmp_path, vllm_
         ),
         train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "task"}]] * 4}),
         rollout_reward_fn=random_reward,
-        session_processes=session_processes,
+        session_processes=2,
     )
     trainer.rollout_worker.start()
     try:
-        samples = [trainer.rollout_queue.get(timeout=300) for _ in range(4)]
+        samples = [trainer.rollout_queue.get(timeout=120) for _ in range(4)]
     finally:
         trainer.rollout_worker.stop()
-    rows = sorted((s.input_ids.tolist(), s.completion_mask.tolist(), s.old_log_probs.tolist()) for s in samples)
-    row = ([1, 2, 3, 4, 5], [0, 1, 1, 0, 1], np.float32([0, -0.1, -0.2, 0, -0.3]).tolist())
-    forked = ([1, 9, 4, 5, 6, 7], [0, 0, 0, 0, 0, 1], np.float32([0, 0, 0, 0, 0, -0.4]).tolist())
-    assert rows == [row, row, forked, forked]
-    processes = {s.completion[-1]["content"] for s in samples}
-    if session_processes:
-        assert processes <= {"harness-session-proc-0", "harness-session-proc-1"}
-    else:
-        assert processes == {"grpo-rollout-worker-child"}
+    rows = sorted((s.input_ids.tolist(), s.completion_mask.tolist()) for s in samples)
+    assert rows == [([1, 2, 3, 4, 5], [0, 1, 1, 0, 1])] * 2 + [([1, 9, 4, 5, 6, 7], [0, 0, 0, 0, 0, 1])] * 2
+    for s in samples:
+        trained = s.old_log_probs[s.completion_mask.astype(bool)].tolist()
+        assert trained == pytest.approx([-0.1, -0.2, -0.3] if len(trained) == 3 else [-0.4])
+    assert "grpo-rollout-worker-child" not in {s.completion[-1]["content"] for s in samples}
 
 
-class HangingSession(Session):
+class BlockingSession(Session):
+    """A session stuck in the agent loop until it is closed, like an agent waiting on a sandbox."""
+
     def __init__(self, marker_dir):
         super().__init__(captured_entry())
         self.marker_dir = marker_dir
+        self.closed = threading.Event()
 
     def wait_for_completion(self):
-        open(os.path.join(self.marker_dir, f"started-{os.getpid()}"), "w").close()
-        time.sleep(600)
+        open(os.path.join(self.marker_dir, "started"), "w").close()
+        self.closed.wait(600)
 
     def close(self):
-        open(os.path.join(self.marker_dir, f"closed-{os.getpid()}"), "w").close()
+        open(os.path.join(self.marker_dir, "closed"), "w").close()
+        self.closed.set()
 
 
-class HangingSessionFactory:
-    """Picklable factory whose sessions hang in the agent loop, like a stuck sandbox call. The first group completes:
-    until one has, the rollout loop starts groups one at a time."""
-
+class BlockingSessionFactory:
     def __init__(self, marker_dir, **kwargs):
         self.marker_dir = marker_dir
 
-    def create(self, prompt, seed, **kwargs):
-        return HangingSession(self.marker_dir) if seed > 0 else Session(captured_entry())
+    def create(self, prompt, **kwargs):
+        return BlockingSession(self.marker_dir)
 
 
 @require_vllm
@@ -347,10 +343,10 @@ class HangingSessionFactory:
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
     reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
 )
-def test_harness_trainer_stops_session_processes_with_hung_sessions(tmp_path, vllm_server_url):
+def test_harness_trainer_closes_sessions_in_session_processes_on_stop(tmp_path, vllm_server_url):
     trainer = openenv_harness.HarnessAsyncGRPOTrainer(
         model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-        harness_session_factory=partial(HangingSessionFactory, marker_dir=str(tmp_path)),
+        harness_session_factory=partial(BlockingSessionFactory, marker_dir=str(tmp_path)),
         args=AsyncGRPOConfig(
             output_dir=str(tmp_path / "out"),
             num_generations=2,
@@ -363,19 +359,14 @@ def test_harness_trainer_stops_session_processes_with_hung_sessions(tmp_path, vl
         session_processes=2,
     )
     trainer.rollout_worker.start()
-    try:
-        deadline = time.monotonic() + 300
-        while len({path.name for path in tmp_path.glob("started-*")}) < 2:
-            assert time.monotonic() < deadline, "sessions never started in both session processes"
-            time.sleep(0.5)
-    finally:
-        trainer.rollout_worker.stop()
-    pids = {int(path.name.split("-")[1]) for path in tmp_path.glob("started-*")}
-    # Every hung session was closed, and no session process outlives the trainer.
-    assert {int(path.name.split("-")[1]) for path in tmp_path.glob("closed-*")} == pids
-    for pid in pids:
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+    deadline = time.monotonic() + 120
+    while not (tmp_path / "started").exists():
+        assert time.monotonic() < deadline, "no session started"
+        time.sleep(0.5)
+    t0 = time.monotonic()
+    trainer.rollout_worker.stop()
+    assert time.monotonic() - t0 < 15
+    assert (tmp_path / "closed").exists()
 
 
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):

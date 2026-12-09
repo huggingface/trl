@@ -20,17 +20,16 @@ import functools
 import itertools
 import json
 import multiprocessing as mp
-import queue
+import os
 import threading
 import time
-import traceback
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from multiprocessing.managers import BaseManager
 from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
 from accelerate.logging import get_logger
 from datasets import Dataset, IterableDataset
 from openenv.core.harness import (
@@ -133,6 +132,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 "on the rollout process's event loop."
             )
         self._session_processes = session_processes
+        self._session_managers: list[BaseManager] = []
         # An adapter lets TRL sample each turn; otherwise the agent owns the loop.
         self._adapter = harness_adapter
         if harness_adapter is None and (self.config.top_p < 1.0 or self.config.top_k > 0):
@@ -181,7 +181,10 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         # OpenEnv sessions are synchronous; metrics stay on the event loop.
         loop = asyncio.get_running_loop()
         if self._session_processes:
-            result, metrics = await self._run_session_in_process(prompt, group_id)
+            result, metrics = await loop.run_in_executor(
+                self._session_pool, next(self._session_procs).run, prompt, group_id, self._request_model
+            )
+            result = result or self._EMPTY_ROLLOUT
         else:
             result, metrics = await loop.run_in_executor(self._session_pool, self._run_session, prompt, group_id)
         if metrics is not None:
@@ -222,12 +225,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         async def _close_live_sessions_on_stop() -> None:
             await stop_event.wait()
             if self._session_processes:
-                # The generate loop drains its in-flight sessions before stopping, and a session hung in a session
-                # process never answers: leave them unscorable, then stop the processes, which close their sessions
-                for future, _ in self._session_futures.values():
-                    if not future.done():
-                        future.set_result((None, None))
-                await asyncio.to_thread(self._stop_session_processes)
+                await asyncio.gather(*(asyncio.to_thread(proc.close) for proc in self._session_proxies))
                 return
 
             def _close(session):
@@ -248,101 +246,18 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             stop_event.set()
             await close_task
             await asyncio.to_thread(self._session_pool.shutdown, wait=True)
+            for manager in self._session_managers:
+                await asyncio.to_thread(manager.shutdown)
 
     def _start_session_processes(self) -> None:
-        ctx = mp.get_context("spawn")
+        # The rollout process is a daemon, and a daemon can't start processes
         mp.current_process().daemon = False
         state = (self._factory, self._rollout_reward_fn, self._limits, self.lora_name)
-        self._session_results = ctx.Queue()
-        self._session_tasks = [ctx.Queue() for _ in range(self._session_processes)]
-        self._session_procs = [
-            ctx.Process(
-                target=_session_process_main,
-                args=(state, tasks, self._session_results),
-                name=f"harness-session-proc-{i}",
-                daemon=True,
-            )
-            for i, tasks in enumerate(self._session_tasks)
-        ]
-        for process in self._session_procs:
-            process.start()
-        self._session_futures: dict[int, tuple[asyncio.Future, int]] = {}
-        self._session_load = [0] * self._session_processes
-        self._session_task_ids = itertools.count()
-        self._dispatch_group = (None, 0)
-        self._session_reader = threading.Thread(
-            target=self._read_session_results, name="harness-session-results", daemon=True
-        )
-        self._session_reader.start()
-
-    def _stop_session_processes(self) -> None:
-        for tasks in self._session_tasks:
-            tasks.put(None)
-        # One shared deadline: the trainer kills this process if it is not gone within 15 s, which would orphan the
-        # session processes not yet stopped
-        deadline = time.monotonic() + 10
-        for process in self._session_procs:
-            process.join(timeout=max(0, deadline - time.monotonic()))
-        for process in self._session_procs:
-            if process.is_alive():
-                process.kill()
-                process.join()
-        self._session_results.put(None)
-        self._session_reader.join()
-
-    def _read_session_results(self) -> None:
-        while True:
-            try:
-                item = self._session_results.get(timeout=1.0)
-            except queue.Empty:
-                item = ()
-            if item is None:
-                return
-            if item:
-                self._loop.call_soon_threadsafe(self._resolve_session, *item)
-            for process in self._session_procs:
-                if process.exitcode not in (None, 0):
-                    error = RuntimeError(
-                        f"Harness session process {process.name} (pid {process.pid}) exited with code "
-                        f"{process.exitcode}."
-                    )
-                    self._loop.call_soon_threadsafe(self._fail_sessions, error)
-
-    def _resolve_session(self, task_id: int, payload, metrics) -> None:
-        future, index = self._session_futures.pop(task_id)
-        self._session_load[index] -= 1
-        if not future.done():
-            future.set_result((payload, metrics))
-
-    def _fail_sessions(self, error: Exception) -> None:
-        for future, _ in self._session_futures.values():
-            if not future.done():
-                future.set_exception(error)
-
-    async def _run_session_in_process(self, prompt, group_id):
-        """Run a session in the least-loaded session process; every session of a group goes to the same one."""
-        if self._stop_event.is_set():
-            return self._EMPTY_ROLLOUT, None
-        if group_id != self._dispatch_group[0]:
-            self._dispatch_group = (group_id, min(range(self._session_processes), key=self._session_load.__getitem__))
-        index = self._dispatch_group[1]
-        task_id = next(self._session_task_ids)
-        future = asyncio.get_running_loop().create_future()
-        self._session_futures[task_id] = (future, index)
-        self._session_load[index] += 1
-        self._session_tasks[index].put((task_id, prompt, group_id, self._request_model))
-        payload, metrics = await future
-        if payload is None:
-            return self._EMPTY_ROLLOUT, metrics
-        if isinstance(payload, str):
-            raise RuntimeError(f"Harness session process failed:\n{payload}")
-        turns = [
-            TurnRecord(
-                t.prompt_ids.tolist(), t.output_ids.tolist(), t.output_log_probs.tolist(), t.output_mask.tolist()
-            )
-            for t in payload.turns
-        ]
-        return dataclasses.replace(payload, completion_ids=payload.completion_ids.tolist(), turns=turns), metrics
+        self._session_managers = [_SessionManager(ctx=mp.get_context("spawn")) for _ in range(self._session_processes)]
+        for manager in self._session_managers:
+            manager.start()
+        self._session_proxies = [manager.SessionProcess(*state) for manager in self._session_managers]
+        self._session_procs = itertools.cycle(self._session_proxies)
 
     def _run_session(self, prompt, group_id=0):
         """Return a rollout and its metrics from a pool thread.
@@ -488,12 +403,16 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
 
 
 class _SessionProcess:
-    """The state `_HarnessRolloutLoop._run_session` reads, rebuilt in each session process."""
+    """The state `_HarnessRolloutLoop._run_session` reads, rebuilt in a session process. The process's manager server
+    runs each call on the thread of its connection, so the sessions of one process run concurrently."""
 
     _EMPTY_ROLLOUT = _HarnessRolloutLoop._EMPTY_ROLLOUT
     _run_session = _HarnessRolloutLoop._run_session
 
     def __init__(self, factory, rollout_reward_fn, limits, lora_name):
+        from accelerate.state import PartialState
+
+        PartialState()
         self._factory = factory
         self._rollout_reward_fn = rollout_reward_fn
         self._limits = limits
@@ -502,65 +421,47 @@ class _SessionProcess:
         self._request_model = None
         self._live_sessions: set = set()
         self._stop_event = threading.Event()
+        threading.Thread(target=self._close_when_orphaned, daemon=True).start()
 
-    def run(self, results, task_id, prompt, group_id, request_model) -> None:
-        """Run one session and put on `results` its training rows as one turn each, not its turns: each turn repeats
-        the history. A row's turn prompts with the row up to its first trained token, so the rollout loop rebuilds the
-        same rows."""
-        try:
-            self._request_model = request_model
-            rollout, metrics = self._run_session(prompt, group_id)
-            if rollout is self._EMPTY_ROLLOUT:
-                payload = None
-            else:
-                turns = []
-                for seq in _chain_to_sequences(rollout)[0]:
-                    ids = np.asarray(seq.input_ids, dtype=np.int32)
-                    mask = np.asarray(seq.completion_mask, dtype=np.int8)
-                    logps = np.asarray(seq.old_log_probs, dtype=np.float32)
-                    start = int(mask.argmax())
-                    turns.append(TurnRecord(ids[:start], ids[start:], logps[start:], mask[start:]))
-                payload = dataclasses.replace(
-                    rollout, completion_ids=np.asarray(rollout.completion_ids, dtype=np.int32), turns=turns
-                )
-        except Exception:
-            payload, metrics = traceback.format_exc(), None
-        results.put((task_id, payload, metrics))
+    def run(self, prompt, group_id, request_model):
+        """Run one session. Return its training rows as one turn each, not its turns, which repeat the history: a
+        row's turn prompts with the row up to its first trained token, so the rollout loop rebuilds the same rows."""
+        self._request_model = request_model
+        rollout, metrics = self._run_session(prompt, group_id)
+        if rollout is self._EMPTY_ROLLOUT:
+            return None, metrics
+        turns = []
+        for seq in _chain_to_sequences(rollout)[0]:
+            start = seq.completion_mask.index(1)
+            ids, mask, logps = seq.input_ids, seq.completion_mask, seq.old_log_probs
+            turns.append(TurnRecord(ids[:start], ids[start:], logps[start:], mask[start:]))
+        return dataclasses.replace(rollout, turns=turns), metrics
+
+    def close(self) -> None:
+        """Close the live sessions and run no new ones."""
+        self._stop_event.set()
+
+        def _close(session):
+            try:
+                session.close()
+            except Exception:
+                logger.warning("closing in-flight harness session on stop failed", exc_info=True)
+
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(_close, list(self._live_sessions)))
+
+    def _close_when_orphaned(self) -> None:
+        while mp.parent_process().is_alive():
+            time.sleep(1)
+        self.close()
+        os._exit(0)
 
 
-def _session_process_main(state, tasks, results) -> None:
-    """Run each session put on `tasks` on its own thread, until `None` or until the rollout process is gone."""
-    from accelerate.state import PartialState
+class _SessionManager(BaseManager):
+    pass
 
-    PartialState()
-    session_process = _SessionProcess(*state)
-    parent = mp.parent_process()
-    while True:
-        try:
-            task = tasks.get(timeout=1.0)
-        except queue.Empty:
-            if parent.is_alive():
-                continue
-            break
-        if task is None:
-            break
-        # Daemon: a session stuck in an agent step or a sandbox call must not keep this process alive at exit
-        threading.Thread(target=session_process.run, args=(results, *task), daemon=True).start()
-    session_process._stop_event.set()
 
-    def _close(session):
-        try:
-            session.close()
-        except Exception:
-            logger.warning("closing in-flight harness session on stop failed", exc_info=True)
-
-    sessions = list(session_process._live_sessions)
-    closers = [threading.Thread(target=_close, args=(session,), daemon=True) for session in sessions]
-    for closer in closers:
-        closer.start()
-    deadline = time.monotonic() + 5
-    for closer in closers:
-        closer.join(timeout=max(0, deadline - time.monotonic()))
+_SessionManager.register("SessionProcess", _SessionProcess)
 
 
 def _turns_from_training_trace(trace: TrainingTrace) -> list[TurnRecord]:
@@ -662,9 +563,8 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
         session_processes (`int`, *optional*, defaults to `0`):
             Number of processes that run the sessions, each session on a thread of its process, so the sessions' Python
             work is spread over that many cores instead of one. Each process sends back the rollout's training rows as
-            one turn each, not its turns, so `rollout/turns_mean` counts rows. All sessions of a group run in the same
-            process. If `0`, the sessions run on threads of the rollout process. Needs an agent-owned loop (no
-            `harness_adapter`).
+            one turn each, not its turns, so `rollout/turns_mean` counts rows. If `0`, the sessions run on threads of
+            the rollout process. Needs an agent-owned loop (no `harness_adapter`).
     """
 
     loop_cls = _HarnessRolloutLoop
