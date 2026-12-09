@@ -18,13 +18,14 @@
 
 import argparse
 import os
-import re
 import tempfile
+import tomllib
 from pathlib import Path
 
 import torch
 from huggingface_hub import CommitOperationAdd, HfApi, ModelCard
 from huggingface_hub.errors import NotASafetensorsRepoError
+from packaging.requirements import Requirement
 from packaging.version import Version
 from safetensors import safe_open
 from torch import nn
@@ -53,11 +54,11 @@ api = HfApi()
 
 def _transformers_floor_from_pyproject():
     """Read the `transformers>=X.Y.Z` floor from the repo's pyproject.toml."""
-    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
-    match = re.search(r'"transformers>=([^",]+)', pyproject.read_text(encoding="utf-8"))
-    if match is None:
-        raise RuntimeError(f"Could not find a `transformers>=` bound in {pyproject}")
-    return match.group(1)
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
+    requirement = next(
+        Requirement(dep) for dep in pyproject["project"]["dependencies"] if Requirement(dep).name == "transformers"
+    )
+    return next(spec.version for spec in requirement.specifier if spec.operator == ">=")
 
 
 def check_transformers_version(expected_version=None):
