@@ -845,14 +845,17 @@ class SFTTrainer(_BaseTrainer):
                 "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
                 "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
             )
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
-        # transformers 5.24.0 on, loading them with Flash Attention raises
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
-            and Version(transformers.__version__) < Version("5.24.0")
-            and model.config.model_type
-            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
             and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
         ):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
@@ -1432,6 +1435,7 @@ class SFTTrainer(_BaseTrainer):
                 def tokenize_fn(example, processing_class, dataset_text_field, assistant_only_loss, chat_template):
                     tools = example.get("tools")
                     tools = json.loads(tools) if isinstance(tools, str) else tools
+                    tools = tools or None  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
                     apply_chat_template_kwargs = {
                         "chat_template": chat_template,
                         "tools": tools,

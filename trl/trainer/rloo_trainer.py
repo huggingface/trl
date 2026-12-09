@@ -75,6 +75,7 @@ from .utils import (
     nanmin,
     nanstd,
     pad,
+    permute_sequence_dict,
     print_prompt_completions_sample,
     redact_secrets,
     repeat_iterable_dataset,
@@ -340,14 +341,17 @@ class RLOOTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
-        # transformers 5.24.0 on, loading them with Flash Attention raises
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
-            and Version(transformers.__version__) < Version("5.24.0")
-            and model.config.model_type
-            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
             and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
         ):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
@@ -593,6 +597,8 @@ class RLOOTrainer(_BaseTrainer):
                 # The reward model computes the reward for the latest non-padded token in the input sequence.
                 # So it's important to set the pad token ID to the padding token ID of the processing class.
                 reward_func.config.get_text_config().pad_token_id = reward_processing_class.pad_token_id
+                # The reward model only scores, so it doesn't need a KV cache
+                reward_func.config.get_text_config().use_cache = False
                 reward_processing_classes[i] = reward_processing_class
 
         self.reward_processing_classes = reward_processing_classes
@@ -1210,8 +1216,40 @@ class RLOOTrainer(_BaseTrainer):
                 generation_batch = self._generate_and_score_completions(generation_batch)
                 generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
+                # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
+                # holds similar lengths, so the trim below drops most of its padding. Rows only move between batches
+                # that train in the same optimizer step on every iteration over the buffer, so each optimizer step
+                # still trains on the same rows. Batch `b` trains at micro-step `start + i * steps_per_generation + b`
+                # on iteration `i`: two batches get the same sum of optimizer steps only when they share all of them,
+                # since a later batch never trains in an earlier optimizer step
+                lengths = generation_batch["completion_mask"].sum(dim=1)
+                batch_index = (
+                    torch.arange(len(lengths), device=lengths.device) // self.args.per_device_train_batch_size
+                )
+                start = self._step - self._step % generate_every
+                steps = sum(
+                    (start + i * self.args.steps_per_generation + batch_index) // self.args.gradient_accumulation_steps
+                    for i in range(self.num_iterations)
+                )
+                keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
+                generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
                 generation_batches = split_tensor_dict(generation_batch, self.args.steps_per_generation)
                 self._buffered_inputs = [unsplit_pixel_values_by_grid(batch) for batch in generation_batches]
+                # The generation batch is padded to its longest completion: drop each batch's trailing completion
+                # columns that are padding in all its rows, so that a batch is sized by its own longest completion
+                for batch in self._buffered_inputs:
+                    used = batch["completion_mask"].any(dim=0).nonzero()
+                    length = int(used[-1]) + 1 if len(used) else 1
+                    if self.pad_to_multiple_of is not None:
+                        length = -(-length // self.pad_to_multiple_of) * self.pad_to_multiple_of
+                    excess = batch["completion_ids"].size(1) - length
+                    if excess > 0:
+                        for key in ("completion_ids", "completion_mask"):
+                            if key in batch:
+                                batch[key] = batch[key][:, :length]
+                        for key in ("token_type_ids", "mm_token_type_ids"):  # span the prompt and the completion
+                            if key in batch:
+                                batch[key] = batch[key][:, :-excess]
             inputs = self._buffered_inputs[self._step % self.args.steps_per_generation]
         else:
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
@@ -1372,6 +1410,7 @@ class RLOOTrainer(_BaseTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
                 **self.chat_template_kwargs,
             )
@@ -1386,7 +1425,8 @@ class RLOOTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
-            prompt_ids = self.processing_class(text=prompts)["input_ids"]
+            # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields

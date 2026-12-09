@@ -74,7 +74,10 @@ from trl.chat_template_utils import (
     lfm2_v3_chat_template,
     llama3_1_v2_chat_template,
     mistral_large_4_v2_chat_template,
+    mistral_medium_3_5_chat_template,
     mistral_medium_3_5_v2_chat_template,
+    mistral_v2_chat_template,
+    mistral_v3_chat_template,
     muse_glimmer_chat_template,
     muse_glimmer_v2_chat_template,
     muse_spark_v2_chat_template,
@@ -91,6 +94,7 @@ from trl.chat_template_utils import (
     phi4_mini_reasoning_chat_template,
     qwen2_5_base_chat_template,
     qwen2_5_v2_chat_template,
+    qwen2_base_chat_template,
     qwen3_6_chat_template,
     qwen3_6_v2_chat_template,
     qwen3_8_chat_template,
@@ -1136,14 +1140,7 @@ class TestSupportsToolCalling:
                     reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
@@ -1331,6 +1328,9 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+            pytest.param(
+                ("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"
+            ),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
             pytest.param(
                 ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
@@ -1794,22 +1794,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 ),
             ],
         ),
-        pytest.param(
-            "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-            id="glm4-moe",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
-        pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template),
-            id="glm4.7",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template), id="glm4.7"),
         pytest.param(
             ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_chat_template),
             id="glm5",
@@ -1945,6 +1931,10 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
         ),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+        pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
+        pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
@@ -1970,6 +1960,17 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(
             "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
             id="mistral3",
+            marks=[
+                require_vision,
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ],
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Mistral3ForConditionalGeneration", mistral_medium_3_5_chat_template),
+            id="mistral3-v1",
             marks=[
                 require_vision,
                 pytest.mark.skipif(
@@ -2111,6 +2112,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             ("trl-internal-testing/tiny-Phi3ForCausalLM-3", phi4_mini_reasoning_chat_template),
             id="phi4-mini-reasoning",
         ),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
+        pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM", qwen2_base_chat_template), id="qwen2-base"),
         pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl", marks=require_vision),
         pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
         pytest.param(

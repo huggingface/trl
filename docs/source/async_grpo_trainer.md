@@ -128,7 +128,7 @@ $$
 
 where  \\( \epsilon_{\text{low}} \\) is `epsilon` and  \\( \epsilon_{\text{high}} \\) is `epsilon_high`.
 
-In both cases, the loss is normalized by the number of trained tokens in the micro-batch, counted across all processes, and averaged over the `gradient_accumulation_steps` micro-batches of a step.
+In both cases, the loss is normalized by the number of trained tokens in the whole optimizer step, counted across all processes and all its `gradient_accumulation_steps` micro-batches, so every trained token of a step weighs the same.
 
 ## Logged metrics
 
@@ -272,6 +272,8 @@ VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> 
 - `--api-server-count 8` keeps the top log-probabilities that score centering requests cheap to serve (see the warnings below).
 - `--max-model-len` is the maximum total sequence length (prompt and completion) you expect. A lower value reduces GPU memory usage on the server, freeing more memory for the KV cache and increasing throughput. A good starting point is the prompt length plus `max_completion_length` from your config. With tools, every turn adds up to `max_completion_length` tokens plus the tool results, so set it to the longest conversation you expect. If a turn's prompt plus `max_completion_length` is longer than `--max-model-len`, the server rejects the request and the run stops with the server's error. With `top_k` or `top_p`, the server instead stops that turn when it reaches `--max-model-len`, and only rejects a prompt that is already that long. It is also the default `token_budget`.
 
+Some models hold large weights that training never changes, such as the 41 GB n-gram table of Qwen4. Start the server with `--sleep-preserve-parameter-names '<pattern>'` (vLLM 0.32 or later) and it keeps its own copy of the weights whose name matches, which the trainer then leaves out of every weight sync. vLLM matches the pattern against its weight names and the trainer against the checkpoint's, so pick one that matches both, such as `'*.ple_embedding.*'` for Qwen4. On Qwen4-35B-A3B, this takes a weight sync from 22.6 s to 1.75 s.
+
 > [!WARNING]
 > Make sure that the server is using different GPUs than the trainer, otherwise you may run into NCCL errors. You can specify the GPUs to use with the `CUDA_VISIBLE_DEVICES` environment variable.
 
@@ -392,7 +394,7 @@ A few consequences:
 - **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
 - **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
-- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.26.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path.
+- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.26.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path, and their attention runs a Triton kernel over the keys each query selects.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 
