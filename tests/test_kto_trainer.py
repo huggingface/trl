@@ -311,14 +311,7 @@ class TestKTOTrainer(TrlTestCase):
         "model_id",
         [
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",
@@ -1819,6 +1812,14 @@ class TestKTOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+                id="gemma4-unified",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -1849,6 +1850,22 @@ class TestKTOTrainerVLM(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
+            pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                id="mistral-large4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
                 id="muse-glimmer",
@@ -1942,16 +1959,20 @@ class TestKTOTrainerVLM(TrlTestCase):
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
-            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
-            # gradient. Assert it stays frozen.
+            # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
+            # reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
                 model_id
                 in (
                     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 )
                 and ".indexer." in n
             ):
+                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+            # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"

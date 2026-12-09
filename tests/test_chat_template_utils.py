@@ -76,6 +76,7 @@ from trl.chat_template_utils import (
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_chat_template,
     mistral_medium_3_5_v2_chat_template,
+    mistral_v2_chat_template,
     muse_glimmer_chat_template,
     muse_glimmer_v2_chat_template,
     muse_spark_v2_chat_template,
@@ -1138,14 +1139,7 @@ class TestSupportsToolCalling:
                     reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
@@ -1796,22 +1790,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 ),
             ],
         ),
-        pytest.param(
-            "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-            id="glm4-moe",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
-        pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template),
-            id="glm4.7",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template), id="glm4.7"),
         pytest.param(
             ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_chat_template),
             id="glm5",
@@ -1947,6 +1927,9 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
         ),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+        pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
