@@ -22,6 +22,7 @@ jobs:
   trl:
     permissions:
       contents: read
+      id-token: write  # lets the job request an OIDC token for the trusted publisher
     name: "Build and push TRL Docker image"
     runs-on:
       group: aws-general-8-plus
@@ -43,6 +44,16 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
+      - name: Install Hugging Face CLI
+        run: |
+          curl -LsSf https://hf.co/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Login to Hugging Face
+        env:
+          HF_OIDC_RESOURCE: containers/huggingface/trl
+        run: hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
+
       - name: Build and Push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -53,6 +64,8 @@ jobs:
           tags: |
             huggingface/trl:${{ env.VERSION }}
             huggingface/trl
+            cr.hf.co/huggingface/trl:${{ env.VERSION }}
+            cr.hf.co/huggingface/trl:latest
 
       - name: Post to Slack
         if: always()
