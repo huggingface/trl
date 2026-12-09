@@ -15,6 +15,7 @@
 # Python < 3.14 evaluates annotations at definition time, and `tl` (for `tl.constexpr`) only exists with Triton
 from __future__ import annotations
 
+import contextlib
 import math
 from functools import partial
 
@@ -45,6 +46,10 @@ def _jit(fn):
 
 # Read once at import: Dynamo warns when it traces a call to the `lru_cache`-wrapped `is_triton_available`
 _TRITON_AVAILABLE = is_triton_available()
+
+
+def _device_ctx(device: torch.device):
+    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
 
 
 def _use_triton(device: torch.device) -> bool:
@@ -563,33 +568,34 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     chunk.copy_(torch.where(in_tile, z, chunk))
                 # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                 fold = partial(_forward_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _forward_tile
-                fold(
-                    tile,
-                    tile.stride(0),
-                    targets[token_start:token_end],
-                    running_max[token_start:token_end],
-                    sum_exp[token_start:token_end],
-                    other_sum_exp[token_start:token_end],
-                    support_other_sum_exp[token_start:token_end],
-                    x_sum_exp[token_start:token_end],
-                    sq_sum_exp[token_start:token_end],
-                    z_sum[token_start:token_end],
-                    max_before_target[token_start:token_end],
-                    target_logit[token_start:token_end],
-                    support_mask,
-                    support_mask.stride(0),
-                    support_sum_exp[token_start:token_end],
-                    support_max[token_start:token_end],
-                    score_max[token_start:token_end],
-                    score_sum[token_start:token_end],
-                    score_argmax[token_start:token_end],
-                    start,
-                    end - start,
-                    BLOCK_SIZE=_BLOCK_SIZE,
-                    HAS_SCORE=score_ids is not None,
-                    **output_flags,
-                    **kernel_args,
-                )
+                with _device_ctx(device):
+                    fold(
+                        tile,
+                        tile.stride(0),
+                        targets[token_start:token_end],
+                        running_max[token_start:token_end],
+                        sum_exp[token_start:token_end],
+                        other_sum_exp[token_start:token_end],
+                        support_other_sum_exp[token_start:token_end],
+                        x_sum_exp[token_start:token_end],
+                        sq_sum_exp[token_start:token_end],
+                        z_sum[token_start:token_end],
+                        max_before_target[token_start:token_end],
+                        target_logit[token_start:token_end],
+                        support_mask,
+                        support_mask.stride(0),
+                        support_sum_exp[token_start:token_end],
+                        support_max[token_start:token_end],
+                        score_max[token_start:token_end],
+                        score_sum[token_start:token_end],
+                        score_argmax[token_start:token_end],
+                        start,
+                        end - start,
+                        BLOCK_SIZE=_BLOCK_SIZE,
+                        HAS_SCORE=score_ids is not None,
+                        **output_flags,
+                        **kernel_args,
+                    )
 
         log_z = running_max + torch.log(sum_exp)
         support_log_z = log_z if support_ids is None else support_max + torch.log(support_sum_exp)
@@ -655,7 +661,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         chunk_size = ctx.chunk_size
         needs_hidden_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
         N = hidden.shape[0]
-        with maybe_gather_lm_head_ctx(weight, bias):
+        with _device_ctx(hidden.device), maybe_gather_lm_head_ctx(weight, bias):
             vocab = weight.shape[0]
             # Always accumulate in fp32, even when the inputs are not
             grad_hidden = (
