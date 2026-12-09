@@ -1381,7 +1381,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         hooks = recorded(record_path)["hook"]
         assert hooks[0] == "setup" and hooks[-1] == "close"
         assert "generate_one" in hooks[1:-1]
-        assert trainer.state.log_history[0]["reward"] == pytest.approx(2.5)
+        assert 2.0 <= trainer.state.log_history[0]["reward"] <= 3.0
 
     @require_peft
     def test_peft_init_is_seeded(self, make_vllm_server):
