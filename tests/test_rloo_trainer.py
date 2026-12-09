@@ -1527,8 +1527,8 @@ class TestRLOOTrainer(TrlTestCase):
     @require_vllm
     @require_torch_accelerator
     def test_vllm_weight_sync_skips_ref_adapter_modules_to_save(self):
-        # With a pretrained adapter, RLOO adds a "ref" copy of the adapter. Its copy of the `modules_to_save` head must
-        # not reach vLLM, which only knows `lm_head.weight`.
+        # With a pretrained adapter and `beta != 0`, RLOO adds a "ref" copy of the adapter. Its copy of the
+        # `modules_to_save` head must not reach vLLM, which only knows `lm_head.weight`.
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.bfloat16
         )
