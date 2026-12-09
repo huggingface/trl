@@ -25,6 +25,7 @@ from huggingface_hub import snapshot_download
 from packaging.version import Version
 from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification
+from transformers.utils import is_triton_available
 
 from trl import (
     DistillationConfig,
@@ -42,6 +43,8 @@ from trl import (
     SFTConfig,
     SFTTrainer,
 )
+from trl.kernels import ChunkedLogProbFunction
+from trl.kernels.chunked_divergence import ChunkedDivergenceFunction
 from trl.trainer.utils import add_fused_lm_head
 
 from ..testing_utils import (
@@ -51,6 +54,11 @@ from ..testing_utils import (
     require_torch_multi_accelerator,
     require_triton,
 )
+
+
+if is_triton_available():
+    from trl.kernels import selective_log_softmax_and_entropy
+    from trl.kernels.sparse_attention import sparse_attention
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -669,10 +677,6 @@ class TestModelParallel:
     @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
     def test_triton_kernels_on_non_current_device(self, compiled):
         """Triton kernels launch on the input tensors' device even when device 0 is current."""
-        from trl.kernels import ChunkedLogProbFunction, selective_log_softmax_and_entropy
-        from trl.kernels.chunked_divergence import ChunkedDivergenceFunction
-        from trl.kernels.sparse_attention import sparse_attention
-
         device_type = torch.accelerator.current_accelerator().type
         device_mod = torch.get_device_module(device_type)
         device = torch.device(device_type, 1)
@@ -686,6 +690,10 @@ class TestModelParallel:
         teacher_hidden = torch.randn(32, 48, device=device, dtype=torch.bfloat16)
         teacher_weight = torch.randn(128, 48, device=device, dtype=torch.bfloat16)
         targets = torch.randint(128, (32,), device=device)
+        query = torch.randn(1, 4, 32, 64, device=device, dtype=torch.float32)
+        key = torch.randn(1, 2, 32, 64, device=device, dtype=torch.float32)
+        value = torch.randn(1, 2, 32, 64, device=device, dtype=torch.float32)
+        indices = torch.arange(32, device=device).view(1, 32, 1)
 
         def run_logprob_entropy(x):
             lp, ent = selective_log_softmax_and_entropy(x, index, temperature=0.8, row_mask=row_mask)
@@ -701,6 +709,9 @@ class TestModelParallel:
             )
             return div
 
+        def run_sparse_attention(x):
+            return sparse_attention(x, key, value, indices, 64**-0.5)
+
         def eval_with_grad(fn, x):
             x = x.detach().clone().requires_grad_(True)
             out = fn(x)
@@ -712,6 +723,8 @@ class TestModelParallel:
             (run_chunked_logprob, hidden, False),
             (run_chunked_divergence, hidden, False),
         ]
+        if not compiled:
+            cases.append((run_sparse_attention, query, False))
         for fn, x, fullgraph in cases:
             torch._dynamo.reset()
             with device_mod.device(1):
@@ -722,23 +735,6 @@ class TestModelParallel:
             assert out.device == device
             torch.testing.assert_close(out, expected_out)
             torch.testing.assert_close(grad, expected_grad)
-
-        if not compiled:
-            query = torch.randn(1, 4, 32, 64, device=device, dtype=torch.float32)
-            key = torch.randn(1, 2, 32, 64, device=device, dtype=torch.float32)
-            value = torch.randn(1, 2, 32, 64, device=device, dtype=torch.float32)
-            indices = torch.arange(32, device=device).view(1, 32, 1)
-            with device_mod.device(1):
-                ref_q = query.detach().clone().requires_grad_(True)
-                ref_out = sparse_attention(ref_q, key, value, indices, 64**-0.5)
-                ref_out.sum().backward()
-            with device_mod.device(0):
-                q = query.detach().clone().requires_grad_(True)
-                out = sparse_attention(q, key, value, indices, 64**-0.5)
-                out.sum().backward()
-            assert out.device == device
-            torch.testing.assert_close(out, ref_out)
-            torch.testing.assert_close(q.grad, ref_q.grad)
 
     def test_train_sft(self, tmp_path):
         """A model split across two devices trains, since `Trainer` doesn't wrap it in `nn.DataParallel`."""
