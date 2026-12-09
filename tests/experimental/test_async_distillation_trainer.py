@@ -28,11 +28,13 @@ import numpy as np
 import pytest
 import requests
 import torch
+import transformers
 from accelerate import PartialState
 from datasets import Dataset, load_dataset
+from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerControl
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, TrainerControl
 from transformers.testing_utils import torch_device
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
@@ -66,9 +68,6 @@ from ..testing_utils import TrlTestCase, is_ampere_or_newer, is_bf16_supported, 
 
 
 TEACHER_TOP_K = 4
-
-# The trainer loads the model with Flash Attention, which requires a `head_size` multiple of 8. Hence the `small-*`
-# model (`head_size=32`) below, rather than the usual `tiny-*` one (`head_size=2`).
 
 
 def _make_teacher_topk(
@@ -411,8 +410,8 @@ class TestPackingAwareBatching:
         assert collator.metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
         assert "batch/row_fill_frac" not in collator.metrics  # no budget passed, so nothing to fill
 
-        # The prompts behind this micro-batch, accumulated for `_EpochStopCallback` to count epochs with.
-        assert collator.prompts_trained == {7, 8}
+        # The prompts behind this micro-batch, recorded by the trainer once it is trained.
+        assert batch["global_prompt_ids"].tolist() == [[7, 8], [7, 8]]
 
     def test_collator_packs_teacher_id_per_token_for_mopd(self):
         # Packing concatenates samples from different teachers into one row, so compute_loss can only attribute a
@@ -484,7 +483,7 @@ class TestParseTeacherLogprobs:
 def _rollout_loop(**kwargs):
     # `_AsyncRolloutLoop.__init__` only sets up state (no vLLM or teacher connection happens here).
     tokenizer = kwargs.get("processing_class") or AutoTokenizer.from_pretrained(
-        "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+        "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
     )
     kwargs = {
         "model_name": "test",
@@ -654,7 +653,7 @@ class TestMultiTeacherRouting:
 
     def _run(self, teacher_server_urls, *teacher_ids, teacher_max_model_lens=None):
         """Score one row per `teacher_ids` entry (`None` = no `teacher_id` column) and return the requests sent."""
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/small-Qwen2ForCausalLM-2.5")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         loop = _scoring_loop(tokenizer, teacher_server_urls, teacher_max_model_lens)
         requests = []
 
@@ -691,7 +690,7 @@ class TestMultiTeacherRouting:
         assert [sample.teacher_id for sample in samples] == ["code", "math"]
 
     def test_only_the_student_request_is_salted_by_model_version(self):
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/small-Qwen2ForCausalLM-2.5")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         loop = _scoring_loop(tokenizer, ONE_TEACHER)
         loop._model_version_value.value = 3
         requests = []
@@ -1033,15 +1032,50 @@ class TestPerTeacherStats:
 )
 class TestAsyncDistillationTrainer(TrlTestCase):
     def test_init_minimal(self):
-        model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         AsyncDistillationTrainer(
             model=model_id,
             train_dataset=dataset,
         )
 
+    def test_init_stops_on_chat_template_end_of_turn_token(self):
+        # Gemma's generation config and tokenizer stop only on <eos> (1), not on the template's <end_of_turn> (#8566)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-GemmaForCausalLM",
+            train_dataset=dataset,
+        )
+        assert trainer.eos_token_ids == [1, 107]
+        assert trainer.model.generation_config.eos_token_id == [1, 107]
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    def test_init_vlm_refusing_flash_attention_over_images(self):
+        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+            train_dataset=dataset,
+        )
+        assert trainer.model.get_decoder().config._attn_implementation.startswith("kernels-community/")
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.11.0"),
+        reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+    )
+    def test_init_raises_when_the_model_does_not_support_flash_attention(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                train_dataset=dataset,
+            )
+
     def _train_one_step_and_save(self, fsdp=False):
-        model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
         training_args = AsyncDistillationConfig(
@@ -1084,9 +1118,11 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         ("model_id", "instantiated"),
         [
-            ("trl-internal-testing/small-Qwen2ForCausalLM-2.5", False),
-            ("trl-internal-testing/small-Qwen2ForCausalLM-2.5", True),  # an already instantiated model
-            ("trl-internal-testing/tiny-Qwen3MoeForCausalLM", False),  # MoE: the load-balancing loss is on
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
+            # an already instantiated model
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", True, id="qwen2.5-instantiated"),
+            # MoE: the load-balancing loss is on
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", False, id="qwen3-moe"),
         ],
     )
     def test_train(self, model_id, instantiated):
@@ -1132,8 +1168,113 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_train_vlm(self):
+        # Gemma3 refuses FlashAttention, which its language model takes instead (#8400)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,
+            teacher_top_k=TEACHER_TOP_K,
+            max_completion_length=8,
+            vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
+            token_budget=160,
+            logging_steps=1,
+            report_to="none",
+        )
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        language_model = trainer.model.get_decoder()
+        assert language_model.config._attn_implementation.startswith("kernels-community/")
+        previous_trainable_params = {n: param.clone() for n, param in language_model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for n, param in previous_trainable_params.items():
+            new_param = language_model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_train_vlm_text_only_data(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,
+            teacher_top_k=TEACHER_TOP_K,
+            max_completion_length=8,
+            vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
+            token_budget=160,
+            logging_steps=1,
+            report_to="none",
+            model_init_kwargs={"dtype": "float32"},
+        )
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed, except the frozen vision tower
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if n.startswith("model.visual"):
+                assert not new_param.requires_grad, f"Param {n} is trainable"
+                torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
+            else:
+                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_init_vlm_from_name(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert isinstance(trainer.model, transformers.Qwen3VLForConditionalGeneration)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_init_vlm_with_per_sub_config_attn_implementation(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        assert trainer.model.config.get_text_config()._attn_implementation == attn_implementation
+
     def test_router_aux_loss_coef_on_a_dense_model_raises(self):
-        model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         with pytest.raises(ValueError, match="not a Mixture-of-Experts model"):
             AsyncDistillationTrainer(
@@ -1145,8 +1286,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     def test_resume_from_checkpoint(self):
         # Checks that ignore_data_skip is True and that resume doesn't crash. The rollout-state file itself is
         # covered by TestRolloutStateCheckpoint.
-        # Qwen3 rather than the Qwen2.5 model the tests above use: that one has head_dim=2, which flash-attn rejects
-        # ("head_size should be a multiple of 8") on some of its kernels, and this test happens to select one of them.
         model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
@@ -1183,7 +1322,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         # Adapted from ServerDistillationTrainer's own `test_reverse_kl_finite_grad_with_ragged_batch`: a real
         # training run through the narrow top-1 + actual-token support path (including the beta==1.0 special case),
         # checking grad_norm/loss stay finite throughout, not just that training completes.
-        model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
         training_args = AsyncDistillationConfig(
@@ -1210,9 +1349,40 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             assert math.isfinite(record["grad_norm"]), f"grad_norm={record['grad_norm']} leaked -inf into backward"
             assert math.isfinite(record["loss"])
 
+    def test_loss_weighs_every_token_of_the_step_equally(self):
+        # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
+        # holding them all, rather than each micro-batch's mean weighing the same
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir, dtype="bfloat16", teacher_top_k=TEACHER_TOP_K, report_to="none"
+            ),
+            train_dataset=dataset,
+        )
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        batches = []
+        for length in (10, 30):
+            batch = collator([[[_rollout_sample(length)]]])
+            batches.append({key: value.to(trainer.accelerator.device) for key, value in batch.items()})
+
+        batches, num_items_in_batch = trainer.get_batch_samples(iter(batches), 2, trainer.accelerator.device)
+        counts = [batch["global_n_tokens"][0] for batch in batches]
+        assert num_items_in_batch == sum(counts)
+
+        trainer.model.eval()
+        with torch.no_grad():
+            step_loss = sum(
+                trainer.compute_loss(trainer.model, batch, num_items_in_batch=num_items_in_batch) for batch in batches
+            )
+            # Alone, each micro-batch is its own window: its loss is the mean over its tokens
+            means = [trainer.compute_loss(trainer.model, batch) for batch in batches]
+        expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
+        torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
+
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):
-    model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+    model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
     dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
     trainer = AsyncDistillationTrainer(
         model=model_id,
@@ -1313,6 +1483,27 @@ class TestRolloutStateCheckpoint(TrlTestCase):
 
         assert written_before_super == [True]
 
+    def test_resume_skips_prompts_trained_after_the_cursor(self):
+        # Rollouts finish out of order: prompt 2 was still generating while 3 and 4 trained. The resume restarts at
+        # prompt 2, so the worker must skip 3 and 4 instead of generating and training them again.
+        trainer = self._trainer_at_step_5({0, 1, 3, 4})
+        with patch.object(_BaseTrainer, "_save_checkpoint"):
+            trainer._save_checkpoint(trainer.model, None)
+
+        resumed = _checkpoint_trainer(self.tmp_dir)
+        with patch.object(_BaseTrainer, "_inner_training_loop", return_value=None):
+            resumed._inner_training_loop(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-5"))
+
+        loop_kwargs = resumed.rollout_worker._loop_kwargs
+        loop = _rollout_loop(
+            dataset=Dataset.from_dict({"prompt": [f"row_{i}" for i in range(10)]}),
+            dataset_start_index=loop_kwargs["dataset_start_index"],
+            trained_prompts=loop_kwargs["trained_prompts"],
+        )
+        rows = [row["prompt"] for _, row in itertools.islice(loop._repeat_iterator(), 3)]
+        assert rows == ["row_2", "row_5", "row_6"]
+        assert resumed._trained_prompts == {1, 2}
+
     def test_inner_training_loop_sets_dataset_start_index_from_file(self):
         checkpoint_dir = os.path.join(self.tmp_dir, "checkpoint-10")
         os.makedirs(checkpoint_dir)
@@ -1385,7 +1576,7 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
     does in production, and the assertions read what the server saw — `fake.loaded`, `fake.evicted`, `fake.paused`.
     """
 
-    model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"
+    model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
 
     def _lora_config(self, **kwargs):
         from peft import LoraConfig
@@ -1402,6 +1593,7 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
         data_parallel_size=1,
         weight_transfer=_StubWeightTransfer,
         rollout_worker=_StubRolloutWorker,
+        model=None,
         **config_kwargs,
     ):
         """Build a trainer against `fake`, configured to look like a server started with the given flags.
@@ -1431,7 +1623,10 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             patch.object(async_distillation_trainer_module, "AsyncRolloutWorker", rollout_worker),
         ):
             return AsyncDistillationTrainer(
-                model=self.model_id, args=args, train_dataset=dataset, peft_config=peft_config
+                model=self.model_id if model is None else model,
+                args=args,
+                train_dataset=dataset,
+                peft_config=peft_config,
             )
 
     def test_train_peft_config(self, fake_vllm):
@@ -1446,12 +1641,31 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             if "lora_" in name:
                 assert not torch.equal(param, new_param), f"Adapter parameter {name} has not changed."
             else:
-                # Base weights are frozen, but every sync merges the adapter in and unmerges it out, which is not
-                # bit-exact: the targeted `base_layer` weights drift by a float ulp. A gradient step at this
-                # learning rate would move them by orders of magnitude more.
-                torch.testing.assert_close(
-                    param, new_param, rtol=0, atol=1e-5, msg=f"Base parameter {name} has changed."
-                )
+                assert torch.equal(param, new_param), f"Base parameter {name} has changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_train_vlm_peft_model(self, fake_vllm):
+        from peft import get_peft_model
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", dtype="float32"
+        )
+        model = get_peft_model(model, self._lora_config())
+        trainer = self._build(fake_vllm, None, model=model)
+        previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for name, param in previous_params.items():
+            new_param = trainer.model.get_parameter(name)
+            if "lora_" in name:
+                assert not torch.equal(param, new_param), f"Adapter parameter {name} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {name} has changed."
 
     @pytest.mark.parametrize("target_modules", [["q_proj", "lm_head"], r".*_head$"])
     def test_lora_on_the_head_is_refused(self, fake_vllm, target_modules):
@@ -1574,34 +1788,45 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
         assert len(manifest["names"]) == len(manifest["shapes"]) == len(manifest["dtype_names"])
         assert manifest["names"] == [name for name, _ in _iter_vllm_named_params(trainer.model)]
 
-    def test_adapters_are_unmerged_when_the_send_raises(self, fake_vllm):
-        merged_during_send = []
+    def test_merged_sync_and_lora_bias_raises(self, fake_vllm):
+        # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which can't express a LoRA bias
+        with pytest.raises(ValueError, match="LoRA adapters without `lora_bias` only"):
+            self._build(fake_vllm, self._lora_config(lora_bias=True))
 
-        class _RaisingWeightTransfer(_StubWeightTransfer):
+    def test_merged_sync_sends_merged_lora_weights(self, fake_vllm):
+        from peft.tuners.lora import LoraLayer
+
+        sent = {}
+
+        class _RecordingWeightTransfer(_StubWeightTransfer):
             def send_weights(self, iterator):
-                merged_during_send.append(_any_adapter_merged(trainer.model))
-                raise RuntimeError("transfer blew up")
+                sent.update((name, tensor.clone()) for name, tensor in iterator)
 
-        trainer = self._build(fake_vllm, self._lora_config(), weight_transfer=_RaisingWeightTransfer)
-        with pytest.raises(RuntimeError, match="transfer blew up"):
-            trainer._sync_weight()
+        # Non-zero adapters, so that the merged weights differ from the base ones
+        trainer = self._build(
+            fake_vllm, self._lora_config(init_lora_weights=False), weight_transfer=_RecordingWeightTransfer
+        )
+        lora_layers = {
+            name.removeprefix("base_model.model.") + ".weight": module
+            for name, module in trainer.model.named_modules()
+            if isinstance(module, LoraLayer)
+        }
+        base_weights = {name: module.get_base_layer().weight.clone() for name, module in lora_layers.items()}
+        trainer._sync_weight()
 
-        # Leaving the adapter merged would silently train merged weights from the next step on.
-        assert merged_during_send == [True]
-        assert not _any_adapter_merged(trainer.model)
-
-
-def _any_adapter_merged(model) -> bool:
-    from peft.tuners.tuners_utils import BaseTunerLayer
-
-    return any(isinstance(module, BaseTunerLayer) and module.merged for module in model.modules())
+        for name, module in lora_layers.items():
+            # vLLM gets the base weight with the adapter merged in, and the training model keeps its base weight
+            expected = base_weights[name] + module.get_delta_weight("default")
+            assert torch.equal(sent[name], expected.to(sent[name].dtype)), name
+            assert torch.equal(module.get_base_layer().weight, base_weights[name]), name
 
 
 def _tensors_handed_to_producer(info, stream):
     """Return the tensors `send_weights` passes to the packed NCCL producer.
 
     The producer itself is replaced so the test does not open an NCCL group. `model_update_group` is set only so
-    `send_weights` does not return before touching the iterator.
+    `send_weights` does not return before touching the iterator, and the update info is set as `init_weight_transfer`
+    sets it for a server that preserves no weight.
     """
     # `send_weights` logs through accelerate, which raises until a state exists, even for a debug record.
     PartialState()
@@ -1620,6 +1845,8 @@ def _tensors_handed_to_producer(info, stream):
 
     client = WeightTransferClient(_Server(), info)
     client.model_update_group = object()
+    client._sent = [True] * len(info["names"])
+    client._update_info = info
     sent = []
 
     def capture_iterator(*, iterator, trainer_args):

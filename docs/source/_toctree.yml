@@ -59,8 +59,6 @@
 - sections:
   - local: deepspeed_integration
     title: DeepSpeed
-  - local: harbor
-    title: Harbor
   - local: kernels_hub
     title: Kernels Hub
   - local: openenv
@@ -103,9 +101,7 @@
 - sections:
   - local: experimental_overview
     title: Experimental Overview
-  - local: a2po_trainer # Sorted alphabetically
-    title: A2PO
-  - local: async_distillation_trainer
+  - local: async_distillation_trainer # Sorted alphabetically
     title: Async Distillation
   - local: bema_for_reference_model
     title: BEMA for Reference Model

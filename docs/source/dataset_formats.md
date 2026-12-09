@@ -120,7 +120,7 @@ preference_example = {
 }
 ```
 
-#### Tool Calling
+#### Tool calling
 
 Some chat templates support *tool calling*, which allows the model to interact with external functions—referred to as **tools**—during generation. This extends the conversational capabilities of the model by enabling it to output a `"tool_calls"` field instead of a standard `"content"` message whenever it decides to invoke a tool.
 
@@ -381,6 +381,7 @@ Choosing the right dataset type depends on the task you are working on and the s
 | Trainer | Expected dataset type |
 | --- | --- |
 | [`AsyncGRPOTrainer`] | [Prompt-only](#prompt-only) |
+| [`DistillationTrainer`] | [Prompt-only](#prompt-only) |
 | [`DPOTrainer`] | [Preference (explicit prompt recommended)](#preference) |
 | [`GRPOTrainer`] | [Prompt-only](#prompt-only) |
 | [`KTOTrainer`] | [Unpaired preference](#unpaired-preference) or [Preference (explicit prompt recommended)](#preference) |

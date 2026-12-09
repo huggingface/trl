@@ -10,6 +10,7 @@ on:
     paths:
       - ".github/workflows/chat_templates_check.yml"
       - "scripts/check_chat_templates.py"
+      - "trl/chat_template_utils.py"
       - "trl/chat_templates/**"
 
 env:
@@ -38,7 +39,7 @@ jobs:
           python-version: '3.13'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
           enable-cache: false
 
@@ -48,7 +49,7 @@ jobs:
       - name: Install dependencies
         run: |
           source .venv/bin/activate
-          uv pip install huggingface_hub
+          uv pip install ".[vlm]"
 
       - name: Check chat templates
         run: |
@@ -56,7 +57,7 @@ jobs:
           python scripts/check_chat_templates.py
 
       - name: Post to Slack
-        if: always() && github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && !cancelled()
         uses: ./.github/actions/post-slack
         with:
           slack_channel: ${{ env.CI_SLACK_CHANNEL }}

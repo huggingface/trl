@@ -110,7 +110,7 @@ $$
 where  \\(\text{clip}(\cdot, 1 - \epsilon, 1 + \epsilon) \\) ensures that updates do not deviate excessively from the reference policy by bounding the policy ratio between  \\( 1 - \epsilon \\) and  \\( 1 + \epsilon \\).
 When  \\( \mu = 1 \\) (default in TRL), the clipped surrogate objective simplifies to the original objective.
 
-#### Loss Types
+#### Loss types
 
 Several formulations of the objective have been proposed in the literature. Initially, the objective of GRPO was defined as follows:
 
@@ -192,6 +192,10 @@ While training and evaluating, we record the following metrics:
 - `sampling/importance_sampling_ratio/min`: The smallest importance sampling ratio used to correct the train-inference mismatch, **after** the constraint selected by `vllm_importance_sampling_mode` has been applied (clipped to `[C_min, C_max]` for `*_truncate` modes, set to zero for `*_mask` modes). Computed over completion tokens, or over sequences for the `sequence_*` modes. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
 - `sampling/importance_sampling_ratio/mean`: The average constrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
 - `sampling/importance_sampling_ratio/max`: The largest constrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/raw_importance_sampling_ratio/min`: The smallest importance sampling ratio, **before** the constraint selected by `vllm_importance_sampling_mode` has been applied. Computed over completion tokens, or over sequences for the `sequence_*` modes. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/raw_importance_sampling_ratio/mean`: The average unconstrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/raw_importance_sampling_ratio/max`: The largest unconstrained importance sampling ratio. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
+- `sampling/frac_modified_importance_sampling_ratio`: The fraction of importance sampling ratios modified by the constraint selected by `vllm_importance_sampling_mode`, i.e. those outside `[C_min, C_max]` (clipped for `*_truncate` modes, set to zero for `*_mask` modes). Computed over completion tokens, or over sequences for the `sequence_*` modes. Logged only when `use_vllm=True` and `vllm_importance_sampling_correction=True`.
 - `policy_loss`: The policy gradient loss value (before any entropy bonus). Logged when `entropy_coef` is nonzero or `use_adaptive_entropy=True`.
 - `entropy`: Average entropy of token predictions across generated completions. (If `mask_truncated_completions=True`, masked sequences tokens are excluded.)
 - `entropy_coef`: The current entropy regularization coefficient. Logged when `entropy_coef` is nonzero or `use_adaptive_entropy=True`. Updated once per optimizer step when `use_adaptive_entropy=True`.
@@ -240,10 +244,9 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
 1. **Start the vLLM server**:
 
    ```bash
-   VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+   VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
        --weight-transfer-config '{"backend": "nccl"}' \
-       --logprobs-mode processed_logprobs \
-       --max-logprobs -1
+       --logprobs-mode processed_logprobs
    ```
 
 2. **Enable server mode in your training script**:
@@ -278,7 +281,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
 For more information, see [Speeding up training with vLLM](speeding_up_training#vllm-for-fast-generation-in-online-methods).
 
 
-#### Dealing with the Training-Inference Mismatch
+#### Dealing with the training-inference mismatch
 While vLLM greatly accelerates inference, it also decouples the inference engine from the training engine. In theory these engines are mathematically identical, in practice however they can produce different outputs due to precision effects and hardware specific optimizations. This divergence reflects the different optimization objectives of the two systems. Inference engines aim to maximize sampling throughput, typically measured in tokens per second, while maintaining acceptable sampling fidelity. Training frameworks instead focus on numerical stability and precision for gradient computation, often using higher precision formats like FP32 for master weights and optimizer states. These differing priorities and constraints introduce an inevitable, albeit subtle, mismatch between training and inference.
 
 This mismatch leads to a biased gradient update which has been observed to destabilize training ([[1]](https://fengyao.notion.site/off-policy-rl)[[2]](https://yingru.notion.site/When-Speed-Kills-Stability-Demystifying-RL-Collapse-from-the-Training-Inference-Mismatch-271211a558b7808d8b12d403fd15edda)[[3]](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/#true-on-policy-rl)[[4]](https://huggingface.co/papers/2510.26788)[[5]](https://huggingface.co/papers/2510.18855)). For simplicity, consider the REINFORCE policy gradient:
@@ -337,7 +340,7 @@ training_args = GRPOConfig(
 
 For a full training example, see [`examples/grpo_continuous_batching/grpo_continuous_batching.py`](https://github.com/huggingface/trl/blob/main/examples/grpo_continuous_batching/grpo_continuous_batching.py).
 
-### GRPO at scale: train a 70B+ Model on multiple nodes
+### GRPO at scale: train a 70B+ model on multiple nodes
 
 When training large models like **Qwen2.5-72B**, you need several key optimizations to make the training efficient and scalable across multiple GPUs and nodes. These include:
 
@@ -370,10 +373,9 @@ srun --nodes=4 --ntasks=4 --nodelist="${NODELIST[@]:0:4}" torchrun \
      --server_ip $VLLM_NODE &
 
 # Run vLLM server on the 5th node (Group 2)
-srun --nodes=1 --ntasks=1 --nodelist="${NODELIST[4]}" env VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-72B --tensor-parallel-size 8 \
+srun --nodes=1 --ntasks=1 --nodelist="${NODELIST[4]}" env VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-72B --gpu-memory-utilization 0.9 --tensor-parallel-size 8 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1 &
+    --logprobs-mode processed_logprobs &
 
 wait
 ```
@@ -699,11 +701,11 @@ Typical language models have per-token entropies of 2–10 nats, so the default 
 
 When `use_adaptive_entropy=True`, the current entropy coefficient `entropy_coef` is saved alongside each checkpoint and restored on resume, so training is fully resumable.
 
-### Rapid Experimentation for GRPO
+### Rapid experimentation for GRPO
 
 RapidFire AI is an open-source experimentation engine that sits on top of TRL and lets you launch multiple GRPO configurations at once, even on a single GPU. Instead of trying configurations sequentially, RapidFire lets you **see all their learning curves earlier, stop underperforming runs, and clone promising ones with new settings in flight** without restarting. For more information, see [RapidFire AI Integration](rapidfire_integration).
 
-## Agent Training
+## Agent training
 
 GRPO supports **agent training**: the model calls tools during generation and learns from the outcome.
 
@@ -714,7 +716,7 @@ They compose — you can pass standalone `tools` alongside an `environment_facto
 
 ### Tools
 
-The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent:
+The `tools` argument expects a list of Python functions (sync or async) that define the tools available to the agent. The async tool calls of all the completions run concurrently, so a slow tool (a remote API, for example) costs its latency once per turn rather than once per completion:
 
 ```python
 from trl import GRPOTrainer
@@ -770,12 +772,18 @@ trainer = GRPOTrainer(
 )
 ```
 
+> [!WARNING]
+> Tools and environments run with the trainer's environment variables, and what they return becomes part of the completions. Don't give them credentials they don't need, and run code the model writes in a sandbox that doesn't hold your tokens. When completions are logged (`log_completions=True`), TRL replaces the values of environment variables named like credentials (`HF_TOKEN`, `*_API_KEY`, ...) and strings shaped like common tokens with `<REDACTED>` before they reach the console, Trackio, W&B, the completion files or the Hub. This is a safety net, not a guarantee: a secret that is split or encoded in the output is not caught.
+
 ### Environments
 
 You can also provide tools through `environment_factory`. In this mode, [`GRPOTrainer`] creates one environment instance per rollout and exposes the environment's public methods as tools.
 
 > [!IMPORTANT]
 > `environment_factory` requires `transformers>=5.2.0`.
+
+> [!NOTE]
+> The trainer keeps one environment instance per rollout in the generation batch, so `generation_batch_size` instances exist at once across processes, reused between batches. If each instance opens a session on a remote environment server (as with [OpenEnv](openenv)), that server must accept that many concurrent sessions. See [Server concurrency](openenv#server-concurrency).
 
 When you use an `environment_factory`, the environment owns the data: there is no external `train_dataset`. On each rollout, `reset()` produces the task — self-sampling from a corpus the environment holds, or generating a state procedurally — and returns the prompt. `max_steps` sets the training length. The following is a minimal example of an environment that self-samples a target and exposes an `increment` method (exposed as a tool).
 
@@ -937,7 +945,7 @@ trainer.train()
 
 The reward function still receives every example's environment through `reward_kwargs["environments"]`, so it can branch on the environment type (e.g. `isinstance(env, CodingEnv)`). Environment instances are reused across steps (reset between episodes), so an expensive `__init__` is paid once rather than every step. The `environment` field is consumed by the trainer and is **not** forwarded to `reset`.
 
-### Multimodal Tool Responses
+### Multimodal tool responses
 
 Tools can return images alongside text by returning a list of content blocks. This is useful for VLM agent training where the tool provides visual feedback (e.g., screenshots, plots, camera captures).
 
@@ -957,12 +965,14 @@ def take_screenshot() -> list:
 
 The returned images are automatically injected into the conversation and passed to the VLM for subsequent generation turns.
 
-### Supported Models
+### Supported models
 
 Tested with:
 
 - **Beam** — e.g., `reflection/Beam-1.0-501B-A23B`
-- [**DeepSeek-R1**](https://huggingface.co/collections/deepseek-ai/deepseek-r1) — e.g., `deepseek-ai/DeepSeek-R1`
+- [**DeepSeek-R1**](https://huggingface.co/collections/deepseek-ai/deepseek-r1) — e.g., `deepseek-ai/DeepSeek-R1` or `deepseek-ai/DeepSeek-R1-0528`
+- [**DeepSeek-V3.1**](https://huggingface.co/collections/deepseek-ai/deepseek-v31) — e.g., `deepseek-ai/DeepSeek-V3.1`
+- [**DeepSeek-V3.2**](https://huggingface.co/collections/deepseek-ai/deepseek-v32) — e.g., `deepseek-ai/DeepSeek-V3.2-Exp`
 - [**Gemma4**](https://huggingface.co/collections/google/gemma-4) — e.g., `google/gemma-4-E2B-it`
 - **GLM-4-MoE** ([4.5](https://huggingface.co/collections/zai-org/glm-45), [4.6](https://huggingface.co/collections/zai-org/glm-46) or [4.7](https://huggingface.co/collections/zai-org/glm-47)) — e.g., `zai-org/GLM-4.7`
 - [**GPT-OSS**](https://huggingface.co/collections/openai/gpt-oss) — e.g., `openai/gpt-oss-20b`
@@ -977,7 +987,7 @@ Tested with:
 > [!TIP]
 > Compatibility with all LLMs is not guaranteed. If you believe a model should be supported, feel free to open an issue on GitHub — or better yet, submit a pull request with the required changes.
 
-### Environment Integrations
+### Environment integrations
 
 All environments plug into the same `environment_factory` slot, so they are interchangeable at the TRL level — pick the one whose ecosystem fits your task:
 
@@ -985,13 +995,12 @@ All environments plug into the same `environment_factory` slot, so they are inte
 |---|---|---|
 | [OpenEnv](openenv) | The open environment standard (Gymnasium-style API, served over WebSocket or containerised execution), backed by Hugging Face and the community. | You're using a ready-made OpenEnv environment from the Hub, or defining your own against the open standard (e.g. Wordle, Sudoku, Catch). |
 | [OpenReward](openreward) | An integration with ORS-speaking environments (the [openreward.ai](https://openreward.ai) catalog or your own ORS server); tasks **and** rewards are served over HTTP. | You want to train against an ORS environment: the catalog (e.g. `Eigent/SETA`), one you self-host on your own infra, or a local server you're developing. |
-| [Harbor](harbor) | An integration with Harbor task suites: each task is an instruction, a real sandbox image (`docker`, `e2b`, ...), and an in-sandbox verifier. | You want to train against a Harbor task suite: a tree of tasks, each a self-contained sandbox plus verifier (e.g. a data-analysis agent that explores files in a sandbox and writes an answer a grader checks). |
 
-## Training Vision Language Models
+## Training vision language models
 
 GRPO supports training Vision-Language Models (VLMs) on multimodal datasets containing both text and images.
 
-### Supported Models
+### Supported models
 
 Tested with:
 
@@ -1004,7 +1013,7 @@ Tested with:
 > [!TIP]
 > Compatibility with all VLMs is not guaranteed. If you believe a model should be supported, feel free to open an issue on GitHub — or better yet, submit a pull request with the required changes.
 
-### Quick Start
+### Quick start
 
 Use [grpo\_vlm.py](https://github.com/huggingface/trl/blob/main/examples/grpo_visual_math/grpo_visual_math.py) to fine-tune a VLM. Example command for training on [`lmms-lab/multimodal-open-r1-8k-verified`](https://huggingface.co/datasets/lmms-lab/multimodal-open-r1-8k-verified):
 
@@ -1023,14 +1032,14 @@ torchrun --nproc_per_node 8 examples/grpo_visual_math/grpo_visual_math.py \
   --log_completions
 ```
 
-### Configuration Tips
+### Configuration tips
 
 - Use LoRA on vision-language projection layers
 - Enable 4-bit quantization to reduce memory usage
 - VLMs are memory-intensive — start with smaller batch sizes
 - Most models are compatible with vLLM (`server` and `colocate` modes)
 
-### Dataset Format
+### Dataset format
 
 Each training sample should include:
 

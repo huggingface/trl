@@ -19,10 +19,9 @@ pip install trl[vllm]
 First, start a vLLM server by running:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 Then, run the training script and pass `use_vllm=True` in the training arguments.
@@ -39,10 +38,9 @@ training_args = OnlineDPOConfig(..., use_vllm=True, vllm_mode="server")
 First, start a vLLM server by running:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 Then, run the training script and pass `use_vllm=True` in the training arguments.
@@ -61,10 +59,9 @@ You can customize the server configuration by passing additional arguments. For 
 > Set GPUs **0-3** for vLLM generation:  
 >
 > ```sh
-> CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+> CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
 >     --weight-transfer-config '{"backend": "nccl"}' \
->     --logprobs-mode processed_logprobs \
->     --max-logprobs -1
+>     --logprobs-mode processed_logprobs
 > ```  
 >
 > And GPUs **4-7** for training:
@@ -79,10 +76,9 @@ You can customize the server configuration by passing additional arguments. For 
 First, start a vLLM server by running:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 Then, run the training script and pass `use_vllm=True` in the training arguments.
@@ -101,10 +97,9 @@ You can customize the server configuration by passing additional arguments. For 
 > Set GPUs **0-3** for vLLM generation:
 >
 > ```sh
-> CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> \
+> CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
 >     --weight-transfer-config '{"backend": "nccl"}' \
->     --logprobs-mode processed_logprobs \
->     --max-logprobs -1
+>     --logprobs-mode processed_logprobs
 > ```  
 >
 > And GPUs **4-7** for training:
