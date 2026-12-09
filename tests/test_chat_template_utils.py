@@ -667,6 +667,36 @@ class TestAddResponseSchema:
         assert parse_response(tokenizer, response, prefix=prefix.input_ids, tools=[multiply]) == assistant
 
     @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(olmo3_instruct_chat_template, id="olmo3-instruct"),
+            pytest.param(olmo3_instruct_v2_chat_template, id="olmo3-instruct-v2"),
+            pytest.param(olmo3_instruct_v3_chat_template, id="olmo3-instruct-v3"),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_olmo3(self, chat_template):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Olmo3ForCausalLM")
+        tokenizer.chat_template = chat_template
+        tokenizer = add_response_schema(tokenizer)
+        arguments = {"city": "Paris (FR), France", "days": [1, 2], "options": {"unit": "a, b=c"}, "hourly": True}
+        tool_calls = [
+            {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
+            {"type": "function", "function": {"name": "get_weather", "arguments": arguments}},
+        ]
+        assistant = {"role": "assistant", "content": "Let me check.", "tool_calls": tool_calls}
+        messages = [{"role": "user", "content": "What is 3*4?"}, assistant]
+        prefix = tokenizer.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True
+        )
+        text = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=True)
+        response = text.input_ids[len(prefix.input_ids) :]
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids) == assistant
+
+    @pytest.mark.parametrize(
         "completion, expected",
         [
             pytest.param("12<｜end▁of▁sentence｜>", {"role": "assistant", "content": "12"}, id="content"),
@@ -3209,6 +3239,14 @@ class TestNamedChatTemplateVariants:
                 reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
             ),
         ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            id="olmo3-instruct",
+            marks=pytest.mark.skipif(
+                not _SUPPORTS_RESPONSE_TEMPLATE,
+                reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
         pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
         pytest.param(
@@ -3343,6 +3381,7 @@ class TestParseResponse:
             "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
             "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
             "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
             "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",

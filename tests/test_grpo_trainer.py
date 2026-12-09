@@ -48,6 +48,9 @@ from trl.chat_template_utils import (
     glm5_3_chat_template,
     glm5_3_v2_chat_template,
     glm5_chat_template,
+    olmo3_instruct_chat_template,
+    olmo3_instruct_v2_chat_template,
+    olmo3_instruct_v3_chat_template,
 )
 from trl.generation.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
@@ -4138,6 +4141,65 @@ class TestGRPOTrainer(TrlTestCase):
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(olmo3_instruct_chat_template, id="olmo3-instruct"),
+            pytest.param(olmo3_instruct_v2_chat_template, id="olmo3-instruct-v2"),
+            pytest.param(olmo3_instruct_v3_chat_template, id="olmo3-instruct-v3"),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    @require_response_parsing
+    def test_train_with_tools_olmo3(self, chat_template):
+        # OLMo 3 writes Python-style calls in `<function_calls>` and renders the tool result as the `environment` role
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Olmo3ForCausalLM")
+        tokenizer.chat_template = chat_template
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Olmo3ForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=tokenizer,
+            tools=[multiply_tool],
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                "<function_calls>multiply_tool(a=3, b=4)</function_calls><|im_end|>",
+                "I don't know any tool<|im_end|>",
+            ],
+            tool_response_marker="<|im_start|>environment\n",
+        )
+
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
