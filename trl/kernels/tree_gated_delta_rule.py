@@ -1490,7 +1490,7 @@ def chunk_fwd_kernel_o(
     # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
     prune_configs_by={
         "early_config_prune": lambda configs, nargs, **kwargs: [
-            c for c in configs if kwargs["BK"] * kwargs["BV"] <= 4096 * c.num_warps
+            c for c in configs if kwargs["BK"] < 64 or c.num_warps >= 4
         ]
     },
 )

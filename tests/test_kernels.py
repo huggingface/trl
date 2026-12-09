@@ -19,7 +19,9 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+import transformers
 from accelerate import PartialState
+from packaging.version import Version
 from transformers.testing_utils import torch_device
 from transformers.utils import is_triton_available
 
@@ -902,6 +904,10 @@ class TestSparseAttention:
 
 @require_triton
 @pytest.mark.skipif(torch.version.cuda is None, reason="reads the stack limit through the CUDA driver API")
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.15.0"),
+    reason="Tree packing of gated DeltaNet layers requires transformers>=5.15.0",
+)
 class TestTreeGatedDeltaRule:
     def test_autotune_keeps_cuda_stack_limit(self, monkeypatch):
         # A config that spills registers raises the CUDA stack limit, which the driver keeps for the whole process (#8832)
