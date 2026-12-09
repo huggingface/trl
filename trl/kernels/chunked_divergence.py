@@ -598,6 +598,9 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
     Following https://huggingface.co/papers/2610.31642, normalization excludes one maximum and a second pass centers
     student-teacher logit differences before using log1p/expm1. This preserves small gradients near teacher agreement
     and at high confidence, while keeping memory bounded by the projection tiles.
+
+    With `vocab_size`, only the first `vocab_size` rows of both heads are scored, for heads padded beyond the
+    vocabulary.
     """
 
     @staticmethod
@@ -615,6 +618,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         student_final_logit_softcapping: float | None = None,
         teacher_logit_scale: float = 1.0,
         teacher_final_logit_softcapping: float | None = None,
+        vocab_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
         device = student_hidden.device
@@ -650,7 +654,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
             maybe_gather_lm_head_ctx(student_weight, student_bias),
             maybe_gather_lm_head_ctx(teacher_weight, teacher_bias),
         ):
-            vocab = student_weight.shape[0]
+            vocab = student_weight.shape[0] if vocab_size is None else vocab_size
             for token_start in range(0, N, TOKEN_CHUNK_SIZE):
                 token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
                 n = token_end - token_start
@@ -782,6 +786,7 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         ctx.log_betas = log_beta, log1m_beta
         ctx.mode = 0 if beta == 0.0 else 1 if beta == 1.0 else 2
         ctx.kernel_args = kernel_args
+        ctx.vocab = vocab
         ctx.mark_non_differentiable(entropy)
         return divergence, entropy
 
@@ -807,13 +812,13 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
         N = student_hidden.shape[0]
         grad_hidden = grad_weight = grad_bias = None
         if grad_divergence is None:
-            return (None,) * 12
+            return (None,) * 13
         grad_divergence = grad_divergence.float().contiguous()
         with (
             maybe_gather_lm_head_ctx(student_weight, student_bias),
             maybe_gather_lm_head_ctx(teacher_weight, teacher_bias),
         ):
-            vocab = student_weight.shape[0]
+            vocab = ctx.vocab
             # Always accumulate in fp32, even when the inputs are not
             if needs_hidden_grad:
                 grad_hidden = torch.zeros(student_hidden.shape, device=student_hidden.device, dtype=torch.float32)
@@ -872,5 +877,5 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
             grad_hidden.to(student_hidden.dtype) if grad_hidden is not None else None,
             grad_weight.to(student_weight.dtype) if grad_weight is not None else None,
             grad_bias.to(student_bias.dtype) if grad_bias is not None else None,
-            *(None,) * 9,
+            *(None,) * 10,
         )
