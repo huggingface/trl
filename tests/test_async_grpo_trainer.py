@@ -4503,7 +4503,7 @@ class TestTreeIndexedAttention(TrlTestCase):
         # Each token's path as packed positions, from its root to itself
         token_paths = []
         for segment in range(len(paths.parents)):
-            path = paths.kv_index[paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
+            path = tree["tree_kv_index"][paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
             own = int(paths.cu_q[segment + 1] - paths.cu_q[segment])
             token_paths += [path[: len(path) - own + k + 1] for k in range(own)]
         return batch["input_ids"][:, : paths.n_tokens], tree, token_paths

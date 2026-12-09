@@ -363,7 +363,7 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
         "tree_paths": TreePaths(
             row["tree_cu_seqlens_q"][: n_segments + 1],
             row["tree_segment_parents"][:n_segments],
-            row["tree_kv_index"][:n_kv],
+            row["tree_segment_depths"][:n_segments],
             row["tree_cu_seqlens_k"][: n_segments + 1],
         ),
     }

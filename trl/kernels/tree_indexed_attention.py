@@ -16,14 +16,14 @@ from functools import cached_property
 
 import torch
 
-from .tree_paths import tree_path_sources
+from .tree_paths import tree_path_sources, tree_reach
 
 
 class TreePaths:
     """A tree-packed row's paths, built once per forward when a layer first needs them, and shared by every layer."""
 
-    def __init__(self, cu_q, parents, kv_index, cu_k):
-        self.cu_q, self.parents, self.kv_index, self.cu_k = cu_q.long(), parents, kv_index, cu_k
+    def __init__(self, cu_q, parents, depths, cu_k):
+        self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
         self.n_tokens = int(self.cu_q[-1])
         self._sources, self._groups = {}, {}
 
@@ -34,21 +34,14 @@ class TreePaths:
         return self._sources[width]
 
     @cached_property
-    def subtree_end(self):
-        """
-        Each token's subtree end: the tokens `i` whose path holds `j` are `j <= i < subtree_end[j]`, since segments are
-        laid out in DFS pre-order.
-        """
-        owner = torch.arange(len(self.parents), device=self.cu_q.device).repeat_interleave(
-            self.cu_k.diff(), output_size=len(self.kv_index)
-        )
-        end = torch.zeros(self.n_tokens, dtype=torch.long, device=self.cu_q.device)
-        return end.scatter_reduce(0, self.kv_index.long(), self.cu_q[1:][owner], "amax")
+    def reach(self):
+        """Each token's reach: the queries `i` that see the key `j` are `j <= i < reach[j]` (see [`tree_reach`])."""
+        return tree_reach(self.cu_q, self.depths, self.n_tokens)
 
     def sees(self, queries, keys):
         """`(len(queries), len(keys))`: whether each key is on each query's path, at or before it."""
         queries, keys = queries.unsqueeze(1), keys.unsqueeze(0)
-        return (keys <= queries) & (queries < self.subtree_end[keys])
+        return (keys <= queries) & (queries < self.reach[keys])
 
     @cached_property
     def depth(self):
