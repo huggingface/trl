@@ -23,8 +23,6 @@ import os
 import queue
 import random
 import socket
-import subprocess
-import sys
 import threading
 import time
 from collections import defaultdict
@@ -60,10 +58,12 @@ from trl.experimental.async_grpo import openenv_harness
 from trl.trainer import async_grpo_trainer
 from trl.trainer.async_grpo_trainer import Rollout, TurnRecord, _chain_to_sequences, _SampleBuilder
 
-from ..testing_utils import is_ampere_or_newer, kill_process, require_vllm
+from .. import test_async_grpo_trainer
+from ..testing_utils import is_ampere_or_newer
 
 
-VLLM_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+VLLM_MODEL = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+make_vllm_server = test_async_grpo_trainer.make_vllm_server  # the fixture, found by pytest in this module
 
 
 def entry(prompt, completion, logprobs, mask=None):
@@ -291,50 +291,7 @@ def random_reward(outcome):
     return random.random()
 
 
-@pytest.fixture(scope="module")
-def vllm_server():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "vllm.entrypoints.openai.api_server",
-            "--model",
-            VLLM_MODEL,
-            "--port",
-            str(port),
-            "--logprobs-mode",
-            "processed_logprobs",
-            "--max-model-len",
-            "1024",
-            "--gpu-memory-utilization",
-            "0.3",
-            "--num-gpu-blocks-override",
-            "512",
-            "--max-num-seqs",
-            "16",
-            "--enforce-eager",
-        ],
-        env={**os.environ, "VLLM_SERVER_DEV_MODE": "1"},
-    )
-    url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 600
-    while True:
-        assert process.poll() is None, "vLLM server exited"
-        assert time.monotonic() < deadline, "vLLM server did not start"
-        try:
-            if requests.get(f"{url}/health", timeout=2).status_code == 200:
-                break
-        except requests.RequestException:
-            pass
-        time.sleep(2)
-    yield url
-    kill_process(process)
-
-
-def make_harness_trainer(tmp_path, vllm_server, factory, session_processes):
+def make_harness_trainer(tmp_path, vllm_server_url, factory, session_processes):
     return openenv_harness.HarnessAsyncGRPOTrainer(
         model=VLLM_MODEL,
         harness_session_factory=factory,
@@ -343,7 +300,7 @@ def make_harness_trainer(tmp_path, vllm_server, factory, session_processes):
             num_generations=2,
             max_steps=1,
             temperature=0.8,
-            vllm_server_base_url=vllm_server,
+            vllm_server_base_url=vllm_server_url,
             report_to="none",
         ),
         train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "Count to ten."}]] * 4}),
@@ -352,15 +309,15 @@ def make_harness_trainer(tmp_path, vllm_server, factory, session_processes):
     )
 
 
-@require_vllm
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
     reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @pytest.mark.parametrize("session_processes", [pytest.param(0, id="threads"), pytest.param(2, id="processes")])
-def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm_server, session_processes):
-    factory = partial(CaptureSessionFactory, vllm_server, VLLM_MODEL)
-    trainer = make_harness_trainer(tmp_path, vllm_server, factory, session_processes)
+def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, make_vllm_server, session_processes):
+    server = make_vllm_server(VLLM_MODEL)
+    factory = partial(CaptureSessionFactory, server.url, VLLM_MODEL)
+    trainer = make_harness_trainer(tmp_path, server.url, factory, session_processes)
     prompt_ids = trainer.processing_class.apply_chat_template(
         [{"role": "user", "content": "Count to ten."}], add_generation_prompt=True, tokenize=True, return_dict=False
     )
@@ -378,14 +335,14 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
         assert (sample.old_log_probs[~trained] == 0).all()
 
 
-@require_vllm
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
     reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
 )
-def test_harness_trainer_closes_sessions_in_session_processes_on_stop(tmp_path, vllm_server):
-    factory = partial(CaptureSessionFactory, vllm_server, VLLM_MODEL, str(tmp_path))
-    trainer = make_harness_trainer(tmp_path, vllm_server, factory, session_processes=2)
+def test_harness_trainer_closes_sessions_in_session_processes_on_stop(tmp_path, make_vllm_server):
+    server = make_vllm_server(VLLM_MODEL)
+    factory = partial(CaptureSessionFactory, server.url, VLLM_MODEL, str(tmp_path))
+    trainer = make_harness_trainer(tmp_path, server.url, factory, session_processes=2)
     trainer.rollout_worker.start()
     deadline = time.monotonic() + 120
     while not (tmp_path / "started").exists():
