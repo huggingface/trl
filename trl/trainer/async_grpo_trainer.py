@@ -2327,8 +2327,8 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompt-groups consumed: trained (accumulated in the collator, which runs on the
-    main process just before the model forward), dropped because all its scored rewards were equal, or rejected by
+    An epoch is counted in distinct prompt-groups consumed: trained (recorded on the main process once their
+    micro-batch's training step returns), dropped because all its scored rewards were equal, or rejected by
     `filter_prompt`. This is fork-independent: all generations of a prompt and all forked rows of a conversation share
     one `group_id`, so a conversation forking into many rows still counts once. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
@@ -2638,9 +2638,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     pad_token_id: int
     num_processes: int = 1
     return_tensors: str = "pt"
-    # Distinct prompt-group ids: exactly the prompt-groups that get trained
-    groups_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `groups_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -2662,7 +2660,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["attention_mask"] = pad([torch.ones_like(p["input_ids"]) for p in packed], padding_value=0)
 
         all_examples = [example for row in rows for example in row.samples]
-        self.groups_trained.update(example["group_id"] for example in all_examples)
 
         # Repeated per rank so that DataLoaderDispatcher (dispatch_batches=True) slices correctly on dim=0
         n_trained_tokens = sum(p["token_index"].numel() for p in packed)
@@ -2670,6 +2667,9 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["global_n_tokens"] = torch.full((self.num_processes,), float(n_trained_tokens))
         batch["global_n_forward_tokens"] = torch.full((self.num_processes,), float(n_forward_tokens))
         batch["mean_seq_len"] = torch.full((self.num_processes,), n_forward_tokens / len(all_examples))
+        # The trainer records these groups once this micro-batch is trained: the dataloader collates one ahead.
+        group_ids = sorted({example["group_id"] for example in all_examples})
+        batch["global_group_ids"] = torch.tensor(group_ids).repeat(self.num_processes, 1)
 
         self._log_metrics(rows=rows, all_examples=all_examples, padded=batch["attention_mask"])
         return batch
@@ -3717,7 +3717,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 collate_fn=DataCollatorForRollout(
                     self.processing_class.pad_token_id,
                     num_processes,
-                    groups_trained=self._trained_groups,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -3915,6 +3914,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_groups.update(inputs["global_group_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
