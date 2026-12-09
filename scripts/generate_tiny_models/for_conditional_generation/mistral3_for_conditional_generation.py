@@ -44,14 +44,14 @@ text_config = {
     "hidden_size": 16,
     "num_attention_heads": 4,
     "num_key_value_heads": 2,
-    "head_dim": 4,
+    "head_dim": 8,  # a multiple of 8, as Flash Attention requires
     "intermediate_size": 32,
 }
 vision_config = {
     "num_hidden_layers": 2,
     "hidden_size": 16,
-    "num_attention_heads": 4,
-    "head_dim": 4,
+    "num_attention_heads": 2,  # head size 16 // 2 = 8, as Flash Attention requires
+    "head_dim": 8,
     "intermediate_size": 32,
 }
 
