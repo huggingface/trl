@@ -1869,10 +1869,11 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose attention `compute_flops_per_token` describes: full or sliding-window attention in every layer.
-# The weights are counted from the model itself, so any MLP or experts layout works.
+# Model types whose attention `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention
+# in every layer. The weights are counted from the model itself, so any MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "beam",
+    "deepseek_v3",
     "gemma",
     "gemma2",
     "gemma3_text",
@@ -1952,7 +1953,10 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
             attended += seq_len
         elif layer_type == "sliding_attention":
             attended += min(seq_len, sliding_window)
-    attn_score_flops = 2 * 2 * config.num_attention_heads * head_dim * attended
+    # MLA (DeepSeek-V3) scores with `qk_head_dim` and mixes values of `v_head_dim`
+    qk_head_dim = getattr(config, "qk_head_dim", head_dim)
+    v_head_dim = getattr(config, "v_head_dim", head_dim)
+    attn_score_flops = 2 * config.num_attention_heads * (qk_head_dim + v_head_dim) * attended
 
     forward_flops = weight_flops + attn_score_flops
     return 3 * forward_flops
