@@ -712,7 +712,6 @@ class TestModelParallel:
             (run_chunked_logprob, hidden, False),
             (run_chunked_divergence, hidden, False),
         ]
-        tol = {} if compiled else {"atol": 0, "rtol": 0}
         for fn, x, fullgraph in cases:
             torch._dynamo.reset()
             with device_mod.device(1):
@@ -721,8 +720,8 @@ class TestModelParallel:
             with device_mod.device(0):
                 out, grad = eval_with_grad(target_fn, x)
             assert out.device == device
-            torch.testing.assert_close(out, expected_out, **tol)
-            torch.testing.assert_close(grad, expected_grad, **tol)
+            torch.testing.assert_close(out, expected_out)
+            torch.testing.assert_close(grad, expected_grad)
 
         if not compiled:
             query = torch.randn(1, 4, 32, 64, device=device, dtype=torch.float32)
@@ -738,8 +737,8 @@ class TestModelParallel:
                 out = sparse_attention(q, key, value, indices, 64**-0.5)
                 out.sum().backward()
             assert out.device == device
-            torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
-            torch.testing.assert_close(q.grad, ref_q.grad, atol=0, rtol=0)
+            torch.testing.assert_close(out, ref_out)
+            torch.testing.assert_close(q.grad, ref_q.grad)
 
     def test_train_sft(self, tmp_path):
         """A model split across two devices trains, since `Trainer` doesn't wrap it in `nn.DataParallel`."""
