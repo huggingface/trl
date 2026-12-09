@@ -96,7 +96,8 @@ vllm = [
 vlm = [
     "Pillow",
     "torchvision",
-    "num2words==0.5.14"
+    "num2words==0.5.14",
+    "scipy"
 ]
 dev = [
     # deepspeed
@@ -127,6 +128,7 @@ dev = [
     "Pillow",
     "torchvision",
     "num2words==0.5.14",
+    "scipy",
     # for response parsing (required for training with tools)
     "jmespath",
 ]
