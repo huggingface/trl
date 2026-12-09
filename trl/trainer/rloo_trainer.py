@@ -341,14 +341,17 @@ class RLOOTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
-        # transformers 5.24.0 on, loading them with Flash Attention raises
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
-            and Version(transformers.__version__) < Version("5.24.0")
-            and model.config.model_type
-            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
             and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
         ):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
@@ -1208,6 +1211,9 @@ class RLOOTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         if mode == "train":
             generate_every = self.args.steps_per_generation * self.num_iterations
+            # On resume, the Trainer skips the batches already trained on, so start at the same point of the block
+            if self._buffered_inputs is None and not self.args.ignore_data_skip:
+                self._step = self.state.global_step * self.args.gradient_accumulation_steps
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 # self._buffered_inputs=None can occur when resuming from a checkpoint
                 generation_batch = self._generate_and_score_completions(generation_batch)
@@ -1411,6 +1417,7 @@ class RLOOTrainer(_BaseTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
                 **self.chat_template_kwargs,
             )
@@ -1425,7 +1432,8 @@ class RLOOTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
-            prompt_ids = self.processing_class(text=prompts)["input_ids"]
+            # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
