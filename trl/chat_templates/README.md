@@ -243,7 +243,7 @@ Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b
 
 ### `mistral.jinja`
 
-Original Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mistralai/Mistral-7B-Instruct-v0.2` and `mistralai/Mixtral-8x7B-Instruct-v0.1` from July 2024 until [f34bdf2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/f34bdf28eac2f42ef39caa783a0790ca99ba9bc8)). Renders the `[INST] ... [/INST]` format, with the system message prepended to the first user turn, and requires the roles to alternate between user and assistant. Does not support tool calling.
+Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mistralai/Mistral-7B-Instruct-v0.2` and `mistralai/Mixtral-8x7B-Instruct-v0.1` from July 2024 until [f34bdf2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/f34bdf28eac2f42ef39caa783a0790ca99ba9bc8)). Renders the `[INST] ... [/INST]` format, with the system message prepended to the first user turn, and requires the roles to alternate between user and assistant. Does not support tool calling.
 
 ### `mistral_v2.jinja`
 
