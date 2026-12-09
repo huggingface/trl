@@ -2571,6 +2571,24 @@ class TestComputeFlopsPerToken(TrlTestCase):
         cfg.head_dim = cfg.hidden_size // cfg.num_attention_heads
         assert compute_flops_per_token(AutoModelForCausalLM.from_config(cfg), 16384) == derived
 
+    @pytest.mark.parametrize(
+        ("model_id", "num_full_attention_layers"),
+        [
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", 1, id="gemma2"),  # alternating `layer_types`
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", 0, id="mistral0.1"),  # window everywhere
+        ],
+    )
+    def test_only_attention_layers_grow_with_seq_len(self, model_id, num_full_attention_layers):
+        # Past every window, only the full-attention layers keep growing with `seq_len`: sliding-window layers are
+        # capped.
+        model = AutoModelForCausalLM.from_pretrained(model_id)
+        cfg = model.config.get_text_config()
+        seq_len = 32768
+        f_lo = compute_flops_per_token(model, seq_len)
+        f_hi = compute_flops_per_token(model, 2 * seq_len)
+        attn_per_position = 2 * 2 * cfg.num_attention_heads * cfg.head_dim
+        assert f_hi - f_lo == 3 * attn_per_position * seq_len * num_full_attention_layers
+
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
         reason="`experts_implementation` was introduced in transformers 5.0.0",
@@ -2578,11 +2596,24 @@ class TestComputeFlopsPerToken(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
+            pytest.param(
+                "trl-internal-testing/tiny-BeamForCausalLM",
+                id="beam",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.1"),
+                    reason="Beam was introduced in transformers-5.20.1",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),  # MLA
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+            pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+            pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
             pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
@@ -2592,8 +2623,9 @@ class TestComputeFlopsPerToken(TrlTestCase):
     )
     def test_matches_forward_flops(self, model_id):
         # The estimate is 3 × the FLOPs of the forward pass. Eager attention runs the full `seq_len × seq_len` scores
-        # (the non-causal convention), and eager experts only run the routed ones. Loaded like the trainers load
-        # models, the FP8 checkpoint of DeepSeek-V3 is dequantized, in bfloat16 so that every layer shares a dtype,
+        # (the non-causal convention), and eager experts only run the routed ones. Eager attention also runs the full
+        # scores on sliding-window layers, so `seq_len` stays within every tiny model's window. Loaded like the trainers
+        # load models, the FP8 checkpoint of DeepSeek-V3 is dequantized, in bfloat16 so that every layer shares a dtype,
         # and runs plain matmuls.
         model = create_model_from_path(
             model_id,
@@ -2602,8 +2634,8 @@ class TestComputeFlopsPerToken(TrlTestCase):
             experts_implementation="eager",
             device_map=torch_device,
         )
-        seq_len = 64
-        input_ids = torch.randint(0, model.config.vocab_size, (1, seq_len), device=torch_device)
+        seq_len = 4
+        input_ids = torch.randint(0, model.config.get_text_config().vocab_size, (1, seq_len), device=torch_device)
         with torch.no_grad(), FlopCounterMode(display=False) as flop_counter:
             model(input_ids=input_ids)
         assert compute_flops_per_token(model, seq_len) == 3 * flop_counter.get_total_flops() // seq_len
@@ -2611,10 +2643,6 @@ class TestComputeFlopsPerToken(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma2ForCausalLM",  # sliding-window attention layers
-                id="gemma2",
-            ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",  # linear attention, shared experts
                 id="qwen3.6-moe",
