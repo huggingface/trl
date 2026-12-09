@@ -655,8 +655,9 @@ class TransformersVLLMServer:
                     "parallel_config": {"data_parallel_size": 1},
                 }
             }
-        if path == "/openapi.json":
-            return 200, {"paths": {"/inference/v1/generate": {}}}
+        if path == "/inference/v1/generate":
+            # Registered as POST only, so a GET answers 405, as both the Python and the Rust frontend do
+            return 405, {"detail": "Method Not Allowed"}
         return 404, {"detail": "Not Found"}
 
     def post(self, path: str, body: dict) -> tuple[int, object]:
@@ -5408,15 +5409,18 @@ class TestGenerateOneTurn(TrlTestCase):
         )
         assert turn.output_sampler_logprobs == [{7: -0.5, 4: -1.0}, {5: 0.0, 8: -9999.0}]
 
-    def _check(self, loop, model_config, paths, version="0.31.0"):
+    def _check(self, loop, model_config, has_generate_route, version="0.31.0"):
         class FakeSession:
             def get(self, url, **kwargs):
+                status = 200
                 if url.endswith("/version"):
                     body = {"version": version}
                 elif url.endswith("/server_info"):
                     body = {"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs", **model_config}}}
-                else:
-                    body = {"paths": paths}
+                elif url.endswith("/inference/v1/generate"):
+                    # As a server where the route exists (405, POST only) or does not (404)
+                    status = 405 if has_generate_route else 404
+                    body = None
 
                 class Response:
                     async def __aenter__(self):
@@ -5431,20 +5435,22 @@ class TestGenerateOneTurn(TrlTestCase):
                     async def json(self):
                         return body
 
-                return Response()
+                response = Response()
+                response.status = status
+                return response
 
         loop.session = FakeSession()
         asyncio.run(loop._check_sampling_replay())
 
     def test_truncated_sampling_checks_the_server_up_front(self):
         loop = _rollout_loop(top_p=0.9, top_k=4)
-        self._check(loop, {"return_sampling_mask": True}, {"/inference/v1/generate": {}})
+        self._check(loop, {"return_sampling_mask": True}, True)
         with pytest.raises(RuntimeError, match="--return-sampling-mask"):
-            self._check(loop, {"return_sampling_mask": False}, {"/inference/v1/generate": {}})
+            self._check(loop, {"return_sampling_mask": False}, True)
         with pytest.raises(RuntimeError, match="--enable-scale-out"):
-            self._check(loop, {"return_sampling_mask": True}, {"/v1/completions": {}})
+            self._check(loop, {"return_sampling_mask": True}, False)
         with pytest.raises(RuntimeError, match="vLLM server \\(>= 0.28\\)"):
-            self._check(loop, {}, {"/inference/v1/generate": {}})
+            self._check(loop, {}, True)
         loop = _rollout_loop()
         loop.session = None
         asyncio.run(loop._check_sampling_replay())
@@ -5454,7 +5460,7 @@ class TestGenerateOneTurn(TrlTestCase):
         PartialState()  # accelerate's logger reads it
         loop = _rollout_loop(top_p=0.9, top_k=4)
         with caplog.at_level("WARNING"):
-            self._check(loop, {}, {"/v1/completions": {}}, version="0.27.1")
+            self._check(loop, {}, False, version="0.27.1")
         assert "vLLM 0.27.1" in caplog.text
         response = {"choices": [{"token_ids": [4], "logprobs": {"token_logprobs": [-0.1]}}]}
         requests, turn = self._generate(loop, response)
