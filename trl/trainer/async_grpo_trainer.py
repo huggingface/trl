@@ -67,6 +67,7 @@ from transformers import (
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
 from transformers.utils import is_peft_available
@@ -392,21 +393,25 @@ def tree_attention(
     key,
     value,
     attention_mask,
-    tree_kv_index,
-    tree_cu_seqlens_q,
-    tree_cu_seqlens_k,
-    tree_max_seqlen_q,
-    tree_max_seqlen_k,
+    tree_kv_index=None,
+    tree_cu_seqlens_q=None,
+    tree_cu_seqlens_k=None,
+    tree_max_seqlen_q=None,
+    tree_max_seqlen_k=None,
     scaling=None,
     sliding_window=None,
     softcap=None,
     indices=None,
+    position_bias=None,
     **kwargs,
 ):
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
     with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
-    the keys each query selected along its path as `indices`, and attend to them alone.
+    the keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias
+    and sinks (Inkling 2) pass the bias as `position_bias`, and run through FlexAttention. Attention that doesn't run
+    over the tokens, like Inkling 2's block attention residuals across each token's own layer outputs, gets no tree and
+    runs through SDPA.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -419,6 +424,22 @@ def tree_attention(
         a2   ■   ■   ■   ■   ■
     ```
     """
+    if tree_kv_index is None:
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if position_bias is not None:
+        from ..kernels.tree_flex_attention import tree_flex_attention
+
+        return tree_flex_attention(
+            module,
+            query,
+            key,
+            value,
+            scaling,
+            position_bias,
+            kwargs["sinks"],
+            sliding_window,
+            kwargs["tree_paths"],
+        )
     dtype = get_target_dtype(query, module) or query.dtype
     if indices is not None:
         from ..kernels.sparse_attention import sparse_attention
@@ -461,7 +482,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method.
+    `"hybrid"` layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and
+    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The
     functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
     version, otherwise they run unchanged.
 
@@ -469,12 +492,17 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
         layer_type (`str`):
-            The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
+            The layer type to patch: `"linear_attention"`, `"conv"`, `"indexed_attention"` or `"hybrid"`.
 
     Returns:
         `bool`: whether the model's modeling module has all the functions of a family of its layer type.
     """
-    from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
+    from ..kernels.tree_flex_attention import tree_relative_distance
+    from ..kernels.tree_gated_delta_rule import (
+        tree_causal_conv1d,
+        tree_chunk_gated_delta_rule,
+        tree_dynamic_causal_conv1d,
+    )
     from ..kernels.tree_indexed_attention import (
         tree_prepare_compression_groups,
         tree_select_compression_indices,
@@ -496,6 +524,11 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
     }
+    hybrid = {
+        "causal_conv1d_fn": tree_causal_conv1d,
+        "dynamic_causal_conv1d_fn": tree_dynamic_causal_conv1d,
+        "get_relative_distance": tree_relative_distance,
+    }
     modeling = sys.modules[type(model).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
@@ -510,6 +543,12 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
         if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
             return False
+    elif layer_type == "hybrid" and all(name in names for name in hybrid):
+        text_config = model.config.get_text_config()
+        relative_distance = functools.partial(
+            tree_relative_distance, rel_extent=text_config.rel_extent, sliding_window=text_config.sliding_window_size
+        )
+        tree_ops = {**hybrid, "get_relative_distance": relative_distance}
     else:
         return False
     if (modeling, layer_type) in _PATCHED:
@@ -3242,13 +3281,20 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "computes along each sample's path, so its selection would read across samples."
             )
         recurrent_types = layer_types - {"indexed_attention"}
-        if layer_types == {"hybrid", "hybrid_sliding"}:
+        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) >= Version("5.28.0"):
+            if not patch_tree_ops(model, "hybrid"):
+                raise ValueError(
+                    f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "
+                    "(Inkling 2's `causal_conv1d_fn`, `dynamic_causal_conv1d_fn` and `get_relative_distance`), so "
+                    "they would read across samples."
+                )
+        elif layer_types == {"hybrid", "hybrid_sliding"}:
             from ..kernels.tree_inkling2 import patch_tree_inkling2
 
             if not patch_tree_inkling2(model):
                 raise ValueError(
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
-                    "hybrid layers tree packing routes along each sample's own path."
+                    "hybrid layers tree packing routes along each sample's own path before transformers 5.28.0."
                 )
         elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
@@ -3787,6 +3833,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             support_ids=sampling_mask,
             score_ids=sampler_ids,
             fused_lm_head=True,
+            # A cache would prepend its states to the tree's convolutions
+            use_cache=False,
             **router_kwargs,
             **unpad_tree(inputs),
         )
