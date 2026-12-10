@@ -141,7 +141,7 @@ class OnlineDPOTrainer(_BaseTrainer):
               using [`~transformers.AutoModelForCausalLM.from_pretrained`] with the keyword arguments in
               `args.model_init_kwargs`.
             - A [`~transformers.PreTrainedModel`] object. Only causal language models are supported.
-        ref_model ([`~transformers.PreTrainedModel`] or `torch.nn.Module` or `None`):
+        ref_model ([`~transformers.PreTrainedModel`] or `torch.nn.Module`, *optional*):
             The reference model to use for training. If None is specified, the reference model will be created from the
             model.
         reward_funcs (`RewardFunc | list[RewardFunc]`):
@@ -153,13 +153,13 @@ class OnlineDPOTrainer(_BaseTrainer):
             - A list of reward functions: Must all be of compatible types.
         args ([`experimental.online_dpo.OnlineDPOConfig`]):
             The online DPO config arguments to use for training.
-        data_collator ([`~transformers.DataCollator`]):
+        data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator
             ([`experimental.utils.DPODataCollatorWithPadding`]) will be used which will pad the sequences to the
             maximum length of the sequences in the batch, given a dataset of paired sequences.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
             The dataset to use for training.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             The dataset to use for evaluation.
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. If provided, will be used to automatically process the inputs
@@ -179,11 +179,11 @@ class OnlineDPOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function to use to compute the metrics. Must take a `EvalPrediction` and return a dictionary string to
             metric values.
-        callbacks (`list[transformers.TrainerCallback]`):
+        callbacks (`list[transformers.TrainerCallback]`, *optional*):
             The callbacks to use for training.
-        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`):
+        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`, *optional*, defaults to `(None, None)`):
             The optimizer and scheduler to use for training.
-        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`):
+        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`, *optional*):
             The function to use to preprocess the logits before computing the metrics.
     """
 
@@ -276,6 +276,8 @@ class OnlineDPOTrainer(_BaseTrainer):
                     reward_processing_class_i.pad_token = reward_processing_class_i.eos_token
                 # Set pad token ID on reward model config
                 reward_func.config.get_text_config().pad_token_id = reward_processing_class_i.pad_token_id
+                # The reward model only scores, so it doesn't need a KV cache
+                reward_func.config.get_text_config().use_cache = False
             self.reward_processing_classes.append(reward_processing_class_i)
 
         # Handle reward_weights
@@ -699,8 +701,10 @@ class OnlineDPOTrainer(_BaseTrainer):
         else:
             checkpointed_model.gradient_checkpointing_enable()
 
-        # transformers enables input gradients itself from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
-        if Version(transformers.__version__) < Version("5.0.0"):
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if Version(transformers.__version__) < Version("5.0.0") or (args.gradient_checkpointing_kwargs or {}).get(
+            "use_reentrant"
+        ):
             model.enable_input_require_grads()
         return model
 
@@ -1097,6 +1101,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 self.accelerator,
                 gather_deepspeed3_params=self.args.ds3_gather_for_generation,
                 generation_kwargs=self.generation_kwargs,  # Override model.generation_config with generation_kwargs to fix transformers#42762
+                gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
             ) as unwrapped_model,
             torch.no_grad(),
             FSDP.summon_full_params(self.model_wrapped, recurse=False) if self.is_fsdp_enabled else nullcontext(),

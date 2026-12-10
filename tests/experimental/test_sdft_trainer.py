@@ -14,7 +14,9 @@
 
 import pytest
 import torch
+import transformers
 from datasets import Dataset, DatasetDict
+from packaging.version import Version
 from transformers import AutoModelForCausalLM, TrainerCallback
 from transformers.utils import is_peft_available
 
@@ -24,7 +26,7 @@ from ..testing_utils import TrlTestCase, require_peft
 
 
 if is_peft_available():
-    from peft import LoraConfig
+    from peft import LoraConfig, get_peft_model_state_dict
 
 
 class SelfDistillationCaptureCallback(TrainerCallback):
@@ -147,6 +149,54 @@ class TestSDFTTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         self._assert_any_trainable_param_changed(trainer.model, previous_trainable_params)
+
+    @pytest.mark.parametrize(
+        "prompts",
+        [
+            pytest.param(
+                [
+                    [{"role": "user", "content": "Solve 2+2."}],
+                    [{"role": "user", "content": "Name the capital of France."}],
+                ],
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                ["Solve 2+2.", "Name the capital of France."],
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    def test_train_vlm_prompts_of_different_lengths(self, prompts):
+        dataset = Dataset.from_dict(
+            {"prompt": prompts, "privileged_context": ["Example answer: 4.", "Example answer: Paris."]}
+        )
+
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_completion_length=8,
+            max_steps=1,
+            num_generations=1,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
 
     def test_teacher_model_like_model_instance(self):
         # A student passed as an instance has no `model_init_kwargs`: the teacher is built with its dtype and attention
@@ -390,7 +440,7 @@ class TestSDFTTrainer(TrlTestCase):
             max_steps=2,
             num_generations=1,
             teacher_model_kind="ema",
-            teacher_update_rate=0.05,
+            teacher_update_rate=1.0,
             teacher_sync_steps=1,
             report_to="none",
         )
@@ -404,12 +454,25 @@ class TestSDFTTrainer(TrlTestCase):
                 target_modules=["q_proj", "v_proj"],
             ),
         )
-        previous_trainable_params = self._trainable_param_snapshot(trainer.model)
+        assert "teacher" in trainer.model.peft_config
+        assert all(
+            torch.count_nonzero(param) == 0
+            for param in get_peft_model_state_dict(trainer.model, adapter_name="teacher").values()
+        )
 
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
-        self._assert_any_trainable_param_changed(trainer.model, previous_trainable_params)
+        assert trainer.model.active_adapter == "default"
+        # With an update rate of 1, each sync copies the student adapter into the teacher adapter
+        state_dict = trainer.accelerator.get_state_dict(trainer.model_wrapped)
+        # ZeRO-3 consolidates the weights on rank zero.
+        if trainer.accelerator.is_main_process:
+            student_params = get_peft_model_state_dict(trainer.model, state_dict=state_dict)
+            teacher_params = get_peft_model_state_dict(trainer.model, state_dict=state_dict, adapter_name="teacher")
+            assert student_params.keys() == teacher_params.keys()
+            for name, param in student_params.items():
+                torch.testing.assert_close(teacher_params[name], param, rtol=0, atol=0, msg=name)
 
     def test_train_populates_old_log_probs_for_distillation_clipping_when_misaligned(self):
         dataset = Dataset.from_dict(

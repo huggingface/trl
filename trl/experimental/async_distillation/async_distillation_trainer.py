@@ -464,9 +464,9 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompts actually trained (accumulated in the collator, which runs on the main
-    process just before the model forward). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here
-    yields exactly one training sample, so a prompt and a group are the same thing. Only the main process collates
+    An epoch is counted in distinct prompts actually trained (recorded on the main process once their micro-batch's
+    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here yields exactly
+    one training sample, so a prompt and a group are the same thing. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
     """
 
@@ -598,7 +598,6 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             if wait_s > 1.0:
                 logger.info(f"waited {wait_s:.1f}s for sample (qsize={self.queue.qsize()})")
             self.consumed_tokens += len(sample.input_ids)
-            self.step_tokens += len(sample.input_ids)
             self.token_allowance.value = self.consumed_tokens + self.lookahead_tokens
 
             version = self.model_version_fn()
@@ -607,6 +606,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 logger.info(f"dropping stale sample (staleness={staleness}, max={self.max_staleness})")
                 self.metrics["sample/dropped_stale_count"].append(1.0)
                 continue  # drop stale, pull next
+            self.step_tokens += len(sample.input_ids)
 
             # Three different views of the same queue, and they must not be confused with each other:
             #   `rollout/queue_size`         how many scored samples are in it, counted where the TRAINER consumes
@@ -674,9 +674,6 @@ class DataCollatorForRollout(DataCollatorMixin):
             Maps each configured `teacher_server_urls` key to a stable integer index, packed per-position (like every
             other per-token field) as `teacher_id_idx` so `compute_loss` can break `jsd`/`entropy`/ `teacher_entropy`
             down per teacher (MOPD). `None` when there's only one teacher (no breakdown needed).
-        prompts_trained (`set[int]`, *optional*):
-            The trainer's set of distinct prompt ids trained so far, shared by reference and updated with this
-            micro-batch's prompts; read by [`_EpochStopCallback`] to decide when an epoch target is met.
         metrics (`dict[str, list]`, *optional*):
             The trainer's metric sink, appended to with this micro-batch's sample and packing metrics.
         token_budget (`int`, *optional*, defaults to `0`):
@@ -687,9 +684,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     num_processes: int = 1
     teacher_id_to_idx: dict[str, int] | None = None
     return_tensors: str = "pt"
-    # Distinct prompts trained so far, shared by reference with the trainer.
-    prompts_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `prompts_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -739,7 +734,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         teacher_topk_logprobs = pad(teacher_topk_logprobs, padding_value=float("-inf"))
 
         all_examples = [example for group in groups for example in group]
-        self.prompts_trained.update(example["prompt_id"] for example in all_examples)
 
         # Total valid completion tokens across the micro-batch. Repeated per rank so that DataLoaderDispatcher
         # (dispatch_batches=True) slices correctly on dim=0.
@@ -764,6 +758,10 @@ class DataCollatorForRollout(DataCollatorMixin):
             "global_n_tokens": global_n_tokens,
             "global_n_forward_tokens": global_n_forward_tokens,
             "mean_seq_len": mean_seq_len_t,
+            # The trainer records these prompts once this micro-batch is trained: the dataloader collates one ahead.
+            "global_prompt_ids": torch.tensor(sorted({example["prompt_id"] for example in all_examples})).repeat(
+                self.num_processes, 1
+            ),
         }
         if teacher_id_idx is not None:
             batch["teacher_id_idx"] = teacher_id_idx
@@ -838,8 +836,8 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
-def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Parameter]]:
-    """Yield `(name, param)` for every parameter the vLLM server receives, under its base-checkpoint name.
+def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -847,12 +845,14 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
     building the manifest costs no all-gather.
     """
     is_peft = is_peft_model(model)
-    for name, param in model.named_parameters():
-        # Frozen parameters (a VLM's vision tower) never change, so they are never sent. Under PEFT the filter is
-        # inverted: the trainable parameters are the adapter tensors vLLM never sees, and it is the frozen base
-        # weights that move once the adapter has been merged into them.
-        if not is_peft and not param.requires_grad:
-            continue
+    # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+    persistent_buffers = (
+        (f"{module_name}.{name}" if module_name else name, buffer)
+        for module_name, module in model.named_modules()
+        for name, buffer in module.named_buffers(recurse=False)
+        if name not in module._non_persistent_buffers_set
+    )
+    for name, param in itertools.chain(model.named_parameters(), persistent_buffers):
         # Strip the prefixes DDP/FSDP1 and gradient checkpointing add, so the names match vLLM's
         name = name.removeprefix("module.").replace("_checkpoint_wrapped_module.", "")
         # When using PEFT, we need to recover the original parameter name
@@ -1203,7 +1203,10 @@ class AsyncDistillationTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
-            attn_implementation = model_init_kwargs.pop("attn_implementation", attn_implementation)
+            attn_implementation = model_init_kwargs.get("attn_implementation", attn_implementation)
+            # A per-sub-config dict loads with the model: `set_attn_implementation` rejects or drops it (#8695)
+            if not isinstance(attn_implementation, dict):
+                model_init_kwargs.pop("attn_implementation", None)
             model_revision = model_init_kwargs.get("revision")
             model = create_model_from_path(model, device_map=None, **model_init_kwargs)
         else:
@@ -1213,8 +1216,20 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "You passed `model_init_kwargs` to the `AsyncDistillationConfig`, but your model is already "
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
-        # Models that refuse FlashAttention take it on their language model (#8400)
-        (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(attn_implementation)
+        if not isinstance(attn_implementation, dict):
+            # Text-only training: FlashAttention goes on the language model, even if the full model refuses it (#8763)
+            attn_model = model.get_decoder()
+            # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
+            if (
+                Version(transformers.__version__) < Version("5.24.0")
+                and "flash" in attn_implementation
+                and not attn_model._supports_flash_attn
+            ):
+                raise ValueError(
+                    f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
+                    f"`{attn_implementation}` kernel."
+                )
+            attn_model.set_attn_implementation(attn_implementation)
 
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
@@ -1232,17 +1247,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
-        if self._is_vlm:
-            # Train the text model only. It is located through the text config, since module names differ across
-            # architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
-            text_model = next(
-                module
-                for module in model.modules()
-                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
-            )
-            model.requires_grad_(False)
-            text_model.requires_grad_(True)
-            model.get_output_embeddings().requires_grad_(True)
 
         # Processing class
         if processing_class is None:
@@ -1314,12 +1318,31 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "from `target_modules`."
                 )
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
+        # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
+        # through the text config, since module names differ across architectures (`model.language_model` for Qwen-VL
+        # and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm:
+            text_model = next(
+                module
+                for module in model.modules()
+                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
+            )
+            trained = {
+                id(param) for module in (text_model, model.get_output_embeddings()) for param in module.parameters()
+            }
+            for param in model.parameters():
+                if id(param) not in trained:
+                    param.requires_grad_(False)
+
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
@@ -1558,7 +1581,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     self.processing_class.pad_token_id,
                     num_processes,
                     self._teacher_id_to_idx if len(self._teacher_ids) > 1 else None,
-                    prompts_trained=self._trained_prompts,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -1568,16 +1590,26 @@ class AsyncDistillationTrainer(_BaseTrainer):
             )
         )
 
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        batch_samples, _ = super().get_batch_samples(epoch_iterator, num_batches, device)
+        # The trained tokens of the whole accumulation window, across processes: the loss is normalized by it, so every
+        # token of an optimizer step weighs the same. Each micro-batch carries its own count, repeated per rank, so
+        # every rank sums the same total without communicating.
+        num_items_in_batch = sum((batch["global_n_tokens"][0] for batch in batch_samples), torch.tensor(0.0))
+        return batch_samples, num_items_in_batch.to(device)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         # Route the whole loss (backbone + `lm_head` projection + JSD) through the DDP/FSDP wrapper via
         # `_forward_redirection`, so DDP.forward() fires `prepare_for_backward()` and FSDP keeps the student's
         # sharded parameters (including the `lm_head`) materialized for the projection. Mirrors
         # `DistillationTrainer.compute_loss`.
         unwrapped_model = self.accelerator.unwrap_model(model)
-        loss = self._forward_redirection(model, unwrapped_model, self._compute_loss, unwrapped_model, inputs)
+        loss = self._forward_redirection(
+            model, unwrapped_model, self._compute_loss, unwrapped_model, inputs, num_items_in_batch
+        )
         return (loss, None) if return_outputs else loss
 
-    def _compute_loss(self, unwrapped_model, inputs):
+    def _compute_loss(self, unwrapped_model, inputs, num_items_in_batch=None):
         # Padding-free: the collator already packed this rank's samples into a single row (real tokens concatenated,
         # `position_ids` resetting per sequence), then padded the row to the longest rank's length so
         # DataLoaderDispatcher could scatter rectangular rows. Strip that trailing inter-rank padding here.
@@ -1623,13 +1655,11 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # position would degenerate through `_add_tail_bucket` into a fabricated "100% tail mass" distribution on
         # both sides, i.e. a synthetic near-zero divergence trained on, instead of being excluded like padding.
         has_teacher_signal = valid_candidate_mask.any(dim=-1)
-        # DDP/FSDP averages gradients across ranks (world_size). To get correct per-token normalization we scale by
-        # 1/tokens_per_rank = world_size / global_n_tokens, so after DDP averaging the effective scale is 1/global_n_tokens.
-        # Mirrors AsyncGRPOTrainer.compute_loss's scaling: this is infra-level (padding-free packing, DDP averaging,
-        # gradient accumulation), not policy-gradient-specific, so it needs no adaptation here. `global_n_tokens` is
-        # computed by the collator from `completion_mask` alone, so it does not shrink when `has_teacher_signal`
-        # excludes a position above; a run with such gaps is very slightly under-scaled rather than exactly
-        # renormalized, which is an acceptable trade-off for what should be a rare, teacher-side data gap.
+        # The loss is normalized as in AsyncGRPOTrainer.compute_loss (see below): this is infra-level (padding-free
+        # packing, DDP averaging, gradient accumulation), not policy-gradient-specific, so it needs no adaptation here.
+        # The collator counts the trained tokens from `completion_mask` alone, so the count does not shrink when
+        # `has_teacher_signal` excludes a position above; a run with such gaps is very slightly under-scaled rather than
+        # exactly renormalized, which is an acceptable trade-off for what should be a rare, teacher-side data gap.
         token_mask_1d = (completion_mask.bool() & has_teacher_signal)[0]  # (seq_len - 1,), batch dim always 1
 
         # Memory-efficient path: get the student's backbone hidden states (skip `lm_head`, so this alone never
@@ -1729,11 +1759,13 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
             )
 
-        global_n_tokens = inputs["global_n_tokens"][0]
-        world_size = self.accelerator.num_processes
-        tokens_per_rank = (global_n_tokens / world_size).clamp(min=1.0)
-        loss = loss / tokens_per_rank.to(torch.float32)
-        loss = loss / self.current_gradient_accumulation_steps
+        # `num_items_in_batch` counts the trained tokens of the whole accumulation window across processes (a direct
+        # call on one micro-batch is its own window), and DDP/FSDP averages gradients across processes, so every token
+        # of the step weighs 1/num_items_in_batch
+        if num_items_in_batch is None:
+            num_items_in_batch = inputs["global_n_tokens"][0]
+        normalizer = num_items_in_batch.clamp(min=1.0) / self.accelerator.num_processes
+        loss = loss / normalizer
 
         # The divergence loss above is scaled for gradient accumulation (HF auto-scaling is off here), so scale aux too
         if self.aux_loss_enabled:
@@ -1805,7 +1837,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
 
             if self.aux_loss_enabled:
                 gathered_aux = self.accelerator.reduce(aux_loss.detach().to(torch.float32), reduction="sum")
-                self._metrics["train"]["aux_loss"].append((gathered_aux / world_size).item())
+                self._metrics["train"]["aux_loss"].append((gathered_aux / self.accelerator.num_processes).item())
 
         # Per-step accounting, accumulated across the micro-batches of one optimizer step and flushed in
         # `_log_step_metrics`. The counts are batch-wide (the collator broadcasts one value per rank), so they are read
@@ -1814,7 +1846,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         n_forward_tokens = float(inputs["global_n_forward_tokens"][0])
         mean_seq_len = float(inputs["mean_seq_len"][0])
         self._step_forward_tokens += n_forward_tokens
-        self._step_trained_tokens += float(global_n_tokens)
+        self._step_trained_tokens += float(inputs["global_n_tokens"][0])
         self._step_seq_len_weighted += mean_seq_len * n_forward_tokens
         self._step_samples += n_forward_tokens / mean_seq_len
         self._step_forward_s += self._last_forward_time_s
@@ -1823,6 +1855,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_prompts.update(inputs["global_prompt_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
@@ -1868,7 +1902,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         ## `wall_clock_` divides by `perf/step_s`: the whole step, rollout waits included  and says what fraction of the allocation actually became training.
         if self._step_forward_tokens > 0:
             mean_seq_len = self._step_seq_len_weighted / self._step_forward_tokens
-            flops_per_token = compute_flops_per_token(self.model.config.get_text_config(), int(mean_seq_len))
+            flops_per_token = compute_flops_per_token(self.model, int(mean_seq_len))
             world_size = self.accelerator.num_processes
             metrics["perf/fwd_bwd_forwarded_tokens_per_s"].append((self._step_forward_tokens, fwd_bwd_s))
             if self._peak_flops_per_device is not None and flops_per_token is not None:
@@ -2088,9 +2122,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
             trained = self._trained_prompts
             first_untrained = next(p for p in itertools.count() if p not in trained)
             prompt_index = self.rollout_worker._loop_kwargs["dataset_start_index"] + first_untrained
+            trained_prompts = sorted(p - first_untrained for p in trained if p > first_untrained)
             # `model_version` rides along so adapter names keep counting across a resume: restarting at v1 would
             # republish a different adapter under a name a still-running server already holds.
-            rollout_state = {"prompt_index": prompt_index, "model_version": self.model_version}
+            rollout_state = {
+                "prompt_index": prompt_index,
+                "trained_prompts": trained_prompts,
+                "model_version": self.model_version,
+            }
             with open(os.path.join(checkpoint_dir, "rollout_state.json"), "w", encoding="utf-8") as f:
                 json.dump(rollout_state, f)
         super()._save_checkpoint(model, trial)
@@ -2104,6 +2143,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self._trained_prompts.clear()
         if self.accelerator.is_main_process:
             self.rollout_worker._loop_kwargs["dataset_start_index"] = 0
+            self.rollout_worker._loop_kwargs["trained_prompts"] = []
             self._prompts_before_resume = 0
             resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
             if resume_from_checkpoint is not None:
@@ -2120,6 +2160,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)
                     self.rollout_worker._loop_kwargs["dataset_start_index"] = rollout_state["prompt_index"]
+                    self.rollout_worker._loop_kwargs["trained_prompts"] = rollout_state.get("trained_prompts", [])
+                    self._trained_prompts.update(rollout_state.get("trained_prompts", []))
                     self._prompts_before_resume = rollout_state["prompt_index"]
                     # Older checkpoints predate this field; resuming from one restarts numbering at v1, which is
                     # only safe against a freshly started server.

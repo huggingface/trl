@@ -21,33 +21,6 @@
 # ]
 # ///
 
-"""
-# Full training
-```bash
-python trl/scripts/distillation.py \
-    --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
-    --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
-    --dataset_name trl-lib/ultrafeedback-prompt \
-    --learning_rate 2.0e-5 \
-    --num_train_epochs 1 \
-    --output_dir Qwen2.5-0.5B-Distillation
-```
-
-# LoRA
-```bash
-python trl/scripts/distillation.py \
-    --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
-    --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
-    --dataset_name trl-lib/ultrafeedback-prompt \
-    --learning_rate 2.0e-4 \
-    --num_train_epochs 1 \
-    --output_dir Qwen2.5-0.5B-Distillation \
-    --use_peft \
-    --lora_r 32 \
-    --lora_alpha 16
-```
-"""
-
 import argparse
 
 

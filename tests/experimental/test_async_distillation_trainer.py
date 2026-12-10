@@ -34,7 +34,7 @@ from datasets import Dataset, load_dataset
 from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerControl
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, TrainerControl
 from transformers.testing_utils import torch_device
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
@@ -410,8 +410,8 @@ class TestPackingAwareBatching:
         assert collator.metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
         assert "batch/row_fill_frac" not in collator.metrics  # no budget passed, so nothing to fill
 
-        # The prompts behind this micro-batch, accumulated for `_EpochStopCallback` to count epochs with.
-        assert collator.prompts_trained == {7, 8}
+        # The prompts behind this micro-batch, recorded by the trainer once it is trained.
+        assert batch["global_prompt_ids"].tolist() == [[7, 8], [7, 8]]
 
     def test_collator_packs_teacher_id_per_token_for_mopd(self):
         # Packing concatenates samples from different teachers into one row, so compute_loss can only attribute a
@@ -1049,6 +1049,31 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         assert trainer.eos_token_ids == [1, 107]
         assert trainer.model.generation_config.eos_token_id == [1, 107]
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    def test_init_vlm_refusing_flash_attention_over_images(self):
+        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+            train_dataset=dataset,
+        )
+        assert trainer.model.get_decoder().config._attn_implementation.startswith("kernels-community/")
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.11.0"),
+        reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+    )
+    def test_init_raises_when_the_model_does_not_support_flash_attention(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                train_dataset=dataset,
+            )
+
     def _train_one_step_and_save(self, fsdp=False):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -1225,6 +1250,29 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         )
         assert isinstance(trainer.model, transformers.Qwen3VLForConditionalGeneration)
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_init_vlm_with_per_sub_config_attn_implementation(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        assert trainer.model.config.get_text_config()._attn_implementation == attn_implementation
+
     def test_router_aux_loss_coef_on_a_dense_model_raises(self):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -1300,6 +1348,37 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         for record in log_history:
             assert math.isfinite(record["grad_norm"]), f"grad_norm={record['grad_norm']} leaked -inf into backward"
             assert math.isfinite(record["loss"])
+
+    def test_loss_weighs_every_token_of_the_step_equally(self):
+        # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
+        # holding them all, rather than each micro-batch's mean weighing the same
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir, dtype="bfloat16", teacher_top_k=TEACHER_TOP_K, report_to="none"
+            ),
+            train_dataset=dataset,
+        )
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        batches = []
+        for length in (10, 30):
+            batch = collator([[[_rollout_sample(length)]]])
+            batches.append({key: value.to(trainer.accelerator.device) for key, value in batch.items()})
+
+        batches, num_items_in_batch = trainer.get_batch_samples(iter(batches), 2, trainer.accelerator.device)
+        counts = [batch["global_n_tokens"][0] for batch in batches]
+        assert num_items_in_batch == sum(counts)
+
+        trainer.model.eval()
+        with torch.no_grad():
+            step_loss = sum(
+                trainer.compute_loss(trainer.model, batch, num_items_in_batch=num_items_in_batch) for batch in batches
+            )
+            # Alone, each micro-batch is its own window: its loss is the mean over its tokens
+            means = [trainer.compute_loss(trainer.model, batch) for batch in batches]
+        expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
+        torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
 
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):
@@ -1404,6 +1483,27 @@ class TestRolloutStateCheckpoint(TrlTestCase):
 
         assert written_before_super == [True]
 
+    def test_resume_skips_prompts_trained_after_the_cursor(self):
+        # Rollouts finish out of order: prompt 2 was still generating while 3 and 4 trained. The resume restarts at
+        # prompt 2, so the worker must skip 3 and 4 instead of generating and training them again.
+        trainer = self._trainer_at_step_5({0, 1, 3, 4})
+        with patch.object(_BaseTrainer, "_save_checkpoint"):
+            trainer._save_checkpoint(trainer.model, None)
+
+        resumed = _checkpoint_trainer(self.tmp_dir)
+        with patch.object(_BaseTrainer, "_inner_training_loop", return_value=None):
+            resumed._inner_training_loop(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-5"))
+
+        loop_kwargs = resumed.rollout_worker._loop_kwargs
+        loop = _rollout_loop(
+            dataset=Dataset.from_dict({"prompt": [f"row_{i}" for i in range(10)]}),
+            dataset_start_index=loop_kwargs["dataset_start_index"],
+            trained_prompts=loop_kwargs["trained_prompts"],
+        )
+        rows = [row["prompt"] for _, row in itertools.islice(loop._repeat_iterator(), 3)]
+        assert rows == ["row_2", "row_5", "row_6"]
+        assert resumed._trained_prompts == {1, 2}
+
     def test_inner_training_loop_sets_dataset_start_index_from_file(self):
         checkpoint_dir = os.path.join(self.tmp_dir, "checkpoint-10")
         os.makedirs(checkpoint_dir)
@@ -1493,6 +1593,7 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
         data_parallel_size=1,
         weight_transfer=_StubWeightTransfer,
         rollout_worker=_StubRolloutWorker,
+        model=None,
         **config_kwargs,
     ):
         """Build a trainer against `fake`, configured to look like a server started with the given flags.
@@ -1522,11 +1623,38 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             patch.object(async_distillation_trainer_module, "AsyncRolloutWorker", rollout_worker),
         ):
             return AsyncDistillationTrainer(
-                model=self.model_id, args=args, train_dataset=dataset, peft_config=peft_config
+                model=self.model_id if model is None else model,
+                args=args,
+                train_dataset=dataset,
+                peft_config=peft_config,
             )
 
     def test_train_peft_config(self, fake_vllm):
         trainer = self._build(fake_vllm, self._lora_config())
+        previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for name, param in previous_params.items():
+            new_param = trainer.model.get_parameter(name)
+            if "lora_" in name:
+                assert not torch.equal(param, new_param), f"Adapter parameter {name} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {name} has changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_train_vlm_peft_model(self, fake_vllm):
+        from peft import get_peft_model
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", dtype="float32"
+        )
+        model = get_peft_model(model, self._lora_config())
+        trainer = self._build(fake_vllm, None, model=model)
         previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
 
         trainer.train()
@@ -1697,7 +1825,8 @@ def _tensors_handed_to_producer(info, stream):
     """Return the tensors `send_weights` passes to the packed NCCL producer.
 
     The producer itself is replaced so the test does not open an NCCL group. `model_update_group` is set only so
-    `send_weights` does not return before touching the iterator.
+    `send_weights` does not return before touching the iterator, and the update info is set as `init_weight_transfer`
+    sets it for a server that preserves no weight.
     """
     # `send_weights` logs through accelerate, which raises until a state exists, even for a debug record.
     PartialState()
@@ -1716,6 +1845,8 @@ def _tensors_handed_to_producer(info, stream):
 
     client = WeightTransferClient(_Server(), info)
     client.model_update_group = object()
+    client._sent = [True] * len(info["names"])
+    client._update_info = info
     sent = []
 
     def capture_iterator(*, iterator, trainer_args):

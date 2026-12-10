@@ -15,6 +15,7 @@ env:
   CI_SLACK_CHANNEL: ${{ secrets.CI_PUSH_MAIN_CHANNEL }}
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   TRL_EXPERIMENTAL_SILENCE: 1
+  CUDA_HOME: /usr/local/cuda  # FlashInfer JIT otherwise builds with the venv's nvcc 13.5 against CUDA 13.0 headers (#8851)
 
 permissions: {}
 

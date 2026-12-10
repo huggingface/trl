@@ -49,7 +49,7 @@ class GOLDConfig(SFTConfig):
         teacher_model_name_or_path (`str`, *optional*):
             Model name or path of the teacher model. If `None`, the teacher model will be the same as the model being
             trained.
-        teacher_model_revision (`str` or `None`, *optional*, defaults to `None`):
+        teacher_model_revision (`str`, *optional*):
             Model revision of the teacher model (e.g., branch name, tag, or commit hash). If `None`, the default
             revision is used.
         teacher_model_init_kwargs (`dict[str, Any]`, *optional*):
@@ -73,7 +73,7 @@ class GOLDConfig(SFTConfig):
             Dataset column containing the per-example privileged context used to construct the teacher prompt.
         num_generations (`int`, *optional*, defaults to `1`):
             Number of generations per prompt. Each prompt is repeated this many times in the generation batch.
-        generation_batch_size (`int` or `None`, *optional*, defaults to `None`):
+        generation_batch_size (`int`, *optional*):
             Number of unique prompts per worker per optimizer step. If `None`, it is computed from
             `(per_device_train_batch_size * gradient_accumulation_steps) // num_generations`.
         > Parameters that control the ULD loss
@@ -639,7 +639,7 @@ class GOLDConfig(SFTConfig):
                 f"num_generations={self.num_generations} with lmbda={self.lmbda} means off-policy batches include "
                 f"{self.num_generations} copies of each sample; consider lmbda=1.0 when num_generations > 1.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
         # Validate ULD parameters

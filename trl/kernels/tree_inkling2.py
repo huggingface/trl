@@ -1,4 +1,4 @@
-# Copyright 2026 The HuggingFace Team. All rights reserved.
+# Copyright 2020-2026 The HuggingFace Team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -25,6 +25,20 @@ from .tree_paths import tree_path_sources
 
 _packed_forward = ContextVar("inkling2_packed_forward", default=False)
 _compiled_create_block_mask = torch.compile(create_block_mask)
+# On Blackwell (B200, B300), FlexAttention's default backward tiles for Inkling 2's head dim (128) with the
+# relative-bias `score_mod` need 233,536 bytes of shared memory per block, over the 232,448 these GPUs allow: the
+# backward fails with "No valid triton configs ... out of resource". These smaller tiles fit; they keep
+# BLOCK_N1 % BLOCK_M1 == BLOCK_M2 % BLOCK_N2 == 0 and divide FlexAttention's 128-token mask blocks. Other GPUs keep
+# torch's defaults.
+_BLACKWELL_BACKWARD_TILES = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+
+
+@cache
+def _kernel_options(device: torch.device) -> dict[str, int] | None:
+    """FlexAttention kernel options for `device`: smaller backward tiles on Blackwell, torch's defaults elsewhere."""
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10:
+        return dict(_BLACKWELL_BACKWARD_TILES)
+    return None
 
 
 class Inkling2Tree:
@@ -97,6 +111,7 @@ class Inkling2Tree:
             block_mask=self.block_mask(sliding_window),
             scale=scaling,
             enable_gqa=True,
+            kernel_options=_kernel_options(query.device),
             **get_flex_attention_lse_kwargs(True),
         )
         lse = aux.lse if is_torch_greater_or_equal("2.9.0") else aux

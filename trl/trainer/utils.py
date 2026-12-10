@@ -39,6 +39,7 @@ import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator, PartialState
 from accelerate.logging import get_logger
+from accelerate.utils import align_module_device
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
@@ -139,10 +140,10 @@ def pad(
     Args:
         tensors (`list[torch.Tensor]`):
             List of input tensors to pad.
-        padding_value (`int`):
-            Value to use for padding. Default is 0.
-        padding_side (`str`):
-            Side on which to add padding. Must be 'left' or 'right'. Default is 'right'.
+        padding_value (`int`, *optional*, defaults to `0`):
+            Value to use for padding.
+        padding_side (`str`, *optional*, defaults to `"right"`):
+            Side on which to add padding. Must be `"left"` or `"right"`.
         pad_to_multiple_of (`int`, *optional*):
             If set will pad the sequence to a multiple of the provided value.
 
@@ -713,6 +714,67 @@ def selective_log_softmax_and_entropy(
     return logprobs, entropy
 
 
+# Environment variables whose names look like credentials (HF_TOKEN, OPENAI_API_KEY, DB_PASSWORD, ...)
+_SECRET_ENV_NAME = re.compile(r"(^|_)(TOKEN|KEY|SECRET|PASSWORD)(_|$)", re.IGNORECASE)
+# Common token formats: Hugging Face, OpenAI and Anthropic (`sk-`), GitHub, AWS access key IDs, Google API keys, Slack
+# and PEM private keys (up to the end of the text if the END line is missing)
+_SECRET_PATTERN = re.compile(
+    r"\b(?:hf_|api_org_)[A-Za-z0-9]{30,}"
+    r"|\bsk-[A-Za-z0-9_-]{20,}"
+    r"|\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+)
+
+
+def redact_secrets(obj):
+    """
+    Replace secrets in logged prompts and completions with `"<REDACTED>"`.
+
+    A completion can contain what a tool or an environment returned, so a model that prints its environment puts the
+    trainer's credentials in the logs. This replaces the values of environment variables named like credentials
+    (`HF_TOKEN`, `*_API_KEY`, ...) and strings shaped like common tokens, in strings nested in lists and dicts.
+
+    Args:
+        obj (`str`, `list`, `dict` or any other type):
+            Prompt, completion or logged column value. Values that are not strings, lists or dicts (images, numbers)
+            are returned unchanged.
+
+    Returns:
+        Same type as `obj`:
+            A copy of `obj` with the secrets replaced.
+
+    Example:
+
+    ```python
+    >>> import os
+
+    >>> os.environ["MY_API_KEY"] = "my-secret-value"
+    >>> redact_secrets([{"role": "tool", "content": "MY_API_KEY=my-secret-value"}])
+    [{'role': 'tool', 'content': 'MY_API_KEY=<REDACTED>'}]
+    ```
+    """
+    # Short values ("1", "true") would redact unrelated text. Longest first, so a secret that contains another one is
+    # replaced whole.
+    secrets = [value for name, value in os.environ.items() if _SECRET_ENV_NAME.search(name) and len(value) >= 8]
+    secrets.sort(key=len, reverse=True)
+
+    def redact(obj):
+        if isinstance(obj, str):
+            for secret in secrets:
+                obj = obj.replace(secret, "<REDACTED>")
+            return _SECRET_PATTERN.sub("<REDACTED>", obj)
+        if isinstance(obj, list):
+            return [redact(item) for item in obj]
+        if isinstance(obj, dict):
+            return {key: redact(value) for key, value in obj.items()}
+        return obj
+
+    return redact(obj)
+
+
 def print_prompt_completions_sample(
     prompts: list,
     completions: list,
@@ -1108,7 +1170,26 @@ def shuffle_sequence_dict(seq_dict: dict[str, Sequence | None]) -> dict[str, Seq
     """
     # Determine batch size from the first non-None sequence
     batch_size = len(next(v for v in seq_dict.values() if v is not None))
-    permutation = torch.randperm(batch_size)
+    return permute_sequence_dict(seq_dict, torch.randperm(batch_size))
+
+
+def permute_sequence_dict(
+    seq_dict: dict[str, Sequence | None], permutation: torch.Tensor
+) -> dict[str, Sequence | None]:
+    """
+    Reorders all sequence-like values in a dictionary along the first dimension in unison, by `permutation`.
+
+    Example:
+    ```python
+    >>> x = torch.arange(6).reshape(3, 2)
+    >>> y = ["a", "b", "c"]
+    >>> permute_sequence_dict({"x": x, "y": y}, torch.tensor([2, 0, 1]))
+    {'x': tensor([[4, 5],
+                  [0, 1],
+                  [2, 3]]),
+     'y': ['c', 'a', 'b']}
+    ```
+    """
 
     def permute(v: Sequence | None) -> Sequence | None:
         if v is None:
@@ -1684,47 +1765,49 @@ def add_fused_lm_head(
             hidden_states = backbone_outputs.last_hidden_state
             labels = shift_labels
         lm_head = self.get_output_embeddings()
-        # With the model split across devices (`device_map`), the backbone can end on another device than the head
-        hidden_states = hidden_states.to(lm_head.weight.device)
-        labels = labels.to(lm_head.weight.device)
-        mask = labels != -100
-        autocast_ctx = nullcontext()
-        if cast_lm_head_to_fp32:
-            hidden_states = hidden_states.float()
-            autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
+        # An offloaded head keeps its weights on meta until its accelerate hook loads them (#8761)
+        with align_module_device(lm_head):
+            # With the model split across devices (`device_map`), the backbone can end on another device than the head
+            hidden_states = hidden_states.to(lm_head.weight.device)
+            labels = labels.to(lm_head.weight.device)
+            mask = labels != -100
+            autocast_ctx = nullcontext()
+            if cast_lm_head_to_fp32:
+                hidden_states = hidden_states.float()
+                autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
 
-        weight, bias = lm_head.weight, lm_head.bias
-        # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
-        # head once before splitting tokens so every projection uses compatible tensor types.
-        if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
-            if bias is not None:
-                bias = bias.full_tensor()
-        # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
-        # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
-        compact = _use_triton(hidden_states.device)
-        if support_ids is not None:
-            support_ids = support_ids.to(lm_head.weight.device)
-            support_ids = (
-                support_ids[mask] if compact else support_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-            )
-        if score_ids is not None:
-            score_ids = score_ids.to(lm_head.weight.device)
-            score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-        with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
-            per_token = _ChunkedLogProbFunction.apply(
-                hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
-                weight,
-                bias,
-                labels[mask] if compact else labels.clamp(min=0).reshape(-1),
-                temperature,
-                _CHUNKED_LOGPROB_CHUNK_SIZE,
-                final_logit_softcapping,
-                logit_scale,
-                outputs,
-                support_ids,
-                score_ids,
-            )
+            weight, bias = lm_head.weight, lm_head.bias
+            # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
+            # head once before splitting tokens so every projection uses compatible tensor types.
+            if isinstance(weight, DTensor):
+                weight = weight.full_tensor()
+                if bias is not None:
+                    bias = bias.full_tensor()
+            # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
+            # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
+            compact = _use_triton(hidden_states.device)
+            if support_ids is not None:
+                support_ids = support_ids.to(lm_head.weight.device)
+                support_ids = (
+                    support_ids[mask] if compact else support_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
+                )
+            if score_ids is not None:
+                score_ids = score_ids.to(lm_head.weight.device)
+                score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
+            with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
+                per_token = _ChunkedLogProbFunction.apply(
+                    hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
+                    weight,
+                    bias,
+                    labels[mask] if compact else labels.clamp(min=0).reshape(-1),
+                    temperature,
+                    _CHUNKED_LOGPROB_CHUNK_SIZE,
+                    final_logit_softcapping,
+                    logit_scale,
+                    outputs,
+                    support_ids,
+                    score_ids,
+                )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an
             # all-masked microbatch contribute a differentiable zero instead of failing in `backward()`.
@@ -1786,14 +1869,27 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose layers `compute_flops_per_token` describes: full attention in every layer, and a gate/up/down MLP
-# or routed experts of that shape. For each, the estimate matches 6 FLOPs per active weight on real checkpoints.
+# Model types whose attention `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention
+# in every layer. The weights are counted from the model itself, so any MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
+    "beam",
+    "deepseek_v3",
     "gemma",
+    "gemma2",
+    "gemma3_text",
+    "glm4_moe",
+    "gpt_oss",
     "granite",
+    "granitemoe",
     "llama",
+    "ministral",
+    "mistral",
+    "mixtral",
     "olmo2",
+    "phi3",
+    "phimoe",
     "qwen2",
+    "qwen2_moe",
     "qwen3",
     "qwen3_moe",
     "qwen3_vl_moe_text",
@@ -1802,59 +1898,67 @@ _FLOPS_PER_TOKEN_MODEL_TYPES = (
 )
 
 
-def compute_flops_per_token(config: PretrainedConfig, seq_len: int) -> int | None:
+def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     """
     Estimate training FLOPs per token for a causal language model (forward + backward).
 
-    Supports the dense and MoE model types in `_FLOPS_PER_TOKEN_MODEL_TYPES`. Backward is assumed to cost 2× the
-    forward pass, so total training FLOPs = 3 × forward FLOPs. The attention-score term uses the non-causal convention
-    (every token attends to the full `seq_len`, matching PaLM / Megatron / nanoGPT).
+    Supports the model types in `_FLOPS_PER_TOKEN_MODEL_TYPES`. Every weight a token goes through costs 2 FLOPs (a
+    multiply and an add), counted from the model's own parameters. Backward is assumed to cost 2× the forward pass, so
+    total training FLOPs = 3 × forward FLOPs. The attention-score term uses the non-causal convention (every token
+    attends to the full `seq_len`, or to the window on sliding-window layers, matching PaLM / Megatron / nanoGPT).
 
     Args:
-        config ([`~transformers.PretrainedConfig`]):
-            The model configuration.
+        model ([`~transformers.PreTrainedModel`]):
+            The model.
         seq_len (`int`):
             The sequence length used for training.
 
     Returns:
         `int` or `None`: Estimated training FLOPs per token, or `None` if the model type is unsupported.
     """
+    config = model.config.get_text_config()
     if config.model_type not in _FLOPS_PER_TOKEN_MODEL_TYPES:
         return None
+    # Before transformers 5.0, each MoE model lays out its experts its own way (one module per expert, or GraniteMoE's
+    # `input_linear`), so the routed experts below can't be told apart
+    if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
+        return None
 
-    h = config.hidden_size
-    L = config.num_hidden_layers
-    V = config.vocab_size
-    n_heads = config.num_attention_heads
-    n_kv_heads = config.num_key_value_heads
-    # `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2 doesn't. Derive it when missing, like
-    # transformers' own modeling code does.
-    head_dim = getattr(config, "head_dim", None) or h // n_heads
+    # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
+    # first dimension, and a token only goes through `num_experts_per_tok` of them.
+    embedding = model.get_input_embeddings().weight
+    weight_flops = 0
+    for name, param in model.get_decoder().named_parameters():
+        if param is embedding or param.ndim < 2 or name.endswith("bias"):
+            continue
+        if ".experts." in name:
+            weight_flops += 2 * param.numel() * config.num_experts_per_tok // param.shape[0]
+        else:
+            weight_flops += 2 * param.numel()
+    # lm_head is a matmul, tied or not
+    weight_flops += 2 * model.get_output_embeddings().weight.numel()
 
-    # Attention: Q/K/V/O projections + attention score (Q·Kᵀ and attn·V).
-    qkv_flops = 2 * h * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
-    o_proj_flops = 2 * n_heads * head_dim * h
-    attn_score_flops = 2 * 2 * n_heads * head_dim * seq_len
-    attn_flops = qkv_flops + o_proj_flops + attn_score_flops
+    # Attention score (Q·Kᵀ and attn·V). `head_dim` is optional on configs: Llama and Mistral declare it, Qwen2
+    # doesn't. Derive it when missing, like transformers' own modeling code does.
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    # A token attends to at most `sliding_window` tokens on sliding-window layers. Configs without `layer_types`
+    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer.
+    sliding_window = getattr(config, "sliding_window", None)
+    layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
+        "sliding_attention" if sliding_window else "full_attention"
+    ]
+    attended = 0
+    for layer_type in layer_types:
+        if layer_type == "full_attention":
+            attended += seq_len
+        elif layer_type == "sliding_attention":
+            attended += min(seq_len, sliding_window)
+    # MLA (DeepSeek-V3) scores with `qk_head_dim` and mixes values of `v_head_dim`
+    qk_head_dim = getattr(config, "qk_head_dim", head_dim)
+    v_head_dim = getattr(config, "v_head_dim", head_dim)
+    attn_score_flops = 2 * config.num_attention_heads * (qk_head_dim + v_head_dim) * attended
 
-    # MoE dispatch: `num_experts_per_tok` is the canonical MoE marker — present on Mixtral,
-    # Qwen3-MoE, DeepSeek-V2, etc.; absent on dense configs.
-    num_experts_per_tok = getattr(config, "num_experts_per_tok", None)
-    if num_experts_per_tok is None:
-        mlp_flops = 2 * 3 * h * config.intermediate_size
-        total_layer_flops = L * (attn_flops + mlp_flops)
-    else:
-        # Routed experts (gate + up + down, 3 matmuls each) + router.
-        is_sparse = [layer_idx % config.decoder_sparse_step == 0 for layer_idx in range(L)]
-        moe_mlp_flops = num_experts_per_tok * 2 * 3 * h * config.moe_intermediate_size
-        moe_mlp_flops += 2 * h * config.num_experts
-        dense_mlp_flops = 2 * 3 * h * config.intermediate_size  # interspersed dense layers
-        total_layer_flops = sum(attn_flops + (moe_mlp_flops if sparse else dense_mlp_flops) for sparse in is_sparse)
-
-    # Embedding is a lookup (no FLOPs); lm_head is a 2*V*h matmul, tied or not.
-    lm_head_flops = 2 * V * h
-
-    forward_flops = total_layer_flops + lm_head_flops
+    forward_flops = weight_flops + attn_score_flops
     return 3 * forward_flops
 
 
