@@ -3104,6 +3104,11 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
         assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
 
+    @pytest.mark.xfail(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
+        strict=True,
+    )
     def test_train_vlm_multi_image(self):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
         dataset = dataset.select([2, 7])  # a two-image example and a text-only one
