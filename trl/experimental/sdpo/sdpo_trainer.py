@@ -24,9 +24,11 @@ from typing import Any
 
 import datasets
 import torch
+import transformers
 from accelerate.logging import get_logger
 from accelerate.utils import gather_object, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
+from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.utils.data import DataLoader, Sampler
@@ -986,18 +988,22 @@ class SDPOTrainer(_BaseTrainer):
 
     def _tokenize_prompts_untruncated(self, prompts: list[Any]) -> list[list[int]]:
         if is_conversational({"prompt": prompts[0]}):
+            # Gemma 4 pads by default (#8871), and transformers 5.4.0 moved processor kwargs to `processor_kwargs`
+            disable_padding = Version(transformers.__version__) >= Version("5.4.0")
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+                **({"processor_kwargs": {"padding": False}} if disable_padding else {}),
                 **self.chat_template_kwargs,
             )
             prompt_ids = tokenized["input_ids"]
         else:
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Gemma 4 pads by default (#8871)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
         return prompt_ids
 
     def _tokenize_prompts(self, prompts: list[Any]) -> list[list[int]]:

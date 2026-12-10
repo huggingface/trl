@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import transformers
@@ -197,6 +199,51 @@ class TestSDFTTrainer(TrlTestCase):
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    @pytest.mark.parametrize(
+        "prompts",
+        [
+            pytest.param(
+                [
+                    [{"role": "user", "content": "What is 2+2?"}],
+                    [{"role": "user", "content": "Name the capital of France."}],
+                ],
+                id="conversational",
+            ),
+            pytest.param(["What is 2+2?", "Name the capital of France."], id="standard"),
+        ],
+    )
+    def test_train_vlm_prompts_not_padded(self, prompts):
+        # Gemma 4's processor pads by default: shorter prompts must not keep the pad tokens (#8871)
+        dataset = Dataset.from_dict(
+            {"prompt": prompts, "privileged_context": ["Example answer: 4.", "Example answer: Paris."]}
+        )
+
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_completion_length=8,
+            max_steps=1,
+            num_generations=1,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with patch.object(SDFTTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss:
+            trainer.train()
+
+        pad_token_id = trainer.processing_class.tokenizer.pad_token_id
+        for call in compute_loss.call_args_list:
+            inputs = call.args[1]
+            assert pad_token_id not in inputs["prompt_ids"][inputs["prompt_mask"].bool()]
 
     def test_teacher_model_like_model_instance(self):
         # A student passed as an instance has no `model_init_kwargs`: the teacher is built with its dtype and attention
