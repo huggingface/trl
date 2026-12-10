@@ -247,6 +247,32 @@ class TestDistributed(TrlTestCase):
         )
         # fmt: on
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.16.0"),
+        reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+    )
+    @pytest.mark.xfail(
+        Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease,
+        reason="Loading makes Laguna's frozen router bias trainable before transformers-5.28.0, so DDP fails "
+        "(huggingface/transformers#51287)",
+        strict=True,
+    )
+    def test_sft_ddp_frozen_router_bias(self):
+        # fmt: off
+        run_command(
+            [
+                "torchrun", "--nproc_per_node", "2", "trl/scripts/sft.py",
+                "--output_dir", self.tmp_dir,
+                "--model_name_or_path", "trl-internal-testing/tiny-LagunaForCausalLM",
+                "--model_revision", MODEL_REVISIONS["trl-internal-testing/tiny-LagunaForCausalLM"],
+                "--dataset_name", "trl-internal-testing/zen",
+                "--dataset_config", "conversational_language_modeling",
+                "--max_steps", "3",
+            ],
+            os.environ.copy(),
+        )
+        # fmt: on
+
     @require_peft
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
