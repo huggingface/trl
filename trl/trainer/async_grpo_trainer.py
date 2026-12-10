@@ -36,12 +36,14 @@ import time
 import traceback
 import uuid
 import warnings
+import weakref
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cache
 from itertools import chain, repeat
+from multiprocessing import shared_memory
 from multiprocessing.queues import Queue as MPQueue
 from multiprocessing.sharedctypes import Synchronized as MPValue
 from multiprocessing.synchronize import Event as MPEvent
@@ -776,6 +778,149 @@ class RolloutSample:
     enqueued_at: float | None = None
 
 
+class SPSCRing:
+    """
+    Ring of ints in shared memory, with one process pushing and another popping.
+
+    Only the writer moves `tail` and only the reader moves `head`, so neither counter is ever written by both processes
+    and no lock is needed. Both only grow: the ring holds `tail - head` items, at positions `head % size` to `(tail -
+    1) % size`. Assumes aligned 8-byte stores are atomic and seen by the other process in program order, as on x86-64.
+
+    Args:
+        buf (`memoryview`):
+            Shared memory the ring lives in.
+        offset (`int`):
+            Byte offset of the ring in `buf`.
+        size (`int`):
+            Number of items the ring holds.
+        create (`bool`):
+            Whether this process creates the ring, and so sets its counters to zero.
+    """
+
+    def __init__(self, buf: memoryview, offset: int, size: int, create: bool):
+        self.size = size
+        self.counters = np.ndarray(16, np.int64, buf, offset)
+        self.items = np.ndarray(size, np.int64, buf, offset + 128)
+        if create:
+            self.counters[:] = 0
+
+    @staticmethod
+    def nbytes(size: int) -> int:
+        return 128 + 8 * size
+
+    def __len__(self) -> int:
+        return int(self.counters[8] - self.counters[0])
+
+    def push(self, item: int) -> None:
+        tail = self.counters[8]
+        self.items[tail % self.size] = item
+        self.counters[8] = tail + 1
+
+    def pop(self) -> int | None:
+        head = self.counters[0]
+        if head == self.counters[8]:
+            return None
+        item = int(self.items[head % self.size])
+        self.counters[0] = head + 1
+        return item
+
+
+class SPSCPriorityQueue:
+    """
+    Single-producer, single-consumer priority queue between two processes, in shared memory.
+
+    The memory holds `num_slots` slots of `slot_bytes` each and two `SPSCRing`s of slot ids: the full ring takes a
+    written slot from the producer to the consumer, and the free ring takes it back once the consumer has read it. Two
+    rings because the consumer reads slots by priority, so they come back in any order. The consumer moves every slot
+    that arrived on the full ring into a local heap before each `get`, and returns the item with the lowest priority,
+    the earliest put first among equal priorities.
+
+    An item is pickled with protocol 5 and its buffers out of band, so the numpy arrays of a
+    [`~trainer.async_grpo_trainer.RolloutSample`] are copied into the slot as raw bytes and only the rest is pickled.
+    The slots live in `/dev/shm`. A page is allocated when it is first written and stays until `close`, and the free
+    ring hands the slots out in turn, so a long run holds about `num_slots` times the size of a typical item there.
+
+    Args:
+        num_slots (`int`, *optional*, defaults to `4096`):
+            Number of items the queue holds.
+        slot_bytes (`int`, *optional*, defaults to `16 << 20`):
+            Bytes of one item, its arrays and its pickled rest. A larger item raises a `ValueError` in `put_nowait`.
+        name (`str`, *optional*):
+            Name of the shared memory to attach to. The queue creates it when `None`. A queue pickled to another
+            process attaches there by name.
+    """
+
+    def __init__(self, num_slots: int = 4096, slot_bytes: int = 16 << 20, name: str | None = None):
+        self.args = (num_slots, slot_bytes)
+        ring_bytes = SPSCRing.nbytes(num_slots)
+        size = 2 * ring_bytes + num_slots * (64 + slot_bytes)
+        self.shm = shared_memory.SharedMemory(name=name, create=name is None, size=size)
+        buf, create = self.shm.buf, name is None
+        self.full = SPSCRing(buf, 0, num_slots, create)
+        self.free = SPSCRing(buf, ring_bytes, num_slots, create)
+        if create:
+            for slot in range(num_slots):
+                self.free.push(slot)
+        self.slots = np.ndarray((num_slots, 64 + slot_bytes), np.uint8, buf, 2 * ring_bytes)
+        self.headers = self.slots[:, :16].view(np.float64)
+        self.heap = []
+        self.arrivals = itertools.count()
+
+    def __reduce__(self):
+        return SPSCPriorityQueue, (*self.args, self.shm.name)
+
+    def qsize(self) -> int:
+        return self.free.size - len(self.free)
+
+    def put_nowait(self, priority: float, item: Any) -> None:
+        """Put `item` with `priority`. Producer only. Raises `queue.Full` when every slot holds an item."""
+        buffers = []
+        chunks = [pickle.dumps(item, protocol=5, buffer_callback=buffers.append)]
+        chunks += [buffer.raw() for buffer in buffers]
+        sizes = np.array([len(chunk) for chunk in chunks], np.int64)
+        starts = 64 + 64 * np.cumsum([(8 * len(chunks) + 63) // 64, *((sizes[:-1] + 63) // 64)])
+        end = int(starts[-1] + sizes[-1])
+        if end > self.slots.shape[1]:
+            raise ValueError(
+                f"An item of {end - 64} bytes does not fit in a slot of {self.slots.shape[1] - 64} bytes."
+            )
+        slot = self.free.pop()
+        if slot is None:
+            raise queue.Full
+        self.slots[slot, 64 : 64 + 8 * len(chunks)] = sizes.view(np.uint8)
+        for chunk, start, size in zip(chunks, starts, sizes, strict=True):
+            self.slots[slot, start : start + size] = np.frombuffer(chunk, np.uint8)
+        self.headers[slot] = priority, len(chunks)
+        self.full.push(slot)
+
+    def get(self, timeout: float) -> Any:
+        """Remove and return the item with the lowest priority. Consumer only. Raises `queue.Empty` after `timeout`
+        seconds without an item."""
+        deadline = time.monotonic() + timeout
+        while True:
+            while (slot := self.full.pop()) is not None:
+                heapq.heappush(self.heap, (self.headers[slot, 0], next(self.arrivals), slot))
+            if self.heap:
+                break
+            if time.monotonic() > deadline:
+                raise queue.Empty
+            time.sleep(1e-3)
+        _, _, slot = heapq.heappop(self.heap)
+        num_chunks = int(self.headers[slot, 1])
+        sizes = self.slots[slot, 64 : 64 + 8 * num_chunks].view(np.int64)
+        starts = 64 * np.cumsum([(8 * num_chunks + 63) // 64, *((sizes[:-1] + 63) // 64)])
+        data = memoryview(bytearray(self.slots[slot, 64 : 64 + starts[-1] + sizes[-1]]))
+        chunks = [data[start : start + size] for start, size in zip(starts, sizes, strict=True)]
+        self.free.push(slot)
+        return pickle.loads(chunks[0], buffers=chunks[1:])
+
+    def close(self) -> None:
+        """Release the shared memory. Call once, from the process that created the queue, when both sides are done."""
+        del self.full, self.free, self.slots, self.headers
+        self.shm.close()
+        self.shm.unlink()
+
+
 # Env vars the child must drop so accelerate's `PartialState()` initialises in
 # single-process mode instead of trying to join the parent's process group.
 _CHILD_ENV_TO_STRIP = (
@@ -828,7 +973,7 @@ def _spawn_stop_watcher(rollout_loop: "AsyncRolloutLoop", stop_event: MPEvent) -
 def _child_main(
     loop_cls: "type[AsyncRolloutLoop]",
     loop_kwargs: dict[str, Any],
-    samples_queue: MPQueue,
+    samples_queue: SPSCPriorityQueue,
     model_version_value: MPValue,
     consumed_tokens: MPValue,
     step_tokens: MPValue,
@@ -901,7 +1046,7 @@ class AsyncRolloutLoop:
         reward_funcs: list[Callable[..., list[float]]],
         processing_class: PreTrainedTokenizerBase,
         eos_token_ids: list[int],
-        rollout_buffer: MPQueue,
+        rollout_buffer: SPSCPriorityQueue,
         model_version_value: MPValue,
         consumed_tokens: MPValue,
         step_tokens: MPValue,
@@ -932,7 +1077,7 @@ class AsyncRolloutLoop:
         self.reward_func_names = [get_callable_name(f) for f in reward_funcs]
         self.tokenizer = processing_class
         self.eos_token_ids = eos_token_ids
-        self.rollout_buffer = rollout_buffer  # shared mp.Queue
+        self.rollout_buffer = rollout_buffer  # shared SPSCPriorityQueue
         self._model_version_value = model_version_value  # shared mp.Value
         self._consumed_tokens = consumed_tokens
         self._step_tokens = step_tokens
@@ -1292,7 +1437,7 @@ class AsyncRolloutLoop:
                         break
                     group_id, row_index, row = next(work_iter)
                     if row is None:  # rejected by filter_prompt: the trainer counts it as consumed
-                        self._put_in_buffer(group_id)
+                        await self._put_in_buffer(group_id)
                         await asyncio.sleep(0)
                         continue
                     # The environment is selected per example via its `environment` field (multi-env); only its tools
@@ -1556,7 +1701,7 @@ class AsyncRolloutLoop:
                 )
 
             for item in samples or [group.group_id]:
-                self._put_in_buffer(item)
+                await self._put_in_buffer(item)
             self._rollouts_unqueued -= self.config.num_generations
             tokens = sum(len(sample.input_ids) for sample in samples)
             self._group_stats.append((tokens, time.monotonic() - group.admitted_at))
@@ -1575,12 +1720,23 @@ class AsyncRolloutLoop:
 
             t_idle_start = time.monotonic()
 
-    def _put_in_buffer(self, item: RolloutSample | int) -> None:
-        """Put `item` in the rollout buffer and count its tokens as queued."""
+    async def _put_in_buffer(self, item: RolloutSample | int) -> None:
+        """Put `item` in the rollout buffer and count its tokens as queued.
+
+        A sample goes in with its policy version as priority, so the trainer gets the oldest first. A dropped group id
+        goes in ahead of every sample. When every slot of the buffer is taken, waits for the trainer to free one.
+        """
+        priority = -math.inf
         if isinstance(item, RolloutSample):
             item.enqueued_at = time.time()
             self._produced_tokens += len(item.input_ids)
-        self.rollout_buffer.put_nowait(item)
+            priority = item.model_version
+        while True:
+            try:
+                self.rollout_buffer.put_nowait(priority, item)
+                return
+            except queue.Full:
+                await asyncio.sleep(0.01)
 
     async def _retry(self, coro_factory: Callable[[], Awaitable], label: str, max_attempts: int = 1):
         """Retry an aiohttp coroutine on transport errors and 5xx responses with bounded exponential backoff, counting the
@@ -2105,8 +2261,8 @@ class AsyncRolloutWorker:
     """Parent-side controller: spawns a child process running `AsyncRolloutLoop`.
 
     The trainer holds this object on rank 0. The child does the actual rollout work; this class only manages lifecycle
-    (start/stop) and exposes the shared `mp.Queue` (`rollout_buffer`) and `mp.Value` (`model_version`) the trainer
-    reads/writes.
+    (start/stop) and exposes the shared [`~trainer.async_grpo_trainer.SPSCPriorityQueue`] (`rollout_buffer`) and
+    `mp.Value` (`model_version`) the trainer reads/writes.
 
     Constructor kwargs are forwarded as-is to `loop_cls` (an [`~trainer.async_grpo_trainer.AsyncRolloutLoop`] subclass)
     when the child spawns; only `loop_cls` and `child_ready_timeout` are consumed here. Because the child is spawned,
@@ -2127,7 +2283,8 @@ class AsyncRolloutWorker:
             raise ImportError("aiohttp is not installed. Please install it with `pip install aiohttp`.")
         ctx = mp.get_context("spawn")
         self._mp_ctx = ctx
-        self.rollout_buffer = ctx.Queue()
+        self.rollout_buffer = SPSCPriorityQueue()
+        weakref.finalize(self, self.rollout_buffer.close)
         self._model_version_value = ctx.Value("i", 0)
         self.consumed_tokens = ctx.Value("q", 0)
         self.step_tokens = ctx.Value("q", 2**62)
@@ -2468,30 +2625,24 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             ctx.run(log_rollout_traces, samples, step=step, report_to=self.report_to)
 
     def __iter__(self):
-        pending = []
-        seq = itertools.count()
         while True:
             t0 = time.time()
             while True:
                 try:
-                    item = self.queue.get_nowait() if pending else self.queue.get(timeout=self.poll_interval_s)
+                    sample = self.queue.get(timeout=self.poll_interval_s)
+                    break
                 except queue.Empty:
-                    if pending:
-                        break
                     # Returning here would broadcast None through accelerate's dispatch loop.
                     self.check_health_fn(self.stale_after_s)
-                    continue
-                if isinstance(item, int):
-                    self.dropped_groups.add(item)
-                else:
-                    heapq.heappush(pending, (item.model_version, item.enqueued_at, next(seq), item))
-            sample = heapq.heappop(pending)[-1]
             now = time.time()
             wait_s = now - t0
             self.wait_s += wait_s
             if wait_s > 1.0:
                 logger.info(f"waited {wait_s:.1f}s for sample (qsize={self.queue.qsize()})")
 
+            if isinstance(sample, int):
+                self.dropped_groups.add(sample)
+                continue
             self.consumed_tokens.value += len(sample.input_ids)
 
             version = self.model_version_fn()
@@ -2510,7 +2661,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
             # An empty queue with the trainer waiting is generation-bound; a full queue with no wait is trainer-bound (and
             # then `rollout/backpressure_s` is what generation lost to it).
-            self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
+            self.metrics["rollout/queue_size"].append(float(self.queue.qsize()))
             if sample.enqueued_at is not None:
                 self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
             # Freshness
