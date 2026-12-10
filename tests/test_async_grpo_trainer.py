@@ -5409,7 +5409,7 @@ class TestGenerateOneTurn(TrlTestCase):
         )
         assert turn.output_sampler_logprobs == [{7: -0.5, 4: -1.0}, {5: 0.0, 8: -9999.0}]
 
-    def _check(self, loop, model_config, has_generate_route, version="0.31.0"):
+    def _check(self, loop, model_config, generate_status, version="0.31.0"):
         class FakeSession:
             def get(self, url, **kwargs):
                 status = 200
@@ -5418,8 +5418,8 @@ class TestGenerateOneTurn(TrlTestCase):
                 elif url.endswith("/server_info"):
                     body = {"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs", **model_config}}}
                 elif url.endswith("/inference/v1/generate"):
-                    # As a server where the route exists (405, POST only) or does not (404)
-                    status = 405 if has_generate_route else 404
+                    # 405 for a registered POST route, 404 when it is missing, 401 behind an API key
+                    status = generate_status
                     body = None
 
                 class Response:
@@ -5444,13 +5444,16 @@ class TestGenerateOneTurn(TrlTestCase):
 
     def test_truncated_sampling_checks_the_server_up_front(self):
         loop = _rollout_loop(top_p=0.9, top_k=4)
-        self._check(loop, {"return_sampling_mask": True}, True)
+        self._check(loop, {"return_sampling_mask": True}, 405)
         with pytest.raises(RuntimeError, match="--return-sampling-mask"):
-            self._check(loop, {"return_sampling_mask": False}, True)
+            self._check(loop, {"return_sampling_mask": False}, 405)
         with pytest.raises(RuntimeError, match="--enable-scale-out"):
-            self._check(loop, {"return_sampling_mask": True}, False)
+            self._check(loop, {"return_sampling_mask": True}, 404)
+        # An API-key server rejects the whole /inference prefix before routing, so 401 says nothing about the route
+        with pytest.raises(RuntimeError, match="--enable-scale-out"):
+            self._check(loop, {"return_sampling_mask": True}, 401)
         with pytest.raises(RuntimeError, match="vLLM server \\(>= 0.28\\)"):
-            self._check(loop, {}, True)
+            self._check(loop, {}, 405)
         loop = _rollout_loop()
         loop.session = None
         asyncio.run(loop._check_sampling_replay())
@@ -5460,7 +5463,7 @@ class TestGenerateOneTurn(TrlTestCase):
         PartialState()  # accelerate's logger reads it
         loop = _rollout_loop(top_p=0.9, top_k=4)
         with caplog.at_level("WARNING"):
-            self._check(loop, {}, False, version="0.27.1")
+            self._check(loop, {}, 404, version="0.27.1")
         assert "vLLM 0.27.1" in caplog.text
         response = {"choices": [{"token_ids": [4], "logprobs": {"token_logprobs": [-0.1]}}]}
         requests, turn = self._generate(loop, response)
