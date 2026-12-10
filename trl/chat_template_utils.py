@@ -633,8 +633,8 @@ olmo3_template = {
     "start_anchor": "<|im_start|>assistant\n",
     "fields": {
         "tool_calls": {
-            "open_pattern": r"(?:<function_calls>|(?<=\))\n)(?P<name>[\w.-]+)\(",
-            "close_pattern": r"\)(?:</function_calls>\s*|(?=\n[\w.-]+\())",
+            "open_pattern": r"(?:<function_calls>\s*|(?<=\))\s*\n\s*)(?P<name>[\w.-]+)\(",
+            "close_pattern": r"\)(?:\s*</function_calls>\s*|(?=\s*\n\s*[\w.-]+\())",
             "repeats": True,
             "content": "xml-inline",
             "content_args": {

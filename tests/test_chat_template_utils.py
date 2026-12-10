@@ -697,6 +697,40 @@ class TestAddResponseSchema:
         assert parse_response(tokenizer, response, prefix=prefix.input_ids) == assistant
 
     @pytest.mark.parametrize(
+        "completion",
+        [
+            pytest.param(
+                '<function_calls>\nmultiply(a=3, b=4)\nget_weather(city="Paris")\n</function_calls><|im_end|>',
+                id="newlines",
+            ),
+            pytest.param(
+                '<function_calls> multiply(a=3, b=4) \n get_weather(city="Paris") </function_calls><|im_end|>',
+                id="spaces",
+            ),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_olmo3_whitespace_around_calls(self, completion):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Olmo3ForCausalLM")
+        tokenizer.chat_template = olmo3_instruct_chat_template
+        tokenizer = add_response_schema(tokenizer)
+        prefix = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What is 3*4?"}], add_generation_prompt=True, tokenize=True, return_dict=True
+        )
+        response = tokenizer(completion, add_special_tokens=False).input_ids
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids) == {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
+                {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+            ],
+        }
+
+    @pytest.mark.parametrize(
         "completion, expected",
         [
             pytest.param("12<｜end▁of▁sentence｜>", {"role": "assistant", "content": "12"}, id="content"),
