@@ -56,7 +56,7 @@ Teachers only need to share the student's tokenizer, not its size or how it was 
 
 ```sh
 hf jobs uv run --flavor h200 --timeout 3h --secrets HF_TOKEN \
-    examples/mopd_environments/mopd_environments.py --push-to-hub
+    examples/mopd_environments/mopd_environments.py --output-dir Qwen3.5-2B-MOPD-9B --push-to-hub
 ```
 
 ## A baseline: one GRPO run on both environments
