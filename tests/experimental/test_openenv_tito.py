@@ -37,7 +37,7 @@ from transformers import AutoTokenizer
 from transformers.testing_utils import torch_device
 
 
-pytest.importorskip("openenv.core.harness.training")
+pytest.importorskip("openenv", minversion="1.0.1.dev0")
 
 from openenv.core.harness import (
     HarnessRolloutResult,
@@ -107,14 +107,21 @@ def test_consumer_rejects_invalid_full_masks(mask):
         convert([entry([1], [2], [-0.1], mask)])
 
 
+@pytest.mark.parametrize("score_centering,top_logprobs", [(False, 0), (True, 8)])
 @pytest.mark.parametrize("adapter", [None, MCPHarnessAdapter()])
-def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter):
+def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter, score_centering, top_logprobs):
     factory_calls = []
-    make_loop(factory_builder=lambda **kwargs: factory_calls.append(kwargs), harness_adapter=adapter)
+    make_loop(
+        factory_builder=lambda **kwargs: factory_calls.append(kwargs),
+        harness_adapter=adapter,
+        score_centering=score_centering,
+    )
     if adapter is not None:
         assert factory_calls == [{}]
     else:
-        assert factory_calls == [{"sampling": openenv_harness.training_sampling({"temperature": 0.8})}]
+        assert factory_calls == [
+            {"sampling": openenv_harness.training_sampling({"temperature": 0.8}), "top_logprobs": top_logprobs}
+        ]
 
 
 class ServerInfoHandler(BaseHTTPRequestHandler):
@@ -148,10 +155,10 @@ def make_loop(vllm_server_url):
         config_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in config_fields}
         config_kwargs.setdefault("temperature", 0.8)
         config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
+        config_kwargs.setdefault("score_centering", False)
         config = AsyncGRPOConfig(
             max_completion_length=32,
             max_concurrent_rollouts=8,
-            score_centering=False,
             report_to="none",
             **config_kwargs,
         )
@@ -185,6 +192,7 @@ def make_loop(vllm_server_url):
 def captured_entry():
     row = entry([1], [2, 3], [-0.1, -0.2], [0, 1, 0])
     row.update(
+        per_token_top_logps=[{2: -0.1, 5: -2.5}, {3: -0.2, 7: -1.8}],
         request={"messages": [{"role": "user", "content": "task"}]},
         response={"choices": [{"message": {"role": "assistant", "content": "answer"}}]},
         metadata={"node_id": "0", "sampling_params": openenv_harness.training_sampling({"temperature": 0.8})},
@@ -252,6 +260,7 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
         trainer.rollout_worker.stop()
     assert sample.input_ids.tolist() == [1, 2, 3]
     assert sample.completion_mask.tolist() == [0, 1, 0]
+    assert sample.sampler_ids.tolist() == [[-1, -1], [2, 5], [3, 7]]
     assert sample.advantage != 0
 
 
@@ -295,6 +304,23 @@ def test_invalid_capture_reaches_worker_failure_channel(make_loop, field, value)
     assert name == "CaptureContractError" and message and "fetch_training_trace" in traceback
     assert session.closed.is_set()
     assert loop.rollout_buffer.empty()
+
+
+def test_score_centering_trains_on_the_captured_sampler_logprobs(make_loop):
+    loop = make_loop(SimpleNamespace(create=lambda *args, **kwargs: Session(captured_entry())), score_centering=True)
+    result, _ = loop._run_session([])
+    rows, _ = _chain_to_sequences(result)
+    assert rows[0].sampler_logprobs == [{}, {2: -0.1, 5: -2.5}, {3: -0.2, 7: -1.8}]
+
+
+def test_score_centering_rejects_a_capture_without_sampler_logprobs(make_loop):
+    row = captured_entry()
+    row.pop("per_token_top_logps")
+    session = Session(row)
+    loop = make_loop(SimpleNamespace(create=lambda *args, **kwargs: session), score_centering=True)
+    with pytest.raises(openenv_harness.CaptureContractError, match="score_centering"):
+        loop._run_session([])
+    assert session.closed.is_set()
 
 
 def test_producer_validation_error_is_fatal(make_loop):

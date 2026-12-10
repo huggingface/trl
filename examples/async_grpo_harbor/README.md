@@ -6,20 +6,20 @@ logprobs, and loss masks, then updates the same vLLM instance.
 ## Local setup
 
 Use Python 3.12 and this TRL checkout. The typed capture API was merged in
-[OpenEnv #1280](https://github.com/openenv/OpenEnv/pull/1280) and released in OpenEnv 0.7.0. Install OpenEnv 0.15.0,
-the first release that can be installed with vLLM 0.30.0 or newer:
+[OpenEnv #1280](https://github.com/openenv/OpenEnv/pull/1280) and released in OpenEnv 0.7.0. Install OpenEnv at
+`be4c71432`, the first revision that records the sampler's top log-probabilities that score centering needs:
 
 ```sh
-git clone --depth 1 --branch v0.15.0 https://github.com/openenv/OpenEnv.git OpenEnv
-pip install -e ".[peft,vllm]" trackio datasets "openenv[harbor]==0.15.0" kernels
+git clone https://github.com/openenv/OpenEnv.git OpenEnv && git -C OpenEnv checkout be4c71432
+pip install -e ".[peft,vllm]" trackio datasets "./OpenEnv[harbor]" kernels
 export PYTHONPATH="$PWD/OpenEnv/envs${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
 The source path is required because the OpenEnv wheel does not package `harbor_env.harness`.
-Keep the checkout on the same tag as the installed package.
+Keep the checkout on the same revision as the installed package.
 
 Run the OpenEnv server with its sandbox credentials, then start vLLM and the trainer using the commands
-in [async_grpo_harbor.py](async_grpo_harbor.py). The server additionally needs `pip install "openenv[harbor]==0.15.0"`;
+in [async_grpo_harbor.py](async_grpo_harbor.py). The server additionally needs `pip install "./OpenEnv[harbor]"`;
 the trainer can use an existing server. Use the same model and vLLM endpoint for rollouts and weight updates.
 Set the server's `MAX_CONCURRENT_ENVS` to at least `--max-concurrent-rollouts + 1` (9 for the defaults); the factory
 keeps one connection for task metadata. The Jobs launcher sets this capacity automatically.

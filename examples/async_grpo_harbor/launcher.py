@@ -16,7 +16,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "trl[peft,vllm] @ git+https://github.com/huggingface/trl.git",
-#     "openenv[harbor]==0.15.0",
+#     "openenv[harbor] @ git+https://github.com/openenv/OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60",
 #     "datasets>=3.2",
 #     "trackio",
 #     "kernels",
@@ -87,7 +87,7 @@ import uuid
 TRAIN_SCRIPT_URL = (
     "https://raw.githubusercontent.com/huggingface/trl/main/examples/async_grpo_harbor/async_grpo_harbor.py"
 )
-OPENENV_REVISION = "v0.15.0"
+OPENENV_REVISION = "be4c71432b20570e2748c1c940ab942850a5ee60"
 
 _children: list[subprocess.Popen] = []
 _stopping = threading.Event()

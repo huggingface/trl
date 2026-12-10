@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import openenv
 from accelerate.logging import get_logger
 from datasets import Dataset, IterableDataset
 from openenv.core.harness import (
@@ -38,6 +39,7 @@ from openenv.core.harness import (
 )
 from openenv.core.harness.capture.upstream import training_sampling
 from openenv.core.llm_client import LLMResponse, ToolCall
+from packaging.version import Version
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
 
 from ...chat_template_utils import add_response_schema, parse_response
@@ -48,6 +50,11 @@ from ...trainer.async_grpo_trainer import AsyncGRPOTrainer, AsyncRolloutLoop, Ro
 if TYPE_CHECKING:
     from peft import PeftConfig
 
+if Version(openenv.__version__) < Version("1.0.1.dev0"):
+    raise ImportError(
+        f"`HarnessAsyncGRPOTrainer` requires an OpenEnv version newer than 1.0.0, but {openenv.__version__} is "
+        "installed. Please upgrade OpenEnv with `pip install --upgrade openenv`."
+    )
 
 logger = get_logger(__name__)
 
@@ -132,7 +139,9 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 "repetition_penalty": 1.0,
             }
             sampling_kwargs = {key: value for key, value in sampling_kwargs.items() if value is not None}
-            self._factory = harness_session_factory(sampling=training_sampling(sampling_kwargs))
+            self._factory = harness_session_factory(
+                sampling=training_sampling(sampling_kwargs), top_logprobs=self.num_sampler_logprobs
+            )
         else:
             self._factory = harness_session_factory()
             # TRL parses each sampled turn for the agent's tool calls, so it needs a response parser even though the
@@ -277,6 +286,12 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 try:
                     captured = loop_session.fetch_training_trace()
                     turns = _turns_from_training_trace(captured)
+                    if self.num_sampler_logprobs and any(turn.output_sampler_logprobs is None for turn in turns):
+                        raise ValueError(
+                            "`score_centering=True` needs the sampler's top log-probabilities of every sampled "
+                            "token, but OpenEnv captured none for a turn. Serve vLLM with "
+                            "`--return-tokens-as-token-ids`, or set `score_centering=False`."
+                        )
                     entries = captured.to_trace_entries()
                     trace = entries
                 except (ValueError, TypeError, KeyError) as exc:
@@ -369,6 +384,7 @@ def _turns_from_training_trace(trace: TrainingTrace) -> list[TurnRecord]:
             list(turn.completion_token_ids),
             list(turn.per_token_logps),
             list(turn.loss_mask[len(turn.prompt_token_ids) :]),
+            output_sampler_logprobs=turn.per_token_top_logps,
         )
         for turn in trace.turns
     ]
@@ -434,9 +450,11 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
         harness_session_factory (`Callable[..., ResourceSessionFactory]`):
             Callable returning an OpenEnv `ResourceSessionFactory`, for example
             `functools.partial(HarborSessionFactory, server_url, ...)`. Without `harness_adapter`, it is called with
-            `sampling=` built from the config's sampling parameters, so the agent samples with the training policy.
-            With `harness_adapter`, it is called without arguments. It is called in the rollout process, so it must be
-            picklable: a module-level function, a `functools.partial` or a callable class instance, not a lambda.
+            `sampling=` built from the config's sampling parameters, so the agent samples with the training policy, and
+            with `top_logprobs=num_sampler_logprobs` (`0` without score centering), so the capture records the
+            sampler's top log-probabilities. With `harness_adapter`, it is called without arguments. It is called in
+            the rollout process, so it must be picklable: a module-level function, a `functools.partial` or a callable
+            class instance, not a lambda.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
             Dataset of prompts. Each prompt is passed to the factory's `create` to start a session on its task.
         args ([`AsyncGRPOConfig`], *optional*):
