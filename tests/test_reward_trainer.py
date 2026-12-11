@@ -140,8 +140,22 @@ class TestRewardTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528", id="deepseek-v3-0528"),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+                id="deepseek-v3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+                id="deepseek-v3-0528",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
@@ -201,6 +215,10 @@ class TestRewardTrainer(TrlTestCase):
             # The reward is read at the last token, so in the last layer only the experts that token is routed to
             # get a gradient
             if f"layers.{trainer.model.config.num_hidden_layers - 1}.mlp.experts" in n:
+                continue
+            # RewardTrainer uses a mean-free loss that cancels uniform shifts in output scores, so the bias of a final
+            # LayerNorm receives zero gradient
+            if n == "model.norm.bias":
                 continue
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 

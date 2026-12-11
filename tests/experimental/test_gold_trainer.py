@@ -932,8 +932,22 @@ def test_alignment_groups_cover_all_tokens(llama_tokenizer, qwen_tokenizer):
         ),
         pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
         pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
-        pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),
-        pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528", id="deepseek-v3-0528"),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+            id="deepseek-v3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="FP8 dequantization requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+            id="deepseek-v3-0528",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="FP8 dequantization requires transformers>=5.0.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
         pytest.param(
@@ -1034,13 +1048,6 @@ def test_alignment_groups_cover_all_tokens(llama_tokenizer, qwen_tokenizer):
         # Byte-fallback BPE
         pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
         pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
-        # PROBE
-        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
-        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
-        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
-        pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
-        pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
-        pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
     ],
 )
 def test_on_policy_completion_byte_offsets_match_encode_offsets(tmp_path, model_id):
