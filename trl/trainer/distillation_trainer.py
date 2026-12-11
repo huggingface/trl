@@ -1789,6 +1789,7 @@ class DistillationTrainer(_BaseTrainer):
         image_grid_thw=None,
         pixel_attention_mask=None,
         spatial_shapes=None,
+        target_sizes=None,
         image_sizes=None,
         token_type_ids=None,
         mm_token_type_ids=None,
@@ -1811,6 +1812,9 @@ class DistillationTrainer(_BaseTrainer):
         # For LFM2-VL
         if spatial_shapes is not None:
             model_inputs["spatial_shapes"] = spatial_shapes
+        # For MiniCPM-V
+        if target_sizes is not None:
+            model_inputs["target_sizes"] = target_sizes
         # For LLaVa-Next
         if image_sizes is not None:
             model_inputs["image_sizes"] = image_sizes
@@ -2022,6 +2026,10 @@ class DistillationTrainer(_BaseTrainer):
             if self.processing_class.image_processor.use_thumbnail:
                 tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
             num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
+        elif images is not None and "target_sizes" in forward_kwargs:
+            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
         # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
         elif (
@@ -2133,6 +2141,8 @@ class DistillationTrainer(_BaseTrainer):
             output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
         if "spatial_shapes" in forward_kwargs:
             output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
+        if "target_sizes" in forward_kwargs:
+            output["target_sizes"] = forward_kwargs["target_sizes"]
         if "image_sizes" in forward_kwargs:
             output["image_sizes"] = forward_kwargs["image_sizes"]
         if "token_type_ids" in forward_kwargs:
@@ -2259,6 +2269,7 @@ class DistillationTrainer(_BaseTrainer):
             "image_grid_thw",
             "pixel_attention_mask",
             "spatial_shapes",
+            "target_sizes",
             "image_sizes",
             "token_type_ids",
             "mm_token_type_ids",
