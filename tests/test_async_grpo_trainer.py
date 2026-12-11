@@ -4731,6 +4731,12 @@ class TestTreeIndexedAttention(TrlTestCase):
         pytest.param(
             "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5", {}, id="lfm2.5-moe", marks=_LFM2_CONV_BEFORE_5_22
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            {},
+            id="lfm2.5-vl",
+            marks=_LFM2_CONV_BEFORE_5_22,
+        ),
         pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", {}, id="qwen2-vl"),
         pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, id="qwen2.5-vl"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", {}, id="llama3.1"),

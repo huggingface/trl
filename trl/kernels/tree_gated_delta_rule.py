@@ -605,6 +605,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT", "BV"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 2048 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
@@ -1496,6 +1502,12 @@ def chunk_fwd_kernel_o(
         for num_stages in [2, 3, 4]
     ],
     key=["H", "HV", "K", "V", "BT", "BK", "BV"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["BK"] < 64 or c.num_warps >= 4
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_bwd_kernel_dqkwg(
@@ -1946,6 +1958,12 @@ BT_LIST = [32, 64, 128]
 @triton.autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
     key=["D", "NB"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if c.kwargs["BT"] * kwargs["BD"] <= 8192 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def l2norm_fwd_kernel(
@@ -1979,6 +1997,12 @@ def l2norm_fwd_kernel(
 @triton.autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
     key=["D", "NB"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if c.kwargs["BT"] * kwargs["BD"] <= 8192 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def l2norm_bwd_kernel(

@@ -485,6 +485,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
     whole vocabulary. With `score_ids`, a `[N, K]` tensor of token ids padded with `-1`, the sixth output is the
     log-probability of each of those tokens under the same normalization (`0` at padding), differentiable like the
     first. Score ids are expected inside the support; the value at one outside it is not a log-probability.
+
+    With `vocab_size`, only the first `vocab_size` rows of `weight` are scored, for heads padded beyond the vocabulary.
     """
 
     @staticmethod
@@ -501,13 +503,14 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         outputs: tuple[str, ...] = OPTIONAL_OUTPUTS,
         support_ids: torch.Tensor | None = None,  # [N, K]
         score_ids: torch.Tensor | None = None,  # [N, K]
+        vocab_size: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
         # entropy is often computed for logging only (no grad required); without this, autograd would
         # materialize its incoming gradient as zeros and backward would waste compute on a no-op term
         ctx.set_materialize_grads(False)
         device = hidden.device
         N = hidden.shape[0]
-        vocab = weight.shape[0]
+        vocab = weight.shape[0] if vocab_size is None else vocab_size
         compute_dtype = (
             torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else hidden.dtype
         )
@@ -626,6 +629,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         )
         ctx.compute_dtype = compute_dtype
         ctx.chunk_size = chunk_size
+        ctx.vocab = vocab
         ctx.kernel_args = kernel_args
         ctx.logit_scale, ctx.temperature, ctx.softcap = logit_scale, temperature, final_logit_softcapping
         ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
@@ -656,7 +660,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         needs_hidden_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
         N = hidden.shape[0]
         with maybe_gather_lm_head_ctx(weight, bias):
-            vocab = weight.shape[0]
+            vocab = ctx.vocab
             # Always accumulate in fp32, even when the inputs are not
             grad_hidden = (
                 torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden_grad else None
@@ -741,6 +745,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
             grad_hidden.to(hidden.dtype) if grad_hidden is not None else None,
             grad_weight.to(weight.dtype) if grad_weight is not None else None,
             grad_bias.to(bias.dtype) if grad_bias is not None else None,
+            None,
             None,
             None,
             None,
