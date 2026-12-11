@@ -1934,8 +1934,6 @@ class GRPOTrainer(_BaseTrainer):
             # batched unpadded input (transformers#44514).
             # Fixed in transformers 5.4.0 (transformers#44563).
             needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
-            # Gemma 4 pads by default (#8871), and transformers 5.4.0 moved processor kwargs to `processor_kwargs`
-            disable_padding = Version(transformers.__version__) >= Version("5.4.0")
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
@@ -1945,7 +1943,7 @@ class GRPOTrainer(_BaseTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
-                **({"processor_kwargs": {"padding": False}} if disable_padding else {}),
+                processor_kwargs={"padding": False},  # Gemma 4 pads by default (#8871)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
