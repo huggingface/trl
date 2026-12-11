@@ -2231,7 +2231,7 @@ class TestDPOTrainerVLM(TrlTestCase):
                 truncation_mode="keep_end",
                 report_to="none",
             )
-        with pytest.raises(ValueError, match="truncation_mode='keep_end' is not supported for vision-language models"):
+        with pytest.raises(ValueError, match="truncation_mode='keep_end' is not supported for vision datasets"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
                 args=training_args,
