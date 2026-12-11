@@ -263,4 +263,15 @@ filterwarnings = [
     # Upstream PR (flashinfer, draft): https://github.com/flashinfer-ai/flashinfer/pull/3938
     # Remove once: no supported vLLM version pins a flashinfer or quack that emits it
     "ignore:cutlass.utils.LayoutEnum is deprecated:DeprecationWarning",
+
+    # Triton 3.9 (torch 2.15) warns on the first compile of a kernel launched without `enable_fp_fusion`, announcing
+    # that FP fusion turns off by default in Triton 3.10. TRL's own kernels pass the option; the remaining launches are
+    # upstream, not actionable in TRL: torch (Dynamo/Inductor under `torch.compile`, native Triton ops) and the Hub
+    # kernels transformers loads (kernels-community mamba-ssm, fla, liger-kernels, finegrained-fp8)
+    # Triggered by the `torch.compile` tests and by every test that runs a model with these Hub kernels
+    # Tracking issue: https://github.com/huggingface/trl/issues/8136
+    # Upstream issue (torch.compile): https://github.com/pytorch/pytorch/issues/203802
+    # Upstream change (Triton 3.10 drops the warning): https://github.com/triton-lang/triton/pull/12479
+    # Remove once: no supported torch version resolves triton 3.9
+    "ignore:TRITON_DEFAULT_FP_FUSION is unset:UserWarning",
 ]
