@@ -118,7 +118,9 @@ def run(config: CorrectnessConfig) -> Trajectory:
         if config.num_processes > 1:
             cmd += ["--nproc_per_node", str(config.num_processes)]
         cmd += ["--output_dir", tmpdir, *config.cli_args()]
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(str(i) for i in range(config.num_processes))}
+        devices = ",".join(str(i) for i in range(config.num_processes))
+        # CUDA/ROCm read CUDA_VISIBLE_DEVICES, Intel XPU reads ZE_AFFINITY_MASK
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": devices, "ZE_AFFINITY_MASK": devices}
         subprocess.run(cmd, check=True, env=env)
 
         state_paths = list(Path(tmpdir).glob("**/trainer_state.json"))
