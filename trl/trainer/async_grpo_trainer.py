@@ -121,6 +121,7 @@ if is_aiohttp_available():
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -3368,20 +3369,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "generate without them. Use a weight-based adapter such as LoRA instead."
             )
 
-        # `add_fused_lm_head` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the
-        # base layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist
-        # while the server serves the real one, and the importance ratio is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
-
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncGRPOTrainer` does not support a PEFT adapter on `lm_head`: its chunked log-probability "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
         # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
         # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
