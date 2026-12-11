@@ -1415,6 +1415,7 @@ class RLOOTrainer(_BaseTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Gemma 4 pads by default (#8871)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
@@ -1429,7 +1430,8 @@ class RLOOTrainer(_BaseTrainer):
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Gemma 4 pads by default (#8871)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
