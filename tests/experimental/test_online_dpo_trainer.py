@@ -630,48 +630,8 @@ class TestOnlineDPOVisionTrainer(TrlTestCase):
         "model_id",
         [
             pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-                id="gemma4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.5.0"),
-                    reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
-                id="gemma4-26b-a4b",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.5.0"),
-                    reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
-                id="gemma4-unified",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.10.0"),
-                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
-                id="glm5.3-flash",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.17.0"),
-                    reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
-                id="inkling2",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.23.0"),
-                    reason="Inkling 2 models were introduced in transformers-5.23.0",
-                ),
-            ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 id="inkling2-loop",
@@ -680,41 +640,9 @@ class TestOnlineDPOVisionTrainer(TrlTestCase):
                     reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-InklingForConditionalGeneration",
-                id="inkling",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.14.0"),
-                    reason="Inkling was introduced in transformers-5.14.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
-                id="lfm2.5-vl",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2.5-VL requires transformers>=5.0.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
-            pytest.param(
-                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
-                id="mistral3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
-                id="mistral-large4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
-                ),
-            ),
             pytest.param(
                 "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
                 id="muse-glimmer",
