@@ -49,6 +49,7 @@ from trl.experimental.async_distillation.async_distillation_trainer import (
     _iter_vllm_named_params,
     _jsd_divergence,
     _narrow_top1_actual_support,
+    _project_fp32,
     _reduce_metric,
 )
 from trl.experimental.async_distillation.async_rollout_worker import (
@@ -423,6 +424,84 @@ class TestPackingAwareBatching:
 
         single = DataCollatorForRollout(pad_token_id=0, num_processes=1)
         assert "teacher_id_idx" not in single([[[_rollout_sample(3)]]])
+
+
+@pytest.mark.skipif(torch_device != "cuda", reason="the fp32-output GEMM is CUDA-only")
+class TestFp32Projection:
+    """`_project_fp32` keeps the logits fp32 while the GEMM reads and returns the model's dtype, so the `lm_head`
+    never exists as an fp32 copy and the member gradients keep the model's dtype.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.float16,
+            pytest.param(torch.bfloat16, marks=pytest.mark.skipif(not is_bf16_supported(), reason="needs bf16")),
+        ],
+        ids=["fp16", "bf16"],
+    )
+    def test_logits_are_fp32_and_gradients_keep_the_model_dtype(self, dtype):
+        generator = torch.Generator().manual_seed(0)
+        hidden = torch.randn(4, 8, generator=generator).to(torch_device, dtype).requires_grad_()
+        weight = torch.randn(16, 8, generator=generator).to(torch_device, dtype).requires_grad_()
+        grad_logits = torch.randn(4, 16, device=torch_device, dtype=torch.float32)
+
+        logits = _project_fp32(hidden, weight)
+        logits.backward(grad_logits)
+
+        assert logits.dtype == torch.float32
+        assert hidden.grad.dtype == dtype
+        assert weight.grad.dtype == dtype
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.float16,
+            pytest.param(torch.bfloat16, marks=pytest.mark.skipif(not is_bf16_supported(), reason="needs bf16")),
+        ],
+        ids=["fp16", "bf16"],
+    )
+    def test_frozen_weight_skips_the_weight_gradient(self, dtype):
+        # Under LoRA the head is frozen, and the weight gradient's `(vocab_size, H)` output is never consumed.
+        generator = torch.Generator().manual_seed(0)
+        hidden = torch.randn(4, 8, generator=generator).to(torch_device, dtype).requires_grad_()
+        weight = torch.randn(16, 8, generator=generator).to(torch_device, dtype)
+
+        _project_fp32(hidden, weight).sum().backward()
+
+        assert hidden.grad is not None
+        assert weight.grad is None
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.float16,
+            pytest.param(torch.bfloat16, marks=pytest.mark.skipif(not is_bf16_supported(), reason="needs bf16")),
+        ],
+        ids=["fp16", "bf16"],
+    )
+    def test_matches_the_fp32_reference(self, dtype):
+        # A low-precision product accumulated in fp32 differs from the fp32-cast product only by the GEMM's summation
+        # order, which is well below the operands' spacing. Both round the gradients to the operands' dtype, whose
+        # spacing (~2e-3 relative for bf16) sets the tolerance.
+        generator = torch.Generator().manual_seed(0)
+        hidden = torch.randn(4, 8, generator=generator).to(torch_device, dtype)
+        weight = torch.randn(16, 8, generator=generator).to(torch_device, dtype)
+        grad_logits = torch.randn(4, 16, device=torch_device, dtype=torch.float32)
+
+        ours = hidden.clone().requires_grad_()
+        ours_weight = weight.clone().requires_grad_()
+        ours_logits = _project_fp32(ours, ours_weight)
+        ours_logits.backward(grad_logits)
+
+        reference = hidden.float().requires_grad_()
+        reference_weight = weight.float().requires_grad_()
+        reference_logits = reference @ reference_weight.t()
+        reference_logits.backward(grad_logits)
+
+        torch.testing.assert_close(ours_logits, reference_logits, atol=1e-2, rtol=1e-3)
+        torch.testing.assert_close(ours.grad.float(), reference.grad, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(ours_weight.grad.float(), reference_weight.grad, atol=2e-2, rtol=2e-2)
 
 
 class TestMetricReduction:
