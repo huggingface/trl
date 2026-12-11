@@ -2400,10 +2400,9 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 id="gemma3",
                 marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.4.0"),
+                    Version(transformers.__version__) < Version("5.3.0"),
                     raises=ValueError,
-                    reason="transformers<5.4 turns the token type ids of prompts of different lengths into a ragged "
-                    "array (huggingface/transformers#44563)",
+                    reason="Gemma 3 image prompts of different lengths crash with transformers<5.3 (#8924)",
                     strict=True,
                 ),
             ),
