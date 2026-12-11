@@ -241,6 +241,10 @@ Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedb
 
 Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b-hf`). Renders multimodal `content` blocks in the LLaVA / Mistral `[INST] ... [/INST]` format. Does not support tool calling.
 
+### `minicpmv4_7.jinja`
+
+Original MiniCPM-V 4.7 chat template (as shipped by `openbmb/MiniCPM-V-4.7-35B-A3B` and `openbmb/MiniCPM-V-4.7-1B`). Same format as `qwen3_5_nothink.jinja`, except that images and videos render as a bare `<|image_pad|>` / `<|video_pad|>` (without `<|vision_start|>` / `<|vision_end|>` or vision ids), the content parts are joined with `\n`, and assistant turns before the last user query (or with no reasoning) keep an empty `<think>\n\n</think>\n\n` block.
+
 ### `mistral.jinja`
 
 Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mistralai/Mistral-7B-Instruct-v0.2` and `mistralai/Mixtral-8x7B-Instruct-v0.1` from July 2024 until [f34bdf2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/f34bdf28eac2f42ef39caa783a0790ca99ba9bc8)). Renders the `[INST] ... [/INST]` format, with the system message prepended to the first user turn, and requires the roles to alternate between user and assistant. Does not support tool calling.
@@ -659,6 +663,10 @@ Patched Llama 3.2 template. Same diff as `llama3_1_training.jinja`, applied to `
 Patched Llava-Next template. Diff vs `llava_next.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `minicpmv4_7_training.jinja`
+
+Patched MiniCPM-V 4.7 template. Diff vs `minicpmv4_7.jinja`: same as `qwen3_5_nothink_training.jinja` (always emit the thinking block, emit the part the generation prompt pre-fills before `{% generation %}`, and wrap the rest of the assistant turn, up to `<|im_end|>`, with `{% generation %}` / `{% endgeneration %}`) so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_training.jinja`
 
