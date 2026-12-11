@@ -15,6 +15,7 @@
 import math
 import os
 
+import accelerate
 import pytest
 import torch
 import transformers
@@ -286,6 +287,11 @@ class TestDPOTrainer(TrlTestCase):
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    @pytest.mark.xfail(
+        Version(accelerate.__version__) < Version("1.13.0"),
+        reason="The reference model gets its weights on every rank only with accelerate >= 1.13.0",
+        strict=True,
+    )
     def test_fsdp_ref_model_body(self):
         # With `cpu_ram_efficient_loading`, only rank 0 reads the checkpoint, so sharding the reference model has to
         # send its weights to the other ranks
