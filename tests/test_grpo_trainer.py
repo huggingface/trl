@@ -3177,6 +3177,48 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("num_generations", [6, 12])
+    def test_train_normalize_then_sum_constant_rewards(self, num_generations):
+        """A reward that is constant within its group must not leak a residue into the advantages.
+
+        The groups' constants (0.3 and 0.9) have different float32 `nanstd` residues, and the two normalisations of
+        `normalize_then_sum` turn them into advantages of order 0.6 to 0.8, which look like real signal and pass the
+        zero-variance filter.
+        """
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        # Two prompts, each with a constant reward, and different between the two.
+        constants = {0: 0.3, 1: 0.9}
+
+        def constant_reward(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        def constant_reward_2(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # two prompts, so that the groups have different constants
+            num_generations=num_generations,
+            max_completion_length=8,
+            generation_batch_size=24,  # divisible by every num_generations below
+            multi_objective_aggregation="normalize_then_sum",
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=[constant_reward, constant_reward_2],
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        log = trainer.state.log_history[-1]
+        # Every reward is constant within its group, so every advantage is 0 and the step is filtered as zero-variance
+        assert log["frac_reward_zero_std"] == 1.0
+
     @pytest.mark.parametrize("scale_rewards", [False, "group", "batch", True, "none"])
     def test_train_scale_rewards(self, scale_rewards):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
