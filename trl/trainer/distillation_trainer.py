@@ -1584,9 +1584,9 @@ class DistillationTrainer(_BaseTrainer):
                         **multimodal_fields,
                         "num_images": [len(img_list) if img_list else 0 for img_list in images],
                     }
-                # Tiled models (LFM2-VL, InternVL) need their tile counts to split pixel_values per sample (#8935)
-                num_images = multimodal_fields.get("num_images")
+                # LFM2-VL needs its tile counts to split pixel_values per sample (#8935)
                 if images is not None and "spatial_shapes" in multimodal_fields:
+                    num_images = multimodal_fields["num_images"]
                     image_info = self.processing_class.image_processor(
                         images=images, return_tensors="pt", return_row_col_info=True
                     )
@@ -1594,17 +1594,6 @@ class DistillationTrainer(_BaseTrainer):
                     if self.processing_class.image_processor.use_thumbnail:
                         tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
                     num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
-                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
-                elif (
-                    images is not None
-                    and "image_grid_thw" not in multimodal_fields
-                    and multimodal_fields["pixel_values"].ndim == 4
-                    and multimodal_fields["pixel_values"].size(0) != sum(num_images)
-                ):
-                    num_patches = self.processing_class.image_processor(
-                        images=images, crop_to_patches=True, return_tensors="pt"
-                    )["num_patches"]
-                    num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
                     multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
                 split_fields = split_pixel_values_by_grid(multimodal_fields)
                 loop_multimodal_fields = {}
