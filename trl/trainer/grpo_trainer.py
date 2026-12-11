@@ -86,6 +86,7 @@ from .utils import (
     get_callable_name,
     get_config_model_id,
     identity,
+    is_adapter_zero_initialized,
     is_async_callable,
     model_accepts_images,
     nanmax,
@@ -554,6 +555,10 @@ class GRPOTrainer(_BaseTrainer):
                     "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
                     "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
                 )
+            elif is_adapter_zero_initialized(model):
+                # The adapter is still zero-initialized, so it computes `base + 0`: the base model is the reference,
+                # and a frozen copy of the adapter would cost memory and launch every LoRA kernel for nothing.
+                pass
             else:
                 model.add_adapter("ref", default_config)
                 for name, param in model.named_parameters():

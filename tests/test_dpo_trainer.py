@@ -1011,6 +1011,19 @@ class TestDPOTrainer(TrlTestCase):
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
+    def test_peft_ref_adapter_is_skipped_for_a_fresh_adapter(self):
+        # A freshly initialized adapter computes `base + 0`, so the base model serves as the reference and no frozen
+        # copy of the adapter is built.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        model = get_peft_model(model, LoraConfig())
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+
+        trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
+
+        assert "ref" not in trainer.model.peft_config
+
+    @require_peft
     def test_train_peft_model(self):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32")
@@ -1056,7 +1069,11 @@ class TestDPOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32")
         base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
 
-        lora_config = LoraConfig(target_parameters=["mlp.experts.down_proj", "mlp.experts.gate_up_proj"])
+        # `init_lora_weights=False` so the adapter is not zero-initialized: a fresh one makes the base model the
+        # reference (see is_adapter_zero_initialized), and this test is about creating a second adapter.
+        lora_config = LoraConfig(
+            target_parameters=["mlp.experts.down_proj", "mlp.experts.gate_up_proj"], init_lora_weights=False
+        )
         model = get_peft_model(model, lora_config)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")

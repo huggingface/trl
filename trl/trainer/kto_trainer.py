@@ -70,6 +70,7 @@ from .utils import (
     get_config_model_id,
     global_then_local_main_first,
     hash_module,
+    is_adapter_zero_initialized,
     model_accepts_images,
     pad,
     use_adapter,
@@ -814,6 +815,10 @@ class KTOTrainer(_BaseTrainer):
                     "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
                     "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
                 )
+            elif is_adapter_zero_initialized(model):
+                # The adapter is still zero-initialized, so it computes `base + 0`: the base model is the reference,
+                # and a frozen copy of the adapter would cost memory and launch every LoRA kernel for nothing.
+                pass
             else:
                 model.add_adapter("ref", default_config)
                 for name, param in model.named_parameters():
