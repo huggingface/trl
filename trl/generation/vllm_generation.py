@@ -441,7 +441,15 @@ class VLLMGeneration:
                 # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
                 # while asleep, so the colocated trainer could not use the memory that sleep frees.
                 **({"enable_extensible_kv_cache": False} if is_vllm_available(min_version="0.34.0") else {}),
+                # Weights are passed by reference to the engine in this process (vLLM >= 0.36)
+                **(
+                    {"weight_transfer_config": {"backend": "inproc"}}
+                    if is_vllm_available(min_version="0.36.0")
+                    else {}
+                ),
             )
+            if is_vllm_available(min_version="0.36.0"):
+                self.llm.init_weight_transfer_engine({"init_info": {}})
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
             # Sleep level 2 discards the weights; track it so that generate() knows it must re-push them
@@ -600,8 +608,14 @@ class VLLMGeneration:
                 for _ in self._iter_named_params():  # take part in the gather collectives
                     pass
         elif self.mode == "colocate":
-            for name, param in self._iter_named_params():
-                self.llm.llm_engine.model_executor.driver_worker.model_runner.model.load_weights([(name, param)])
+            if is_vllm_available(min_version="0.36.0"):
+                # vLLM's weight update reruns the post-load processing (e.g. MoE expert repacking) on the new weights
+                self.llm.start_weight_update()
+                self.llm.update_weights({"update_info": {"weights": self._iter_named_params()}})
+                self.llm.finish_weight_update()
+            else:
+                for name, param in self._iter_named_params():
+                    self.llm.llm_engine.model_executor.driver_worker.model_runner.model.load_weights([(name, param)])
 
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
