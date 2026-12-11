@@ -1258,6 +1258,12 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             model = AutoModelForCausalLM.from_pretrained(
                 model_id, dtype="float32", device_map=None, attn_implementation="eager"
             )
+        # Some chat templates add a long system preamble: the token budget must fit the longest sample, as a longer one
+        # is dropped
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        longest = max(
+            len(tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False)) for row in dataset
+        )
 
         training_args = AsyncDistillationConfig(
             output_dir=self.tmp_dir,
@@ -1266,7 +1272,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             teacher_top_k=TEACHER_TOP_K,
             max_completion_length=8,
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
-            token_budget=1024,  # fits the longest chat template preamble (Cohere 2's)
+            token_budget=max(160, longest),
             logging_steps=1,
             report_to="none",
         )
