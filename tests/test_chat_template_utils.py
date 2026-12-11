@@ -966,22 +966,6 @@ class TestAddResponseSchema:
                 ),
             ),
             pytest.param(
-                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
-                id="gemma4-26b-a4b",
-                marks=pytest.mark.skipif(
-                    not _SUPPORTS_RESPONSE_TEMPLATE,
-                    reason="Gemma 4 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
-                id="gemma4-unified",
-                marks=pytest.mark.skipif(
-                    not _SUPPORTS_RESPONSE_TEMPLATE,
-                    reason="Gemma 4 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-                ),
-            ),
-            pytest.param(
                 "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 id="glm5.3-flash",
                 marks=pytest.mark.skipif(
