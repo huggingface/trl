@@ -39,8 +39,8 @@ class TreePaths:
 
     def block_mask(self, sliding_window):
         """
-        FlexAttention's block mask of the tree, built once per window and shared by every layer with it. In
-        depth-first order, the queries that see a key run from it to the end of the last segment whose path holds it.
+        FlexAttention's block mask of the tree, built once per window and shared by every layer with it. In depth-first
+        order, the queries that see a key run from it to the end of the last segment whose path holds it.
         """
         if sliding_window not in self._block_masks:
             position = self.depth

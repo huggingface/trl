@@ -112,9 +112,9 @@ def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, 
 
 def tree_dynamic_causal_conv1d(conv, hidden_states, static_weight, dynamic_weights, tree_paths, **tree):
     """
-    Tree version of Inkling 2's `dynamic_causal_conv1d_fn` (`conv`, unused): causal convolution over a packed tree
-    `(1, channels, tokens)` whose taps are the static per-channel weights plus each token's own weights, shared within
-    each head. The window of a token runs back along its own root path, into its parent segments.
+    Tree version of Inkling 2's `dynamic_causal_conv1d_fn` (`conv`, unused): causal convolution over a packed tree `(1,
+    channels, tokens)` whose taps are the static per-channel weights plus each token's own weights, shared within each
+    head. The window of a token runs back along its own root path, into its parent segments.
     """
     _, tokens, num_heads, width = dynamic_weights.shape
     channels = hidden_states.shape[1]

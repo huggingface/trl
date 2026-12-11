@@ -38,8 +38,8 @@ def _kernel_options(device: torch.device) -> dict[str, int] | None:
 def tree_relative_distance(op, inputs_embeds, cache, is_sliding, rel_extent, sliding_window, tree_paths, **tree):
     """
     Tree version of Inkling 2's `get_relative_distance` (`op`, unused): every query gets the distances `0, 1, ...,
-    extent - 1`, so the relative position bias returns each token's bias profile over the distances
-    `(batch, heads, tokens, extent)`, which [`tree_flex_attention`] reads at each pair's distance along its path.
+    extent - 1`, so the relative position bias returns each token's bias profile over the distances `(batch, heads,
+    tokens, extent)`, which [`tree_flex_attention`] reads at each pair's distance along its path.
     """
     # Build the tree's block mask here, outside the checkpointed layers, so that their recomputation reuses it
     tree_paths.block_mask(sliding_window if is_sliding else None)

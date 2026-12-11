@@ -417,10 +417,10 @@ def tree_attention(
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
     with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
-    the keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias
-    and sinks (Inkling 2) pass the bias as `position_bias`, and run through FlexAttention. Attention that doesn't run
-    over the tokens, like Inkling 2's block attention residuals across each token's own layer outputs, gets no tree and
-    runs through SDPA.
+    the keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias and
+    sinks (Inkling 2) pass the bias as `position_bias`, and run through FlexAttention. Attention that doesn't run over
+    the tokens, like Inkling 2's block attention residuals across each token's own layer outputs, gets no tree and runs
+    through SDPA.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -493,9 +493,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
     `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method.
     `"hybrid"` layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and
-    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The
-    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
-    version, otherwise they run unchanged.
+    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The functions
+    of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version,
+    otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
