@@ -1175,8 +1175,26 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", False, id="granite-moe"),
-            pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", False, id="granite-moe-hybrid"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeForCausalLM",
+                False,
+                id="granite-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="GraniteMoe passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    "transformers-5.0.0 (see transformers#40132)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                False,
+                id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="GraniteMoeHybrid passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    "transformers-5.0.0 (see transformers#40132)",
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-LagunaForCausalLM",
                 False,
