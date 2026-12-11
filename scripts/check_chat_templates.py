@@ -140,6 +140,7 @@ REPOS = [
     "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
     "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
     "openai/gpt-oss-20b",
+    "openbmb/MiniCPM5-2B",
     "poolside/Laguna-M.1",
     "poolside/Laguna-S-2.1",
     "poolside/Laguna-XS-2.1",
