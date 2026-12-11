@@ -1133,35 +1133,19 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
                 False,
                 id="deepseek-v3",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.0.0"),
-                        reason="FP8 dequantization requires transformers>=5.0.0",
-                    ),
-                    pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0"),
-                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
-                        "transformers-5.24.0 (huggingface/transformers#50595)",
-                        strict=True,
-                    ),
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
                 False,
                 id="deepseek-v3-0528",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.0.0"),
-                        reason="FP8 dequantization requires transformers>=5.0.0",
-                    ),
-                    pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0"),
-                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
-                        "transformers-5.24.0 (huggingface/transformers#50595)",
-                        strict=True,
-                    ),
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
             ),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", False, id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", False, id="gemma"),
