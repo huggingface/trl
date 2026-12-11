@@ -55,6 +55,14 @@ from accelerate.logging import get_logger
 from accelerate.utils import broadcast_object_list, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
+
+
+if Version(transformers.__version__) < Version("5.2.0"):
+    raise ImportError(
+        "`AsyncGRPOTrainer` requires transformers version 5.2.0 or higher. Please upgrade transformers with "
+        "`pip install --upgrade transformers`."
+    )
+
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
