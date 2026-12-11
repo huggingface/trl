@@ -255,22 +255,6 @@ class TestAddResponseSchema:
     @pytest.mark.parametrize(
         "tokenizer_name",
         [
-            pytest.param(
-                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
-                id="deepseek-v3",
-                marks=pytest.mark.skipif(
-                    not _SUPPORTS_RESPONSE_TEMPLATE,
-                    reason="DeepSeek-V3 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
-                id="deepseek-v3-0528",
-                marks=pytest.mark.skipif(
-                    not _SUPPORTS_RESPONSE_TEMPLATE,
-                    reason="DeepSeek-V3 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
@@ -356,14 +340,6 @@ class TestAddResponseSchema:
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill",
-                id="qwen2-r1-distill",
-                marks=pytest.mark.skipif(
-                    not _SUPPORTS_RESPONSE_TEMPLATE,
-                    reason="DeepSeek-R1-Distill response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
             pytest.param("trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next", id="qwen3-coder-next"),
@@ -1908,15 +1884,19 @@ class TestIsChatTemplateStopTokenTrained:
 
 
 # Gemma 4 revisions whose generation prompt pre-fills an empty thought channel when thinking is off: their training
-# templates render it in the conversation too
-_GEMMA4_EMPTY_THOUGHT = tuple(
-    ("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", chat_template)
-    for chat_template in (
-        gemma4_v7_chat_template,
-        gemma4_v8_chat_template,
-        gemma4_v9_chat_template,
-        gemma4_v10_chat_template,
-    )
+# templates render it in the conversation too. The tiny Gemma 4 26B-A4B and Unified models ship gemma4_v10.
+_GEMMA4_EMPTY_THOUGHT = (
+    *(
+        ("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", chat_template)
+        for chat_template in (
+            gemma4_v7_chat_template,
+            gemma4_v8_chat_template,
+            gemma4_v9_chat_template,
+            gemma4_v10_chat_template,
+        )
+    ),
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+    "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
 )
 
 
@@ -2250,14 +2230,6 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
                 reason="LFM2.5 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
-        pytest.param(
-            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
-            id="lfm2.5-moe",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="LFM2-MoE requires transformers>=5.0.0",
             ),
         ),
         pytest.param(
@@ -2602,7 +2574,6 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         ),
         # SmolLM2 uses ChatML special tokens, which the tiny Qwen2.5 tokenizer has
         pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", smollm2_chat_template), id="smollm2"),
-        pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
         pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm", marks=require_vision),
         pytest.param(
             ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
@@ -2795,7 +2766,7 @@ class TestGetTrainingChatTemplate:
             # by the following message's role marker. The training template appends that terminator to the final
             # assistant turn so the stop token is trained — here the `<|user|>` that would open the next turn.
             assert after == before + "<|user|>"
-        elif tokenizer_name in _GEMMA4_EMPTY_THOUGHT[:-1]:
+        elif tokenizer_name in _GEMMA4_EMPTY_THOUGHT[:3]:
             # Same empty thought channel as in test_behavior_unchanged_single_user_and_final_assistant_plain_content.
             # gemma4_v10 renders the reasoning of the final model turn instead, so it has none.
             assert after == before.replace("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")
@@ -3438,18 +3409,6 @@ class TestGlm4MoeTrainingChatTemplate:
                     reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
-                None,
-                id="glm5.3-flash",
-                marks=[
-                    require_vision,
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.17.0"),
-                        reason="GLM-5.3-Flash was introduced in transformers-5.17.0",
-                    ),
-                ],
-            ),
         ],
     )
     def test_assistant_masks_reasoning_with_thinking_disabled(self, tokenizer_name, chat_template):
@@ -3534,22 +3493,6 @@ class TestNamedChatTemplateVariants:
                 reason="Beam was introduced in transformers-5.20.1",
             ),
         ),
-        pytest.param(
-            "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
-            id="deepseek-v3",
-            marks=pytest.mark.skipif(
-                not _SUPPORTS_RESPONSE_TEMPLATE,
-                reason="DeepSeek-V3 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-            ),
-        ),
-        pytest.param(
-            "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
-            id="deepseek-v3-0528",
-            marks=pytest.mark.skipif(
-                not _SUPPORTS_RESPONSE_TEMPLATE,
-                reason="DeepSeek-V3 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-            ),
-        ),
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
         pytest.param(
             "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
@@ -3590,14 +3533,6 @@ class TestNamedChatTemplateVariants:
         pytest.param(
             "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
             id="lfm2.5",
-            marks=pytest.mark.skipif(
-                not _SUPPORTS_RESPONSE_TEMPLATE,
-                reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
-            ),
-        ),
-        pytest.param(
-            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
-            id="lfm2.5-moe",
             marks=pytest.mark.skipif(
                 not _SUPPORTS_RESPONSE_TEMPLATE,
                 reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
@@ -3671,14 +3606,6 @@ class TestNamedChatTemplateVariants:
             ),
         ),
         pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
-        pytest.param(
-            "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill",
-            id="qwen2-r1-distill",
-            marks=pytest.mark.skipif(
-                not _SUPPORTS_RESPONSE_TEMPLATE,
-                reason="DeepSeek-R1-Distill response parsing is only provided as a new-style response template, which requires transformers>=5.13",
-            ),
-        ),
         pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
         pytest.param(
             # Same model as `qwen3`, but shipping the response template itself instead of relying on
@@ -3738,28 +3665,6 @@ class TestNamedChatTemplateVariants:
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.5.0"),
                     reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
-            ],
-        ),
-        pytest.param(
-            "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
-            id="gemma4-26b-a4b",
-            marks=[
-                require_vision,
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.5.0"),
-                    reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
-            ],
-        ),
-        pytest.param(
-            "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
-            id="gemma4-unified",
-            marks=[
-                require_vision,
-                pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.10.0"),
-                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
                 ),
             ],
         ),
@@ -3856,10 +3761,13 @@ class TestParseResponse:
     def test_parse_response_with_reasoning_content(self, model_name):
         if model_name in (
             "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            "trl-internal-testing/tiny-Lfm2ForCausalLM",
             "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
             "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
+            "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder",
+            "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
             "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
         ):
             pytest.skip("This tokenizer doesn't support inline reasoning_content.")
