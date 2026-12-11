@@ -1134,8 +1134,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="deepseek-v3",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="FP8 dequantization requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Saving a dequantized FP8 model requires transformers>=5.5.0 (see transformers#44983)",
                 ),
             ),
             pytest.param(
@@ -1143,8 +1143,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="deepseek-v3-0528",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="FP8 dequantization requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Saving a dequantized FP8 model requires transformers>=5.5.0 (see transformers#44983)",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", False, id="gemma2"),
