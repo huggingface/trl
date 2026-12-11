@@ -3155,9 +3155,10 @@ class TestSFTTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-Idefics2ForConditionalGeneration",
                 id="idefics2",
                 marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.3.0"),
+                    Version(transformers.__version__) < Version("5.0.0"),
                     raises=RuntimeError,
-                    reason="Flash Attention on padded vision inputs fails before transformers-5.3.0",
+                    reason="Idefics2 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
+                    "transformers-5.0.0 (huggingface/transformers#43121)",
                     strict=True,
                 ),
             ),
@@ -3165,9 +3166,10 @@ class TestSFTTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
                 id="idefics3",
                 marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.3.0"),
+                    Version(transformers.__version__) < Version("5.0.0"),
                     raises=RuntimeError,
-                    reason="Flash Attention on padded vision inputs fails before transformers-5.3.0",
+                    reason="Idefics3 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
+                    "transformers-5.0.0 (huggingface/transformers#42149)",
                     strict=True,
                 ),
             ),
@@ -3201,16 +3203,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                 ],
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-InternVLForConditionalGeneration",
-                id="internvl",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.3.0"),
-                    raises=RuntimeError,
-                    reason="Flash Attention on padded vision inputs fails before transformers-5.3.0",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
                 id="lfm2.5-vl",
