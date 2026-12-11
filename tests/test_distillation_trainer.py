@@ -2796,10 +2796,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 id="gemma3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="transformers<4.57 Gemma3 image processor can't batch variable-size images",
-                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -3072,10 +3068,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",  # image_position_ids path
                 id="gemma3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="transformers<4.57 Gemma3 image processor can't batch variable-size images",
-                ),
             ),
         ],
     )
