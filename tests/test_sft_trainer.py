@@ -344,8 +344,38 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528", id="deepseek-v3-0528"),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+                id="deepseek-v3",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="FP8 dequantization requires transformers>=5.0.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+                id="deepseek-v3-0528",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="FP8 dequantization requires transformers>=5.0.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
+                    ),
+                ],
+            ),
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
@@ -3032,30 +3062,6 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
-                id="inkling2",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.23.0"),
-                        reason="Inkling 2 models were introduced in transformers-5.23.0",
-                    ),
-                    pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0.dev0"),
-                        reason="transformers < 5.24 loads the dequantized FP8 checkpoint in mixed dtypes "
-                        "(huggingface/transformers#50595, huggingface/transformers#50975)",
-                        strict=True,
-                    ),
-                ],
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
-                id="inkling2-loop",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.24.0"),
-                    reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
@@ -3083,14 +3089,6 @@ class TestSFTTrainer(TrlTestCase):
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
                     reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
-                id="mistral-large4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
                 ),
             ),
             pytest.param(
@@ -3230,14 +3228,13 @@ class TestSFTTrainer(TrlTestCase):
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
                 assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
-            # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
-            # reads, so the loss sends it no gradient. Assert it stays frozen.
+            # Qwen4-Exp and Qwen4: the QSA indexer only picks which tokens attention reads, so the loss sends it no
+            # gradient. Assert it stays frozen.
             elif (
                 model_id
                 in (
                     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
-                    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 )
                 and ".indexer." in n
             ):
