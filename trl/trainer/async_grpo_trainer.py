@@ -3183,6 +3183,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
+            model_init_kwargs.pop("attn_implementation", None)
             model_revision = model_init_kwargs.get("revision")
             model = create_model_from_path(
                 model,
