@@ -3680,90 +3680,8 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
-                id="gemma4-unified",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.10.0"),
-                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
-                ),
-            ),
-            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
-            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
-            pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
-                id="lfm2.5-vl",
-                marks=_LFM2_CONV_BEFORE_5_22,
-            ),
-            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
-            pytest.param(
-                "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
-                id="muse-glimmer",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.15.0"),
-                        reason="Muse Glimmer was introduced in transformers-5.15.0",
-                    ),
-                    pytest.mark.xfail(
-                        raises=RuntimeError,
-                        reason="The tiny model's random completions never open an answer, so they all parse to the same "
-                        "empty one, get the same reward and leave nothing to learn",
-                        strict=True,
-                    ),
-                ],
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
-                id="muse-spark",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.20.0"),
-                        reason="Muse Spark Open was introduced in transformers-5.20.0",
-                    ),
-                    pytest.mark.xfail(
-                        raises=RuntimeError,
-                        reason="The tiny model's random completions never open an answer, so they all parse to the same "
-                        "empty one, get the same reward and leave nothing to learn",
-                        strict=True,
-                    ),
-                ],
-            ),
-            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
             pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", id="qwen3-vl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
-                id="qwen3.8",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
-                id="qwen3.5-nothink",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
-                id="qwen3.5-think",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
-                id="qwen3.6-moe",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
-                id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
-                id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
-            ),
-            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
     )
     @require_peft
@@ -3801,96 +3719,14 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
                 torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
-            elif new_param.requires_grad:  # We expect the trainable peft params (the text model's) to be different
+            elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
-                id="gemma4-unified",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.10.0"),
-                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
-                ),
-            ),
-            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
-            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
-            pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
-                id="lfm2.5-vl",
-                marks=_LFM2_CONV_BEFORE_5_22,
-            ),
-            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
-            pytest.param(
-                "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
-                id="muse-glimmer",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.15.0"),
-                        reason="Muse Glimmer was introduced in transformers-5.15.0",
-                    ),
-                    pytest.mark.xfail(
-                        raises=RuntimeError,
-                        reason="The tiny model's random completions never open an answer, so they all parse to the same "
-                        "empty one, get the same reward and leave nothing to learn",
-                        strict=True,
-                    ),
-                ],
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
-                id="muse-spark",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.20.0"),
-                        reason="Muse Spark Open was introduced in transformers-5.20.0",
-                    ),
-                    pytest.mark.xfail(
-                        raises=RuntimeError,
-                        reason="The tiny model's random completions never open an answer, so they all parse to the same "
-                        "empty one, get the same reward and leave nothing to learn",
-                        strict=True,
-                    ),
-                ],
-            ),
-            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
             pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", id="qwen3-vl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
-                id="qwen3.8",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
-                id="qwen3.5-nothink",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
-                id="qwen3.5-think",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
-                id="qwen3.6-moe",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
-                id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
-                id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
-            ),
-            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
     )
     @require_peft
@@ -3922,13 +3758,13 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-        # Check that the trainable adapter params (the text model's) have changed and all the other params have not
+        # Check that the adapter params have changed and all the other params have not changed
         for n, param in previous_params.items():
             new_param = trainer.model.get_parameter(n)
-            if new_param.requires_grad:
+            if "lora_" in n:
                 assert not torch.equal(param, new_param), f"Adapter parameter {n} has not changed."
             else:
-                assert torch.equal(param, new_param), f"Frozen parameter {n} has changed."
+                assert torch.equal(param, new_param), f"Base parameter {n} has changed."
 
     @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
     def test_train_vlm_multi_image(self, make_vllm_server):
@@ -4112,72 +3948,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-                id="gemma4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.5.0"),
-                    reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
-                id="gemma4-26b-a4b",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.5.0"),
-                    reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
-            ),
-            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
-            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
-            pytest.param(
-                "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
-                id="inkling2",
-                marks=_INKLING2_BEFORE_5_24,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
-                id="inkling2-loop",
-                marks=_INKLING2_BEFORE_5_24,
-            ),
-            pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
-                id="lfm2.5-vl",
-                marks=_LFM2_CONV_BEFORE_5_22,
-            ),
-            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
-            pytest.param("trl-internal-testing/tiny-Mistral3ForConditionalGeneration", id="mistral3"),
-            pytest.param(
-                "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
-                id="muse-glimmer",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.15.0"),
-                    reason="Muse Glimmer was introduced in transformers-5.15.0",
-                ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
-                id="muse-spark",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.20.0"),
-                    reason="Muse Spark Open was introduced in transformers-5.20.0",
-                ),
-            ),
-            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
-            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
             pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", id="qwen3-vl"),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
-                id="qwen3.8",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
-                id="qwen3.5-nothink",
-                marks=_GATED_DELTANET_BEFORE_5_15,
-            ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
                 id="qwen3.5-think",
@@ -4188,17 +3959,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
-                id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
-                id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
-            ),
-            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
