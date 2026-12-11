@@ -1292,13 +1292,18 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.rollout_worker.token_allowance.value > trainer._rollout_dataset.consumed_tokens > 0
         if trainer.aux_loss_enabled:
-            # The MoE config declares a `router_aux_loss_coef`, so the load-balancing loss is on by default
+            # The MoE config declares a `router_aux_loss_coef`, so the load-balancing loss is on by default (0 for a
+            # hybrid checkpoint without experts)
             aux_losses = [log["aux_loss"] for log in trainer.state.log_history if "aux_loss" in log]
-            assert aux_losses and all(math.isfinite(aux) and aux > 0 for aux in aux_losses)
+            assert aux_losses and all(math.isfinite(aux) and aux >= 0 for aux in aux_losses)
 
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            if model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_vlm(self):
         # Gemma3 refuses FlashAttention, which its language model takes instead (#8400)
