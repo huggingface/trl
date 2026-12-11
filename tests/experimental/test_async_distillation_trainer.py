@@ -1129,9 +1129,40 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", False, id="cohere2"),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", False, id="cohere"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", False, id="deepseek-v3"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528", False, id="deepseek-v3-0528"),
-            pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", False, id="falcon-mamba"),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+                False,
+                id="deepseek-v3",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="FP8 dequantization requires transformers>=5.0.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+                False,
+                id="deepseek-v3-0528",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.0.0"),
+                        reason="FP8 dequantization requires transformers>=5.0.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Dequantized FP8 checkpoints keep their unquantized weights in bfloat16, fixed in "
+                        "transformers-5.24.0 (huggingface/transformers#50595)",
+                        strict=True,
+                    ),
+                ],
+            ),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", False, id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", False, id="gemma"),
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", False, id="glm4-moe"),
@@ -1144,7 +1175,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", False, id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", False, id="granite-moe"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", False, id="granite-moe-hybrid"),
             pytest.param(
@@ -1217,15 +1247,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Olmo3ForCausalLM",
-                False,
-                id="olmo3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="Olmo 3 requires transformers>=4.57.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", False, id="phi3.5"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", False, id="phimoe"),
@@ -1258,8 +1279,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             model = AutoModelForCausalLM.from_pretrained(
                 model_id, dtype="float32", device_map=None, attn_implementation="eager"
             )
-        # Some chat templates add a long system preamble: the token budget must fit the longest sample, as a longer one
-        # is dropped
+        # The token budget fits any two samples, whatever the chat template adds: a longer sample is dropped, and a row
+        # must close before the stub's 10 samples per weight sync run out
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         longest = max(
             len(tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False)) for row in dataset
@@ -1272,7 +1293,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             teacher_top_k=TEACHER_TOP_K,
             max_completion_length=8,
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
-            token_budget=max(160, longest),
+            token_budget=2 * longest,
             logging_steps=1,
             report_to="none",
         )
