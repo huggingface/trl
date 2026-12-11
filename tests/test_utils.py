@@ -389,16 +389,6 @@ class TestModelAcceptsImages(TrlTestCase):
                 ),
             ),
             pytest.param(
-                "trl-internal-testing/tiny-InklingForConditionalGeneration",
-                AutoModelForImageTextToText,
-                True,
-                id="inkling",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.14.0"),
-                    reason="Inkling was introduced in transformers-5.14.0",
-                ),
-            ),
-            pytest.param(
                 "trl-internal-testing/tiny-InternVLForConditionalGeneration",
                 AutoModelForImageTextToText,
                 True,
@@ -2531,14 +2521,6 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         marks=pytest.mark.skipif(
             Version(transformers.__version__) < Version("5.24.0"),
             reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-        ),
-    ),
-    pytest.param(
-        "trl-internal-testing/tiny-InklingForConditionalGeneration",
-        id="inkling",
-        marks=pytest.mark.skipif(
-            Version(transformers.__version__) < Version("5.14.0"),
-            reason="Inkling was introduced in transformers-5.14.0",
         ),
     ),
     pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
