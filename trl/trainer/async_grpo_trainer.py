@@ -529,6 +529,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "dynamic_causal_conv1d_fn": tree_dynamic_causal_conv1d,
         "get_relative_distance": tree_relative_distance,
     }
+    model = model.get_base_model() if is_peft_model(model) else model
     modeling = sys.modules[type(model).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
@@ -3282,6 +3283,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             )
         recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) >= Version("5.27.1"):
+            if model.config.get_text_config().attention_dropout:
+                raise ValueError("Tree packing of Inkling 2 requires attention_dropout=0.")
             if not patch_tree_ops(model, "hybrid"):
                 raise ValueError(
                     f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "

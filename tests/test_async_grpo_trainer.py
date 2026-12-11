@@ -78,6 +78,7 @@ from trl.trainer.async_grpo_trainer import (
     _iter_vllm_named_params,
     _reduce_metric,
     _spawn_stop_watcher,
+    patch_tree_ops,
     round_lora_rank,
     save_lora_adapter,
     select_adapter_sync,
@@ -4983,6 +4984,15 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
                 args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
                 train_dataset=dataset,
             )
+
+    @_INKLING2_BEFORE_5_24
+    @require_peft
+    def test_patch_tree_ops_accepts_peft_inkling2(self):
+        # The tree patch must find Inkling 2's modeling through the adapter's wrapper
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Inkling2ForConditionalGeneration"
+        )
+        assert patch_tree_ops(get_peft_model(model, LoraConfig(target_modules=["gate_proj"])), "hybrid")
 
 
 def _finalize(turns, rollout_id="r0"):
