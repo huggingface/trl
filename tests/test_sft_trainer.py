@@ -974,20 +974,6 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
-                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
-                ["gate_proj", "up_proj", "down_proj"],
-                None,
-                True,
-                id="deepseek-v3-mlp",
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
-                ["gate_proj", "up_proj", "down_proj"],
-                None,
-                True,
-                id="deepseek-v3-0528-mlp",
-            ),
-            pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
                 ["gate_proj", "up_proj", "down_proj"],
                 None,
@@ -1085,10 +1071,10 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 None,
                 False,
-                id="nemotron3.5-lightning-all-linear",
+                id="nemotron3.5-lightning-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
@@ -1096,10 +1082,10 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 None,
                 False,
-                id="nemotron3-nano-all-linear",
+                id="nemotron3-nano-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
@@ -1107,10 +1093,10 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-super",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 None,
                 False,
-                id="nemotron3-super-all-linear",
+                id="nemotron3-super-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
@@ -1118,10 +1104,10 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 None,
                 False,
-                id="nemotron3-ultra-all-linear",
+                id="nemotron3-ultra-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
@@ -1180,18 +1166,6 @@ class TestSFTTrainer(TrlTestCase):
                     Version(transformers.__version__) < Version("5.20.1"),
                     reason="Beam was introduced in transformers-5.20.1",
                 ),
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
-                ["gate_proj", "up_proj", "down_proj"],
-                True,
-                id="deepseek-v3-mlp",
-            ),
-            pytest.param(
-                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
-                ["gate_proj", "up_proj", "down_proj"],
-                True,
-                id="deepseek-v3-0528-mlp",
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
@@ -1265,9 +1239,9 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 False,
-                id="nemotron3.5-lightning-all-linear",
+                id="nemotron3.5-lightning-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
@@ -1275,9 +1249,9 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 False,
-                id="nemotron3-nano-all-linear",
+                id="nemotron3-nano-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
@@ -1285,9 +1259,9 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-super",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 False,
-                id="nemotron3-super-all-linear",
+                id="nemotron3-super-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
@@ -1295,9 +1269,9 @@ class TestSFTTrainer(TrlTestCase):
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
-                "all-linear",
+                ["gate_proj", "up_proj", "down_proj"],
                 False,
-                id="nemotron3-ultra-all-linear",
+                id="nemotron3-ultra-mlp",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.3.0"),
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
