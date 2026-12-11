@@ -563,8 +563,8 @@ class _StubWeightTransfer:
 
 
 class TransformersVLLMServer:
-    """Answers the vLLM endpoints the rollout worker calls, generating with transformers, and takes the trainer's
-    weight syncs.
+    """Answers the vLLM endpoints the rollout worker and OpenEnv's capture proxy call, generating with transformers,
+    and takes the trainer's weight syncs.
 
     `vllm serve` takes minutes to start and an accelerator of its own. This server loads the model in seconds and
     shares the trainer's accelerator. It listens on a local port from a thread of the test process, so the rollout
@@ -607,6 +607,7 @@ class TransformersVLLMServer:
         config = AutoConfig.from_pretrained(model_id)
         loader = AutoModelForImageTextToText if config.get_text_config() is not config else AutoModelForCausalLM
         self.model = loader.from_pretrained(model_id, dtype=torch.bfloat16).to(torch_device)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.script = None
         self.lora_config = None
         self.loaded: OrderedDict[str, str] = OrderedDict()
@@ -660,7 +661,7 @@ class TransformersVLLMServer:
         return 404, {"detail": "Not Found"}
 
     def post(self, path: str, body: dict) -> tuple[int, object]:
-        if path in ("/v1/completions", "/inference/v1/generate"):
+        if path in ("/v1/completions", "/v1/chat/completions", "/inference/v1/generate"):
             self.generation_requests += 1
         if path == "/v1/completions":
             completion_ids, logprobs, _ = self.generate(body["prompt"], body)
@@ -678,6 +679,36 @@ class TransformersVLLMServer:
                         },
                     }
                 ]
+            }
+        if path == "/v1/chat/completions":
+            prompt_ids = self.tokenizer.apply_chat_template(
+                body["messages"], add_generation_prompt=True, tokenize=True, return_dict=False
+            )
+            completion_ids, logprobs, _ = self.generate(prompt_ids, body)
+            return 200, {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": self.tokenizer.decode(completion_ids, skip_special_tokens=True),
+                        },
+                        # With `logprobs=True` and `top_logprobs=0`, as OpenEnv's capture proxy asks
+                        "logprobs": {
+                            "content": [
+                                {"logprob": logprob}
+                                for logprob in logprobs.gather(-1, completion_ids[:, None]).squeeze(-1).tolist()
+                            ]
+                        },
+                        "finish_reason": "length" if len(completion_ids) == body["max_tokens"] else "stop",
+                        "token_ids": completion_ids.tolist(),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": len(completion_ids),
+                    "total_tokens": len(prompt_ids) + len(completion_ids),
+                },
+                "prompt_token_ids": prompt_ids,
             }
         if path == "/inference/v1/generate":
             completion_ids, logprobs, sampling_logprobs = self.generate(body["token_ids"], body["sampling_params"])
@@ -774,7 +805,7 @@ class TransformersVLLMServer:
             max_new_tokens=min(sampling_params["max_tokens"], self.max_model_len - prompt_ids.shape[1]),
             temperature=sampling_params["temperature"],
             top_p=sampling_params["top_p"],
-            top_k=sampling_params["top_k"],
+            top_k=max(sampling_params["top_k"], 0),  # vLLM also disables it with -1
             min_p=sampling_params.get("min_p"),
             repetition_penalty=sampling_params["repetition_penalty"],
             output_scores=True,

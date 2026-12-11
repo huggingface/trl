@@ -15,14 +15,19 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import itertools
 import json
+import multiprocessing as mp
+import os
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from multiprocessing.managers import BaseManager
 from typing import TYPE_CHECKING, Any, cast
 
 from accelerate.logging import get_logger
@@ -42,7 +47,13 @@ from transformers import PreTrainedModel, PreTrainedTokenizerBase, TrainerCallba
 
 from ...chat_template_utils import add_response_schema, parse_response
 from ...trainer.async_grpo_config import AsyncGRPOConfig
-from ...trainer.async_grpo_trainer import AsyncGRPOTrainer, AsyncRolloutLoop, Rollout, TurnRecord
+from ...trainer.async_grpo_trainer import (
+    AsyncGRPOTrainer,
+    AsyncRolloutLoop,
+    Rollout,
+    TurnRecord,
+    _chain_to_sequences,
+)
 
 
 if TYPE_CHECKING:
@@ -111,9 +122,17 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         rollout_reward_fn: Callable[[HarnessRolloutOutcome], float | None] | None = None,
         max_session_failures_per_slot: int = 10,
         max_session_backoff_s: float = 16,
+        session_processes: int = 0,
         **loop_kwargs,
     ):
         super().__init__(**loop_kwargs)
+        if harness_adapter is not None and session_processes:
+            raise ValueError(
+                "`session_processes` runs agent-owned sessions only: with a `harness_adapter`, TRL samples each turn "
+                "on the rollout process's event loop."
+            )
+        self._session_processes = session_processes
+        self._session_managers: list[BaseManager] = []
         # An adapter lets TRL sample each turn; otherwise the agent owns the loop.
         self._adapter = harness_adapter
         if harness_adapter is None and (self.config.top_p < 1.0 or self.config.top_k > 0):
@@ -161,7 +180,13 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
     async def generate_one(self, prompt, tools, group_id=0):
         # OpenEnv sessions are synchronous; metrics stay on the event loop.
         loop = asyncio.get_running_loop()
-        result, metrics = await loop.run_in_executor(self._session_pool, self._run_session, prompt, group_id)
+        if self._session_processes:
+            result, metrics = await loop.run_in_executor(
+                self._session_pool, next(self._session_procs).run, prompt, group_id, self._request_model
+            )
+            result = result or self._EMPTY_ROLLOUT
+        else:
+            result, metrics = await loop.run_in_executor(self._session_pool, self._run_session, prompt, group_id)
         if metrics is not None:
             correctness = metrics.pop("correctness", None)
             if correctness is not None:
@@ -199,6 +224,9 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
     async def _run_loops(self, stop_event) -> None:
         async def _close_live_sessions_on_stop() -> None:
             await stop_event.wait()
+            if self._session_processes:
+                await asyncio.gather(*(asyncio.to_thread(proc.close) for proc in self._session_proxies))
+                return
 
             def _close(session):
                 if self._live_sessions.pop(session, False):
@@ -209,6 +237,8 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
 
             await asyncio.gather(*(asyncio.to_thread(_close, session) for session in list(self._live_sessions)))
 
+        if self._session_processes:
+            self._start_session_processes()
         close_task = asyncio.create_task(_close_live_sessions_on_stop())
         try:
             await super()._run_loops(stop_event)
@@ -217,6 +247,18 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             stop_event.set()
             await close_task
             await asyncio.to_thread(self._session_pool.shutdown, wait=True)
+            for manager in self._session_managers:
+                await asyncio.to_thread(manager.shutdown)
+
+    def _start_session_processes(self) -> None:
+        # The rollout process is a daemon, and a daemon can't start processes
+        mp.current_process().daemon = False
+        state = (self._factory, self._rollout_reward_fn, self._limits, self.lora_name)
+        self._session_managers = [_SessionManager(ctx=mp.get_context("spawn")) for _ in range(self._session_processes)]
+        for manager in self._session_managers:
+            manager.start()
+        self._session_proxies = [manager.SessionProcess(*state) for manager in self._session_managers]
+        self._session_procs = itertools.cycle(self._session_proxies)
 
     def _run_session(self, prompt, group_id=0):
         """Return a rollout and its metrics from a pool thread.
@@ -361,6 +403,68 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         )
 
 
+class _SessionProcess:
+    """The state `_HarnessRolloutLoop._run_session` reads, rebuilt in a session process. The process's manager server
+    runs each call on the thread of its connection, so the sessions of one process run concurrently."""
+
+    _EMPTY_ROLLOUT = _HarnessRolloutLoop._EMPTY_ROLLOUT
+    _run_session = _HarnessRolloutLoop._run_session
+
+    def __init__(self, factory, rollout_reward_fn, limits, lora_name):
+        from accelerate.state import PartialState
+
+        PartialState()
+        self._factory = factory
+        self._rollout_reward_fn = rollout_reward_fn
+        self._limits = limits
+        self.lora_name = lora_name
+        self._adapter = None
+        self._request_model = None
+        self._live_sessions: set = set()
+        self._stop_event = threading.Event()
+        threading.Thread(target=self._close_when_orphaned, daemon=True).start()
+
+    def run(self, prompt, group_id, request_model):
+        """Run one session. Return its training rows as one turn each, not its turns, which repeat the history: a
+        row's turn prompts with the row up to its first trained token, so the rollout loop rebuilds the same rows."""
+        self._request_model = request_model
+        rollout, metrics = self._run_session(prompt, group_id)
+        if rollout is self._EMPTY_ROLLOUT:
+            return None, metrics
+        turns = []
+        for seq in _chain_to_sequences(rollout)[0]:
+            start = seq.completion_mask.index(1)
+            ids, mask, logps = seq.input_ids, seq.completion_mask, seq.old_log_probs
+            turns.append(TurnRecord(ids[:start], ids[start:], logps[start:], mask[start:]))
+        return dataclasses.replace(rollout, turns=turns), metrics
+
+    def close(self) -> None:
+        """Close the live sessions and run no new ones."""
+        self._stop_event.set()
+
+        def _close(session):
+            try:
+                session.close()
+            except Exception:
+                logger.warning("closing in-flight harness session on stop failed", exc_info=True)
+
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(_close, list(self._live_sessions)))
+
+    def _close_when_orphaned(self) -> None:
+        while mp.parent_process().is_alive():
+            time.sleep(1)
+        self.close()
+        os._exit(0)
+
+
+class _SessionManager(BaseManager):
+    pass
+
+
+_SessionManager.register("SessionProcess", _SessionProcess)
+
+
 def _turns_from_training_trace(trace: TrainingTrace) -> list[TurnRecord]:
     """Map OpenEnv's validated full masks to TRL's completion masks."""
     return [
@@ -457,6 +561,11 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
             A tuple containing the optimizer and the scheduler to use.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
+        session_processes (`int`, *optional*, defaults to `0`):
+            Number of processes that run the sessions, each session on a thread of its process, so the sessions' Python
+            work is spread over that many cores instead of one. Each process sends back the rollout's training rows as
+            one turn each, not its turns, so `rollout/turns_mean` counts rows. If `0`, the sessions run on threads of
+            the rollout process. Needs an agent-owned loop (no `harness_adapter`).
     """
 
     loop_cls = _HarnessRolloutLoop
@@ -474,11 +583,13 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
         callbacks: list[TrainerCallback] | None = None,
         optimizers: tuple = (None, None),
         peft_config: PeftConfig | None = None,
+        session_processes: int = 0,
     ):
         self._rollout_loop_kwargs = {
             "harness_session_factory": harness_session_factory,
             "harness_adapter": harness_adapter,
             "rollout_reward_fn": rollout_reward_fn,
+            "session_processes": session_processes,
         }
         super().__init__(
             model=model,

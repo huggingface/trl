@@ -19,8 +19,10 @@ import dataclasses
 import itertools
 import json
 import multiprocessing as mp
+import os
 import queue
 import random
+import socket
 import threading
 import time
 from collections import defaultdict
@@ -30,6 +32,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 import torch
 from accelerate import PartialState
 from datasets import Dataset
@@ -47,13 +50,20 @@ from openenv.core.harness import (
     TrainingTrace,
     VerifyResult,
 )
+from openenv.core.harness.capture import CaptureServer, to_training_trace
+from openenv.core.harness.capture.export import export_session
 
 from trl import AsyncGRPOConfig
 from trl.experimental.async_grpo import openenv_harness
 from trl.trainer import async_grpo_trainer
 from trl.trainer.async_grpo_trainer import Rollout, TurnRecord, _chain_to_sequences, _SampleBuilder
 
-from ..testing_utils import is_ampere_or_newer, require_vllm
+from .. import test_async_grpo_trainer
+from ..testing_utils import is_ampere_or_newer
+
+
+VLLM_MODEL = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+make_vllm_server = test_async_grpo_trainer.make_vllm_server  # the fixture, found by pytest in this module
 
 
 def entry(prompt, completion, logprobs, mask=None):
@@ -211,48 +221,137 @@ class Session:
         self.closed.set()
 
 
-class SessionFactory:
-    """Picklable stand-in for a Harbor factory: every session replays `captured_entry()`."""
+_capture_lock = threading.Lock()
 
-    def __init__(self, **kwargs):
-        pass
+
+class CaptureSession:
+    """An agent that chats twice with the model through OpenEnv's capture proxy, sending its first answer back."""
+
+    def __init__(self, server, prompt, sampling, marker_dir):
+        self.server = server
+        self.prompt = prompt
+        self.marker_dir = marker_dir
+        self.capture = server.registry.create(purpose="train", sampling=sampling)
+        self.closed = threading.Event()
+
+    def wait_for_completion(self):
+        messages = list(self.prompt)
+        for _ in range(2):
+            response = requests.post(
+                f"http://127.0.0.1:{self.server.port}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {self.capture.session_id}"},
+                json={"model": VLLM_MODEL, "messages": messages, "max_tokens": 16},
+                timeout=60,
+            )
+            response.raise_for_status()
+            answer = response.json()["choices"][0]["message"]["content"]
+            messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": "Go on."}]
+        if self.marker_dir is not None:
+            open(os.path.join(self.marker_dir, "started"), "w").close()
+            self.closed.wait(600)
+        return 0
+
+    def fetch_training_trace(self):
+        document = export_session(self.capture, include_messages=True, capture_level="tokens")
+        return to_training_trace(self.capture.graph, document)
+
+    def verify(self, completion):
+        return VerifyResult(env_reward=1.0)
+
+    def close(self):
+        self.server.registry.delete(self.capture.session_id)
+        self.closed.set()
+        if self.marker_dir is not None:
+            open(os.path.join(self.marker_dir, "closed"), "w").close()
+
+
+class CaptureSessionFactory:
+    """Starts OpenEnv's capture proxy in front of vLLM on the first `create` of each process it is pickled into. With
+    `marker_dir`, each agent then waits until its session is closed, like an agent waiting on a sandbox."""
+
+    def __init__(self, llm_url, model, marker_dir=None, sampling=None):
+        self.llm_url = llm_url
+        self.model = model
+        self.marker_dir = marker_dir
+        self.sampling = sampling
+        self.server = None
 
     def create(self, prompt, **kwargs):
-        return Session(captured_entry())
+        with _capture_lock:
+            if self.server is None:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                self.server = CaptureServer(llm_url=self.llm_url, model=self.model, port=port)
+                self.server.start()
+        return CaptureSession(self.server, prompt, self.sampling, self.marker_dir)
 
 
 def random_reward(outcome):
     return random.random()
 
 
-@require_vllm
-@pytest.mark.skipif(
-    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
-)
-def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm_server_url):
-    trainer = openenv_harness.HarnessAsyncGRPOTrainer(
-        model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-        harness_session_factory=SessionFactory,
+def make_harness_trainer(tmp_path, vllm_server_url, factory, session_processes):
+    return openenv_harness.HarnessAsyncGRPOTrainer(
+        model=VLLM_MODEL,
+        harness_session_factory=factory,
         args=AsyncGRPOConfig(
-            output_dir=str(tmp_path),
+            output_dir=str(tmp_path / "out"),
             num_generations=2,
             max_steps=1,
             temperature=0.8,
             vllm_server_base_url=vllm_server_url,
             report_to="none",
         ),
-        train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "task"}]] * 4}),
+        train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "Count to ten."}]] * 4}),
         rollout_reward_fn=random_reward,
+        session_processes=session_processes,
+    )
+
+
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+@pytest.mark.parametrize("session_processes", [pytest.param(0, id="threads"), pytest.param(2, id="processes")])
+def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, make_vllm_server, session_processes):
+    server = make_vllm_server(VLLM_MODEL)
+    factory = partial(CaptureSessionFactory, server.url, VLLM_MODEL)
+    trainer = make_harness_trainer(tmp_path, server.url, factory, session_processes)
+    prompt_ids = trainer.processing_class.apply_chat_template(
+        [{"role": "user", "content": "Count to ten."}], add_generation_prompt=True, tokenize=True, return_dict=False
     )
     trainer.rollout_worker.start()
     try:
-        sample = trainer.rollout_queue.get(timeout=120)
+        samples = [trainer.rollout_queue.get(timeout=120) for _ in range(4)]
     finally:
         trainer.rollout_worker.stop()
-    assert sample.input_ids.tolist() == [1, 2, 3]
-    assert sample.completion_mask.tolist() == [0, 1, 0]
-    assert sample.advantage != 0
+    for sample in samples:
+        trained = sample.completion_mask.astype(bool)
+        assert trained.any()
+        assert sample.input_ids[: len(prompt_ids)].tolist() == prompt_ids
+        assert not trained[: len(prompt_ids)].any()
+        assert (sample.old_log_probs[trained] <= 0).all() and (sample.old_log_probs[trained] < 0).any()
+        assert (sample.old_log_probs[~trained] == 0).all()
+
+
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_harness_trainer_closes_sessions_in_session_processes_on_stop(tmp_path, make_vllm_server):
+    server = make_vllm_server(VLLM_MODEL)
+    factory = partial(CaptureSessionFactory, server.url, VLLM_MODEL, str(tmp_path))
+    trainer = make_harness_trainer(tmp_path, server.url, factory, session_processes=2)
+    trainer.rollout_worker.start()
+    deadline = time.monotonic() + 120
+    while not (tmp_path / "started").exists():
+        assert time.monotonic() < deadline, "no session started"
+        time.sleep(0.5)
+    t0 = time.monotonic()
+    trainer.rollout_worker.stop()
+    assert time.monotonic() - t0 < 15
+    assert (tmp_path / "closed").exists()
 
 
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
