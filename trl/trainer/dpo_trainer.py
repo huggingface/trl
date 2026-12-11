@@ -314,7 +314,12 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
                 example["prompt"] = prepare_multimodal_messages(example["prompt"], images=example["images"])
                 example["chosen"] = prepare_multimodal_messages(example["chosen"])
                 example["rejected"] = prepare_multimodal_messages(example["rejected"])
-            examples = [apply_chat_template(example, self.processor) for example in examples]
+            rendered = []
+            for example in examples:
+                tools = example.get("tools")
+                tools = json.loads(tools) if isinstance(tools, str) else tools
+                rendered.append(apply_chat_template(example, self.processor, tools=tools))
+            examples = rendered
 
         prompts = [example["prompt"] for example in examples] * 2  # repeat for chosen and rejected
         chosens = [example["chosen"] for example in examples]
