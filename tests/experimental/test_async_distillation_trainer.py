@@ -432,7 +432,14 @@ class TestFp32Projection:
     never exists as an fp32 copy and the member gradients keep the model's dtype.
     """
 
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.float16,
+            pytest.param(torch.bfloat16, marks=pytest.mark.skipif(not is_bf16_supported(), reason="needs bf16")),
+        ],
+        ids=["fp16", "bf16"],
+    )
     def test_logits_are_fp32_and_gradients_keep_the_model_dtype(self, dtype):
         generator = torch.Generator().manual_seed(0)
         hidden = torch.randn(4, 8, generator=generator).to(torch_device, dtype).requires_grad_()
@@ -446,7 +453,33 @@ class TestFp32Projection:
         assert hidden.grad.dtype == dtype
         assert weight.grad.dtype == dtype
 
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.float16,
+            pytest.param(torch.bfloat16, marks=pytest.mark.skipif(not is_bf16_supported(), reason="needs bf16")),
+        ],
+        ids=["fp16", "bf16"],
+    )
+    def test_frozen_weight_skips_the_weight_gradient(self, dtype):
+        # Under LoRA the head is frozen, and the weight gradient's `(vocab_size, H)` output is never consumed.
+        generator = torch.Generator().manual_seed(0)
+        hidden = torch.randn(4, 8, generator=generator).to(torch_device, dtype).requires_grad_()
+        weight = torch.randn(16, 8, generator=generator).to(torch_device, dtype)
+
+        _project_fp32(hidden, weight).sum().backward()
+
+        assert hidden.grad is not None
+        assert weight.grad is None
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.float16,
+            pytest.param(torch.bfloat16, marks=pytest.mark.skipif(not is_bf16_supported(), reason="needs bf16")),
+        ],
+        ids=["fp16", "bf16"],
+    )
     def test_matches_the_fp32_reference(self, dtype):
         # A low-precision product accumulated in fp32 differs from the fp32-cast product only by the GEMM's summation
         # order, which is well below the operands' spacing. Both round the gradients to the operands' dtype, whose

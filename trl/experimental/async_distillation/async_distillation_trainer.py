@@ -217,14 +217,23 @@ class _Fp32Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight):
         ctx.save_for_backward(hidden, weight)
+        ctx.needs_hidden_grad, ctx.needs_weight_grad = ctx.needs_input_grad
         return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
 
     @staticmethod
     def backward(ctx, grad_logits):
         hidden, weight = ctx.saved_tensors
         grad_logits = grad_logits.to(hidden.dtype)
-        grad_hidden = torch.mm(grad_logits, weight, out_dtype=torch.float32).to(hidden.dtype)
-        grad_weight = torch.mm(grad_logits.t(), hidden, out_dtype=torch.float32).to(weight.dtype)
+        # Under LoRA the head is frozen, so only the hidden gradient is consumed; skipping the weight GEMM also skips
+        # its `(vocab_size, H)` output.
+        grad_hidden = (
+            torch.mm(grad_logits, weight, out_dtype=torch.float32).to(hidden.dtype) if ctx.needs_hidden_grad else None
+        )
+        grad_weight = (
+            torch.mm(grad_logits.t(), hidden, out_dtype=torch.float32).to(weight.dtype)
+            if ctx.needs_weight_grad
+            else None
+        )
         return grad_hidden, grad_weight
 
 
