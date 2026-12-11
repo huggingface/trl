@@ -29,7 +29,7 @@ import pytest
 import requests
 import torch
 import transformers
-from accelerate import PartialState
+from accelerate import Accelerator, PartialState
 from datasets import Dataset, load_dataset
 from packaging.version import Version
 from requests.adapters import BaseAdapter
@@ -50,6 +50,7 @@ from trl.experimental.async_distillation.async_distillation_trainer import (
     _jsd_divergence,
     _narrow_top1_actual_support,
     _reduce_metric,
+    save_lora_adapter,
 )
 from trl.experimental.async_distillation.async_rollout_worker import (
     AsyncRolloutWorker,
@@ -1557,6 +1558,25 @@ class TestRolloutRequestModel(TrlTestCase):
         assert loop._request_model == "trl-policy-v0"
         loop._model_version_value.value = 3
         assert loop._request_model == "trl-policy-v3"
+
+
+@require_peft
+class TestSaveLoraAdapter(TrlTestCase):
+    def test_the_written_adapter_does_not_depend_on_the_hub(self):
+        # `save_pretrained` defaults to `save_embedding_layers="auto"`, which resolves itself by asking the Hub for the
+        # base model's config, on every weight sync. TRL hands it adapter weights only, so the answer changes nothing.
+        from peft import LoraConfig, get_peft_model
+
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"]))
+        dest = os.path.join(self.tmp_dir, "trl-policy-v1")
+
+        with patch("peft.utils.save_and_load.check_file_exists_on_hf_hub", side_effect=AssertionError("Hub call")):
+            save_lora_adapter(model, Accelerator(), "default", dest)
+
+        assert os.path.isfile(os.path.join(dest, "adapter_config.json"))
+        with safe_open(os.path.join(dest, "adapter_model.safetensors"), "pt") as f:
+            assert f.keys()  # the adapter is not empty
 
 
 # A LoRA-capable server, as reported by `/server_info`. `max_loras` covers the `max_staleness + 1` servable policy
