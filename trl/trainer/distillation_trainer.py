@@ -907,10 +907,6 @@ class DistillationTrainer(_BaseTrainer):
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
         self._multi_teacher = isinstance(teacher_model, dict)
-        if self._multi_teacher and self._is_vlm:
-            raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
-            )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -1226,7 +1222,7 @@ class DistillationTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             if self.environment_factories is not None:
@@ -2306,6 +2302,26 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
+            teacher_multimodal_inputs = multimodal_inputs
+            if self._multi_teacher:
+                # Select the teacher's rows of the multimodal fields, the way `_prepare_inputs` shuffles them
+                batch = {
+                    k: inputs[k] for k in (*multimodal_keys, "num_images", "num_tiles") if inputs.get(k) is not None
+                }
+                batch = split_pixel_values_by_grid(batch)
+                batch = {
+                    k: v[scored] if isinstance(v, torch.Tensor) else [v[i] for i in scored] for k, v in batch.items()
+                }
+                batch = unsplit_pixel_values_by_grid(batch)
+                teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
+                if "num_images" in inputs and not any(inputs["num_images"][i] for i in scored):
+                    # A teacher whose rows hold no image does not take the visual tower, and an empty `pixel_values`
+                    # crashes it. Drop the visual fields, keeping the per-token ones.
+                    teacher_multimodal_inputs = {
+                        k: v
+                        for k, v in teacher_multimodal_inputs.items()
+                        if k in ("token_type_ids", "mm_token_type_ids")
+                    }
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
@@ -2320,7 +2336,7 @@ class DistillationTrainer(_BaseTrainer):
                     input_ids[scored],
                     attention_mask[scored],
                     logits_to_keep,
-                    **multimodal_inputs,
+                    **teacher_multimodal_inputs,
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
