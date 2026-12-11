@@ -1266,7 +1266,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             teacher_top_k=TEACHER_TOP_K,
             max_completion_length=8,
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
-            token_budget=160,
+            token_budget=1024,  # fits the longest chat template preamble (Cohere 2's)
             logging_steps=1,
             report_to="none",
         )
@@ -1285,7 +1285,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.rollout_worker.token_allowance.value > trainer._rollout_dataset.consumed_tokens > 0
-        if "Moe" in model_id:
+        if trainer.aux_loss_enabled:
             # The MoE config declares a `router_aux_loss_coef`, so the load-balancing loss is on by default
             aux_losses = [log["aux_loss"] for log in trainer.state.log_history if "aux_loss" in log]
             assert aux_losses and all(math.isfinite(aux) and aux > 0 for aux in aux_losses)
