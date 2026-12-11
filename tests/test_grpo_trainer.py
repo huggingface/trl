@@ -1470,7 +1470,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            beta=0.1,  # reference log probs, hence the "ref" adapter
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1479,10 +1478,6 @@ class TestGRPOTrainer(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
-
-        # A freshly initialized adapter computes `base + 0`, so the base model is the reference and no frozen copy of
-        # the adapter is created.
-        assert "ref" not in trainer.model.peft_config
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
@@ -1518,6 +1513,26 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert trainer.ref_model.dtype == torch.bfloat16
         assert trainer.ref_model.config._attn_implementation == "eager"
+
+    @require_peft
+    def test_peft_ref_adapter_is_skipped_for_a_fresh_adapter(self):
+        # A freshly initialized adapter computes `base + 0`, so the base model serves as the reference and no frozen
+        # copy of the adapter is built. `beta != 0` is what makes the trainer need a reference at all.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        model = get_peft_model(model, LoraConfig())
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            report_to="none",
+        )
+
+        trainer = GRPOTrainer(model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset)
+
+        assert "ref" not in trainer.model.peft_config
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),

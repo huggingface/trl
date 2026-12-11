@@ -862,6 +862,21 @@ class TestRLOOTrainer(TrlTestCase):
             )
 
     @require_peft
+    def test_peft_ref_adapter_is_skipped_for_a_fresh_adapter(self):
+        # A freshly initialized adapter computes `base + 0`, so the base model serves as the reference and no frozen
+        # copy of the adapter is built.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        model = get_peft_model(model, LoraConfig())
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
+        )
+
+        trainer = RLOOTrainer(model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset)
+
+        assert "ref" not in trainer.model.peft_config
+
+    @require_peft
     def test_train_peft_model(self):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
@@ -883,10 +898,6 @@ class TestRLOOTrainer(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
-
-        # A freshly initialized adapter computes `base + 0`, so the base model is the reference and no frozen copy of
-        # the adapter is created.
-        assert "ref" not in trainer.model.peft_config
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
