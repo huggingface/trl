@@ -2165,6 +2165,14 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
         ),
     ),
     pytest.param(
+        "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+        id="minicpm-v4.7",
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.18.0"),
+            reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+        ),
+    ),
+    pytest.param(
         "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
         id="qwen4-moe",
         marks=pytest.mark.skipif(
@@ -2339,6 +2347,24 @@ class TestAddFusedLMHeadLoss:
                     Version(transformers.__version__) < Version("5.16.0"),
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.28.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        raises=(AssertionError, TypeError),
+                        reason="Before transformers 5.28, MiniCPM-V 4.7 drops the load-balancing loss of its MoE backbone (and fails on "
+                        "its router logits from 5.24), fixed in huggingface/transformers#51943",
+                        strict=True,
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",

@@ -2896,6 +2896,29 @@ class TestDistillationTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.23.0"),
+                        raises=IndexError,
+                        reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`, fixed in "
+                        "huggingface/transformers#49089",
+                        strict=True,
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) >= Version("5.23.0"),
+                        raises=TypeError,
+                        reason="The online trainers pass `crop_to_patches` to the MiniCPM-V image processor, fixed in #8903",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 id="qwen4-moe",
                 marks=pytest.mark.skipif(
