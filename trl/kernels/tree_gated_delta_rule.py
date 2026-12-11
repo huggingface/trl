@@ -139,27 +139,16 @@ class TreeConv1d(torch.autograd.Function):
         dw = x.new_empty(grid[0], channels, width, dtype=torch.float32)
         db = x.new_empty(grid[0], channels, dtype=torch.float32)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with device_ctx(x.device):
-            tree_conv_bwd_kernel[grid](
-                x, weight, bias, sources, dout, dpre, dw, db, tokens, x.stride(1), C=channels, W=width, BT=64, BC=64,
-                HAS_BIAS=bias is not None, SILU=ctx.silu, enable_fp_fusion=False,
-            )  # fmt: skip
-            dx = torch.empty_like(dout)
-            # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-            dilation = ctx.dilation
-            tree_conv_bwd_dx_kernel[grid](
-                dpre,
-                weight,
-                sources,
-                dx,
-                tokens,
-                C=channels,
-                W=width,
-                DIL=dilation,
-                BT=64,
-                BC=64,
-                enable_fp_fusion=False,
-            )
+        tree_conv_bwd_kernel[grid](
+            x, weight, bias, sources, dout, dpre, dw, db, tokens, x.stride(1), C=channels, W=width, BT=64, BC=64,
+            HAS_BIAS=bias is not None, SILU=ctx.silu, enable_fp_fusion=False,
+        )  # fmt: skip
+        dx = torch.empty_like(dout)
+        # Disable FP fusion, as Triton 3.10 does by default (see #8136)
+        dilation = ctx.dilation
+        tree_conv_bwd_dx_kernel[grid](
+            dpre, weight, sources, dx, tokens, C=channels, W=width, DIL=dilation, BT=64, BC=64, enable_fp_fusion=False
+        )
         # The first taps of each segment read along the path, into its parents, not `k * dilation` rows back
         span = (width - 1) * dilation
         rows = (cu_seqlens[:-1, None] + torch.arange(span, device=dx.device)).flatten().long()
@@ -392,19 +381,18 @@ class TreeGatedDeltaRule(torch.autograd.Function):
         tree, scale = ctx.tree, ctx.scale
         do = do.contiguous()
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
-        with device_ctx(q.device):
-            w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
-            h, v_new = forward_states(k, w, u, g, tree)
-            dv = chunk_bwd_dv_local(q, k, do, g=g, scale=scale, **layout)
-            dh, du = backward_states(q, k, w, g, do, dv, tree, scale)
-            dq, dk, dw, dg = chunk_bwd_dqkwg(q, k, v_new, do, h, dh, w=w, g=g, dv=du, scale=scale, **layout)
-            dk2, dv, db, dg2 = prepare_wy_repr_bwd(k, v, beta, a, dw, du, g, **layout)
-            dk.add_(dk2)
-            dg.add_(dg2)
-            dg = chunk_local_cumsum_scalar(dg, reverse=True, **layout)
-            if ctx.normalize:
-                dq = l2norm_bwd(q, q_rstd, dq)
-                dk = l2norm_bwd(k, k_rstd, dk)
+        w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
+        h, v_new = forward_states(k, w, u, g, tree)
+        dv = chunk_bwd_dv_local(q, k, do, g=g, scale=scale, **layout)
+        dh, du = backward_states(q, k, w, g, do, dv, tree, scale)
+        dq, dk, dw, dg = chunk_bwd_dqkwg(q, k, v_new, do, h, dh, w=w, g=g, dv=du, scale=scale, **layout)
+        dk2, dv, db, dg2 = prepare_wy_repr_bwd(k, v, beta, a, dw, du, g, **layout)
+        dk.add_(dk2)
+        dg.add_(dg2)
+        dg = chunk_local_cumsum_scalar(dg, reverse=True, **layout)
+        if ctx.normalize:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
         return dq.to(q), dk.to(k), dv.to(v), dg, db.to(beta), None, None, None
 
 

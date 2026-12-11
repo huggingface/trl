@@ -98,12 +98,11 @@ class SparseAttention(torch.autograd.Function):
         dk = torch.zeros(k.shape, device=k.device, dtype=torch.float32)
         dv = torch.zeros(v.shape, device=v.device, dtype=torch.float32)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with device_ctx(q.device):
-            sparse_attention_bwd_kernel[(tokens, key_value_heads)](
-                q, k, v, indices, out, dout, lse, dq, dk, dv, indices.shape[1], ctx.scaling, query_heads,
-                key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 32, 6),
-                PREC=_precision(q), enable_fp_fusion=False,
-            )  # fmt: skip
+        sparse_attention_bwd_kernel[(tokens, key_value_heads)](
+            q, k, v, indices, out, dout, lse, dq, dk, dv, indices.shape[1], ctx.scaling, query_heads,
+            key_value_heads, G=group, GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 32, 6),
+            PREC=_precision(q), enable_fp_fusion=False,
+        )  # fmt: skip
         return dq, dk.to(k.dtype), dv.to(v.dtype), None, None
 
 

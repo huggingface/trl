@@ -148,9 +148,7 @@ class TreeSSD(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, do):
-        q = ctx.saved_tensors[0]
-        with device_ctx(q.device):
-            return *ssd_backward(*ctx.saved_tensors, do.contiguous(), ctx.tree), None
+        return *ssd_backward(*ctx.saved_tensors, do.contiguous(), ctx.tree), None
 
 
 class TreeMamba2Mixer(torch.autograd.Function):
@@ -175,21 +173,20 @@ class TreeMamba2Mixer(torch.autograd.Function):
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
         dout = dout.contiguous()
         z = zxbcdt[..., : y.shape[-1]]
-        with device_ctx(zxbcdt.device):
-            normed, _ = gated_rmsnorm(y, z, norm_w, G, eps)
-            d_out_w = dout.flatten(0, 1).T @ normed.flatten(0, 1)
-            d_out_b = dout.flatten(0, 1).sum(0) if ctx.has_out_b else None
-            dy, dz, d_norm_w = gated_rmsnorm_bwd(dout @ out_w, y, z, norm_w, rstd, G)
-            with torch.enable_grad():
-                leaves = [t.detach().requires_grad_() for t in (zxbcdt, conv_w, conv_b, dt_bias, A)]
-                q, k, x, dt, g, _ = scan_inputs(*leaves, act, dt_limit, P, G, tree)
-            gc = chunk_local_cumsum_scalar(g.detach(), scale=1.4426950408889634, **layout)
-            dq, dk, dx, ddt, dg, dD = ssd_backward(
-                q.detach(), k.detach(), x.detach(), dt.detach(), gc, D, dy.view_as(x), tree
-            )
-            dzxbcdt, d_conv_w, d_conv_b, d_dt_bias, dA = torch.autograd.grad(
-                (q, k, x, dt, g), leaves, (dq, dk, dx, ddt, dg)
-            )
+        normed, _ = gated_rmsnorm(y, z, norm_w, G, eps)
+        d_out_w = dout.flatten(0, 1).T @ normed.flatten(0, 1)
+        d_out_b = dout.flatten(0, 1).sum(0) if ctx.has_out_b else None
+        dy, dz, d_norm_w = gated_rmsnorm_bwd(dout @ out_w, y, z, norm_w, rstd, G)
+        with torch.enable_grad():
+            leaves = [t.detach().requires_grad_() for t in (zxbcdt, conv_w, conv_b, dt_bias, A)]
+            q, k, x, dt, g, _ = scan_inputs(*leaves, act, dt_limit, P, G, tree)
+        gc = chunk_local_cumsum_scalar(g.detach(), scale=1.4426950408889634, **layout)
+        dq, dk, dx, ddt, dg, dD = ssd_backward(
+            q.detach(), k.detach(), x.detach(), dt.detach(), gc, D, dy.view_as(x), tree
+        )
+        dzxbcdt, d_conv_w, d_conv_b, d_dt_bias, dA = torch.autograd.grad(
+            (q, k, x, dt, g), leaves, (dq, dk, dx, ddt, dg)
+        )
         dzxbcdt[..., : y.shape[-1]] += dz
         d_out_b = d_out_b.to(out_w.dtype) if d_out_b is not None else None
         grads = dzxbcdt, d_conv_w, d_conv_b, d_dt_bias, dA, dD.to(D.dtype), d_norm_w, d_out_w.to(out_w.dtype), d_out_b

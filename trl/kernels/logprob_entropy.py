@@ -237,33 +237,32 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         else:
             grad_entropy = grad_entropy.contiguous()
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        with device_ctx(logits.device):
-            _backward_kernel[(n_rows, triton.cdiv(n_cols, _BLOCK_SIZE))](
-                logits,
-                index,
-                row_mask_ptr,
-                log_z,
-                expected_logit,
-                grad_logprobs,
-                grad_entropy,
-                grad_logits,
-                logits_batch_stride,
-                logits_row_stride,
-                index_batch_stride,
-                index_row_stride,
-                mask_batch_stride,
-                mask_row_stride,
-                grad_logits_batch_stride,
-                grad_logits_row_stride,
-                n_cols=n_cols,
-                rows_per_batch=rows_per_batch,
-                TEMPERATURE=ctx.temperature,
-                HAS_MASK=row_mask is not None,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                HAS_LOGPROB_GRAD=has_logprob_grad,
-                HAS_ENTROPY_GRAD=has_entropy_grad,
-                enable_fp_fusion=False,
-            )
+        _backward_kernel[(n_rows, triton.cdiv(n_cols, _BLOCK_SIZE))](
+            logits,
+            index,
+            row_mask_ptr,
+            log_z,
+            expected_logit,
+            grad_logprobs,
+            grad_entropy,
+            grad_logits,
+            logits_batch_stride,
+            logits_row_stride,
+            index_batch_stride,
+            index_row_stride,
+            mask_batch_stride,
+            mask_row_stride,
+            grad_logits_batch_stride,
+            grad_logits_row_stride,
+            n_cols=n_cols,
+            rows_per_batch=rows_per_batch,
+            TEMPERATURE=ctx.temperature,
+            HAS_MASK=row_mask is not None,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            HAS_LOGPROB_GRAD=has_logprob_grad,
+            HAS_ENTROPY_GRAD=has_entropy_grad,
+            enable_fp_fusion=False,
+        )
         return grad_logits, None, None, None
 
 

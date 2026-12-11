@@ -845,26 +845,25 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         if _use_triton(student_hidden.device)
                         else _backward_tile
                     )
-                    with device_ctx(student_hidden.device):
-                        fold(
-                            s_tile,
-                            s_tile.stride(0),
-                            t_tile,
-                            t_tile.stride(0),
-                            s_max[sl],
-                            t_max[sl],
-                            s_log_z[sl],
-                            t_log_z[sl],
-                            center[sl],
-                            correction[sl],
-                            aux[sl],
-                            grad_divergence[sl],
-                            end - start,
-                            *ctx.log_betas,
-                            MODE=ctx.mode,
-                            BLOCK_SIZE=_BLOCK_SIZE,
-                            **ctx.kernel_args,
-                        )
+                    fold(
+                        s_tile,
+                        s_tile.stride(0),
+                        t_tile,
+                        t_tile.stride(0),
+                        s_max[sl],
+                        t_max[sl],
+                        s_log_z[sl],
+                        t_log_z[sl],
+                        center[sl],
+                        correction[sl],
+                        aux[sl],
+                        grad_divergence[sl],
+                        end - start,
+                        *ctx.log_betas,
+                        MODE=ctx.mode,
+                        BLOCK_SIZE=_BLOCK_SIZE,
+                        **ctx.kernel_args,
+                    )
                     grad_tile = s_tile.to(s_dtype)
                     if grad_hidden is not None:
                         _addmm_fp32(grad_hidden[sl], grad_tile, student_weight[start:end].to(s_dtype))
