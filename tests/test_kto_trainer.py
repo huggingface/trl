@@ -1905,18 +1905,10 @@ class TestKTOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.23.0"),
-                        reason="Inkling 2 models were introduced in transformers-5.23.0",
-                    ),
-                    pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0.dev0"),
-                        reason="transformers < 5.24 loads the dequantized FP8 checkpoint in mixed dtypes "
-                        "(huggingface/transformers#50595, huggingface/transformers#50975)",
-                        strict=True,
-                    ),
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="Inkling 2 models were introduced in transformers-5.23.0",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
@@ -2029,7 +2021,17 @@ class TestKTOTrainerVLM(TrlTestCase):
                     reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
+            pytest.param(
+                "trl-internal-testing/tiny-SmolVLMForConditionalGeneration",
+                id="smolvlm",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    raises=RuntimeError,
+                    reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
+                    "transformers-5.18.0 (huggingface/transformers#45783)",
+                    strict=True,
+                ),
+            ),
         ],
     )
     def test_train_vlm(self, model_id):
