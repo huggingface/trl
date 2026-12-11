@@ -66,13 +66,20 @@ def _trl_commit() -> str:
 
 
 def env_snapshot() -> dict:
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None:
+        gpu = "cpu"
+    elif accelerator.type in ("cuda", "xpu"):
+        gpu = torch.get_device_module(accelerator).get_device_name(0)
+    else:
+        gpu = accelerator.type
     return {
         "accelerate": accelerate.__version__,
         "torch": torch.__version__,
         "transformers": transformers.__version__,
         "trl": _trl_commit(),
         "python": platform.python_version(),
-        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "gpu": gpu,
     }
 
 
@@ -276,8 +283,8 @@ def test_invariant(klass, config):
     if not ref_path.exists():
         pytest.fail(f"no reference at {ref_path}; record it with `python {Path(__file__).name}`")
 
-    if config.num_processes > 1 and torch.cuda.device_count() < config.num_processes:
-        pytest.skip(f"requires {config.num_processes} GPUs, got {torch.cuda.device_count()}")
+    if config.num_processes > 1 and torch.accelerator.device_count() < config.num_processes:
+        pytest.skip(f"requires {config.num_processes} accelerators, got {torch.accelerator.device_count()}")
 
     # FA2 members require bf16 (the kernels are bfloat16-only), and bf16=True raises on a device that
     # does not support it (CPU, pre-Ampere GPU). Skip rather than error on such devices.
