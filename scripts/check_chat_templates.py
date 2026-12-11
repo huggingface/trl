@@ -132,6 +132,8 @@ REPOS = [
     "microsoft/Phi-4-mini-reasoning",
     "mistralai/Mistral-7B-Instruct-v0.2",
     "mistralai/Mixtral-8x7B-Instruct-v0.1",
+    "mistralai/Mistral-7B-Instruct-v0.3",
+    "mistralai/Mixtral-8x22B-Instruct-v0.1",
     "mistralai/Mistral-Large-4-1T-A52B",
     "mistralai/Mistral-Medium-3.5-128B",
     "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",

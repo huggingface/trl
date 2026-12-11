@@ -1937,6 +1937,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
@@ -2493,6 +2494,9 @@ class TestGetTrainingChatTemplate:
     def test_behavior_unchanged_assistant_with_tool_calls(self, tokenizer_name):
         tokenizer = self._load(tokenizer_name)
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
+        if tokenizer_name == "trl-internal-testing/tiny-MistralForCausalLM-0.3":
+            # Mistral 7B v0.3 rejects tool calls without a 9-character alphanumeric ID
+            tool_calls[0]["id"] = "call00001"
         messages = [
             {"role": "user", "content": "Multiply 3 by 4."},
             {"role": "assistant", "content": "I will call a tool.", "tool_calls": tool_calls},
