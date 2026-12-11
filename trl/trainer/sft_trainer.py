@@ -88,6 +88,10 @@ if is_peft_available():
 
 logger = get_logger(__name__)
 
+# `Trainer.get_sp_size()` landed in transformers 5.0.0, with model-level sequence parallelism. Before it, no
+# parallelism shards a batch along the sequence axis, so the factor is 1.
+_SUPPORTS_SP_SIZE = Version(transformers.__version__) >= Version("5.0.0")
+
 
 @dataclass
 class DataCollatorForLanguageModeling(DataCollatorMixin):
@@ -1739,9 +1743,11 @@ class SFTTrainer(_BaseTrainer):
                     if self.aux_loss_enabled:
                         weighted_aux_loss = self.router_aux_loss_coef * outputs.aux_loss
                 # Like `Trainer.compute_loss`: `num_items_in_batch` counts the tokens of every rank, and DDP averages
-                # the gradients across ranks
+                # the gradients across ranks. TP ranks share the same batch, and an SP model already scales its own
+                # gradient, so those ranks are not counted again
                 if self.args.average_tokens_across_devices and num_items_in_batch is not None:
-                    loss = loss * (self.accelerator.num_processes // self.get_tp_size())
+                    sp_size = self.get_sp_size() if _SUPPORTS_SP_SIZE else 1
+                    loss = loss * (self.accelerator.num_processes // (self.get_tp_size() * sp_size))
                 # The MoE aux loss is a per-micro-batch mean that DDP averages across ranks. With `num_items_in_batch`,
                 # `Trainer` leaves gradient accumulation to the loss, so average it over the accumulation steps
                 if weighted_aux_loss is not None:
