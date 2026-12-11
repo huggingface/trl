@@ -516,11 +516,23 @@ class VLLMGeneration:
             yield from self._iter_fsdp2_params(model, lora_layers)
 
     def _iter_named_params(self):
-        """Iterate over the model parameters, materialized one at a time under the name vLLM expects.
+        """Iterate over the model parameters, materialized one at a time under the name and layout vLLM expects.
 
         Handles FSDP, DeepSpeed and PEFT. Gathering a parameter is a collective operation, so every process must
         iterate, even the ones that don't push the weights anywhere.
         """
+        # vLLM's Inkling 2 loader only takes the checkpoint names and layout, see
+        # https://github.com/huggingface/trl/issues/8877
+        if self.model.config.model_type in ("inkling2", "inkling2_loop"):
+            from transformers.core_model_loading import revert_weight_conversion
+
+            for name, param in self._iter_model_params():
+                yield from revert_weight_conversion(self.model, {name: param}).items()
+        else:
+            yield from self._iter_model_params()
+
+    def _iter_model_params(self):
+        """Iterate over the model parameters, materialized one at a time under their transformers name."""
         model = self.model
 
         if is_peft_model(model):
