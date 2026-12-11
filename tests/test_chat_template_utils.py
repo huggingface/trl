@@ -1141,6 +1141,14 @@ class TestSupportsToolCalling:
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+            pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
