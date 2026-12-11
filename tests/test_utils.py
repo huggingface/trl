@@ -1756,6 +1756,47 @@ class TestAddFusedLMHead:
 
         torch.testing.assert_close(out["log_probs"], expected, rtol=1e-5, atol=1e-5)
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.14.0"),
+        reason="Inkling models were introduced in transformers-5.14.0",
+    )
+    def test_mup_width_multiplier_and_padded_vocab(self):
+        """Inkling divides the hidden states by its muP width multiplier and drops its padded LM head rows (#8675)."""
+        config = AutoConfig.for_model(
+            "inkling_text",
+            vocab_size=512,
+            unpadded_vocab_size=500,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=4,
+            swa_head_dim=16,
+            moe_intermediate_size=32,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+        )
+        ref_model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).to(torch_device)
+        model = copy.deepcopy(ref_model)
+        add_fused_lm_head(model)
+        input_ids = torch.randint(0, config.unpadded_vocab_size, (2, 16), device=torch_device)
+
+        logps = ref_model(input_ids=input_ids).logits[:, :-1].log_softmax(-1)
+        expected = logps.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+        expected.sum().backward()
+        out = model(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
+        out["log_probs"].sum().backward()
+
+        torch.testing.assert_close(out["log_probs"], expected, rtol=1e-5, atol=1e-5)
+        ref_grad = ref_model.lm_head.weight.grad
+        torch.testing.assert_close(
+            model.lm_head.weight.grad, ref_grad, atol=1e-4 * ref_grad.abs().max().item(), rtol=1e-5
+        )
+
     def test_cast_lm_head_to_fp32(self):
         """Under bf16 autocast, the projection runs in fp32 and matches an fp32 projection of the same hidden states."""
         model = AutoModelForCausalLM.from_pretrained(

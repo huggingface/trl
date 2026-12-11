@@ -55,6 +55,14 @@ from accelerate.logging import get_logger
 from accelerate.utils import broadcast_object_list, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
+
+
+if Version(transformers.__version__) < Version("5.2.0"):
+    raise ImportError(
+        "`AsyncGRPOTrainer` requires transformers version 5.2.0 or higher. Please upgrade transformers with "
+        "`pip install --upgrade transformers`."
+    )
+
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
@@ -113,6 +121,7 @@ if is_aiohttp_available():
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -472,7 +481,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
             The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
 
     Returns:
-        `bool`: whether the model's modeling module has all the functions of a family of its layer type.
+        `bool`: whether the modeling module of the model's decoder has all the functions of a family of its layer type.
     """
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
     from ..kernels.tree_indexed_attention import (
@@ -496,7 +505,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
     }
-    modeling = sys.modules[type(model).forward.__module__]
+    modeling = sys.modules[type(model.get_decoder()).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
         tree_ops = short_conv
@@ -3272,7 +3281,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "indexed attention layers tree packing routes along each sample's own path before "
                     "transformers 5.27.0."
                 )
-        modeling = sys.modules[type(model).forward.__module__]
+        modeling = sys.modules[type(model.get_decoder()).forward.__module__]
         if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
             # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
             build_mask = modeling.build_attention_mask_from_topk
@@ -3360,20 +3369,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "generate without them. Use a weight-based adapter such as LoRA instead."
             )
 
-        # `add_fused_lm_head` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the
-        # base layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist
-        # while the server serves the real one, and the importance ratio is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
-
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncGRPOTrainer` does not support a PEFT adapter on `lm_head`: its chunked log-probability "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
         # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
         # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
