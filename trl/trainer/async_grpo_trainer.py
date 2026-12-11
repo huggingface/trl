@@ -472,7 +472,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
             The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
 
     Returns:
-        `bool`: whether the model's modeling module has all the functions of a family of its layer type.
+        `bool`: whether the modeling module of the model's decoder has all the functions of a family of its layer type.
     """
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
     from ..kernels.tree_indexed_attention import (
@@ -496,7 +496,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
     }
-    modeling = sys.modules[type(model).forward.__module__]
+    modeling = sys.modules[type(model.get_decoder()).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
         tree_ops = short_conv
@@ -3272,7 +3272,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "indexed attention layers tree packing routes along each sample's own path before "
                     "transformers 5.27.0."
                 )
-        modeling = sys.modules[type(model).forward.__module__]
+        modeling = sys.modules[type(model.get_decoder()).forward.__module__]
         if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
             # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
             build_mask = modeling.build_attention_mask_from_topk
