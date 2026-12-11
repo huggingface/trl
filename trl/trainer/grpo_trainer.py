@@ -3008,11 +3008,9 @@ class GRPOTrainer(_BaseTrainer):
             mean_k = torch.nanmean(grouped, dim=1, keepdim=True)
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
-            # A reward that is constant within its group carries no learning signal, but its `nanstd` is a residue
-            # (3.3e-8 for 0.3) rather than 0, so the two normalisations turn it into an order-one contribution: with
-            # groups at 0.3 and 0.9, the advantages reach 0.59 to 0.79, and the group that should be filtered out is
-            # not. Zero the contribution instead. `amax`/`amin` skip missing rewards by mapping NaN to -inf/+inf, so a
-            # group that is constant apart from a missing value counts as constant too.
+            # A constant reward has a `nanstd` residue instead of 0, which the two divisions below turn into an
+            # order-one advantage. Zero it. NaN maps to -inf/+inf in `amax`/`amin`, so a group that is constant apart
+            # from a missing reward counts as constant too.
             group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1, keepdim=True)
             group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1, keepdim=True)
             reward_k = torch.where(group_max == group_min, torch.zeros_like(reward_k), reward_k)
