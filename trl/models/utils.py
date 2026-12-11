@@ -319,7 +319,13 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
             if Version(accelerate.__version__) >= Version("1.13.0"):
                 # Frozen, otherwise accelerate upcasts the parameters to fp32 as it does for a trained model
                 model.requires_grad_(False)
+                # `fsdp2_prepare_model` writes this model's layer classes into the shared plugin, restored for the
+                # models prepared after it
+                auto_wrap_policy = fsdp_plugin.auto_wrap_policy
+                transformer_cls_names_to_wrap = fsdp_plugin.transformer_cls_names_to_wrap
                 model = fsdp2_prepare_model(accelerator, model)
+                fsdp_plugin.auto_wrap_policy = auto_wrap_policy
+                fsdp_plugin.transformer_cls_names_to_wrap = transformer_cls_names_to_wrap
             else:
                 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
