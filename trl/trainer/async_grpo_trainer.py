@@ -3281,7 +3281,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "computes along each sample's path, so its selection would read across samples."
             )
         recurrent_types = layer_types - {"indexed_attention"}
-        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) >= Version("5.28.0"):
+        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) >= Version("5.27.1"):
             if not patch_tree_ops(model, "hybrid"):
                 raise ValueError(
                     f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "
@@ -3294,7 +3294,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if not patch_tree_inkling2(model):
                 raise ValueError(
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
-                    "hybrid layers tree packing routes along each sample's own path before transformers 5.28.0."
+                    "hybrid layers tree packing routes along each sample's own path before transformers 5.27.1."
                 )
         elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
