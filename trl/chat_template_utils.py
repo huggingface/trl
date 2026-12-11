@@ -619,6 +619,37 @@ nemotron_3_template = {
     },
 }
 
+# OLMo 3 Instruct renders the argument values with `tojson`, so a string runs up to the first unescaped `"`
+_OLMO3_STR = r'"(?:[^"\\]|\\.)*"'
+_OLMO3_ATOM = rf"[^\[\]{{}}\"]|{_OLMO3_STR}"
+_OLMO3_NESTED = _OLMO3_ATOM
+for _ in range(3):
+    _OLMO3_NESTED = rf"{_OLMO3_ATOM}|[\[{{](?:{_OLMO3_NESTED})*[\]}}]"
+_OLMO3_ARG_VALUE = rf"{_OLMO3_STR}|[\[{{](?:{_OLMO3_NESTED})*[\]}}]|[^,)]*"
+
+olmo3_template = {
+    # One Python-style call per line in `<function_calls>`: `multiply(a=3, b=4)\nget_weather(city="Paris")`
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "tool_calls": {
+            "open_pattern": r"(?:<function_calls>\s*|(?<=\))\s*\n\s*)(?P<name>[\w.-]+)\(",
+            "close_pattern": r"\)(?:\s*</function_calls>\s*|(?=\s*\n\s*[\w.-]+\())",
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": rf"(?P<key>\w+)=(?P<value>{_OLMO3_ARG_VALUE})",
+                "value_parser": {"name": "json"},
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"(?:<\|im_end\|>|<\|endoftext\|>)\s*|$",
+            "content": "text",
+        },
+    },
+}
+
 # Gemma 4 frames each field with its own sentinels (`<|channel>thought\n...<channel|>`, one
 # `<|tool_call>call:<name>{...}<tool_call|>` block per call, content up to `<turn|>`/`<|tool_response>`/`<eos>`). Tool
 # arguments are JSON with unquoted keys and `<|"|>`-delimited strings, hence the `json` parser config. Mirrors the
@@ -1135,6 +1166,17 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_v3_template
+    elif chat_template in [
+        olmo3_instruct_chat_template,
+        olmo3_instruct_training_chat_template,
+        olmo3_instruct_v2_chat_template,
+        olmo3_instruct_v2_training_chat_template,
+        olmo3_instruct_v3_chat_template,
+        olmo3_instruct_v3_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, olmo3_template
     elif chat_template in [
         gemma4_chat_template,
         gemma4_v2_chat_template,
