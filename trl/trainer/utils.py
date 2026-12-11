@@ -1718,7 +1718,12 @@ def add_fused_lm_head(
     if logit_scale is None and getattr(text_config, "logits_scaling", None) is not None:
         logits_scaling = text_config.logits_scaling
         logit_scale = logits_scaling if text_config.model_type == "hyperclovax" else 1 / logits_scaling
+    # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+    if logit_scale is None and getattr(text_config, "logits_mup_width_multiplier", None) is not None:
+        logit_scale = 1 / text_config.logits_mup_width_multiplier
     logit_scale = 1.0 if logit_scale is None else logit_scale
+    # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+    vocab_size = getattr(text_config, "unpadded_vocab_size", None)
     # Before transformers 5, vision-language models expose their language backbone as `model` rather than through
     # `base_model_prefix`.
     backbone_attr = "base_model"
@@ -1807,6 +1812,7 @@ def add_fused_lm_head(
                     outputs,
                     support_ids,
                     score_ids,
+                    vocab_size,
                 )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an

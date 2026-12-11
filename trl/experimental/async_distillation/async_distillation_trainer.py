@@ -1712,8 +1712,16 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if logit_scale is None and getattr(config, "logits_scaling", None) is not None:
             logits_scaling = config.logits_scaling
             logit_scale = logits_scaling if config.model_type == "hyperclovax" else 1 / logits_scaling
+        # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+        if logit_scale is None and getattr(config, "logits_mup_width_multiplier", None) is not None:
+            logit_scale = 1 / config.logits_mup_width_multiplier
         logit_scale = 1.0 if logit_scale is None else logit_scale
         final_logit_softcapping = getattr(config, "final_logit_softcapping", None)
+        # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+        vocab_size = getattr(config, "unpadded_vocab_size", None)
+        lm_head_weight = lm_head_weight[:vocab_size]
+        if lm_head_bias is not None:
+            lm_head_bias = lm_head_bias[:vocab_size]
 
         target_ids = target_ids[0][token_mask_1d]
         teacher_target_logps = teacher_target_logps[0][token_mask_1d]

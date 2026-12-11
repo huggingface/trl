@@ -250,6 +250,31 @@ class TestChunkedLogProbFunction:
         torch.testing.assert_close(hidden.grad, grads[0])
         torch.testing.assert_close(weight.grad, grads[1])
 
+    def test_vocab_size(self):
+        # A head padded past `vocab_size` scores like its first `vocab_size` rows, and its padded rows get no gradient
+        torch.manual_seed(42)
+        vocab_size = self.V - 10
+        hidden = torch.randn(self.N, self.H, device=torch_device, requires_grad=True)
+        weight = torch.randn(self.V, self.H, device=torch_device, requires_grad=True)
+        labels = torch.randint(0, vocab_size, (self.N,), device=torch_device)
+        outputs = ("entropy", "mean_logits")
+
+        expected = ChunkedLogProbFunction.apply(
+            hidden, weight[:vocab_size], None, labels, 0.7, self.CHUNK_SIZE, None, 1.0, outputs
+        )
+        (expected[0].sum() + expected[1].sum()).backward()
+        grads = hidden.grad.clone(), weight.grad.clone()
+        hidden.grad = weight.grad = None
+        out = ChunkedLogProbFunction.apply(
+            hidden, weight, None, labels, 0.7, self.CHUNK_SIZE, None, 1.0, outputs, None, None, vocab_size
+        )
+        (out[0].sum() + out[1].sum()).backward()
+
+        for x, y in zip(out[:4], expected[:4], strict=True):
+            torch.testing.assert_close(x, y)
+        torch.testing.assert_close(hidden.grad, grads[0])
+        torch.testing.assert_close(weight.grad, grads[1])
+
     def test_mean_logits(self):
         torch.manual_seed(42)
         hidden = torch.randn(self.N, self.H, device=torch_device)
@@ -684,6 +709,44 @@ class TestChunkedDivergenceFunction:
         torch.compile(loss)(student_hidden).backward()
 
         torch.testing.assert_close(student_hidden.grad, expected_grad)
+
+    @pytest.mark.parametrize("beta", [0.0, 0.7, 1.0])
+    def test_vocab_size(self, beta):
+        # Padded heads score like their first `vocab_size` rows, and the student's padded rows get no gradient
+        torch.manual_seed(42)
+        vocab_size = 118
+        student_hidden = torch.randn(64, 32, device=torch_device, requires_grad=True)
+        student_weight = torch.randn(128, 32, device=torch_device, requires_grad=True)
+        teacher_hidden = torch.randn(64, 48, device=torch_device)
+        teacher_weight = torch.randn(128, 48, device=torch_device)
+
+        expected = ChunkedDivergenceFunction.apply(
+            student_hidden, student_weight[:vocab_size], None, teacher_hidden, teacher_weight[:vocab_size], None, beta
+        )
+        expected[0].sum().backward()
+        grads = student_hidden.grad.clone(), student_weight.grad.clone()
+        student_hidden.grad = student_weight.grad = None
+        out = ChunkedDivergenceFunction.apply(
+            student_hidden,
+            student_weight,
+            None,
+            teacher_hidden,
+            teacher_weight,
+            None,
+            beta,
+            1.0,
+            1.0,
+            None,
+            1.0,
+            None,
+            vocab_size,
+        )
+        out[0].sum().backward()
+
+        torch.testing.assert_close(out[0], expected[0])
+        torch.testing.assert_close(out[1], expected[1])
+        torch.testing.assert_close(student_hidden.grad, grads[0])
+        torch.testing.assert_close(student_weight.grad, grads[1])
 
 
 class TestHeadLossNumerics:
