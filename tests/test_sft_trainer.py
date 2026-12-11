@@ -1338,30 +1338,39 @@ class TestSFTTrainer(TrlTestCase):
                 0.001,
                 True,
                 id="qwen3.6-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.2.0"),
+                        reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 0.001,
                 True,
                 id="qwen4-exp",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.16.0"),
-                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.16.0"),
+                        reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 0.001,
                 True,
                 id="qwen4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.26.0"),
-                    reason="Qwen4 models were introduced in transformers-5.26.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.26.0"),
+                        reason="Qwen4 models were introduced in transformers-5.26.0",
+                    ),
+                ],
             ),
             # MoE that balances its experts with a router bias: it declares no coefficient, so the term stays off
             pytest.param(
@@ -1410,20 +1419,26 @@ class TestSFTTrainer(TrlTestCase):
                 0.0,
                 False,
                 id="inkling2",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.23.0"),
-                    reason="Inkling 2 models were introduced in transformers-5.23.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.23.0"),
+                        reason="Inkling 2 models were introduced in transformers-5.23.0",
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 0.0,
                 False,
                 id="inkling2-loop",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.24.0"),
-                    reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
@@ -1440,10 +1455,13 @@ class TestSFTTrainer(TrlTestCase):
                 0.0,
                 False,
                 id="muse-spark",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.20.0"),
-                    reason="Muse Spark Open was introduced in transformers-5.20.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.20.0"),
+                        reason="Muse Spark Open was introduced in transformers-5.20.0",
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
@@ -1504,10 +1522,13 @@ class TestSFTTrainer(TrlTestCase):
                 0.0,
                 False,
                 id="gemma4-26b-a4b",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.5.0"),
-                    reason="Gemma4 models were introduced in transformers-5.5.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.5.0"),
+                        reason="Gemma4 models were introduced in transformers-5.5.0",
+                    ),
+                ],
             ),
             # MoE that returns router logits but declares no coefficient: the term stays off
             pytest.param(
@@ -1515,10 +1536,13 @@ class TestSFTTrainer(TrlTestCase):
                 0.0,
                 False,
                 id="mistral-large4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
-                ),
+                marks=[
+                    require_vision,
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.22.0"),
+                        reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                    ),
+                ],
             ),
             # Dense model: no coefficient to inherit
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", 0.0, False, id="qwen2.5"),
