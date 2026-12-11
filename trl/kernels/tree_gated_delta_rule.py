@@ -407,6 +407,12 @@ GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 4096 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
@@ -1098,7 +1104,8 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 # --- Chunk-local WY representation and its gradients ---
 
 
-PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
+# 2 warps spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [4]
 PREPARE_WY_REPR_BWD_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else [2, 3, 4]
 
 
