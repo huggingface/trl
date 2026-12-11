@@ -658,8 +658,22 @@ class TestDistillationTrainer(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),
-            pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528", id="deepseek-v3-0528"),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+                id="deepseek-v3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+                id="deepseek-v3-0528",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
@@ -766,7 +780,14 @@ class TestDistillationTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
-            pytest.param("trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next", id="qwen3-coder-next"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
+                id="qwen3-coder-next",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Qwen3-Next was introduced in transformers-4.57.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
         ],
     )
@@ -3022,7 +3043,17 @@ class TestDistillationTrainerVLM(TrlTestCase):
                     reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
+            pytest.param(
+                "trl-internal-testing/tiny-SmolVLMForConditionalGeneration",
+                id="smolvlm",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    raises=RuntimeError,
+                    reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
+                    "transformers-5.18.0 (huggingface/transformers#45783)",
+                    strict=True,
+                ),
+            ),
         ],
     )
     def test_train_vlm(self, model_id):
@@ -3348,7 +3379,17 @@ class TestDistillationTrainerVLM(TrlTestCase):
                     reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
+            pytest.param(
+                "trl-internal-testing/tiny-SmolVLMForConditionalGeneration",
+                id="smolvlm",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    raises=RuntimeError,
+                    reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
+                    "transformers-5.18.0 (huggingface/transformers#45783)",
+                    strict=True,
+                ),
+            ),
         ],
     )
     def test_train_vlm_gradient_accumulation(self, model_id):
