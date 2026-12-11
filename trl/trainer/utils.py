@@ -1875,8 +1875,9 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose attention `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention
-# in every layer. The weights are counted from the model itself, so any MLP or experts layout works.
+# Model types whose layers `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention,
+# with linear attention, Mamba or convolution layers in between. The weights are counted from the model itself, so any
+# MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "beam",
     "deepseek_v3",
@@ -1887,16 +1888,20 @@ _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "gpt_oss",
     "granite",
     "granitemoe",
+    "lfm2",
     "llama",
     "ministral",
     "mistral",
     "mixtral",
+    "nemotron_h",
     "olmo2",
     "phi3",
     "phimoe",
     "qwen2",
     "qwen2_moe",
     "qwen3",
+    "qwen3_5_moe_text",
+    "qwen3_5_text",
     "qwen3_moe",
     "qwen3_vl_moe_text",
     "qwen3_vl_text",
@@ -1929,6 +1934,9 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # `input_linear`), so the routed experts below can't be told apart
     if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
         return None
+    # Nemotron-H's config has no `layer_types` before transformers 5.5, so its attention layers can't be told apart
+    if config.model_type == "nemotron_h" and Version(transformers.__version__) < Version("5.5.0"):
+        return None
 
     # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
     # first dimension, and a token only goes through `num_experts_per_tok` of them.
@@ -1948,14 +1956,16 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # doesn't. Derive it when missing, like transformers' own modeling code does.
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     # A token attends to at most `sliding_window` tokens on sliding-window layers. Configs without `layer_types`
-    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer.
+    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer. The other layers (linear attention, Mamba,
+    # convolution, MLP only) have no attention score: their projections and convolutions are in the weights, and their
+    # recurrent state updates, about 1% of the total, are left out.
     sliding_window = getattr(config, "sliding_window", None)
     layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
         "sliding_attention" if sliding_window else "full_attention"
     ]
     attended = 0
     for layer_type in layer_types:
-        if layer_type == "full_attention":
+        if layer_type in ("full_attention", "attention"):  # `attention`: Nemotron-H's name before transformers 5.13
             attended += seq_len
         elif layer_type == "sliding_attention":
             attended += min(seq_len, sliding_window)

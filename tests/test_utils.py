@@ -2616,12 +2616,31 @@ class TestComputeFlopsPerToken(TrlTestCase):
         ("model_id", "num_full_attention_layers"),
         [
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", 1, id="gemma2"),  # alternating `layer_types`
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM-2.5", 1, id="lfm2.5"),  # convolution layers
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", 0, id="mistral0.1"),  # window everywhere
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-nano",  # Mamba layers
+                1,
+                id="nemotron3-nano",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Nemotron-H's config has `layer_types` from transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",  # linear attention layers
+                1,
+                id="qwen3.5-nothink",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
         ],
     )
     def test_only_attention_layers_grow_with_seq_len(self, model_id, num_full_attention_layers):
         # Past every window, only the full-attention layers keep growing with `seq_len`: sliding-window layers are
-        # capped.
+        # capped, and linear attention, Mamba and convolution layers have no attention score.
         model = AutoModelForCausalLM.from_pretrained(model_id)
         cfg = model.config.get_text_config()
         seq_len = 32768
@@ -2685,11 +2704,11 @@ class TestComputeFlopsPerToken(TrlTestCase):
         "model_id",
         [
             pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",  # linear attention, shared experts
-                id="qwen3.6-moe",
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",  # per-layer `head_dim`
+                id="gemma4",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
                 ),
             ),
         ],
