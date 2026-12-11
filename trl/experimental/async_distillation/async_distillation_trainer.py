@@ -52,6 +52,7 @@ from transformers.utils import is_peft_available
 
 from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import is_conversational
+from ...kernels.chunked_logprob import _MM_OUT_DTYPE
 from ...models.utils import _ForwardRedirection
 from ...trainer.base_trainer import _BaseTrainer
 from ...trainer.utils import (
@@ -203,6 +204,38 @@ def _narrow_top1_actual_support(
 _CHUNKED_LM_HEAD_CHUNK_SIZE = 256
 
 
+class _Fp32Projection(torch.autograd.Function):
+    """`hidden @ weight.t()` with fp32 logits, from fp16/bf16 `hidden` and `weight`, without fp32 copies of either.
+
+    `_jsd_loss_chunk` runs in `_CHUNKED_LM_HEAD_CHUNK_SIZE`-sized chunks under `torch.utils.checkpoint`, so casting
+    both operands to fp32 builds a full fp32 copy of the `(vocab_size, H)` head twice per chunk, forward and recompute.
+    A bf16 x bf16 product accumulated in fp32 gives the same logits up to the GEMM's summation order, which
+    `trl.kernels.chunked_divergence` already relies on. The backward rounds the logit gradient to the operands' dtype
+    before the two gradient GEMMs, so the parameter gradients stay in the model's dtype.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden, weight):
+        ctx.save_for_backward(hidden, weight)
+        return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx, grad_logits):
+        hidden, weight = ctx.saved_tensors
+        grad_logits = grad_logits.to(hidden.dtype)
+        grad_hidden = torch.mm(grad_logits, weight, out_dtype=torch.float32).to(hidden.dtype)
+        grad_weight = torch.mm(grad_logits.t(), hidden, out_dtype=torch.float32).to(weight.dtype)
+        return grad_hidden, grad_weight
+
+
+def _project_fp32(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """`hidden @ weight.t()` with fp32 logits, from fp16/bf16 operands on CUDA with torch 2.8 or newer."""
+    low_precision = hidden.dtype in (torch.float16, torch.bfloat16) and weight.dtype == hidden.dtype
+    if _MM_OUT_DTYPE and hidden.device.type == "cuda" and low_precision:
+        return _Fp32Projection.apply(hidden, weight)
+    return hidden.float() @ weight.float().t()
+
+
 def _jsd_loss_chunk(
     hidden_chunk: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -251,7 +284,7 @@ def _jsd_loss_chunk(
         are `torch.no_grad()` sums for this chunk only — callers accumulate them across chunks and reduce across ranks,
         exactly as the non-chunked path already did.
     """
-    logits = hidden_chunk.float() @ lm_head_weight.float().t()
+    logits = _project_fp32(hidden_chunk, lm_head_weight)
     if lm_head_bias is not None:
         logits = logits + lm_head_bias.float()
     if logit_scale != 1.0:
