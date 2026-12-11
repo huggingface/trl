@@ -1527,6 +1527,36 @@ def global_then_local_main_first():
         yield
 
 
+def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default") -> bool:
+    """
+    Whether an adapter still carries its initialization, i.e. every `lora_B`-style matrix is zero, so that the adapter
+    computes `base + 0` and the model's output equals the base model's.
+
+    This is what lets an adapter-based trainer use the base model as its reference instead of keeping a frozen copy of
+    an untrained adapter.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model to inspect.
+        adapter_name (`str`, *optional*, defaults to `"default"`):
+            Name of the adapter to inspect.
+
+    Returns:
+        `bool`: whether the adapter is zero-initialized.
+    """
+    for name, param in model.named_parameters():
+        if f".{adapter_name}." not in name:
+            continue
+        # `lora_B` is zero and `lora_A` is random, so their product is zero. Anything else in the adapter (DoRA
+        # magnitudes, trainable tokens, `modules_to_save`) changes the output, so it counts as initialized.
+        if "lora_B" in name or "lora_embedding_B" in name:
+            if param.abs().max() != 0:
+                return False
+        elif "lora_A" not in name and "lora_embedding_A" not in name:
+            return False
+    return True
+
+
 @contextmanager
 def use_adapter(model: "PeftModel", adapter_name: str | None):
     """
