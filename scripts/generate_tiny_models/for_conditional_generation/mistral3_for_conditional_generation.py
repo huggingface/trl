@@ -99,6 +99,6 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     # Written with the in-memory names, which are the reference's (`save_pretrained` writes the legacy layout)
     config.save_pretrained(tmp_dir)
     save_file(state_dict, os.path.join(tmp_dir, "model.safetensors"), metadata={"format": "pt"})
-    model = Mistral3ForConditionalGeneration.from_pretrained(tmp_dir, device_map="cuda")
+    model = Mistral3ForConditionalGeneration.from_pretrained(tmp_dir, device_map="auto")
     smoke_test(model, processor)
     push_dir_to_hub(tmp_dir, model, processor, generation_config, "tiny")
