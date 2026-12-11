@@ -92,7 +92,8 @@ def build_teacher_request_inputs(
 
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -102,9 +103,9 @@ def build_teacher_request_inputs(
         prompt_lengths = prompt_attention_mask.detach().cpu().sum(dim=1).to(torch.long)
     else:
         if labels is None:
-            raise ValueError("labels are required when prompt_attention_mask is not provided.")
+            raise ValueError("`labels` are required when `prompt_attention_mask` is not provided.")
         if labels.shape != input_ids.shape:
-            raise ValueError(f"labels must match input_ids shape, got {labels.shape} and {input_ids.shape}.")
+            raise ValueError(f"`labels` must match `input_ids` shape, got {labels.shape} and {input_ids.shape}.")
         full_lengths = attention_mask_cpu.sum(dim=1).to(torch.long)
         completion_lengths = (labels.detach().cpu() != -100).sum(dim=1).to(torch.long)
         prompt_lengths = full_lengths - completion_lengths
@@ -383,7 +384,7 @@ class ServerDistillationTrainer(DistillationTrainer):
         device = input_ids.device
         labels = inputs.get("labels")
         if labels is None:
-            raise ValueError("labels are required to align teacher-server logprobs with the student loss tensors.")
+            raise ValueError("`labels` are required to align teacher-server logprobs with the student loss tensors.")
 
         # The student loss slices tensors in padded-sequence coordinates starting at `aligned_prompt_length`.
         # Place each teacher completion into that same coordinate system by locating the first non-masked completion

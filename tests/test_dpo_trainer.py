@@ -352,7 +352,7 @@ class TestDPOTrainer(TrlTestCase):
         )
 
         if streaming and precompute_ref_log_probs:
-            with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with IterableDataset"):
+            with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with `IterableDataset`"):
                 trainer.evaluate(eval_dataset=eval_dataset)
             return
 
@@ -650,7 +650,7 @@ class TestDPOTrainer(TrlTestCase):
         # `label_smoothing` is the flip probability ε, not the paper's a = ε / (1 - ε), so a = 0.8 passed as is fails
         training_args = DPOConfig(output_dir=self.tmp_dir, loss_type="udpo", label_smoothing=0.8, report_to="none")
 
-        with pytest.raises(ValueError, match=r"must lie in \[0.0, 0.5\) for the 'udpo' loss"):
+        with pytest.raises(ValueError, match=r"must lie in \[0.0, 0.5\) for the `'udpo'` loss"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 args=training_args,
@@ -1260,7 +1260,7 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir, max_steps=1, report_to="none", precompute_ref_log_probs=True
         )
-        with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with IterableDataset"):
+        with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with `IterableDataset`"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 args=training_args,

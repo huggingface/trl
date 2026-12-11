@@ -644,7 +644,7 @@ class TestKTOTrainer(TrlTestCase):
         )
 
         if streaming and precompute_ref_log_probs:
-            with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with IterableDataset"):
+            with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with `IterableDataset`"):
                 trainer.evaluate(eval_dataset=eval_dataset)
             return
 
@@ -1346,7 +1346,7 @@ class TestKTOTrainer(TrlTestCase):
             report_to="none",
             precompute_ref_log_probs=True,
         )
-        with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with IterableDataset"):
+        with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with `IterableDataset`"):
             KTOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 args=training_args,

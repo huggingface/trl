@@ -68,7 +68,7 @@ class WeightTransferClient:
         compute_dtype: str | None = None,
     ):
         if not is_vllm_available():
-            raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
+            raise ImportError("vLLM is required to use `WeightTransferClient`. Install it with: `pip install vllm`")
         self.vllm = vllm_client
         self.compute_dtype = compute_dtype
         self._weight_update_info = weight_update_info

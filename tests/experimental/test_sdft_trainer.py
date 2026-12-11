@@ -274,7 +274,7 @@ class TestSDFTTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
-        with pytest.raises(ValueError, match="`privileged_context` must not be None"):
+        with pytest.raises(ValueError, match="`privileged_context` must not be `None`"):
             trainer.train()
 
     def test_train_with_generate_from_teacher(self):

@@ -378,7 +378,7 @@ def grouped_bwd_dqkg_kernel(
 def grouped_bwd_dqkg(q, k, v, g, h, do, dh, cu_seqlens, chunk_indices):
     if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_4_0 and not TRITON_ABOVE_3_7_1:
         raise RuntimeError(
-            "Triton >= 3.4.0 and < 3.7.1 on Hopper GPUs produces incorrect results for gated chunk_bwd_dqkwg (see "
+            "Triton >= 3.4.0 and < 3.7.1 on Hopper GPUs produces incorrect results for gated `chunk_bwd_dqkwg` (see "
             "#640). Please upgrade Triton to >= 3.7.1."
         )
     _, tokens, heads, key_dim = q.shape

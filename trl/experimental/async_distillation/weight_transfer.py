@@ -66,7 +66,7 @@ class WeightTransferClient:
         weight_update_info: dict,
     ):
         if not is_vllm_available():
-            raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
+            raise ImportError("vLLM is required to use `WeightTransferClient`. Install it with: `pip install vllm`")
         self.vllm = vllm_client
         self._weight_update_info = weight_update_info
         if not _HAS_STATEFUL_TRAINER_ENGINE:

@@ -266,13 +266,13 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 ]
             else:
                 if not isinstance(session, TrainableSession):
-                    raise CaptureContractError("loop-owning training requires OpenEnv fetch_training_trace()")
+                    raise CaptureContractError("loop-owning training requires OpenEnv `fetch_training_trace()`")
                 loop_session = cast(TrainableSession, session)
                 exit_code = 0
                 try:
                     exit_code = loop_session.wait_for_completion()
                 except TimeoutError:
-                    logger.warning("harness agent timed out; training captured turns, timed_out flagged")
+                    logger.warning("harness agent timed out; training captured turns, `timed_out` flagged")
                     timed_out = True
                 try:
                     captured = loop_session.fetch_training_trace()

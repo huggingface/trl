@@ -588,7 +588,7 @@ class _AsyncRolloutLoop:
         max_model_len = self.teacher_max_model_lens[teacher_id]
         if max_model_len is not None and sequence_length >= max_model_len:
             raise ValueError(
-                f"Teacher {teacher_id!r} at {teacher_server_url} has max_model_len={max_model_len}, too short to "
+                f"Teacher {teacher_id!r} at {teacher_server_url} has `max_model_len={max_model_len}`, too short to "
                 f"score a {sequence_length}-token sequence (scoring needs one position past it). Serve every teacher "
                 "with a `--max-model-len` larger than the student's."
             )
@@ -769,7 +769,7 @@ class AsyncRolloutWorker:
 
     def start(self) -> None:
         if self._process is not None:
-            logger.warning("AsyncRolloutWorker.start() called but child process is already running; ignoring.")
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
         self._heartbeat_value.value = time.time()
@@ -777,8 +777,8 @@ class AsyncRolloutWorker:
             pickle.dumps(self._loop_kwargs)
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             raise TypeError(
-                "AsyncRolloutWorker forwards its constructor kwargs to a spawned child process, so they must be "
-                "picklable. Lambdas and closures are not: use a module-level function, functools.partial, or a "
+                "`AsyncRolloutWorker` forwards its constructor kwargs to a spawned child process, so they must be "
+                "picklable. Lambdas and closures are not: use a module-level function, `functools.partial`, or a "
                 "callable class instance instead."
             ) from e
         self._process = self._mp_ctx.Process(
@@ -811,12 +811,12 @@ class AsyncRolloutWorker:
                 exit_code = self._process.exitcode
                 self._process = None
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child exited during init (exitcode={exit_code}). "
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
                     "Check the child's stderr for the traceback."
                 )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child did not signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
         logger.info("AsyncRolloutWorker child is ready")
 

@@ -626,7 +626,7 @@ class ULDLoss(nn.Module):
                 # Multiple tokens map to this group - merge by multiplying in the scalar probabilities of the tokens
                 if token_ids is None:
                     raise ValueError(
-                        "token_ids must be provided when merging multi-token groups. "
+                        "`token_ids` must be provided when merging multi-token groups. "
                         "They are needed to extract the scalar probabilities of the actually generated tokens."
                     )
 
@@ -868,7 +868,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     else:
         raise ValueError(
             f"Unrecognised projection matrix format at {path}. Expected dict with "
-            "'indices'/'likelihoods' tensors or dict[(s_id, t_id)] -> count."
+            "`'indices'`/`'likelihoods'` tensors or `dict[(s_id, t_id)] -> count`."
         )
 
     # Drop sentinels and entries outside the model vocabularies.
@@ -910,7 +910,7 @@ def _load_exact_token_map(path, device, *, student_vocab_size, teacher_vocab_siz
         raise FileNotFoundError(f"Projection matrix not found: {path}")
     data = torch.load(path, map_location="cpu", weights_only=True)
     if not (isinstance(data, dict) and "indices" in data and "likelihoods" in data):
-        raise ValueError(f"H-KL requires the dense top-k projection format ('indices'/'likelihoods'). Got: {path}")
+        raise ValueError(f"H-KL requires the dense top-k projection format (`'indices'`/`'likelihoods'`). Got: {path}")
 
     top_indices = data["indices"].long().to(device)
     top_likelihoods = data["likelihoods"].float().to(device)
@@ -1347,8 +1347,8 @@ class GOLDTrainer(SFTTrainer):
             self._is_cross_architecture_vlm = is_cross_architecture
             if is_cross_architecture:
                 warnings.warn(
-                    f"Cross-architecture VLM distillation detected: student is '{student_model_type}', "
-                    f"teacher is '{teacher_model_type}'. Images will be processed separately through each "
+                    f"Cross-architecture VLM distillation detected: student is `'{student_model_type}'`, "
+                    f"teacher is `'{teacher_model_type}'`. Images will be processed separately through each "
                     "model's processor, which may increase memory usage and computation time.",
                     stacklevel=2,
                 )
@@ -1371,15 +1371,15 @@ class GOLDTrainer(SFTTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         if self._is_vlm and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision-language models. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `keep_end` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
 
         # Respect a user-provided data_collator for text; otherwise, pick the right collator based on modality.
@@ -1405,7 +1405,8 @@ class GOLDTrainer(SFTTrainer):
         teacher_model_init_kwargs = dict(args.teacher_model_init_kwargs or {})
         if not isinstance(teacher_model, str) and args.teacher_model_init_kwargs is not None:
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GOLDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GOLDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         dtype = teacher_model_init_kwargs.get("dtype")
         teacher_model_init_kwargs["dtype"] = dtype if dtype in ["auto", None] else getattr(torch, dtype)
@@ -1496,7 +1497,7 @@ class GOLDTrainer(SFTTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
                 f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
-                "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                 "`teacher_model_init_kwargs` instead."
             )
 
@@ -1611,7 +1612,7 @@ class GOLDTrainer(SFTTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and use_vllm is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -1869,9 +1870,9 @@ class GOLDTrainer(SFTTrainer):
             slice_inputs = self._ensure_original_text_fields(slice_inputs)
             if "original_prompt_text" not in slice_inputs or "original_completion_text" not in slice_inputs:
                 raise ValueError(
-                    "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
+                    "Off-policy batch missing `'original_prompt_text'` or `'original_completion_text'` fields. "
                     "When using ULD loss with cross-tokenizer alignment, datasets must be prepared with "
-                    "_prepare_dataset_with_original_text(). Ensure your dataset includes these fields."
+                    "`_prepare_dataset_with_original_text()`. Ensure your dataset includes these fields."
                 )
 
         if self._teacher_processor is not None:
@@ -2061,8 +2062,8 @@ class GOLDTrainer(SFTTrainer):
         )
         if batch_len % buffer_steps != 0:
             raise ValueError(
-                "The generation batch size must be divisible by gradient_accumulation_steps. Set "
-                "dataloader_drop_last=True or adjust per_device_train_batch_size / gradient_accumulation_steps."
+                "The generation batch size must be divisible by `gradient_accumulation_steps`. Set "
+                "`dataloader_drop_last=True` or adjust `per_device_train_batch_size` / `gradient_accumulation_steps`."
             )
 
         if self._vlm_collator is not None:
@@ -2109,8 +2110,8 @@ class GOLDTrainer(SFTTrainer):
                     "original_prompt_text" not in slice_inputs or "original_completion_text" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
-                        "Use the default DataCollatorForChatML (or a collator that emits these fields) so the "
+                        "Off-policy batch missing `'original_prompt_text'` or `'original_completion_text'` fields. "
+                        "Use the default `DataCollatorForChatML` (or a collator that emits these fields) so the "
                         "teacher tokenizer has source text to align against."
                     )
                 if (
@@ -2120,7 +2121,7 @@ class GOLDTrainer(SFTTrainer):
                     and "byte_offsets" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing `byte_offsets`. Use the default DataCollatorForChatML or set "
+                        "Off-policy batch missing `byte_offsets`. Use the default `DataCollatorForChatML` or set "
                         "`use_extended_uld=False`."
                     )
                 if (
@@ -2130,7 +2131,7 @@ class GOLDTrainer(SFTTrainer):
                 ):
                     raise ValueError(
                         "Off-policy batch missing `byte_offsets`. X-Token loss requires byte offsets for "
-                        "token-span alignment. Use the default DataCollatorForChatML."
+                        "token-span alignment. Use the default `DataCollatorForChatML`."
                     )
 
                 self._buffered_inputs[i] = slice_inputs
@@ -2321,7 +2322,7 @@ class GOLDTrainer(SFTTrainer):
                     if len(prompt_ids) > prompt_max_length:
                         raise ValueError(
                             f"A tokenized VLM prompt has {len(prompt_ids)} tokens (including expanded image "
-                            f"tokens), exceeding the prompt budget of max_length - max_completion_length = "
+                            f"tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
                             f"{self.args.max_length} - {max_completion_length} = {prompt_max_length}. Increase `max_length` or set it to `None`."
                         )
 
@@ -2630,7 +2631,7 @@ class GOLDTrainer(SFTTrainer):
     ) -> str | list[dict[str, Any]]:
         """Build the teacher prompt by enriching the final user turn with privileged context."""
         if privileged_context is None:
-            raise ValueError(f"`{privileged_context_column}` must not be None when `use_privileged_context=True`.")
+            raise ValueError(f"`{privileged_context_column}` must not be `None` when `use_privileged_context=True`.")
 
         privileged_context = str(privileged_context)
         if isinstance(prompt, list):
@@ -2644,7 +2645,7 @@ class GOLDTrainer(SFTTrainer):
             if last_message.get("role") != "user":
                 raise ValueError(
                     "Privileged-context teacher prompt construction expects the conversation to end with a user turn, "
-                    f"but the last message has role '{last_message.get('role')}'."
+                    f"but the last message has role `'{last_message.get('role')}'`."
                 )
             teacher_content = teacher_prompt_template.format(
                 prompt=GOLDTrainer._extract_text_content(last_message.get("content", "")),

@@ -170,7 +170,7 @@ class BEMACallback(_BEMACallback):
             and (step - self.ref_model_update_after) % self.ref_model_update_freq == 0
         ):
             if "ref_model" not in kwargs:
-                raise ValueError("'ref_model' not found in kwargs.")
+                raise ValueError("`ref_model` not found in kwargs.")
 
             ref_model = kwargs["ref_model"]
 

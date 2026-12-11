@@ -51,7 +51,7 @@ def remove_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     for param in iter_params(optimizer_offload.module, recurse=True):
         param.ds_active_sub_modules.clear()
@@ -82,7 +82,7 @@ def add_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     # Invalidate parameter coordinator trace to prevent stale state
     # after generation forward passes (fixes ZeRO-3 + GKD compatibility)
