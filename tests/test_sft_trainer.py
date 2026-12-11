@@ -1379,19 +1379,6 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
-            # MoE whose config sets the coefficient to 0.0: the term stays off
-            pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", 0.0, False, id="granite-moe"),
-            pytest.param(
-                "trl-internal-testing/tiny-LagunaForCausalLM",
-                0.0,
-                False,
-                id="laguna",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.16.0"),
-                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
-                ),
-            ),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", 0.0, False, id="phimoe"),
             # MoE that balances its experts with a router bias: it declares no coefficient, so the term stays off
             pytest.param(
                 "trl-internal-testing/tiny-BeamForCausalLM",
@@ -1514,7 +1501,20 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Nemotron 3 was introduced in transformers>=5.3.0",
                 ),
             ),
-            # MoE that declares no coefficient: the term stays off
+            # MoE whose config sets a zero coefficient: the term stays off
+            pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", 0.0, False, id="granite-moe"),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                0.0,
+                False,
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", 0.0, False, id="phimoe"),
+            # MoE that returns no router logits: there is no term to weight
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
                 0.0,
@@ -1525,6 +1525,7 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Gemma4 models were introduced in transformers-5.5.0",
                 ),
             ),
+            # MoE that returns router logits but declares no coefficient: the term stays off
             pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 0.0,
