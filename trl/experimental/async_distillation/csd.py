@@ -387,7 +387,16 @@ class CSDTargetBuilder:
         logprobs = np.full(candidates.shape, -np.inf, dtype=np.float32)
         prefix_lengths = np.zeros(len(student_ids), dtype=np.int64)
         weights = np.zeros(len(student_ids), dtype=np.float32)
-        rows = [dict(zip(ids, lps, strict=True)) for ids, lps in zip(topk_ids, topk_logprobs, strict=True)]
+        # A padded teacher head can report IDs outside the tokenizer. Leave unmappable and nonfinite scores out
+        # of the explicit support. If the realized score is missing, skip the chunk below.
+        rows = [
+            {
+                tid: lp
+                for tid, lp in zip(ids, lps, strict=True)
+                if 0 <= tid < len(self.teacher_surfaces) and math.isfinite(lp)
+            }
+            for ids, lps in zip(topk_ids, topk_logprobs, strict=True)
+        ]
         for position, row in enumerate(rows):
             # Match the reference's K-wide sparse rows: inserting a realized
             # label outside top-k replaces the lowest-ranked alternative

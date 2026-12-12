@@ -2119,6 +2119,18 @@ def test_csd_maps_chat_template_end_of_turn():
     assert weights[0] == 1.0
 
 
+def test_csd_ignores_padded_teacher_ids_and_nonfinite_scores(csd_builder):
+    student, teacher = csd_builder.student_tokenizer, csd_builder.teacher_tokenizer
+    s = student.convert_tokens_to_ids(["b", "c", "a"])
+    t = teacher.convert_tokens_to_ids(["bc", "a"])
+    candidates = [[t[0], len(teacher)], [t[1], teacher.convert_tokens_to_ids("b")]]
+    scores = [[-1.0, -2.0], [-1.0, -math.inf]]
+    ids, _, _, weights = csd_builder.build(s, t, csd_builder.align(s, t), candidates, scores, 5.0)
+    assert ids[:, 0].tolist() == [-1, s[1], s[2]]
+    assert (ids[:, 1:] == -1).all()
+    assert weights.tolist() == [0.0, 5.0, 1.0]
+
+
 def test_prefix_alternatives(csd_builder):
     s = csd_builder.student_tokenizer.convert_tokens_to_ids(["ab"])
     t = csd_builder.teacher_tokenizer.convert_tokens_to_ids(["a", "b"])
@@ -2258,7 +2270,7 @@ def _csd_probability_reference(q, p, beta):
     return (beta * p * (p.log() - mixture.log()) + (1 - beta) * q * (q.log() - mixture.log())).sum()
 
 
-@pytest.mark.parametrize("beta", [0.5, 1.0])
+@pytest.mark.parametrize("beta", [0.0, 0.25, 0.5, 1.0])
 def test_mixed_tokenizers_packed_loss_and_gradients_match_dense_oracle(csd_tiny_model, csd_mixed_teachers, beta):
     student, teachers, samples = csd_mixed_teachers
     model = copy.deepcopy(csd_tiny_model)
