@@ -3265,6 +3265,24 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version("5.24.0") <= Version(transformers.__version__) < Version("5.28.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        raises=TypeError,
+                        reason="transformers 5.24 to 5.27 fail the MiniCPM-V 4.7 forward on the router logits of its MoE backbone, "
+                        "fixed in huggingface/transformers#51943",
+                        strict=True,
+                    ),
+                ],
+            ),
         ],
     )
     def test_train_vlm_text_only_data(self, model_id, make_vllm_server):
@@ -3295,7 +3313,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            if n.startswith("model.visual"):
+            if n.startswith(("model.visual", "model.vision_tower", "model.merger")):
                 torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
@@ -3593,6 +3611,14 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                ),
+            ),
         ],
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
@@ -3624,6 +3650,14 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
                 id="qwen3.6-moe",
                 marks=_GATED_DELTANET_BEFORE_5_15,
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -4716,6 +4750,15 @@ class TestTreeIndexedAttention(TrlTestCase):
             {"dtype": torch.float32},
             id="qwen4-exp",
             marks=_QWEN4_EXP_BEFORE_5_26,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            {},
+            id="minicpm-v4.7",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.18.0"),
+                reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+            ),
         ),
         pytest.param(
             "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",

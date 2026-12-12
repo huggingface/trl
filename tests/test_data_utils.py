@@ -557,6 +557,14 @@ class TestApplyChatTemplate(TrlTestCase):
             ),
         ),
         pytest.param(
+            "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            id="minicpm-v4.7",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.18.0"),
+                reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
             id="qwen4-moe",
             marks=pytest.mark.skipif(
