@@ -2822,6 +2822,37 @@ class TestSFTTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="Flash Attention"):
             SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
+    @require_vision
+    def test_train_vlm_with_set_chat_template_from_model(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            chat_template_path="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # The processor renders with the cloned template
+        assert trainer.processing_class.chat_template == trainer.processing_class.tokenizer.chat_template
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
     @pytest.mark.parametrize(
         "model_id",
         [
