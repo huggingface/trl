@@ -17,6 +17,7 @@ import bisect
 import contextvars
 import copy
 import functools
+import heapq
 import inspect
 import itertools
 import json
@@ -35,7 +36,7 @@ import time
 import traceback
 import uuid
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -778,6 +779,8 @@ class RolloutGroup:
             [`~trainer.async_grpo_trainer.Rollout`]`.reward` of each rollout.
         queued_at (`float`, *optional*, defaults to `0.0`):
             `time.monotonic()` when the group was queued for scoring.
+        admitted_at (`float`, *optional*, defaults to `0.0`):
+            `time.monotonic()` when the group's first rollout started.
         rewards (`np.ndarray`, *optional*):
             Total reward of each rollout, summed over every reward source, NaN when no source scored it. Set before
             [`~trainer.async_grpo_trainer.AsyncRolloutLoop.compute_advantages`] is called.
@@ -796,6 +799,7 @@ class RolloutGroup:
     env_rewards: list[tuple[type, float] | None]
     rollout_rewards: list[float | None]
     queued_at: float = 0.0
+    admitted_at: float = 0.0
     rewards: np.ndarray | None = None
 
 
@@ -871,7 +875,9 @@ def _child_main(
     loop_kwargs: dict[str, Any],
     samples_queue: MPQueue,
     model_version_value: MPValue,
-    token_allowance: MPValue,
+    consumed_tokens: MPValue,
+    step_tokens: MPValue,
+    step_time: MPValue,
     stop_event: MPEvent,
     child_ready_event: MPEvent,
     heartbeat_value: MPValue,
@@ -889,7 +895,9 @@ def _child_main(
         **loop_kwargs,
         rollout_buffer=samples_queue,
         model_version_value=model_version_value,
-        token_allowance=token_allowance,
+        consumed_tokens=consumed_tokens,
+        step_tokens=step_tokens,
+        step_time=step_time,
         heartbeat_value=heartbeat_value,
         failed_event=failed_event,
         exception_info_queue=exception_info_queue,
@@ -940,7 +948,9 @@ class AsyncRolloutLoop:
         eos_token_ids: list[int],
         rollout_buffer: MPQueue,
         model_version_value: MPValue,
-        token_allowance: MPValue,
+        consumed_tokens: MPValue,
+        step_tokens: MPValue,
+        step_time: MPValue,
         heartbeat_value: MPValue,
         failed_event: MPEvent,
         exception_info_queue: MPQueue,
@@ -971,10 +981,13 @@ class AsyncRolloutLoop:
         self.eos_token_ids = eos_token_ids
         self.rollout_buffer = rollout_buffer  # shared mp.Queue
         self._model_version_value = model_version_value  # shared mp.Value
-        self._token_allowance = token_allowance
+        self._consumed_tokens = consumed_tokens
+        self._step_tokens = step_tokens
+        self._step_time = step_time
         self._produced_tokens = 0
         self._rollouts_unqueued = 0
-        self._tokens_per_rollout = 0.0
+        self._group_stats: deque[tuple[int, float]] = deque(maxlen=64)
+        self._warned_min_staleness = False
         self._heartbeat_value = heartbeat_value  # shared mp.Value('d'); wall-clock seconds
         self._failed_event = failed_event  # shared mp.Event
         self._exception_info_queue = exception_info_queue  # shared mp.Queue(maxsize=1)
@@ -1205,16 +1218,22 @@ class AsyncRolloutLoop:
             finally:
                 await self.close()
 
-    def _fits_token_allowance(self) -> bool:
-        """Whether a new group of rollouts fits in the token allowance the trainer sets.
+    def _fits_token_lookahead(self) -> bool:
+        """Whether a new group of rollouts fits in the token lookahead.
 
-        Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a group has
-        been scored there is no mean, so groups start one at a time.
+        Generation may run `max(max_staleness - 1, 1)` training steps ahead of the trainer, counted in tokens: the
+        tokens queued (produced minus consumed by the trainer), plus the rollouts in flight at the mean tokens per
+        rollout over the last 64 finished groups, must stay under that many times the trainer's tokens per step. The
+        trainer publishes those as soon as each step's batch is packed. Before the first one, it uses
+        `gradient_accumulation_steps * num_processes * token_budget`, which assumes full rows and overshoots only until
+        the first batch is packed. Until a group has finished there is no mean, so groups start one at a time.
         """
-        if self._rollouts_unqueued and not self._tokens_per_rollout:
-            return False
-        expected_tokens = self._produced_tokens + self._rollouts_unqueued * self._tokens_per_rollout
-        return expected_tokens < self._token_allowance.value
+        if not self._group_stats:
+            return not self._rollouts_unqueued
+        tokens_per_rollout = np.mean([tokens for tokens, _ in self._group_stats]) / self.config.num_generations
+        queued = self._produced_tokens - self._consumed_tokens.value
+        lookahead = max(self.config.max_staleness - 1, 1) * self._step_tokens.value
+        return queued + self._rollouts_unqueued * tokens_per_rollout < lookahead
 
     async def _init_kv_cap(self) -> None:
         """Start the cap at `KV cache tokens / max_model_len`: as many requests as fit at full length."""
@@ -1300,14 +1319,17 @@ class AsyncRolloutLoop:
         loop = asyncio.get_running_loop()
         t_gated = None
         dispatched = 0
+        blocked_by, blocked_since = None, time.monotonic()
 
         try:
             while True:
                 # Wall-clock for cross-process comparison; parent uses time.time() in check_health.
                 self._heartbeat_value.value = time.time()
+                lookahead_full = False
                 while len(rollout_tasks) < self._kv_cap and not stop_event.is_set():
                     starts_group = dispatched % self.config.num_generations == 0
-                    if starts_group and not self._fits_token_allowance():
+                    if starts_group and not self._fits_token_lookahead():
+                        lookahead_full = True
                         break
                     group_id, row_index, row = next(work_iter)
                     # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
@@ -1392,6 +1414,7 @@ class AsyncRolloutLoop:
                             row_index=row_index,
                             env_rewards=[],
                             rollout_rewards=[],
+                            admitted_at=time.monotonic(),
                         )
                         pending_completed[group_id] = 0
 
@@ -1405,12 +1428,26 @@ class AsyncRolloutLoop:
 
                 if (
                     t_gated is None
-                    and self._tokens_per_rollout
+                    and self._group_stats
                     and len(rollout_tasks) < self._kv_cap
                     and not stop_event.is_set()
                 ):
                     t_gated = time.monotonic()
-                    logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                    logger.info(
+                        f"generation is {max(self.config.max_staleness - 1, 1)} steps ahead, waiting for the trainer to "
+                        "consume..."
+                    )
+                now = time.monotonic()
+                for limit in ("lookahead", "kv_cap", "max_concurrent"):
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][0] += (now - blocked_since) * (limit == blocked_by)
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][1] += now - blocked_since
+                if lookahead_full:
+                    blocked_by = "lookahead"
+                elif self._kv_cap < self.config.max_concurrent_rollouts:
+                    blocked_by = "kv_cap"
+                else:
+                    blocked_by = "max_concurrent"
+                blocked_since = now
                 self._concurrency = len(rollout_tasks)  # gauge, reported by the score loop's push
                 if not rollout_tasks:
                     if stop_event.is_set():
@@ -1563,16 +1600,25 @@ class AsyncRolloutLoop:
             for item in samples or [group.group_id]:
                 self._put_in_buffer(item)
             self._rollouts_unqueued -= self.config.num_generations
-            tokens = sum(len(seq.input_ids) for seqs in group.completions_sequences for seq in seqs)
-            tokens /= self.config.num_generations
-            self._tokens_per_rollout = (
-                tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
-            )
+            tokens = sum(len(sample.input_ids) for sample in samples)
+            self._group_stats.append((tokens, time.monotonic() - group.admitted_at))
+            if self._step_time.value:
+                wall_steps = np.array([wall for _, wall in self._group_stats]) / self._step_time.value
+                min_staleness = max(math.ceil(np.percentile(wall_steps, 90)), 1)
+                if min_staleness > self.config.max_staleness and not self._warned_min_staleness:
+                    self._warned_min_staleness = True
+                    logger.warning(
+                        f"One group in ten takes more than {np.percentile(wall_steps, 90):.1f} training steps from "
+                        f"start to queue, so its samples can be older than `max_staleness={self.config.max_staleness}` "
+                        f"steps when trained, and be dropped. Raise `max_staleness` to at least {min_staleness}, "
+                        "lower `num_generations`, raise `gradient_accumulation_steps`, or shorten the rollouts."
+                    )
+                self._push_metrics({"rollout/staleness_min_feasible": float(min_staleness)})
 
             t_idle_start = time.monotonic()
 
     def _put_in_buffer(self, item: RolloutSample | int) -> None:
-        """Put `item` in the rollout buffer and count its tokens toward the token allowance."""
+        """Put `item` in the rollout buffer and count its tokens as queued."""
         if isinstance(item, RolloutSample):
             item.enqueued_at = time.time()
             self._produced_tokens += len(item.input_ids)
@@ -2131,7 +2177,9 @@ class AsyncRolloutWorker:
         self._mp_ctx = ctx
         self.rollout_buffer = ctx.Queue()
         self._model_version_value = ctx.Value("i", 0)
-        self.token_allowance = ctx.Value("q", 2**62)
+        self.consumed_tokens = ctx.Value("q", 0)
+        self.step_tokens = ctx.Value("q", 2**62)
+        self.step_time = ctx.Value("d", 0.0)
         self._stop_event_mp = ctx.Event()
         self._child_ready_event = ctx.Event()
         # Liveness state shared with the child. Wall-clock seconds because monotonic() is per-process.
@@ -2185,7 +2233,9 @@ class AsyncRolloutWorker:
                 self._loop_kwargs,
                 self.rollout_buffer,
                 self._model_version_value,
-                self.token_allowance,
+                self.consumed_tokens,
+                self.step_tokens,
+                self.step_time,
                 self._stop_event_mp,
                 self._child_ready_event,
                 self._heartbeat_value,
@@ -2421,13 +2471,13 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
         stale_after_s,
         metrics,
         dropped_groups,
-        token_allowance,
+        consumed_tokens,
         max_staleness=3,
         poll_interval_s=5.0,
         report_to=None,
     ):
         self.queue = rollout_queue
-        self.token_allowance = token_allowance
+        self.consumed_tokens = consumed_tokens
         self.model_version_fn = model_version_fn
         self.check_health_fn = check_health_fn
         self.stale_after_s = stale_after_s
@@ -2439,9 +2489,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
         # Blocking-get time, accumulated here and flushed by `training_step` at the optimizer-step boundary — the only
         # place that knows when a step's worth of waiting is done.
         self.wait_s = 0.0
-        self.consumed_tokens = 0
         self.step_tokens = 0
-        self.lookahead_tokens = 0
         self.max_staleness = max_staleness
         self.poll_interval_s = poll_interval_s
         self.report_to = report_to or []
@@ -2468,26 +2516,31 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             ctx.run(log_rollout_traces, samples, step=step, report_to=self.report_to)
 
     def __iter__(self):
+        pending = []
+        seq = itertools.count()
         while True:
             t0 = time.time()
             while True:
                 try:
-                    sample = self.queue.get(timeout=self.poll_interval_s)
-                    break
+                    item = self.queue.get_nowait() if pending else self.queue.get(timeout=self.poll_interval_s)
                 except queue.Empty:
+                    if pending:
+                        break
                     # Returning here would broadcast None through accelerate's dispatch loop.
                     self.check_health_fn(self.stale_after_s)
+                    continue
+                if isinstance(item, int):
+                    self.dropped_groups.add(item)
+                else:
+                    heapq.heappush(pending, (item.model_version, item.enqueued_at, next(seq), item))
+            sample = heapq.heappop(pending)[-1]
             now = time.time()
             wait_s = now - t0
             self.wait_s += wait_s
             if wait_s > 1.0:
                 logger.info(f"waited {wait_s:.1f}s for sample (qsize={self.queue.qsize()})")
 
-            if isinstance(sample, int):
-                self.dropped_groups.add(sample)
-                continue
-            self.consumed_tokens += len(sample.input_ids)
-            self.token_allowance.value = self.consumed_tokens + self.lookahead_tokens
+            self.consumed_tokens.value += len(sample.input_ids)
 
             version = self.model_version_fn()
             staleness = version - sample.model_version
@@ -2503,9 +2556,9 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `sample/time_in_queue_s`     how long THIS sample sat in it — its own idle time, and the seconds
             #                                half of its off-policyness
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
-            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
-            # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
-            self.metrics["rollout/queue_size"].append(float(self.queue.qsize()))
+            # An empty queue with the trainer waiting is generation-bound; a full queue with no wait is trainer-bound (and
+            # then `rollout/backpressure_s` is what generation lost to it).
+            self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
             if sample.enqueued_at is not None:
                 self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
             # Freshness
@@ -3580,6 +3633,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
         self._current_train_step_time = 0.0
         self._last_step_end_time = None
+        self._active_step_times: deque[float] = deque(maxlen=10)
         self._rollout_dataset = None
         # Accumulated across one optimizer step's micro-batches, flushed by `_log_step_metrics`.
         self._step_forward_s = 0.0
@@ -3704,7 +3758,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 stale_after_s=self.args.rollout_worker_timeout,
                 metrics=self._metrics["train"],
                 dropped_groups=self._dropped_groups,
-                token_allowance=self.rollout_worker.token_allowance,
+                consumed_tokens=self.rollout_worker.consumed_tokens,
                 max_staleness=self.args.max_staleness,
                 report_to=self.args.report_to,
             )
@@ -3718,13 +3772,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 self.vllm_client.wait_for_server_ready()
                 self.args.token_budget = self.vllm_client.get_max_model_len()
                 logger.info(f"token_budget unset; defaulting to vLLM max_model_len={self.args.token_budget}")
-            self._rollout_dataset.lookahead_tokens = (
-                max(self.args.max_staleness, 1)
-                * self.args.gradient_accumulation_steps
-                * num_processes
-                * self.args.token_budget
+            self.rollout_worker.step_tokens.value = (
+                self.args.gradient_accumulation_steps * num_processes * self.args.token_budget
             )
-            self.rollout_worker.token_allowance.value = self._rollout_dataset.lookahead_tokens
             dataset = TokenBudgetBatcher(dataset, num_processes, self.args.token_budget, self._metrics["train"])
         else:
             dataset = _EmptyIterableDataset()
@@ -3934,6 +3984,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
         return loss
 
     def training_step(self, model, inputs, num_items_in_batch):
+        if self.accelerator.is_main_process and self._step_microbatches == 0 and self._rollout_dataset.step_tokens:
+            self.rollout_worker.step_tokens.value = self._rollout_dataset.step_tokens
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
         if self.accelerator.is_main_process:
@@ -3967,14 +4019,10 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
         if self.accelerator.is_main_process:
             metrics["perf/rollout_wait_s"].append(self._rollout_dataset.wait_s)
+            if step_s is not None:
+                self._active_step_times.append(step_s - self._rollout_dataset.wait_s)
+                self.rollout_worker.step_time.value = float(np.median(self._active_step_times))
             self._rollout_dataset.wait_s = 0.0
-            if self._rollout_dataset.step_tokens:
-                self._rollout_dataset.lookahead_tokens = (
-                    max(self.args.max_staleness, 1) * self._rollout_dataset.step_tokens
-                )
-                self._rollout_dataset.token_allowance.value = (
-                    self._rollout_dataset.consumed_tokens + self._rollout_dataset.lookahead_tokens
-                )
             self._rollout_dataset.step_tokens = 0
             metrics["batch/groups_per_step"].append(float(len(self._trained_groups) - self._last_groups_trained))
             self._last_groups_trained = len(self._trained_groups)

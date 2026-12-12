@@ -79,7 +79,7 @@ In [`GRPOTrainer`], generation and training are sequential: generate a batch, co
 
 ### Generating completions
 
-The rollout worker keeps up to `max_concurrent_rollouts` requests in flight to the vLLM server. For each prompt, it generates a group of  \\( G \\) completions (`num_generations`) and, once the whole group is done, scores it and computes its advantages. The resulting training samples go into a queue, which the training loop pulls from. Generation waits only when it is `max_staleness` steps ahead of training (see [Concurrency](#concurrency)), and a training step only waits when the queue is empty.
+The rollout worker keeps up to `max_concurrent_rollouts` requests in flight to the vLLM server. For each prompt, it generates a group of  \\( G \\) completions (`num_generations`) and, once the whole group is done, scores it and computes its advantages. The resulting training samples go into a queue, which the training loop pulls from. Generation waits only when it is `max(max_staleness - 1, 1)` steps ahead of training (see [Concurrency](#concurrency)), and a training step only waits when the queue is empty.
 
 Every `weight_sync_steps` training steps, the trainer sends its updated weights to the vLLM server over NCCL, so the next completions come from the latest policy. A completion can therefore come from a policy a few steps older than the one being trained: a sample more than `max_staleness` weight updates behind when the trainer pulls it is dropped.
 
@@ -198,7 +198,9 @@ Units:
 - `rollout/score_s`: The time to score a group.
 - `rollout/score_wait_s`: The time a completed group waited before being scored.
 - `rollout/score_block_s`: The time generation was blocked because the scoring queue was full.
-- `rollout/backpressure_s`: The time generation waited to start a rollout because it was `max_staleness` steps ahead of training, averaged over the waits in the logging window. See [Concurrency](#concurrency).
+- `rollout/backpressure_s`: The time generation waited to start a rollout because it was `max(max_staleness - 1, 1)` steps ahead of training, averaged over the waits in the logging window. See [Concurrency](#concurrency).
+- `rollout/blocked_by_lookahead_frac`, `rollout/blocked_by_kv_cap_frac`, `rollout/blocked_by_max_concurrent_frac`: The fraction of time each limit kept generation from starting more rollouts. `lookahead` is the `max(max_staleness - 1, 1)` steps limit, `kv_cap` is the cap that follows the server's load, `max_concurrent` is `max_concurrent_rollouts`. If the trainer waits for data while the lookahead rarely binds, generation capacity is the bottleneck, not the staleness control.
+- `rollout/staleness_min_feasible`: The smallest `max_staleness` that keeps the slowest groups' samples from being dropped: the 90th percentile of the time a group takes from its start to the queue over the last 64 groups, in training steps, rounded up. A warning is logged once when it is above `max_staleness`.
 - `rollout/vllm_retry_count`: The number of retried vLLM requests. A degraded server otherwise looks like unexplained slowness.
 - `rollout/vllm_kv_cache_usage_frac`: The vLLM KV cache usage (maximum over engines), averaged over the polls in the logging window.
 - `rollout/vllm_running_requests`: The number of requests the server's engines are decoding (vLLM's `num_requests_running`, summed over engines). The gap to `rollout/concurrency` is what sits in the API server process, building responses.
@@ -287,7 +289,7 @@ Some models hold large weights that training never changes, such as the 41 GB n-
 
 Three limits decide how many rollouts run at once. The first two adapt on their own; the third is yours to set.
 
-**Staleness.** `max_staleness` sets how many training steps generation may run ahead of the trainer. The worker tracks this in tokens, because the number of samples in a step changes as completions get longer or shorter. After each step, the trainer counts the tokens it used, and lets the worker keep up to `max(max_staleness, 1)` times that many tokens queued or in progress. Before the first step, it assumes every row is full. The worker starts a new group of rollouts only while it is under that limit. At the very start it doesn't know yet how many tokens a rollout produces, so it starts one group at a time until the first group finishes. A sample that still ends up more than `max_staleness` steps old is dropped.
+**Staleness.** A sample more than `max_staleness` steps old is dropped, so generation may run at most `max(max_staleness - 1, 1)` training steps ahead of the trainer. The worker tracks this in tokens, because the number of samples in a step changes as completions get longer or shorter. As soon as a step's batch is packed, the trainer shares the tokens it holds, and the worker keeps the tokens queued plus the rollouts in progress under `max(max_staleness - 1, 1)` times that many. It counts each rollout in progress at the mean tokens per rollout of the last 64 finished groups. Before the first batch is packed, the trainer assumes every row is full, so the worker can run ahead a bit more until then. At the very start it doesn't know yet how many tokens a rollout produces, so it starts one group at a time until the first group finishes. The trainer pulls the oldest policy version first from what is queued. So when a sample is trained, it is about as old as the larger of `max(max_staleness - 1, 1)` steps and the number of steps its group took to generate, and only groups that take more than `max_staleness` steps to generate get dropped. `rollout/staleness_min_feasible` tracks how long the slow groups take.
 
 **vLLM load.** Sending vLLM too many requests at once makes it slower: the KV cache fills up, and vLLM has to pause and redo some requests. So the worker also keeps a live limit on how many rollouts run at once, logged as `rollout/concurrency_cap`, and checks the server's `/metrics` every 5 seconds to adjust it. The limit starts at the number of requests that fit in the KV cache at full length (`KV cache tokens / max_model_len`), so the server isn't overloaded at the start. While KV-cache usage stays below 60% and no requests are waiting, the limit goes up by 25%, at most once per cap's worth of finished rollouts. When usage goes above 80%, it goes down by 30%: running requests keep going, and new ones wait. If the server has no `/metrics` endpoint, the limit is `max_concurrent_rollouts`.
 
@@ -318,13 +320,13 @@ The worker pushes scored samples into a queue and the trainer pulls from it. Fou
 - `rollout/queue_size`: how many samples are waiting.
 - `sample/time_in_queue_s`: how long a single sample waited before being trained on, the time part of its staleness.
 - `perf/rollout_wait_s`: how long training waited because the queue was empty.
-- `rollout/backpressure_s`: how long generation waited because it was `max_staleness` steps ahead of training.
+- `rollout/backpressure_s`: how long generation waited because it was `max(max_staleness - 1, 1)` steps ahead of training.
 
 The last two are mirror images. Read together with the queue size, they tell you which side is the bottleneck:
 
 - queue near empty, `perf/rollout_wait_s` high: **generation-bound**. The trainer is starving; look at `rollout/generated_tokens_per_s`, `rollout/concurrency` and `rollout/score_queue_size`.
-- queue holding about `max_staleness` steps of tokens, `rollout/backpressure_s` high: **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
-- both high: the `max_staleness` limit itself is too tight. The rollouts in flight fill it before their samples reach the queue, so the trainer waits while generation is held back. Raise `max_staleness`.
+- queue holding about `max(max_staleness - 1, 1)` steps of tokens, `rollout/backpressure_s` high: **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
+- both high: the `max_staleness` limit itself is too tight. The rollouts in flight fill it before their samples reach the queue, so the trainer waits while generation is held back. Raise `max_staleness`, and check `rollout/staleness_min_feasible`.
 - both near zero: balanced.
 
 ### Saturation and duplicates

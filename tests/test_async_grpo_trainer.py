@@ -434,7 +434,9 @@ class _StubRolloutWorker:
         **kwargs,
     ):
         self.rollout_buffer = queue.Queue()
-        self.token_allowance = mp.Value("q", 0)
+        self.consumed_tokens = mp.Value("q", 0)
+        self.step_tokens = mp.Value("q", 0)
+        self.step_time = mp.Value("d", 0.0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
         self._candidate_sets = config.top_k > 0
         self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
@@ -981,7 +983,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         ]:
             assert key in logged
         assert logged["num_tokens"] > 0
-        assert trainer.rollout_worker.token_allowance.value > trainer._rollout_dataset.consumed_tokens > 0
+        assert trainer.rollout_worker.consumed_tokens.value > 0
 
         # MoE models log the load-balancing auxiliary loss (on by default), at every step: the last entry is the run's
         # summary
@@ -3942,7 +3944,9 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
         "eos_token_ids": [tokenizer.eos_token_id],
         "rollout_buffer": mp.Queue(),
         "model_version_value": mp.Value("i", 0),
-        "token_allowance": mp.Value("q", 10**12),
+        "consumed_tokens": mp.Value("q", 0),
+        "step_tokens": mp.Value("q", 10**12),
+        "step_time": mp.Value("d", 0.0),
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
@@ -4032,7 +4036,7 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
         app.router.add_get("/v1/models", models)
         loop = _rollout_loop(num_generations=2, max_concurrent_rollouts=8, score_queue_maxsize=1000)
         loop._metrics_poll_s = 0.02
-        loop._tokens_per_rollout = 1.0
+        loop._group_stats.append((1, 1.0))
         running = {"now": 0, "peak": 0}
 
         async def fake_generate_one(prompt, tools, group_id=0):
@@ -5104,8 +5108,8 @@ def fake_vllm_server():
 
 
 class TestTokenAllowance(TrlTestCase):
-    def test_generation_stops_at_the_allowance_and_admits_whole_groups(self, fake_vllm_server):
-        # Every sample has the same length, so the number of groups the allowance admits is exact
+    def test_generation_stops_at_the_lookahead_and_admits_whole_groups(self, fake_vllm_server):
+        # Every sample has the same length, so the number of groups the lookahead admits is exact
         PartialState()
         num_generations = 4
         dataset = Dataset.from_dict({"prompt": [[{"role": "user", "content": "hi"}]] * 8})
@@ -5114,7 +5118,7 @@ class TestTokenAllowance(TrlTestCase):
             max_concurrent_rollouts=8,
             dataset=dataset,
             reward_funcs=[alternating_reward],
-            token_allowance=mp.Value("q", 1),
+            step_tokens=mp.Value("q", 1),
         )
 
         def drain():
@@ -5137,15 +5141,28 @@ class TestTokenAllowance(TrlTestCase):
                 loop.vllm_server_url = str(server.make_url("")).rstrip("/")
                 stop_event = asyncio.Event()
                 worker = asyncio.create_task(loop._run_loops(stop_event))
-                # Any allowance above 0 admits the first group in full
+                # The first group starts in full, alone, since no group has finished yet
                 await settled(worker, num_generations)
                 sample_tokens = len(drain()[0].input_ids)
                 group_tokens = num_generations * sample_tokens
-                # The allowance now has room for 1.5 more groups: the worker starts both and stops there
-                loop._token_allowance.value = group_tokens + group_tokens * 3 // 2
+                # The default max_staleness=4 lets generation run 3 steps ahead: at half a group per step, that is room
+                # for 1.5 groups, so the worker starts 2 and stops there
+                loop._consumed_tokens.value = group_tokens
+                loop._step_tokens.value = group_tokens // 2
                 await settled(worker, 2 * num_generations)
+                drain()
+                # At one group per step, room for 3 groups
+                loop._consumed_tokens.value = 3 * group_tokens
+                loop._step_tokens.value = group_tokens
+                loop._step_time.value = 2.0
+                await settled(worker, 3 * num_generations)
                 stop_event.set()
                 await worker
+                payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
+                # Groups take a small part of a step, so any max_staleness of at least 1 is feasible
+                assert [
+                    p["rollout/staleness_min_feasible"] for p in payloads if "rollout/staleness_min_feasible" in p
+                ] == [1.0, 1.0, 1.0]
 
         try:
             loop._loop.run_until_complete(run())
