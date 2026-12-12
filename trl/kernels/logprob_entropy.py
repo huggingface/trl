@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .utils import device_ctx
+
 
 _BLOCK_SIZE = 1024
 
@@ -178,27 +180,28 @@ class _LogProbEntropyFunction(torch.autograd.Function):
         expected_logit = torch.empty_like(logprobs)
 
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        _forward_kernel[(n_rows,)](
-            logits,
-            index,
-            row_mask_ptr,
-            logprobs,
-            entropy,
-            log_z,
-            expected_logit,
-            logits_batch_stride,
-            logits_row_stride,
-            index_batch_stride,
-            index_row_stride,
-            mask_batch_stride,
-            mask_row_stride,
-            n_cols=n_cols,
-            rows_per_batch=rows_per_batch,
-            TEMPERATURE=temperature,
-            HAS_MASK=row_mask is not None,
-            BLOCK_SIZE=_BLOCK_SIZE,
-            enable_fp_fusion=False,
-        )
+        with device_ctx(logits.device):
+            _forward_kernel[(n_rows,)](
+                logits,
+                index,
+                row_mask_ptr,
+                logprobs,
+                entropy,
+                log_z,
+                expected_logit,
+                logits_batch_stride,
+                logits_row_stride,
+                index_batch_stride,
+                index_row_stride,
+                mask_batch_stride,
+                mask_row_stride,
+                n_cols=n_cols,
+                rows_per_batch=rows_per_batch,
+                TEMPERATURE=temperature,
+                HAS_MASK=row_mask is not None,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                enable_fp_fusion=False,
+            )
 
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(logits, index, log_z, expected_logit, row_mask)
