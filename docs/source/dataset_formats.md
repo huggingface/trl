@@ -120,7 +120,7 @@ preference_example = {
 }
 ```
 
-#### Tool Calling
+#### Tool calling
 
 Some chat templates support *tool calling*, which allows the model to interact with external functions—referred to as **tools**—during generation. This extends the conversational capabilities of the model by enabling it to output a `"tool_calls"` field instead of a standard `"content"` message whenever it decides to invoke a tool.
 

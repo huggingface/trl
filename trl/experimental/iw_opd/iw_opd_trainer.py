@@ -18,7 +18,7 @@ import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -44,7 +44,14 @@ from ...import_utils import is_vllm_available
 from ...models import prepare_deepspeed
 from ...models.utils import unwrap_model_for_generation
 from ...trainer.base_trainer import _BaseTrainer
-from ...trainer.utils import RepeatSampler, create_model_from_path, disable_dropout_in_model, pad, split_tensor_dict
+from ...trainer.utils import (
+    RepeatSampler,
+    create_model_from_path,
+    disable_dropout_in_model,
+    pad,
+    redact_secrets,
+    split_tensor_dict,
+)
 from .iw_opd_config import IWOPDConfig
 
 
@@ -399,7 +406,7 @@ class IWOPDTrainer(_BaseTrainer):
         callbacks: list[TrainerCallback] | None = None,
         optimizers: tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR] = (None, None),
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-        peft_config: Optional["PeftConfig"] = None,
+        peft_config: "PeftConfig | None" = None,
     ):
         if args is None:
             args = IWOPDConfig(output_dir="tmp_iw_opd")
@@ -840,8 +847,8 @@ class IWOPDTrainer(_BaseTrainer):
                     prompts, completions = self._buffered_text_logs[i]
                     on_policy_prompts.extend(prompts)
                     on_policy_completions.extend(completions)
-            self._textual_logs["prompt"].extend(gather_object(on_policy_prompts))
-            self._textual_logs["completion"].extend(gather_object(on_policy_completions))
+            self._textual_logs["prompt"].extend(gather_object(redact_secrets(on_policy_prompts)))
+            self._textual_logs["completion"].extend(gather_object(redact_secrets(on_policy_completions)))
 
     @profiling_decorator
     def _generate_student_completions(self, slices: list[dict[str, torch.Tensor | Any]], on_policy_indices: list[int]):
@@ -889,7 +896,10 @@ class IWOPDTrainer(_BaseTrainer):
     def _generate_with_model(self, slices: list[dict[str, torch.Tensor | Any]], on_policy_indices: list[int]):
         """Fallback generation using model.generate() (no vLLM)."""
         with unwrap_model_for_generation(
-            self.model, self.accelerator, generation_kwargs=self.generation_kwargs
+            self.model,
+            self.accelerator,
+            generation_kwargs=self.generation_kwargs,
+            gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
         ) as unwrapped_model:
             for slice_idx in on_policy_indices:
                 slice_inputs = slices[slice_idx]

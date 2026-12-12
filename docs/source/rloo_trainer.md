@@ -186,8 +186,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
    ```bash
    VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
        --weight-transfer-config '{"backend": "nccl"}' \
-       --logprobs-mode processed_logprobs \
-       --max-logprobs -1
+       --logprobs-mode processed_logprobs
    ```
 
 2. **Enable server mode in your training script**:
@@ -221,7 +220,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
 
 For more information, see [Speeding up training with vLLM](speeding_up_training#vllm-for-fast-generation-in-online-methods).
 
-### RLOO at scale: train a 70B+ Model on multiple nodes
+### RLOO at scale: train a 70B+ model on multiple nodes
 
 When training large models like **Qwen2.5-72B**, you need several key optimizations to make the training efficient and scalable across multiple GPUs and nodes. These include:
 
@@ -256,8 +255,7 @@ srun --nodes=4 --ntasks=4 --nodelist="${NODELIST[@]:0:4}" torchrun \
 # Run vLLM server on the 5th node (Group 2)
 srun --nodes=1 --ntasks=1 --nodelist="${NODELIST[4]}" env VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-72B --gpu-memory-utilization 0.9 --tensor-parallel-size 8 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1 &
+    --logprobs-mode processed_logprobs &
 
 wait
 ```
@@ -543,11 +541,11 @@ and the reward will be computed as the sum of the rewards from each function, or
 
 Note that [`RLOOTrainer`] supports multiple reward functions of different types. See the parameters documentation for more details.
 
-## Training Vision Language Models
+## Training vision language models
 
 RLOO supports training Vision-Language Models (VLMs) on multimodal datasets containing both text and images.
 
-### Supported Models
+### Supported models
 
 Tested with:
 
@@ -560,7 +558,7 @@ Tested with:
 > [!TIP]
 > Compatibility with all VLMs is not guaranteed. If you believe a model should be supported, feel free to open an issue on GitHub — or better yet, submit a pull request with the required changes.
 
-### Quick Start
+### Quick start
 
 Use [rloo\_vlm.py](https://github.com/huggingface/trl/blob/main/examples/rloo_visual_math/rloo_visual_math.py) to fine-tune a VLM. Example command for training on [`lmms-lab/multimodal-open-r1-8k-verified`](https://huggingface.co/datasets/lmms-lab/multimodal-open-r1-8k-verified):
 
@@ -579,14 +577,14 @@ torchrun --nproc_per_node 8 examples/rloo_visual_math/rloo_visual_math.py \
   --log_completions
 ```
 
-### Configuration Tips
+### Configuration tips
 
 - Use LoRA on vision-language projection layers
 - Enable 4-bit quantization to reduce memory usage
 - VLMs are memory-intensive — start with smaller batch sizes
 - Most models are compatible with vLLM (`server` and `colocate` modes)
 
-### Dataset Format
+### Dataset format
 
 Each training sample should include:
 
@@ -615,7 +613,7 @@ The trainer automatically handles image-to-tensor conversion via the model’s i
 5. [Blog Post - Unraveling RLHF and Its Variants: Progress and Practical Engineering Insights](https://hijkzzz.notion.site/unraveling-rlhf-and-its-variants-engineering-insights#147d9a33ecc9806090f3d5c749d31f05)
 6. [Youtube - RLOO: A Cost-Efficient Optimization for Learning from Human Feedback in LLMs](https://www.youtube.com/watch?v=86asXGPK6RU&ab_channel=BuzzRobot)
 
-## Migration Guide from the old implementation (0.21 and below)
+## Migration guide from the old implementation (0.21 and below)
 
 With the release of version 0.22.0, we have revamped the [`RLOOTrainer`] to be more aligned with other online trainers in the library, like [`GRPOTrainer`]. This new implementation introduces several changes to the configuration parameters and overall structure of the trainer.
 Below is a summary of the key changes for [`RLOOConfig`]:

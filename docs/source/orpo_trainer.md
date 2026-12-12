@@ -85,7 +85,7 @@ Although the [`experimental.orpo.ORPOTrainer`] supports both explicit and implic
 
 ## Usage tips
 
-### For Mixture of Experts Models: Enabling the auxiliary loss
+### For mixture of experts models: Enabling the auxiliary loss
 
 MOEs are the most efficient if the load is about equally distributed between experts.  
 To ensure that we train MOEs similarly during preference-tuning, it is beneficial to add the auxiliary loss from the load balancer to the final loss.
