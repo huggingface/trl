@@ -35,7 +35,6 @@ torchrun --nproc_per_node=2 \
 import json
 import random
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -111,7 +110,7 @@ def compute_metrics(prediction):
 
 
 def main(script_args, training_args, model_args):
-    from transformers import JevaConfig, JevaForDecision
+    from transformers import JevaConfig, JevaForDecision, JevaProcessor
 
     set_seed(training_args.seed)
     if script_args.mode not in {"head", "lora", "full"}:
@@ -172,17 +171,16 @@ def main(script_args, training_args, model_args):
     )
 
     truncation = tokenizer.truncation_side if script_args.truncation == "truncate" else script_args.truncation
+    processor = JevaProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(
-        tokenizer,
-        model.decision_config,
-        prepare_inputs_for_decision=partial(
-            model.prepare_inputs_for_decision,
-            max_state_length=script_args.max_state_length,
-            max_option_length=script_args.max_option_length,
-            truncation=truncation,
-            pad_token_id=tokenizer.pad_token_id,
-            option_chunk_size=script_args.option_chunk_size,
-        ),
+        processor,
+        processor_kwargs={
+            "max_state_length": script_args.max_state_length,
+            "max_option_length": script_args.max_option_length,
+            "truncation": truncation,
+            "pad_token_id": tokenizer.pad_token_id or 0,
+            "option_chunk_size": script_args.option_chunk_size,
+        },
     )
 
     trainer = DecisionTrainer(

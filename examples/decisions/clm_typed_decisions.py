@@ -33,7 +33,6 @@ import json
 import math
 import random
 from dataclasses import dataclass, field
-from functools import partial
 
 import numpy as np
 import torch
@@ -97,7 +96,7 @@ def compute_metrics(prediction):
 
 
 def main(script_args, training_args, model_args):
-    from transformers import ClmConfig, ClmForDecision
+    from transformers import ClmConfig, ClmForDecision, ClmProcessor
 
     set_seed(training_args.seed)
     training_args.accelerator_config.dispatch_batches = False
@@ -135,15 +134,14 @@ def main(script_args, training_args, model_args):
     if script_args.max_eval_samples is not None:
         eval_dataset = eval_dataset.select(range(script_args.max_eval_samples))
 
+    processor = ClmProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(
-        tokenizer,
-        model.decision_config,
-        prepare_inputs_for_decision=partial(
-            model.prepare_inputs_for_decision,
-            max_state_length=script_args.max_length,
-            max_option_length=script_args.max_length,
-            truncation=tokenizer.truncation_side,
-        ),
+        processor,
+        processor_kwargs={
+            "max_state_length": script_args.max_length,
+            "max_option_length": script_args.max_length,
+            "truncation": tokenizer.truncation_side,
+        },
     )
 
     with training_args.main_process_first(desc="Preparing typed decisions"):

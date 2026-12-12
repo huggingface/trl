@@ -4,20 +4,17 @@ Use `DecisionTrainer` to fine-tune a decision model on labeled choices, yes/no q
 
 ## Usage
 
-`DataCollatorForDecision` renders each request with `model.decision_config.prepare_inputs()` and normalizes its
-target. It passes the rendered prompts and targets to the model's `prepare_inputs_for_decision()` hook, which
-builds the tensors for the forward pass, including labels.
+`DataCollatorForDecision` uses a Transformers decision processor to render each request. The collator normalizes
+the target against the parsed options, then the processor builds the batch and labels.
 
-For a model that provides the hook, such as JEV, pass it to the collator:
+For JEV, use `DecisionProcessor` with the tokenizer and the model's decision config.
 
 ```python
+from transformers import DecisionProcessor
 from trl.experimental.decision import DataCollatorForDecision, DecisionConfig, DecisionTrainer
 
-collator = DataCollatorForDecision(
-    tokenizer,
-    model.decision_config,
-    prepare_inputs_for_decision=model.prepare_inputs_for_decision,
-)
+processor = DecisionProcessor(tokenizer, model.decision_config)
+collator = DataCollatorForDecision(processor)
 
 trainer = DecisionTrainer(
     model=model,
@@ -35,7 +32,7 @@ trainer.save_model()
 trainer.end()
 ```
 
-The Jeva and CLM scripts use the same collator and pass model-specific options, such as span lengths, to their hooks.
+For Jeva and CLM, pass `JevaProcessor` or `ClmProcessor` to the same collator. Use `processor_kwargs` for options such as span lengths and truncation.
 
 The trainer preserves which parameters are trainable. Freeze the backbone or prepare adapters before constructing it. Alternatively, pass `peft_config` to wrap the whole model through PEFT; configure `modules_to_save` for any head that should remain trainable. Resume with the same model and adapter setup. The Jeva example saves a native base checkpoint before wrapping it with PEFT, so the adapter can be reloaded with its decision head.
 
@@ -66,7 +63,7 @@ LoRA, and full training with a stratified validation split. It requires [Transfo
 python examples/decisions/jeva_banking77.py --config examples/decisions/jeva_banking77.yaml
 ```
 
-Jeva's hook batches the states and options separately. The script exposes span lengths, truncation, and option chunk size.
+`JevaProcessor` batches the states and options separately. The script exposes span lengths, truncation, and option chunk size.
 
 ## CLM example
 
@@ -77,7 +74,7 @@ CLM projection heads on a frozen SmolLM2-135M encoder. It requires [Transformers
 python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm_typed_decisions.yaml
 ```
 
-CLM's hook packs each batch into one prompt with a pool of distinct candidates. Soft targets supervise a bidirectional
+`ClmProcessor` packs each batch into one prompt with a pool of distinct candidates. Soft targets supervise a bidirectional
 contrastive loss. Validation holds out source-row IDs before
 expanding their questions. `eval_accuracy` uses each question's own candidates; contrastive negatives are local
 to each device's batch. Context parallelism is unsupported for this example.
@@ -85,7 +82,7 @@ to each device's batch. Context parallelism is unsupported for this example.
 ## JEV
 
 The [JEV training script](https://github.com/huggingface/trl/blob/main/examples/decisions/jev.py) uses the shared
-collator with the hook from [Transformers #51382](https://github.com/huggingface/transformers/pull/51382).
+collator with `DecisionProcessor` from [Transformers #51382](https://github.com/huggingface/transformers/pull/51382).
 Use batch size one for training and evaluation, with one question per row. Disable activation checkpointing and
 use gradient accumulation for more decisions per update.
 

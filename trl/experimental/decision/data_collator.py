@@ -13,14 +13,12 @@
 # limitations under the License.
 
 import math
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import torch
-from transformers import PreTrainedTokenizerBase
 from transformers.data.data_collator import DataCollatorMixin
-from transformers.decision import DecisionConfig as TransformersDecisionConfig
 from transformers.decision import Question
 
 
@@ -115,21 +113,15 @@ def _normalize_target(row: Mapping[str, Any], question: Question) -> tuple[float
 class DataCollatorForDecision(DataCollatorMixin):
     """Collate decision requests and normalized targets for a model's forward pass.
 
-    Renders requests and normalizes dataset targets before calling the model's preparation hook.
-
     Args:
-        tokenizer ([`~transformers.PreTrainedTokenizerBase`]):
-            Tokenizer or processor used to render the decision request.
-        decision_config ([`~transformers.DecisionConfig`]):
-            Decision settings and template from the model.
-        prepare_inputs_for_decision (`Callable`):
-            Model hook that receives rendered prompts and a `targets` keyword argument with one normalized distribution
-            per question. It returns the model's forward inputs, including labels.
+        processor (`object`):
+            Decision processor that renders requests and prepares batches from normalized targets.
+        processor_kwargs (`dict`, *optional*):
+            Additional arguments passed to `processor.prepare_batch`, such as span lengths or truncation.
     """
 
-    tokenizer: PreTrainedTokenizerBase
-    decision_config: TransformersDecisionConfig
-    prepare_inputs_for_decision: Callable[..., dict[str, Any]]
+    processor: Any
+    processor_kwargs: dict[str, Any] = field(default_factory=dict)
     return_tensors = "pt"
 
     def torch_call(self, features: list[dict[str, Any]]) -> dict[str, Any]:
@@ -140,7 +132,7 @@ class DataCollatorForDecision(DataCollatorMixin):
                 if "request" in example
                 else {"state": example["state"], "questions": example["questions"]}
             )
-            rendered = self.decision_config.prepare_inputs(request, self.tokenizer)
+            rendered = self.processor.render(request)
             if len(rendered) != 1 or len(rendered[0][1]) != 1:
                 raise ValueError("Each training row must contain exactly one decision question")
 
@@ -149,6 +141,6 @@ class DataCollatorForDecision(DataCollatorMixin):
             targets.append(_normalize_target(example, question))
             is_choice.append(question.type == "choice")
 
-        batch = self.prepare_inputs_for_decision(prompts, targets=targets)
+        batch = self.processor.prepare_batch(prompts, targets=targets, **self.processor_kwargs)
 
         return {**batch, "is_choice": torch.tensor(is_choice, dtype=torch.bool)}

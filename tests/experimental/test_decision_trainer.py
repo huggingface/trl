@@ -14,7 +14,6 @@
 
 import json
 import os
-from functools import partial
 
 import numpy as np
 import pytest
@@ -48,10 +47,10 @@ from ..testing_utils import TrlTestCase, require_peft
 
 HAS_JEVA = "jeva" in CONFIG_MAPPING
 HAS_CLM = "clm" in CONFIG_MAPPING
-HAS_JEV_PREPARATION = "JevForDecision" in LOSS_MAPPING and hasattr(JevForDecision, "prepare_inputs_for_decision")
+HAS_JEV_PREPARATION = "JevForDecision" in LOSS_MAPPING and hasattr(transformers, "DecisionProcessor")
 
 if HAS_JEVA:
-    from transformers import AutoModelForDecision, JevaForDecision
+    from transformers import AutoModelForDecision, JevaForDecision, JevaProcessor
     from transformers import JevaConfig as JevaModelConfig
 
 
@@ -220,12 +219,9 @@ def make_model(model_id=MODEL_ID, dtype=torch.float32, mode="head", base_path=No
 @pytest.fixture
 def collator(tokenizer):
     model = make_model()
+    processor = JevaProcessor(tokenizer, model.decision_config)
     return DataCollatorForDecision(
-        tokenizer,
-        model.decision_config,
-        prepare_inputs_for_decision=partial(
-            model.prepare_inputs_for_decision, pad_token_id=tokenizer.pad_token_id, option_chunk_size=1
-        ),
+        processor, processor_kwargs={"pad_token_id": tokenizer.pad_token_id, "option_chunk_size": 1}
     )
 
 
@@ -424,13 +420,8 @@ class TestDecisionTrainerJeva(TrlTestCase):
         model = make_model(model_id, mode="full")
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         tokenizer.pad_token = tokenizer.eos_token
-        collator = DataCollatorForDecision(
-            tokenizer,
-            model.decision_config,
-            prepare_inputs_for_decision=partial(
-                model.prepare_inputs_for_decision, pad_token_id=tokenizer.pad_token_id
-            ),
-        )
+        processor = JevaProcessor(tokenizer, model.decision_config)
+        collator = DataCollatorForDecision(processor, processor_kwargs={"pad_token_id": tokenizer.pad_token_id})
         trainer = DecisionTrainer(
             model,
             args=DecisionConfig(
@@ -497,16 +488,15 @@ class TestDecisionTargetNormalization(TrlTestCase):
 @pytest.mark.skipif(not HAS_CLM, reason="Requires Transformers #50649")
 class TestDecisionTrainerClm(TrlTestCase):
     def test_contrastive_training(self, tokenizer):
-        from transformers import ClmConfig, ClmForDecision
+        from transformers import ClmConfig, ClmForDecision, ClmProcessor
 
         encoder = AutoModel.from_pretrained(MODEL_ID, dtype=torch.float32)
         model = ClmForDecision(
             ClmConfig(text_config=encoder.config, hidden_size=24, projection_dim=8, num_hidden_layers=3), model=encoder
         )
         model.base_model.requires_grad_(False)
-        collator = DataCollatorForDecision(
-            tokenizer, model.decision_config, prepare_inputs_for_decision=model.prepare_inputs_for_decision
-        )
+        processor = ClmProcessor(tokenizer, model.decision_config)
+        collator = DataCollatorForDecision(processor)
         records = [
             ("An invoice", {"billing": None, "delivery": None}, {"billing": 0.75, "delivery": 0.25}),
             ("A different request", {"delivery": None, "other": None}, {"delivery": 0.2, "other": 0.8}),
@@ -562,14 +552,13 @@ class TestDecisionTrainerClm(TrlTestCase):
 @pytest.mark.skipif(not HAS_JEV_PREPARATION, reason="Requires Transformers #51382")
 class TestDecisionTrainerJev(TrlTestCase):
     def test_training_and_predictions(self, tokenizer):
-        from transformers import JevConfig
+        from transformers import DecisionProcessor, JevConfig
 
         encoder = AutoModel.from_pretrained(MODEL_ID, dtype=torch.float32)
         model = JevForDecision(JevConfig(text_config=encoder.config, hidden_size=encoder.config.hidden_size))
         model.model = encoder
-        collator = DataCollatorForDecision(
-            tokenizer, model.decision_config, prepare_inputs_for_decision=model.prepare_inputs_for_decision
-        )
+        processor = DecisionProcessor(tokenizer, model.decision_config)
+        collator = DataCollatorForDecision(processor)
         rows = [
             (
                 "An invoice",

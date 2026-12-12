@@ -1,8 +1,7 @@
 # Decision models
 
 These examples use Transformers' native decision models and losses with TRL's `DecisionTrainer`.
-The shared `DataCollatorForDecision` renders requests, normalizes targets, and calls each model's
-`prepare_inputs_for_decision` hook to build a batch.
+The shared `DataCollatorForDecision` normalizes targets and uses the decision processor for each model to render requests and build batches.
 
 ## Jeva: BANKING77
 
