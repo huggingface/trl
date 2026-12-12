@@ -3097,7 +3097,6 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    # Flash Attention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.8.0"),
         reason="transformers continuous batching requires transformers>=5.8.0",
@@ -3122,7 +3121,7 @@ class TestGRPOTrainer(TrlTestCase):
             transformers_continuous_batching_config={"num_blocks": 16},  # reduce the KV cache size, see #7824
         )
         trainer = GRPOTrainer(
-            model="trl-internal-testing/small-Qwen3ForCausalLM",
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
