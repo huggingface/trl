@@ -633,6 +633,19 @@ class RLOOTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell (#8916)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
