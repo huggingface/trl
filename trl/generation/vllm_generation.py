@@ -600,8 +600,12 @@ class VLLMGeneration:
                 for _ in self._iter_named_params():  # take part in the gather collectives
                     pass
         elif self.mode == "colocate":
-            for name, param in self._iter_named_params():
-                self.llm.llm_engine.model_executor.driver_worker.model_runner.model.load_weights([(name, param)])
+            # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing hook
+            # re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights` directly
+            # skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their checkpoint
+            # layout. See https://github.com/vllm-project/vllm/pull/57011
+            model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
+            model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
 
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
@@ -679,8 +683,7 @@ class VLLMGeneration:
         max_completion_length = self.max_completion_length
 
         # Sleep level 2 discards the weights, so waking up isn't enough: they must be re-pushed from the training
-        # model. vLLM's `reload_weights` can't be used here, as it reloads the initial checkpoint from disk rather
-        # than the current training weights. See https://github.com/vllm-project/vllm/issues/29341
+        # model
         if self.mode == "colocate" and self.enable_sleep_mode and self._llm_weights_sleeping:
             self.sync_weights()
 
