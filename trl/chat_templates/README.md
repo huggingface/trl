@@ -231,7 +231,7 @@ Original Llama 3 chat template.
 
 ### `llama3_1.jinja` / `llama3_2.jinja`
 
-Llama 3.1 / 3.2 chat templates (Llama 3.1 launched with `llama3_1_v2.jinja`). Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
+Llama 3.1 / 3.2 chat templates (as shipped by `meta-llama/Llama-3.1-8B-Instruct` since [8c22764](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/8c22764a7e3675c50d4c7c9a4edb474456022b16) and `meta-llama/Llama-3.2-1B-Instruct` since [0907763](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/commit/0907763fe3a4b2e195d576cbc0144e38cdabdce5)). Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
 
 ### `llama3_1_v2.jinja`
 
