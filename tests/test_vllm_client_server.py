@@ -1079,7 +1079,10 @@ class TestVLLMClientServerPEFT(TrlTestCase):
 
 
 @require_torch_multi_accelerator
-@require_vllm
+@pytest.mark.skipif(
+    not is_vllm_available(min_version="0.35.0"),
+    reason="The server rejects an update that skips a weight it loaded from vLLM 0.35 (direct reload)",
+)
 @pytest.mark.xdist_group("vllm_server")
 class TestVLLMClientServerPersistentBuffers(TrlTestCase):
     model_id = "google/gemma-4-E2B-it"  # its decoder layers hold `layer_scalar` in a persistent buffer
@@ -1105,7 +1108,7 @@ class TestVLLMClientServerPersistentBuffers(TrlTestCase):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         vllm_generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="server", server_host="localhost")
 
-        # From vLLM 0.35, the server also rejects an update that skips a weight it loaded, persistent buffers included
+        # The server rejects an update that skips a weight it loaded, persistent buffers included
         vllm_generation.sync_weights()
         vllm_generation.vllm_client.close_communicator()
 
