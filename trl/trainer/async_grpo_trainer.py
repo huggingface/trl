@@ -612,11 +612,11 @@ class TurnRecord:
 class TrainingSequence:
     """One training row. Maps 1:1 onto the array fields of `RolloutSample`."""
 
-    input_ids: list[int]  # full tokens (prompt included)
-    completion_mask: list[int]  # 1 = train this token, 0 = context
-    old_log_probs: list[float]  # sampled logprobs; prompt-only context is zero-filled
-    sampling_mask: list[list[int]]  # per token, the sampler's candidate set; empty for context and without truncation
-    sampler_logprobs: list[dict[int, float]]  # per token, the sampler's top log-probs by id; empty when not asked
+    input_ids: np.ndarray  # full tokens (prompt included)
+    completion_mask: np.ndarray  # 1 = train this token, 0 = context
+    old_log_probs: np.ndarray  # sampled logprobs; prompt-only context is zero-filled
+    sampling_mask: list[list[int]] | None  # per token, the sampler's candidate set ([] for context); None if all empty
+    sampler_logprobs: list[dict[int, float]] | None  # per token, the sampler's top log-probs by id; None if all empty
     rollout_id: RolloutId  # which conversation this row came from
 
 
@@ -683,11 +683,11 @@ class _SampleBuilder:
 
     def to_training_sequence(self) -> TrainingSequence:
         return TrainingSequence(
-            list(self.tokens),
-            list(self.loss_mask),
-            list(self.logprobs),
-            list(self.sampling_mask),
-            list(self.sampler_logprobs),
+            np.asarray(self.tokens, dtype=np.int64),
+            np.asarray(self.loss_mask, dtype=np.int64),
+            np.asarray(self.logprobs, dtype=np.float32),
+            self.sampling_mask if any(self.sampling_mask) else None,
+            self.sampler_logprobs if any(self.sampler_logprobs) else None,
             self.rollout_id,
         )
 
@@ -1429,7 +1429,7 @@ class AsyncRolloutLoop:
                     self._total_rollouts += 1
 
                     rollout = task.result()
-                    sequences, drifts = _chain_to_sequences(rollout)
+                    sequences, drifts = await asyncio.to_thread(_chain_to_sequences, rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
                             turns=len(rollout.turns),
@@ -2052,9 +2052,10 @@ class AsyncRolloutLoop:
                 },
             }
             for seq in sequences:
-                width = max(map(len, seq.sampler_logprobs))
+                tops = seq.sampler_logprobs if seq.sampler_logprobs is not None else []
+                masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
+                width = max(map(len, tops), default=0)
                 shape = (len(seq.input_ids), width)
-                tops = seq.sampler_logprobs
                 sampler_ids = np.fromiter(
                     chain.from_iterable(chain(top, repeat(-1, width - len(top))) for top in tops),
                     dtype=np.int64,
@@ -2072,10 +2073,8 @@ class AsyncRolloutLoop:
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=np.fromiter(chain.from_iterable(seq.sampling_mask), dtype=np.int64),
-                        sampling_mask_counts=np.fromiter(
-                            map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
-                        ),
+                        sampling_mask=np.fromiter(chain.from_iterable(masks), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(map(len, masks), dtype=np.int64, count=len(masks)),
                         sampler_ids=sampler_ids,
                         sampler_log_probs=sampler_log_probs,
                         advantage=float(advantage),
