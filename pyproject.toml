@@ -82,8 +82,8 @@ test = [
     "pytest-cov",
     "pytest-datadir>=1.7.0",  # lazy datadirs
     "pytest-rerunfailures>=16.7",  # only_rerun matches wrapped exceptions
-    "pytest-xdist",
-    "pytest<9.2",  # pytest-xdist 3.8 ignores xdist_group on pytest 9.2 (#8798)
+    "pytest-xdist>=3.9.0",  # first release that groups xdist_group on pytest 9.2 (#8798)
+    "pytest",
 ]
 vllm = [
     "vllm>=0.23.0,<0.36.0",
@@ -116,8 +116,8 @@ dev = [
     "pytest-cov",
     "pytest-datadir>=1.7.0",  # lazy datadirs
     "pytest-rerunfailures>=16.7",  # only_rerun matches wrapped exceptions
-    "pytest-xdist",
-    "pytest<9.2",  # pytest-xdist 3.8 ignores xdist_group on pytest 9.2 (#8798)
+    "pytest-xdist>=3.9.0",  # first release that groups xdist_group on pytest 9.2 (#8798)
+    "pytest",
     # vllm: not included in dev by default due to CUDA error; see GH-4228. The async rollout workers only need aiohttp
     "aiohttp>=3.13.3",
     # vlm
