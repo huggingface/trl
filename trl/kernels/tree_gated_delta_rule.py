@@ -110,6 +110,21 @@ def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, 
     )
 
 
+def tree_dynamic_causal_conv1d(conv, hidden_states, static_weight, dynamic_weights, tree_paths, **tree):
+    """
+    Tree version of Inkling 2's `dynamic_causal_conv1d_fn` (`conv`, unused): causal convolution over a packed tree `(1,
+    channels, tokens)` whose taps are the static per-channel weights plus each token's own weights, shared within each
+    head. The window of a token runs back along its own root path, into its parent segments.
+    """
+    _, tokens, num_heads, width = dynamic_weights.shape
+    channels = hidden_states.shape[1]
+    # Past the root, the window reads the zero row appended at index -1
+    x = torch.cat((hidden_states[0].T, hidden_states.new_zeros(1, channels)))
+    windows = x[tree_paths.sources(width)].view(tokens, width, num_heads, -1).permute(0, 2, 3, 1)
+    weights = static_weight.float().T.view(num_heads, -1, width) + dynamic_weights[0].float().unsqueeze(-2)
+    return (windows.float() * weights).sum(-1).reshape(1, tokens, channels)
+
+
 class TreeConv1d(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, sources, cu_seqlens, silu, dilation):
