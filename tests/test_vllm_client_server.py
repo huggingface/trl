@@ -1079,10 +1079,6 @@ class TestVLLMClientServerPEFT(TrlTestCase):
 
 
 @require_torch_multi_accelerator
-@pytest.mark.skipif(
-    not is_vllm_available(min_version="0.35.0"),
-    reason="The server rejects an update that skips a weight it loaded from vLLM 0.35 (direct reload)",
-)
 @pytest.mark.xdist_group("vllm_server")
 class TestVLLMClientServerPersistentBuffers(TrlTestCase):
     model_id = "google/gemma-4-E2B-it"  # its decoder layers hold `layer_scalar` in a persistent buffer
@@ -1121,6 +1117,30 @@ class TestVLLMClientServerPersistentBuffers(TrlTestCase):
         for path in glob.glob(os.path.join(self.tmp_dir, "*.safetensors")):
             received.update(load_file(path))
         assert received["language_model.model.layers.0.layer_scalar"].item() == 0.5
+
+    def test_update_model_params_sends_persistent_buffers(self):
+        model = AutoModelForImageTextToText.from_pretrained(
+            self.model_id, dtype=torch.bfloat16, device_map=torch_device
+        )
+        # A value neither the checkpoint nor the other test holds, so that the server holds it only if the update
+        # sends the buffer
+        model.model.language_model.layers[0].layer_scalar.fill_(0.25)
+        client = VLLMClient(connection_timeout=240, host="localhost")
+        client.init_communicator()
+
+        # The server rejects an update that skips a weight it loaded, persistent buffers included
+        client.update_model_params(model)
+        client.close_communicator()
+
+        # Read the weights back from the server
+        response = requests.post(
+            "http://localhost:8000/collective_rpc", json={"method": "save_sharded_state", "args": [self.tmp_dir]}
+        )
+        response.raise_for_status()
+        received = {}
+        for path in glob.glob(os.path.join(self.tmp_dir, "*.safetensors")):
+            received.update(load_file(path))
+        assert received["language_model.model.layers.0.layer_scalar"].item() == 0.25
 
     @classmethod
     def teardown_class(cls):

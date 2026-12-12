@@ -15,6 +15,7 @@
 import atexit
 import base64
 import copy
+import itertools
 import logging
 import math
 import time
@@ -936,17 +937,25 @@ class VLLMClient:
 
     def update_model_params(self, model: nn.Module):
         """
-        Updates all parameters of the given model.
+        Updates all parameters and persistent buffers of the given model.
 
         Args:
             model (`nn.Module`):
-                Model whose parameters (weights/biases) are to be updated.
+                Model whose parameters (weights/biases) and persistent buffers are to be updated.
         """
+        # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+        persistent_buffers = [
+            (f"{module_name}.{name}" if module_name else name, buffer)
+            for module_name, module in model.named_modules()
+            for name, buffer in module.named_buffers(recurse=False)
+            if name not in module._non_persistent_buffers_set
+        ]
         metadata = [
             (name, str(param.dtype).removeprefix("torch."), list(param.shape))
-            for name, param in model.named_parameters()
+            for name, param in itertools.chain(model.named_parameters(), persistent_buffers)
         ]
-        self.update_named_params(metadata, ((name, param.data) for name, param in model.named_parameters()))
+        named_params = itertools.chain(model.named_parameters(), persistent_buffers)
+        self.update_named_params(metadata, ((name, param.data) for name, param in named_params))
 
     def reset_prefix_cache(self):
         """
