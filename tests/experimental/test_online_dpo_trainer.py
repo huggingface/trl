@@ -365,7 +365,7 @@ class TestOnlineDPOTrainer(TrlTestCase):
             except Exception:
                 pass  # Continue if cleanup fails
 
-        model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"  # We need a bigger model
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32")
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         tokenizer.pad_token = tokenizer.eos_token
@@ -399,7 +399,7 @@ class TestOnlineDPOTrainer(TrlTestCase):
     @require_vllm
     def test_train_with_vllm_colocate(self):
         """Test vLLM colocate mode with our refactored implementation"""
-        model_id = "trl-internal-testing/small-Qwen2ForCausalLM-2.5"  # We need a bigger model
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32")
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         tokenizer.pad_token = tokenizer.eos_token
