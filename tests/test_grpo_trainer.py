@@ -2891,6 +2891,21 @@ class TestGRPOTrainer(TrlTestCase):
                 peft_config=peft_config,
             )
 
+    @require_vllm
+    @require_torch_accelerator
+    def test_vllm_colocate_and_quantized_checkpoint_raises(self):
+        # The trainer loads the MXFP4 checkpoint dequantized, but vLLM would build a quantized engine from it, which the
+        # unquantized weights of the sync can't load
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="colocate")
+        with pytest.raises(ValueError, match="quantized engine"):
+            GRPOTrainer(
+                model="trl-internal-testing/tiny-GptOssForCausalLM",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+            )
+
     @require_peft
     @require_vllm
     def test_train_vllm_and_peft(self):
