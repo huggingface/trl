@@ -17,13 +17,14 @@ import json
 import math
 import os
 import textwrap
+import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-import accelerate
 import torch
 import torch.nn.functional as F
 import transformers
@@ -35,6 +36,7 @@ from packaging.version import Version
 from torch.utils.data import DataLoader
 from transformers import (
     AutoProcessor,
+    AutoTokenizer,
     BitsAndBytesConfig,
     DataCollator,
     PreTrainedModel,
@@ -55,38 +57,36 @@ from ..data_utils import (
     is_conversational,
     prepare_multimodal_messages,
 )
-from ..import_utils import is_liger_kernel_available
 from ..models import get_act_offloading_ctx_manager, prepare_deepspeed, prepare_fsdp
-from ..models.utils import _ForwardRedirection, disable_gradient_checkpointing
+from ..models.utils import disable_gradient_checkpointing
 from .base_trainer import _BaseTrainer
 from .callbacks import SyncRefModelCallback
 from .dpo_config import DPOConfig
 from .utils import (
-    _ChunkedLogProbFunction,
+    add_fused_lm_head,
     create_model_from_path,
     disable_dropout_in_model,
     flush_left,
     get_config_model_id,
     global_then_local_main_first,
     hash_module,
-    maybe_gather_lm_head_ctx,
+    model_accepts_images,
     pad,
-    selective_log_softmax,
-    selective_log_softmax_and_entropy,
     use_adapter,
 )
 
 
+# peft<0.22 remaps MoE LoRA `target_modules` only for Mixtral and models mapped to it or to Qwen2-MoE (#8427)
+if Version(transformers.__version__) >= Version("5.0.0"):
+    from transformers.conversion_mapping import _MODEL_TO_CONVERSION_PATTERN
+
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
+    from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
     from peft.tuners.tuners_utils import BaseTunerLayer
 
 
 logger = get_logger(__name__)
-
-
-_CHUNKED_LOGPROB_CHUNK_SIZE = 32768
 
 
 @dataclass
@@ -302,11 +302,6 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
     return_tensors: str = "pt"
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        if self.pad_to_multiple_of is not None:
-            raise NotImplementedError(
-                "Padding to a multiple of a value is not yet implemented for vision-language modeling and "
-                "prompt-completion data."
-            )
         if "image" in examples[0]:
             for example in examples:
                 example["images"] = [example.pop("image")]
@@ -396,6 +391,38 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
             if "mm_token_type_ids" in processed_prompts:
                 mm_token_type_ids = mm_token_type_ids[:, : self.max_length]
 
+        # Pad to a multiple of `pad_to_multiple_of` if necessary
+        if self.pad_to_multiple_of is not None:
+            input_ids = pad(
+                list(input_ids),
+                padding_value=self.processor.tokenizer.pad_token_id,
+                padding_side="right",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
+            attention_mask = pad(
+                list(attention_mask), padding_value=0, padding_side="right", pad_to_multiple_of=self.pad_to_multiple_of
+            )
+            completion_mask = pad(
+                list(completion_mask),
+                padding_value=0,
+                padding_side="right",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
+            if "token_type_ids" in processed_prompts:
+                token_type_ids = pad(
+                    list(token_type_ids),
+                    padding_value=0,
+                    padding_side="right",
+                    pad_to_multiple_of=self.pad_to_multiple_of,
+                )
+            if "mm_token_type_ids" in processed_prompts:
+                mm_token_type_ids = pad(
+                    list(mm_token_type_ids),
+                    padding_value=0,
+                    padding_side="right",
+                    pad_to_multiple_of=self.pad_to_multiple_of,
+                )
+
         # Build the output dictionary
         output = processed_prompts  # we take processed_prompts because it contains the images
         output["input_ids"] = input_ids
@@ -446,7 +473,7 @@ class DPOTrainer(_BaseTrainer):
         ref_model ([`~transformers.PreTrainedModel`], *optional*):
             Reference model used to compute the reference log probabilities.
 
-            - If provided, this model is used directly as the reference policy.
+            - If provided, this model is used directly as the reference policy. It cannot be a [`~peft.PeftModel`].
             - If `None`, the trainer will automatically use the initial policy corresponding to `model`, i.e. the model
               state before DPO training starts.
         args ([`DPOConfig`], *optional*):
@@ -467,7 +494,7 @@ class DPOTrainer(_BaseTrainer):
             When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. The padding side must be set to "left". If `None`, the
@@ -477,10 +504,11 @@ class DPOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function that will be used to compute metrics at evaluation. Must take a
             [`~transformers.EvalPrediction`] and return a dictionary string to metric values. When passing
-            [`SFTConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
+            [`DPOConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
             `compute_result` argument. This will be triggered after the last eval batch to signal that the function
             needs to calculate and return the global summary statistics rather than accumulating the batch-level
-            statistics.
+            statistics. The logits it receives are recomputed with an extra forward pass. This is deprecated and will
+            be removed in v2.0.0.
         callbacks (list of [`~transformers.TrainerCallback`], *optional*):
             List of callbacks to customize the training loop. Will add those to the list of default callbacks detailed
             in [here](https://huggingface.co/docs/transformers/main_classes/callback).
@@ -492,10 +520,12 @@ class DPOTrainer(_BaseTrainer):
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
     """
+
+    loss_is_scaled_for_ga = False
 
     _tag_names = ["trl", "dpo"]
     _name = "DPO"
@@ -596,10 +626,16 @@ class DPOTrainer(_BaseTrainer):
                 "`model` and `ref_model` cannot be the same object. In most cases you should omit `ref_model` and "
                 "we'll initialize it to a copy of `model` for you."
             )
+        if ref_model is not None and is_peft_model(ref_model):
+            raise ValueError(
+                "`ref_model` cannot be a `PeftModel`. To train with PEFT, pass the `PeftModel` as `model` and omit "
+                "`ref_model`."
+            )
 
         # Processing class
         if processing_class is None:
-            processing_class = AutoProcessor.from_pretrained(
+            processor_class = AutoProcessor if model_accepts_images(model) else AutoTokenizer
+            processing_class = processor_class.from_pretrained(
                 get_config_model_id(model.config), revision=model_revision, trust_remote_code=args.trust_remote_code
             )
 
@@ -653,6 +689,57 @@ class DPOTrainer(_BaseTrainer):
             get_peft_model_kwargs = {}
             if args.deepspeed_plugin is not None and args.deepspeed_plugin.zero_stage == 3 and not _is_quantized_model:
                 get_peft_model_kwargs["autocast_adapter_dtype"] = False
+            # With transformers v5, peft<0.19 doesn't apply `target_modules` to the fused MoE routed experts (#7765)
+            if (
+                isinstance(peft_config, LoraConfig)
+                and Version(transformers.__version__) >= Version("5.0.0")
+                and Version(peft.__version__) < Version("0.19.0")
+                and not peft_config.target_parameters
+                and (
+                    model.config.model_type == "mixtral"
+                    or _MODEL_TO_CONVERSION_PATTERN.get(model.config.model_type) in ("mixtral", "qwen2_moe")
+                )
+                and (
+                    peft_config.target_modules == "all-linear"
+                    or any(
+                        name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
+                        for name in peft_config.target_modules or []
+                    )
+                )
+            ):
+                raise ValueError(
+                    "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
+                    "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
+                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "https://github.com/huggingface/trl/issues/7765."
+                )
+            # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
+            if (
+                isinstance(peft_config, LoraConfig)
+                and Version(transformers.__version__) >= Version("5.0.0")
+                and Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0")
+                and (
+                    model.config.model_type == "mixtral"
+                    or _MODEL_TO_CONVERSION_PATTERN.get(model.config.model_type) in ("mixtral", "qwen2_moe")
+                )
+                and any(
+                    isinstance(module, torch.nn.Linear)
+                    and name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
+                    for name, module in model.named_modules()
+                )
+                and (
+                    peft_config.target_modules == "all-linear"
+                    or any(
+                        name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
+                        for name in peft_config.target_modules or []
+                    )
+                )
+            ):
+                logger.warning(
+                    "With transformers v5 and peft>=0.19.0,<0.22.0, LoRA `target_modules` skip the dense and shared "
+                    "expert layers of MoE models, so only the routed experts are trained. This is fixed on peft main, "
+                    "not yet released. See https://github.com/huggingface/trl/issues/7767."
+                )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
         elif is_peft_model(model) and ref_model is None:
@@ -661,12 +748,11 @@ class DPOTrainer(_BaseTrainer):
             # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
             # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
             # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config. `target_parameters`
-            # itself was only added in PEFT 0.17.0, so the version check is bounded on both sides.
+            # parameters, which holds here since the "ref" adapter reuses the "default" config.
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
-                and Version("0.17.0") <= Version(peft.__version__) < Version("0.20.0")
+                and Version(peft.__version__) < Version("0.20.0")
                 and default_config.target_parameters
             ):
                 logger.warning(
@@ -685,40 +771,58 @@ class DPOTrainer(_BaseTrainer):
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 
-        # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing. For more details, see
-        # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703.
-        # Can be removed once https://github.com/deepspeedai/DeepSpeed/pull/8130 is merged and released.
+        # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing before DeepSpeed 0.19.3. For more details, see
+        # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703 and
+        # https://github.com/deepspeedai/DeepSpeed/pull/8148.
+        # Can be removed once the minimum supported DeepSpeed version is 0.19.3.
         if (
             is_peft_model(model)
             and args.deepspeed_plugin is not None
             and args.deepspeed_plugin.zero_stage == 3
             and args.gradient_checkpointing
+            and Version(version("deepspeed")) < Version("0.19.3")
         ):
             args.gradient_checkpointing_kwargs = args.gradient_checkpointing_kwargs or {}
             use_reentrant = args.gradient_checkpointing_kwargs.get("use_reentrant")
             if use_reentrant is False:
                 logger.warning(
                     "You are using PEFT with DeepSpeed ZeRO-3 and gradient checkpointing with `use_reentrant=False`. "
-                    "`use_reentrant` is forced to `True` in this configuration to ensure correct training. To remove "
-                    "this warning, unset `use_reentrant` in `gradient_checkpointing_kwargs` or set it to `True`."
+                    "`use_reentrant` is forced to `True` in this configuration to ensure correct training with "
+                    "DeepSpeed < 0.19.3. To remove this warning, upgrade DeepSpeed to 0.19.3 or later, unset "
+                    "`use_reentrant` in `gradient_checkpointing_kwargs`, or set it to `True`."
                 )
             args.gradient_checkpointing_kwargs["use_reentrant"] = True
+            # transformers 5.23 renamed `gradient_checkpointing_kwargs` to `activation_checkpointing_kwargs` and the
+            # Trainer reads the new name; the old one is only a mirror resolved in `TrainingArguments.__post_init__`
+            if Version(transformers.__version__) >= Version("5.23.0"):
+                args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer normally
-        # handles this, but a bug currently prevents it; see https://github.com/huggingface/transformers/issues/42489
-        if is_peft_model(model) and args.gradient_checkpointing:
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if (
+            is_peft_model(model)
+            and args.gradient_checkpointing
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
+        ):
             model.enable_input_require_grads()
 
-        # When using QLoRA, the PEFT adapter weights are converted to bf16 to follow the recommendations from the
-        # original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be done by
-        # passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
         # quantized models. See: https://github.com/huggingface/peft/issues/2889
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
         # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
         # represent, silently freezing it, see #7268.
-        if _is_quantized_model:
+        if _is_quantized_model and args.bf16:
             for name, param in model.named_parameters():
                 if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
+
+        # cuDNN SDPA (H100, B200) caches a graph per input shape: padding bounds them (#8439)
+        if args.pad_to_multiple_of == "auto":
+            args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
 
         # Data collator
         self.padding_free = args.padding_free
@@ -736,6 +840,16 @@ class DPOTrainer(_BaseTrainer):
                 "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
+        # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
+        # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
+        # this by default without gradient checkpointing, which TRL turns on by default
+        # (huggingface/transformers#49443). Reentrant checkpointing fails with it, so it stays off there.
+        if (
+            self._is_vlm
+            and args.ddp_find_unused_parameters is None
+            and not (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+        ):
+            args.ddp_find_unused_parameters = True
         if self._is_vision_dataset and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
                 "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
@@ -749,6 +863,23 @@ class DPOTrainer(_BaseTrainer):
                 "models, all data processing is performed on the fly rather than upfront, and running a full "
                 "forward pass of the reference model over the entire dataset is not supported for large "
                 "multimodal models. Set `precompute_ref_log_probs=False`."
+            )
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        if (
+            self._is_vision_dataset
+            and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of "
+                f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
+                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
             )
         if data_collator is None:
             # Get the pad token: if not provided, use the one from the processing class or the eos token
@@ -789,7 +920,17 @@ class DPOTrainer(_BaseTrainer):
         self.f_alpha_divergence_coef = args.f_alpha_divergence_coef
         # The f-DPO reparameterization leaves a β·log Z(x) term that only cancels in the chosen-rejected reward
         # difference, so the other losses have no valid f-divergence generalization.
-        f_divergence_loss_types = {"sigmoid", "sigmoid_norm", "hinge", "ipo", "exo_pair", "robust", "discopop", "sft"}
+        f_divergence_loss_types = {
+            "sigmoid",
+            "sigmoid_norm",
+            "hinge",
+            "ipo",
+            "exo_pair",
+            "robust",
+            "discopop",
+            "sft",
+            "udpo",
+        }
         if self.f_divergence_type != "reverse_kl" and not set(self.loss_types) <= f_divergence_loss_types:
             raise ValueError(
                 f"`f_divergence_type='{self.f_divergence_type}'` is only supported for the following loss types: "
@@ -808,59 +949,27 @@ class DPOTrainer(_BaseTrainer):
                 "The `label_smoothing` parameter should lie in [0.0, 0.5) for the 'robust' loss. You provided "
                 f"{self.label_smoothing}."
             )
+        if "udpo" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
+            # With ε >= 0.5, a = ε / (1 - ε) >= 1 and the UDPO loss no longer prefers the chosen completions
+            raise ValueError(
+                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the 'udpo' loss, as it is the probability "
+                f"ε that a preference label is flipped. You provided {self.label_smoothing}. To use the parameter a "
+                "of the UDPO paper, set `label_smoothing=a / (1 + a)`."
+            )
         if "exo_pair" in self.loss_types and self.label_smoothing == 0.0:
             raise ValueError(
                 "Label smoothing must be greater than 0.0 when using 'exo_pair' loss. The EXO paper recommends a "
                 "value of 1e-3."
             )
 
-        # Chunked log-probability path
-        self.use_liger_kernel = args.use_liger_kernel
-        if self.use_liger_kernel:
-            if not is_liger_kernel_available():
-                raise ImportError(
-                    "You set `use_liger_kernel=True` but the liger kernel is not available. "
-                    "Please install liger-kernel first: `pip install liger-kernel`"
-                )
-            if self.use_weighting:
-                raise ValueError(
-                    "`use_liger_kernel=True` is incompatible with `use_weighting=True`. WPO weighting requires a "
-                    "second full-vocabulary statistic that the chunked log-probability path does not compute."
-                )
-            if compute_metrics is not None:
-                raise ValueError(
-                    "`compute_metrics` is not supported with `use_liger_kernel=True`. It needs the logits from the "
-                    "forward pass, and the chunked log-probability path does not materialize them."
-                )
-            if is_peft_model(model):
-                # The chunked projection multiplies the hidden states by `lm_head.weight` directly. When the LM head
-                # is targeted by a PEFT adapter (`"lm_head"` in `target_modules`), `lm_head.weight` is the frozen base
-                # weight and the trainable adapter parameters live in separate submodules that Liger never sees. The
-                # head adapter would silently receive no gradient, so the model trains as if `lm_head` were frozen.
-                # Fail loudly rather than train a silently-frozen head.
-                output_embeddings = model.get_output_embeddings()
-                if isinstance(output_embeddings, BaseTunerLayer):
-                    raise ValueError(
-                        "`use_liger_kernel=True` is incompatible with applying a PEFT adapter to `lm_head`. The "
-                        "chunked projection reads `lm_head.weight` directly, so the adapter on the head is ignored and "
-                        "never trained. Either remove `'lm_head'` from your `target_modules`, or set "
-                        "`use_liger_kernel=False`."
-                    )
-                # Prompt-learning methods (PromptTuning, PrefixTuning, P-Tuning) inject virtual tokens via
-                # `PeftModel.forward()`. The chunked path bypasses `PeftModel.forward()` by calling the backbone
-                # directly, so virtual tokens are never prepended and the loss is computed on the wrong sequence.
-                # Fail loudly rather than train on a silently corrupted input.
-                if any(isinstance(cfg, PromptLearningConfig) for cfg in model.peft_config.values()):
-                    raise ValueError(
-                        "`use_liger_kernel=True` is incompatible with prompt-learning PEFT methods (PromptTuning, "
-                        "PrefixTuning, P-Tuning). The chunked path bypasses `PeftModel.forward()` by calling the "
-                        "backbone directly, so virtual tokens are never prepended and the loss is computed on the "
-                        "wrong sequence. Use a weight-based adapter such as LoRA instead, or set "
-                        "`use_liger_kernel=False`."
-                    )
-            # Redirect the model.module forward to the model forward to ensure pre-forward hooks are called, so that
-            # under ZeRO-3 the parameter coordinator gathers/reduces `lm_head.weight` around the chunked projection.
-            self._forward_redirection = _ForwardRedirection()
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
         # Dataset
         # Skip dataset preparation if it's a VLM, where preprocessing (e.g., image-to-pixel conversion) is too costly
@@ -924,12 +1033,6 @@ class DPOTrainer(_BaseTrainer):
                 f"that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
-        if self.aux_loss_enabled and self.use_liger_kernel:
-            raise ValueError(
-                "The chunked DPO path does not support the Mixture-of-Experts load-balancing auxiliary loss, because "
-                "it bypasses the wrapper that computes it. Either set `router_aux_loss_coef` to `0.0` "
-                "to disable the auxiliary loss, or set `use_liger_kernel` to False."
-            )
 
         # Reference model
         if ref_model is None:
@@ -947,6 +1050,9 @@ class DPOTrainer(_BaseTrainer):
                 if self.args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                     ref_model_init_kwargs["device_map"] = None
                 ref_model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
+                # A policy passed as an instance wasn't loaded from `model_init_kwargs`, so build the reference like it
+                ref_model_init_kwargs.setdefault("dtype", self.model.dtype)
+                ref_model_init_kwargs.setdefault("attn_implementation", self.model.config._attn_implementation)
                 ref_model_path = get_config_model_id(self.model.config)
                 self.ref_model = create_model_from_path(ref_model_path, **ref_model_init_kwargs)
         else:
@@ -958,22 +1064,44 @@ class DPOTrainer(_BaseTrainer):
             if self.ref_model is not None:
                 disable_dropout_in_model(self.ref_model)
 
+        # Liger's fused linear cross-entropy replaces `model.forward` when training starts, which would drop the fused
+        # LM head, so only its layer kernels are applied
+        if args.use_liger_kernel:
+            warnings.warn(
+                "`use_liger_kernel=True` is deprecated and will be removed in v2.0.0. Use the Hub kernels instead, "
+                'with `model_init_kwargs={"use_kernels": True}`.',
+                FutureWarning,
+                stacklevel=2,
+            )
+            liger_kernel_config = args.liger_kernel_config or {}
+            if liger_kernel_config.get("fused_linear_cross_entropy"):
+                raise ValueError(
+                    '`liger_kernel_config={"fused_linear_cross_entropy": True}` is not supported: it replaces the '
+                    "model's forward, which this trainer patches with a fused LM head."
+                )
+            args.liger_kernel_config = {**liger_kernel_config, "fused_linear_cross_entropy": False}
+
+        # Compute the per-token log-probabilities in chunks, without materializing the full logits
+        # `mean_logits` and `is_top1` feed the `logits/*` and `mean_token_accuracy` metrics, `log_sum_sq_probs` the WPO
+        # weights
+        outputs = ("log_probs", "entropy", "mean_logits", "is_top1")
+        if self.use_weighting:
+            outputs += ("log_sum_sq_probs",)
+        add_fused_lm_head(self.model.get_base_model() if is_peft_model(self.model) else self.model, outputs=outputs)
+        if self.ref_model is not None:
+            add_fused_lm_head(self.ref_model)
+
         # Initialize the metrics
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
         self._total_train_tokens = 0
 
         # Tensor parallel ranks are given the same batch, so a token count gathered across all processes repeats
         # every token once per rank in the group. Context and sequence parallelism shard the batch before the loss is
-        # computed, so they need no such correction. `ParallelismConfig.tp_size` requires accelerate 1.10.0.
-        if Version(accelerate.__version__) >= Version("1.10.0") and self.accelerator.parallelism_config is not None:
+        # computed, so they need no such correction.
+        if self.accelerator.parallelism_config is not None:
             self._tp_size = self.accelerator.parallelism_config.tp_size
         else:
             self._tp_size = 1
-
-        # Gradient accumulation requires scaled loss. Normally, loss scaling in the parent class depends on whether the
-        # model accepts loss-related kwargs. Since we compute our own loss, this check is irrelevant. We set
-        # self.model_accepts_loss_kwargs to False to enable scaling.
-        self.model_accepts_loss_kwargs = False
 
         # Add tags to the model
         self.model.add_model_tags(self._tag_names)
@@ -1077,6 +1205,7 @@ class DPOTrainer(_BaseTrainer):
             def tokenize_fn(example, processing_class):
                 tools = example.get("tools")
                 tools = json.loads(tools) if isinstance(tools, str) else tools
+                tools = tools or None  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
                 apply_chat_template_kwargs = {"tools": tools, **example.get("chat_template_kwargs", {})}
                 output = {}
                 if is_conversational(example):
@@ -1242,84 +1371,13 @@ class DPOTrainer(_BaseTrainer):
 
         return concatenate_datasets([dataset, Dataset.from_file(cache_file)], axis=1)
 
-    def _get_per_token_logps_and_entropies(self, model, model_kwargs, input_ids, completion_mask):
-        """Compute selected-token log probabilities without materializing the full logits tensor."""
-        model = self.accelerator.unwrap_model(model)
-        inner_model = model.base_model.model if is_peft_model(model) else model
-        if self._is_vlm and Version(transformers.__version__) < Version("5.0.0"):
-            backbone = inner_model.model
-        else:
-            backbone = inner_model.base_model
-
-        with self.accelerator.autocast():
-            outputs = backbone(**model_kwargs)
-        hidden_states = outputs.last_hidden_state[:, :-1]
-        labels = input_ids[:, 1:]
-        mask = completion_mask[:, 1:].bool()
-        hidden_states = hidden_states[mask]
-        labels = labels[mask]
-
-        lm_head = inner_model.get_output_embeddings()
-        text_config = inner_model.config.get_text_config()
-        final_logit_softcapping = getattr(text_config, "final_logit_softcapping", None)
-        # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real 0.0 is
-        # kept as-is. Muse Glimmer applies the same pre-softcap multiplier as `output_multiplier`.
-        logit_scale = getattr(text_config, "logit_scale", None)
-        if logit_scale is None:
-            logit_scale = getattr(text_config, "output_multiplier", None)
-        # Falcon-H1 multiplies the logits by `lm_head_multiplier`. Granite and MiniCPM3 divide them by
-        # `logits_scaling`, while HyperCLOVA X multiplies them by it.
-        if logit_scale is None:
-            logit_scale = getattr(text_config, "lm_head_multiplier", None)
-        if logit_scale is None and getattr(text_config, "logits_scaling", None) is not None:
-            logits_scaling = text_config.logits_scaling
-            logit_scale = logits_scaling if text_config.model_type == "hyperclovax" else 1 / logits_scaling
-        logit_scale = 1.0 if logit_scale is None else logit_scale
-
-        lm_head_weight = lm_head.weight
-        lm_head_bias = lm_head.bias
-        # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
-        # head once before splitting tokens so every projection uses compatible tensor types.
-        if isinstance(lm_head_weight, torch.distributed.tensor.DTensor):
-            lm_head_weight = lm_head_weight.full_tensor()
-            if lm_head_bias is not None:
-                lm_head_bias = lm_head_bias.full_tensor()
-
-        with self.accelerator.autocast(), maybe_gather_lm_head_ctx(lm_head_weight, lm_head_bias):
-            logps, entropies = _ChunkedLogProbFunction.apply(
-                hidden_states,
-                lm_head_weight,
-                lm_head_bias,
-                labels,
-                1.0,
-                _CHUNKED_LOGPROB_CHUNK_SIZE,
-                final_logit_softcapping,
-                logit_scale,
-            )
-
-        per_token_logps = logps.new_zeros(mask.shape).masked_scatter(mask, logps)
-        per_token_entropies = entropies.new_zeros(mask.shape).masked_scatter(mask, entropies)
-        return per_token_logps, per_token_entropies, outputs
-
     def compute_ref_log_probs(self, model, inputs):
         """Computes reference log probabilities for a single padded batch."""
-        if self.use_liger_kernel:
-            # Precomputation runs outside `compute_loss`, so a distributed wrapper has not yet armed the hooks that
-            # gather the backbone parameters read by the chunked forward.
-            unwrapped_model = self.accelerator.unwrap_model(model)
-            # FSDP2 modifies the model in place, so unwrapping preserves object identity even though its root forward
-            # still has to run to distribute inputs and materialize parameters.
-            if self.is_fsdp_enabled or model is not unwrapped_model:
-                return self._forward_redirection(
-                    model, unwrapped_model, self._compute_ref_log_probs, unwrapped_model, inputs
-                )
-        return self._compute_ref_log_probs(model, inputs)
-
-    def _compute_ref_log_probs(self, model, inputs):
         device = self.accelerator.device
         _non_model_keys = {"completion_mask", "ref_chosen_logps", "ref_rejected_logps"}
         model_kwargs = {k: v for k, v in inputs.items() if k not in _non_model_keys}
         model_kwargs["use_cache"] = False
+        labels = inputs["input_ids"].masked_fill(inputs["completion_mask"] == 0, -100)
 
         adapter_context = contextlib.nullcontext()
         if self.ref_model is None and is_peft_model(self.model):
@@ -1332,19 +1390,13 @@ class DPOTrainer(_BaseTrainer):
             torch.no_grad(),
             disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs),
             adapter_context,
+            self.accelerator.autocast(),
         ):
-            if self.use_liger_kernel:
-                ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
-                    model, model_kwargs, inputs["input_ids"], inputs["completion_mask"]
-                )
-            else:
-                ref_outputs = model(**model_kwargs)
-                ref_shift_logits = ref_outputs.logits[..., :-1, :]
-                ref_per_token_logps = selective_log_softmax(
-                    ref_shift_logits, inputs["input_ids"][..., 1:], row_mask=inputs["completion_mask"][..., 1:]
-                )
+            ref_per_token_logps = model(**model_kwargs, labels=labels, fused_lm_head=True).log_probs
 
         shift_completion_mask = inputs["completion_mask"][..., 1:]
+        # Prompt-learning PEFT prepends virtual tokens to the outputs; keep the positions of the real tokens
+        ref_per_token_logps = ref_per_token_logps[:, -shift_completion_mask.size(1) :]
         if self.ld_alpha is None:
             ref_logps = ref_per_token_logps.sum(dim=1)
         else:
@@ -1362,11 +1414,6 @@ class DPOTrainer(_BaseTrainer):
         return ref_logps.chunk(2, dim=0)
 
     def _compute_loss(self, model, inputs, return_outputs):
-        if return_outputs and self.use_liger_kernel:
-            raise RuntimeError(
-                "return_outputs=True is not supported with the chunked DPO path because it does not materialize "
-                "logits."
-            )
         mode = "train" if self.model.training else "eval"
         device = self.accelerator.device
 
@@ -1377,20 +1424,13 @@ class DPOTrainer(_BaseTrainer):
         # as a forward kwarg (not from the model config), so it must be passed here.
         if self.aux_loss_enabled:
             model_kwargs["output_router_logits"] = True
-        input_ids = inputs["input_ids"]
         completion_mask = inputs["completion_mask"]
-        shift_labels = input_ids[..., 1:]
         shift_completion_mask = completion_mask[..., 1:]
-        if self.use_liger_kernel:
-            per_token_logps, per_token_entropies, outputs = self._get_per_token_logps_and_entropies(
-                model, model_kwargs, input_ids, completion_mask
-            )
-        else:
-            outputs = model(**model_kwargs)
-            shift_logits = outputs.logits[..., :-1, :]
-            per_token_logps, per_token_entropies = selective_log_softmax_and_entropy(
-                shift_logits, shift_labels, entropy_requires_grad=False, row_mask=shift_completion_mask
-            )
+        labels = inputs["input_ids"].masked_fill(completion_mask == 0, -100)
+        outputs = model(**model_kwargs, labels=labels, fused_lm_head=True)
+        # Prompt-learning PEFT prepends virtual tokens to the outputs; keep the positions of the real tokens
+        seq_len = shift_completion_mask.size(1)
+        per_token_logps = outputs.log_probs[:, -seq_len:]
         if self.ld_alpha is None:
             logps = per_token_logps.sum(dim=1)  # sum over sequence length
         else:
@@ -1420,41 +1460,14 @@ class DPOTrainer(_BaseTrainer):
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
                     # - New adapter: disabling adapters yields the base model.
                     # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
-                    model = self.accelerator.unwrap_model(model)
-                    with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
-                        if self.use_liger_kernel:
-                            ref_per_token_logps, _, ref_outputs = self._get_per_token_logps_and_entropies(
-                                self.model, ref_model_kwargs, input_ids, completion_mask
-                            )
-                        else:
-                            ref_outputs = self.model(**ref_model_kwargs)
+                    ref_model_unwrapped = self.accelerator.unwrap_model(self.model)
+                    with use_adapter(
+                        ref_model_unwrapped, adapter_name="ref" if "ref" in ref_model_unwrapped.peft_config else None
+                    ):
+                        ref_outputs = self.model(**ref_model_kwargs, labels=labels, fused_lm_head=True)
                 else:
-                    if self.use_liger_kernel:
-                        ref_model_unwrapped = self.accelerator.unwrap_model(self.ref_model)
-                        if self.is_fsdp_enabled:
-                            # The reference model has its own FSDP wrapper. Route the direct-backbone pass through that
-                            # wrapper so FSDP2 distributes the inputs and materializes its sharded parameters.
-                            ref_per_token_logps, _, ref_outputs = self._forward_redirection(
-                                self.ref_model,
-                                ref_model_unwrapped,
-                                self._get_per_token_logps_and_entropies,
-                                ref_model_unwrapped,
-                                ref_model_kwargs,
-                                input_ids,
-                                completion_mask,
-                            )
-                        else:
-                            ref_per_token_logps, _, ref_outputs = self._get_per_token_logps_and_entropies(
-                                self.ref_model, ref_model_kwargs, input_ids, completion_mask
-                            )
-                    else:
-                        ref_outputs = self.ref_model(**ref_model_kwargs)
-
-            if not self.use_liger_kernel:
-                ref_shift_logits = ref_outputs.logits[..., :-1, :]
-                ref_per_token_logps = selective_log_softmax(
-                    ref_shift_logits, shift_labels, row_mask=shift_completion_mask
-                )
+                    ref_outputs = self.ref_model(**ref_model_kwargs, labels=labels, fused_lm_head=True)
+            ref_per_token_logps = ref_outputs.log_probs[:, -seq_len:]
             if self.ld_alpha is None:
                 ref_logps = ref_per_token_logps.sum(dim=1)  # sum over sequence length
             else:
@@ -1612,15 +1625,9 @@ class DPOTrainer(_BaseTrainer):
 
             elif loss_type == "sft":
                 chosen_mask, _ = shift_completion_mask.chunk(2, dim=0)
-                if self.use_liger_kernel:
-                    chosen_per_token_logps, _ = per_token_logps.chunk(2, dim=0)
-                    batch_loss = -chosen_per_token_logps[chosen_mask.bool()].mean()
-                    batch_size = chosen_per_token_logps.size(0)
-                else:
-                    chosen_logits, _ = shift_logits.chunk(2, dim=0)
-                    chosen_labels, _ = shift_labels.chunk(2, dim=0)
-                    batch_loss = F.cross_entropy(chosen_logits[chosen_mask.bool()], chosen_labels[chosen_mask.bool()])
-                    batch_size = chosen_logits.size(0)
+                chosen_per_token_logps, _ = per_token_logps.chunk(2, dim=0)
+                batch_loss = -chosen_per_token_logps[chosen_mask.bool()].mean()
+                batch_size = chosen_per_token_logps.size(0)
                 # Implementation convenience: expand the scalar SFT loss to a per-sequence tensor so it matches the
                 # shape of other losses; only the mean is used, so this is a no-op numerically.
                 per_sequence_loss = batch_loss.expand(batch_size)
@@ -1632,25 +1639,34 @@ class DPOTrainer(_BaseTrainer):
                 delta = chosen_avg_score - rejected_avg_score
                 per_sequence_loss = -F.logsigmoid(self.beta * delta)
 
+            elif loss_type == "udpo":
+                # Normalized UDPO loss, α-UDPO in the paper (https://huggingface.co/papers/2607.03248, Eq. 14 scaled
+                # by α): -α·log((e^z + a) / (e^z + 1)), where a = ε / (1 - ε), ε = label_smoothing is the assumed
+                # probability that a label is flipped, and α = (1 + √a) / (1 - √a) keeps the maximum gradient
+                # magnitude at 1, as for "sigmoid". The log is computed in log space as log(σ(z) + a·σ(-z)) for
+                # numerical stability; ε = 0 recovers "sigmoid".
+                a = torch.tensor(self.label_smoothing / (1 - self.label_smoothing), device=device)
+                alpha = (1 + torch.sqrt(a)) / (1 - torch.sqrt(a))
+                logits = self.beta * delta_score
+                log_prob = torch.logaddexp(F.logsigmoid(logits), torch.log(a) + F.logsigmoid(-logits))
+                per_sequence_loss = -alpha * log_prob
+
             else:
                 raise ValueError(
                     f"Unknown loss type: {loss_type}. Should be one of ['sigmoid', 'hinge', 'ipo', 'exo_pair', "
                     "'nca_pair', 'robust', 'bco_pair', 'sppo_hard', 'aot', 'aot_unpaired', 'apo_zero', 'apo_down', "
-                    "'discopop', 'sft', 'sigmoid_norm']"
+                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']"
                 )
 
             if self.use_weighting:
                 # Eq (2) of the WPO paper: https://huggingface.co/papers/2406.11827
                 completion_lengths = shift_completion_mask.sum(dim=1).clamp_min(1)
                 with torch.no_grad():
-                    lse1 = torch.logsumexp(shift_logits, dim=-1)
-                    lse2 = torch.logsumexp(2.0 * shift_logits, dim=-1)
-                    log_denom = lse2 - 2.0 * lse1
-                    aligned_logps = (per_token_logps - log_denom) * shift_completion_mask
+                    aligned_logps = (per_token_logps - outputs.log_sum_sq_probs[:, -seq_len:]) * shift_completion_mask
                 mean_logps = aligned_logps.sum(dim=1) / completion_lengths
                 weights = torch.exp(mean_logps)
                 chosen_weights, rejected_weights = weights.chunk(2, dim=0)
-                per_sequence_loss *= chosen_weights * rejected_weights
+                per_sequence_loss = per_sequence_loss * (chosen_weights * rejected_weights)
 
             loss += per_sequence_loss.mean() * loss_weight
 
@@ -1661,10 +1677,7 @@ class DPOTrainer(_BaseTrainer):
 
         # Log the metrics
         # Entropy
-        if self.use_liger_kernel:
-            per_token_entropy = per_token_entropies.detach()
-        else:
-            per_token_entropy = per_token_entropies
+        per_token_entropy = outputs.entropy[:, -seq_len:].detach()
         mask = shift_completion_mask
         entropy_sum = (per_token_entropy * mask).sum()
         total_tokens = mask.sum()
@@ -1681,35 +1694,32 @@ class DPOTrainer(_BaseTrainer):
             self._total_train_tokens += num_tokens_in_batch // self._tp_size
         self._metrics[mode]["num_tokens"] = [self._total_train_tokens]
 
-        if not self.use_liger_kernel:
-            # Average logits for chosen and rejected completions
-            chosen_logits, rejected_logits = shift_logits.detach().chunk(2, dim=0)
-            chosen_mask, rejected_mask = shift_completion_mask.chunk(2, dim=0)
-            total_chosen_logits = chosen_logits[chosen_mask.bool()].mean(-1).sum()
-            total_chosen_tokens = chosen_mask.sum()
-            total_rejected_logits = rejected_logits[rejected_mask.bool()].mean(-1).sum()
-            total_rejected_tokens = rejected_mask.sum()
-            total_chosen_logits = self.accelerator.gather_for_metrics(total_chosen_logits).sum().item()
-            total_chosen_tokens = self.accelerator.gather_for_metrics(total_chosen_tokens).sum().item()
-            total_rejected_logits = self.accelerator.gather_for_metrics(total_rejected_logits).sum().item()
-            total_rejected_tokens = self.accelerator.gather_for_metrics(total_rejected_tokens).sum().item()
-            avg_chosen_logits = total_chosen_logits / total_chosen_tokens if total_chosen_tokens > 0 else 0.0
-            avg_rejected_logits = total_rejected_logits / total_rejected_tokens if total_rejected_tokens > 0 else 0.0
-            self._metrics[mode]["logits/chosen"].append(avg_chosen_logits)
-            self._metrics[mode]["logits/rejected"].append(avg_rejected_logits)
+        # Average logits for chosen and rejected completions
+        chosen_mean_logits, rejected_mean_logits = outputs.mean_logits[:, -seq_len:].chunk(2, dim=0)
+        chosen_mask, rejected_mask = shift_completion_mask.chunk(2, dim=0)
+        total_chosen_logits = chosen_mean_logits[chosen_mask.bool()].sum()
+        total_chosen_tokens = chosen_mask.sum()
+        total_rejected_logits = rejected_mean_logits[rejected_mask.bool()].sum()
+        total_rejected_tokens = rejected_mask.sum()
+        total_chosen_logits = self.accelerator.gather_for_metrics(total_chosen_logits).sum().item()
+        total_chosen_tokens = self.accelerator.gather_for_metrics(total_chosen_tokens).sum().item()
+        total_rejected_logits = self.accelerator.gather_for_metrics(total_rejected_logits).sum().item()
+        total_rejected_tokens = self.accelerator.gather_for_metrics(total_rejected_tokens).sum().item()
+        avg_chosen_logits = total_chosen_logits / total_chosen_tokens if total_chosen_tokens > 0 else 0.0
+        avg_rejected_logits = total_rejected_logits / total_rejected_tokens if total_rejected_tokens > 0 else 0.0
+        self._metrics[mode]["logits/chosen"].append(avg_chosen_logits)
+        self._metrics[mode]["logits/rejected"].append(avg_rejected_logits)
 
-            # Token accuracy for the chosen completions
-            predictions = chosen_logits.argmax(dim=-1)
-            chosen_mask = shift_completion_mask[: len(shift_completion_mask) // 2].bool()
-            chosen_labels = shift_labels[: len(shift_labels) // 2]
-            correct_predictions = (predictions == chosen_labels) & chosen_mask
-            total_tokens = chosen_mask.sum()
-            correct_tokens = correct_predictions.sum()
-            correct_tokens = self.accelerator.gather_for_metrics(correct_tokens)
-            total_tokens = self.accelerator.gather_for_metrics(total_tokens)
-            total_sum = total_tokens.sum()
-            accuracy = (correct_tokens.sum() / total_sum).item() if total_sum > 0 else 0.0
-            self._metrics[mode]["mean_token_accuracy"].append(accuracy)
+        # Token accuracy for the chosen completions
+        chosen_is_top1, _ = outputs.is_top1[:, -seq_len:].chunk(2, dim=0)
+        correct_predictions = chosen_is_top1 & chosen_mask.bool()
+        total_tokens = chosen_mask.sum()
+        correct_tokens = correct_predictions.sum()
+        correct_tokens = self.accelerator.gather_for_metrics(correct_tokens)
+        total_tokens = self.accelerator.gather_for_metrics(total_tokens)
+        total_sum = total_tokens.sum()
+        accuracy = (correct_tokens.sum() / total_sum).item() if total_sum > 0 else 0.0
+        self._metrics[mode]["mean_token_accuracy"].append(accuracy)
 
         # Rewards for chosen and rejected completions
         chosen_rewards = self.beta * chosen_logratios.detach()
@@ -1733,6 +1743,15 @@ class DPOTrainer(_BaseTrainer):
         self._metrics[mode]["logps/chosen"].append(self.accelerator.gather(chosen_logps).mean().item())
         self._metrics[mode]["logps/rejected"].append(self.accelerator.gather(rejected_logps).mean().item())
 
+        if return_outputs:
+            warnings.warn(
+                "`return_outputs=True`, and the logits it passes to `compute_metrics`, are deprecated and will be removed "
+                "in v2.0.0. The fused LM head does not build the logits, so they are recomputed with an extra forward pass.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            with torch.no_grad():
+                outputs = model(**model_kwargs)
         return (loss, outputs) if return_outputs else loss
 
     def evaluate(
@@ -1805,17 +1824,6 @@ class DPOTrainer(_BaseTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         try:
-            if self.use_liger_kernel:
-                # The chunked projection reads `lm_head.weight` directly, bypassing the module, so the loss has to
-                # run inside the wrapper's forward via `_forward_redirection`: that is what gathers sharded
-                # parameters under ZeRO-3 and FSDP, and what arms DDP's gradient reducer. FSDP2 shards in place, so
-                # unwrapping preserves object identity and needs its own check.
-                unwrapped_model = self.accelerator.unwrap_model(model)
-                if self.is_fsdp_enabled or model is not unwrapped_model:
-                    return self._forward_redirection(
-                        model, unwrapped_model, self._compute_loss, unwrapped_model, inputs, return_outputs
-                    )
-                return self._compute_loss(unwrapped_model, inputs, return_outputs)
             return self._compute_loss(model, inputs, return_outputs)
         except ValueError as e:
             if "Image features and image tokens do not match" in str(e) and self.args.max_length is not None:
@@ -1848,7 +1856,7 @@ class DPOTrainer(_BaseTrainer):
         inputs = self._prepare_inputs(inputs)
         with torch.no_grad(), self.compute_loss_context_manager():
             if prediction_loss_only:
-                loss = self.compute_loss(model, inputs, return_outputs=False)  # logits aren't materialized with liger
+                loss = self.compute_loss(model, inputs, return_outputs=False)
                 logits, labels = None, None
             else:
                 loss, outputs = self.compute_loss(model, inputs, return_outputs=True)

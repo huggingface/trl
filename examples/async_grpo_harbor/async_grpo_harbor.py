@@ -14,10 +14,11 @@
 
 # /// script
 # dependencies = [
-#     "trl",
+#     "trl[kernels]",
 #     "trackio",
 #     "datasets",
-#     "openenv @ git+https://github.com/huggingface/OpenEnv.git@86a180ede21e044f7929b9a7783ad83aa67d83a3",
+#     "peft",
+#     "openenv==0.15.0",
 # ]
 # ///
 
@@ -52,7 +53,7 @@ Run (2 GPUs: vLLM on one, trainer on the other):
 
 ```sh
 # Terminal 1: serve the policy with token capture and weight updates.
-CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B \
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
     --host 0.0.0.0 --port 8000 \
     --enable-auto-tool-choice --tool-call-parser qwen3_xml \
     --reasoning-parser qwen3 \
@@ -69,23 +70,51 @@ CUDA_VISIBLE_DEVICES=1 python examples/async_grpo_harbor/async_grpo_harbor.py \
     --split <hf-dataset> \
     --max-steps 20
 ```
+
+To train a LoRA adapter instead, start the server with `--enable-lora` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`, so each
+weight sync publishes only the adapter. `--max-lora-rank` must be at least `--lora-r`, and `--max-loras` must hold the
+`--max-staleness + 1` adapter versions requests may still name, plus the one being loaded (6 for the default of 4):
+
+```sh
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
+    --host 0.0.0.0 --port 8000 \
+    --enable-auto-tool-choice --tool-call-parser qwen3_xml \
+    --reasoning-parser qwen3 \
+    --default-chat-template-kwargs '{"enable_thinking": false}' \
+    --logprobs-mode processed_logprobs \
+    --return-tokens-as-token-ids \
+    --weight-transfer-config '{"backend":"nccl"}' \
+    --enable-lora --max-lora-rank 32 --max-loras 6
+
+CUDA_VISIBLE_DEVICES=1 python examples/async_grpo_harbor/async_grpo_harbor.py \
+    --server http://localhost:8200 \
+    --vllm-url http://localhost:8000 \
+    --model Qwen/Qwen3.5-2B \
+    --split <hf-dataset> \
+    --lora-r 32 --learning-rate 1e-5 \
+    --max-steps 20
+```
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import pathlib
+import sys
 import uuid
 from functools import partial
 
 from datasets import Dataset
 from harbor_env.harness import HarborSessionFactory
-from transformers import AutoTokenizer
+from peft import LoraConfig
+from transformers import AutoTokenizer, TrainerCallback
+from transformers.trainer_callback import PrinterCallback
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
-from trl.experimental.async_grpo.openenv_harness import HarnessRolloutOutcome, HarnessRolloutWorker
+from trl import AsyncGRPOConfig
+from trl.experimental.async_grpo.openenv_harness import HarnessAsyncGRPOTrainer, HarnessRolloutOutcome
 
 
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -93,6 +122,17 @@ logger = logging.getLogger(__name__)
 
 W_TOOL_EFFICIENCY = 0.3
 TOOL_BUDGET = 15.0
+
+
+class StepLogCallback(TrainerCallback):
+    """Keep optimizer progress readable in non-interactive logs."""
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not state.is_world_process_zero or not logs or "loss" not in logs:
+            return
+        fields = ("loss", "grad_norm", "reward", "batch/trained_tokens_per_step", "frac_zero_std_groups")
+        metrics = " ".join(f"{key}={logs[key]:.4g}" for key in fields if logs.get(key) is not None)
+        print(f"step {state.global_step}/{state.max_steps} {metrics}", flush=True)
 
 
 def tool_efficiency(n_tool_calls: int | None) -> float | None:
@@ -137,7 +177,7 @@ def task_indices(spec: str) -> list[int] | None:
     if not spec:
         return None
     if spec.startswith("@"):
-        spec = pathlib.Path(spec[1:]).read_text()
+        spec = pathlib.Path(spec[1:]).read_text(encoding="utf-8")
     return [int(x) for x in spec.replace("\n", ",").split(",") if x.strip()]
 
 
@@ -153,9 +193,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-tasks", type=int, default=32)
     p.add_argument("--task-indices", default="", help="comma-separated indices, or @path to a file of them")
     p.add_argument("--num-generations", type=int, default=8)
-    p.add_argument("--max-inflight", type=int, default=8)
+    p.add_argument("--max-concurrent-rollouts", type=int, default=8)
     p.add_argument("--max-completion-length", type=int, default=1024)
     p.add_argument("--max-steps", type=int, default=20)
+    p.add_argument("--save-steps", type=int, default=50)
+    p.add_argument("--save-total-limit", type=int, default=3, help="checkpoints kept; 0 keeps every one")
     p.add_argument("--learning-rate", type=float, default=1e-6)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--max-staleness", type=int, default=4)
@@ -164,11 +206,62 @@ def parse_args() -> argparse.Namespace:
     # Bound model calls; rewritten histories can still produce multiple training rows.
     p.add_argument("--agent-step-limit", type=int, default=12)
     p.add_argument("--per-device-train-batch-size", type=int, default=1)
+    p.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    # 0 trains every weight. With LoRA, start vLLM with `--enable-lora` so syncs publish only the adapter.
+    p.add_argument("--lora-r", type=int, default=0)
+    p.add_argument("--lora-alpha", type=int, default=None, help="defaults to 2 * --lora-r")
+    p.add_argument("--lora-target-modules", default="all-linear", help="`all-linear`, or comma-separated names")
     p.add_argument("--output-dir", default=None)
     p.add_argument("--project", default="async-grpo-harbor")
-    p.add_argument("--trackio-space-id", default=None, help="host the trackio dashboard on a HF Space")
+    p.add_argument("--trackio-space-id", default=None, help="host the trackio dashboard on an HF Space")
     p.add_argument("--run-name", default=None)
     return p.parse_args()
+
+
+def check_task_images(split: str, rows: list[dict]) -> None:
+    import tomllib
+
+    from openenv.harbor.tasks import resolve_task_dirs
+
+    task_dirs = resolve_task_dirs(split)
+    for row in rows:
+        task_dir = task_dirs[row["task_index"]]
+        with (task_dir / "task.toml").open("rb") as config:
+            image = tomllib.load(config).get("environment", {}).get("docker_image")
+        if not image:
+            raise RuntimeError(
+                f"HF Sandbox task {task_dir.name!r} in {split!r} is missing [environment].docker_image in task.toml"
+            )
+
+
+def check_hf_sandbox_rollout(factory: HarborSessionFactory, row: dict) -> None:
+    task = f"{row['task_name']} (index {row['task_index']})"
+    print(f"Checking HF Sandbox rollout for {task} ...", flush=True)
+    session = factory.create(row["prompt"], seed=0)
+    try:
+        timed_out = False
+        try:
+            status = session.wait_for_completion()
+        except TimeoutError:
+            status = 0
+            timed_out = True
+        result = session.result
+        if result is None:
+            raise RuntimeError(f"HF Sandbox preflight failed for {task}: no rollout result")
+        timed_out = timed_out or getattr(result, "exception_type", None) == "AgentTimeoutError"
+        if (status and not timed_out) or result.reward is None or not math.isfinite(result.reward):
+            detail = result.error or " | ".join(result.findings)
+            detail = detail or (f"rollout exited with status {status}" if status else "no finite verifier reward")
+            raise RuntimeError(f"HF Sandbox preflight failed for {task}: {detail}")
+        if not result.trainable or result.n_trainable_tokens <= 0:
+            raise RuntimeError(f"HF Sandbox preflight failed for {task}: no trainable tokens")
+        try:
+            session.fetch_training_trace()
+        except ValueError as exc:
+            raise RuntimeError(f"HF Sandbox preflight failed for {task}: {exc}") from exc
+        print(f"HF Sandbox preflight passed: reward={result.reward:g}, tokens={result.n_trainable_tokens}", flush=True)
+    finally:
+        session.close()
 
 
 def main() -> None:
@@ -192,9 +285,18 @@ def main() -> None:
         num_tasks=args.n_tasks,
         indices=task_indices(args.task_indices),
     )
-    metadata_factory = factory()
+    metadata_factory = factory(sampling={"temperature": args.temperature})
     try:
-        dataset = Dataset.from_list(metadata_factory.prompt_rows())
+        rows = metadata_factory.prompt_rows()
+        if not rows:
+            raise RuntimeError(f"No training tasks selected from {args.split!r}")
+        if args.sandbox == "hf-sandbox":
+            from urllib.parse import urlparse
+
+            if urlparse(args.server).hostname in {"127.0.0.1", "localhost", "::1"}:
+                check_task_images(args.split, rows)
+            check_hf_sandbox_rollout(metadata_factory, rows[0])
+        dataset = Dataset.from_list(rows)
     finally:
         # The pinned OpenEnv factory has no public close method.
         if metadata_factory._env is not None:
@@ -202,18 +304,20 @@ def main() -> None:
 
     print(f"server    {args.server}")
     print(f"vllm      {args.vllm_url}   model {args.model}")
-    print(f"rollouts  {args.harness} on {args.sandbox}, {args.num_generations}x{args.max_inflight}")
+    print(f"rollouts  {args.harness} on {args.sandbox}, {args.num_generations}x{args.max_concurrent_rollouts}")
     print(f"tasks     {len(dataset)} from {args.split}")
     print(f"output    {output_dir}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
 
+    non_interactive = not sys.stdout.isatty()
     config = AsyncGRPOConfig(
         output_dir=output_dir,
         save_strategy="steps",
-        save_steps=50,
-        save_total_limit=3,
+        save_steps=args.save_steps,
+        save_total_limit=args.save_total_limit or None,
         per_device_train_batch_size=args.per_device_train_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
         num_generations=args.num_generations,
         max_completion_length=args.max_completion_length,
         max_steps=args.max_steps,
@@ -221,50 +325,49 @@ def main() -> None:
         temperature=args.temperature,
         top_p=1.0,
         top_k=-1,
+        chat_template_kwargs={"enable_thinking": False},
+        max_concurrent_rollouts=args.max_concurrent_rollouts,
         max_staleness=args.max_staleness,
         vllm_server_base_url=args.vllm_url,
         optim="adamw_torch",
         dtype="bfloat16",
         bf16=True,
-        gradient_checkpointing=True,
+        activation_checkpointing=True,
         # Support layers whose inputs are passed as keyword arguments.
-        gradient_checkpointing_kwargs={"use_reentrant": False},
+        activation_checkpointing_kwargs={"use_reentrant": False},
         report_to="trackio",
         project=args.project,
         trackio_space_id=args.trackio_space_id,
         run_name=run_name,
         log_completions=True,
+        num_completions_to_print=2,
         logging_steps=1,
+        disable_tqdm=non_interactive,
         seed=0,
     )
 
-    worker = HarnessRolloutWorker(
-        harness_session_factory=factory,
-        harness_adapter=None,
-        rollout_reward_fn=harbor_reward,
-        model_name=args.model,
-        dataset=dataset,
-        reward_funcs=[],  # the reward is the task's own verifier, via `rollout_reward_fn`
-        processing_class=tokenizer,
-        chat_template_kwargs={"enable_thinking": False},
-        num_generations=args.num_generations,
-        max_inflight_tasks=args.max_inflight,
-        vllm_server_url=args.vllm_url,
-        max_tokens=args.max_completion_length,
-        temperature=args.temperature,
-        top_p=1.0,
-        top_k=-1,
-        log_completions=True,
-        num_completions_to_print=2,
-    )
+    peft_config = None
+    if args.lora_r:
+        # PEFT reads `all-linear` only as a string, and anything else as module names
+        target_modules = args.lora_target_modules
+        if target_modules != "all-linear":
+            target_modules = target_modules.split(",")
+        peft_config = LoraConfig(
+            r=args.lora_r, lora_alpha=args.lora_alpha or 2 * args.lora_r, target_modules=target_modules
+        )
 
-    trainer = AsyncGRPOTrainer(
+    trainer = HarnessAsyncGRPOTrainer(
         model=args.model,
+        harness_session_factory=factory,
         args=config,
         train_dataset=dataset,
         processing_class=tokenizer,
-        rollout_worker=worker,
+        rollout_reward_fn=harbor_reward,
+        peft_config=peft_config,
     )
+    if non_interactive:
+        trainer.remove_callback(PrinterCallback)
+        trainer.add_callback(StepLogCallback())
     trainer.train()
     trainer.save_model()
 

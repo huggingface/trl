@@ -480,7 +480,7 @@ class IWOPDConfig(_BaseConfig):
                 f"reverse_kl_top_1_mode='{self.reverse_kl_top_1_mode}' has no effect when beta={self.beta} "
                 f"and loss_top_k={self.loss_top_k}. It only applies when beta > 0 and loss_top_k == 1.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
         if self.num_generations > 1 and self.lmbda < 1.0:
@@ -488,5 +488,5 @@ class IWOPDConfig(_BaseConfig):
                 f"num_generations={self.num_generations} with lmbda={self.lmbda} means off-policy batches include "
                 f"{self.num_generations} copies of each sample. Consider lmbda=1.0 when num_generations > 1.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )

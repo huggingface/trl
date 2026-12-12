@@ -18,6 +18,8 @@ from .._lazy_module import _LazyModule
 
 
 _import_structure = {
+    "async_grpo_config": ["AsyncGRPOConfig"],
+    "async_grpo_trainer": ["AsyncGRPOTrainer"],
     "callbacks": [
         "BEMACallback",
         "LogCompletionsCallback",
@@ -50,6 +52,8 @@ _import_structure = {
 }
 
 if TYPE_CHECKING:
+    from .async_grpo_config import AsyncGRPOConfig
+    from .async_grpo_trainer import AsyncGRPOTrainer
     from .callbacks import (
         BEMACallback,
         LogCompletionsCallback,

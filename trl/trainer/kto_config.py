@@ -15,6 +15,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 from .base_config import _BaseConfig
 
 
@@ -55,8 +57,11 @@ class KTOConfig(_BaseConfig):
         max_length (`int` or `None`, *optional*, defaults to `1024`):
             Maximum length of the tokenized sequence. Sequences longer than `max_length` are truncated from the right.
             If `None`, no truncation is applied.
-        pad_to_multiple_of (`int`, *optional*):
-            If set, the sequences will be padded to a multiple of this value.
+        pad_to_multiple_of (`int` or `str`, *optional*, defaults to `"auto"`):
+            If set, the sequences will be padded to a multiple of this value. `"auto"` pads to a multiple of 128 on
+            Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA GPUs of
+            compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in host memory. It
+            does not pad elsewhere.
         precompute_ref_log_probs (`bool`, *optional*, defaults to `False`):
             Whether to precompute the reference model log probabilities for the entire training dataset before
             training. This allows to save memory during training, as the reference model does not need to be kept in
@@ -169,9 +174,14 @@ class KTOConfig(_BaseConfig):
             "the right. If `None`, no truncation is applied."
         },
     )
-    pad_to_multiple_of: int | None = field(
-        default=None,
-        metadata={"help": "If set, the sequences will be padded to a multiple of this value."},
+    pad_to_multiple_of: int | str | None = field(
+        default="auto",
+        metadata={
+            "help": "If set, the sequences will be padded to a multiple of this value. `'auto'` pads to a multiple "
+            "of 128 on Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA "
+            "GPUs of compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in host "
+            "memory. It does not pad elsewhere."
+        },
     )
     precompute_ref_log_probs: bool = field(
         default=False,
@@ -194,7 +204,9 @@ class KTOConfig(_BaseConfig):
     loss_type: str = field(
         default="kto",
         metadata={
-            "help": "Type of loss to use.",
+            "help": "Type of loss to use. Possible values are: `'kto'`: KTO loss from the "
+            "[KTO](https://huggingface.co/papers/2402.01306) paper. `'apo_zero_unpaired'`: Unpaired variant of "
+            "APO-zero loss from the [APO](https://huggingface.co/papers/2408.06266) paper.",
             "choices": ["kto", "apo_zero_unpaired"],
         },
     )
@@ -247,3 +259,20 @@ class KTOConfig(_BaseConfig):
             "synchronized with the reference policy. To use this parameter, you must set `sync_ref_model=True`."
         },
     )
+
+    def __post_init__(self):
+        super().__post_init__()
+        # The CLI passes the value as a string
+        if isinstance(self.pad_to_multiple_of, str) and self.pad_to_multiple_of != "auto":
+            self.pad_to_multiple_of = (
+                None if self.pad_to_multiple_of.lower() in ("none", "null") else int(self.pad_to_multiple_of)
+            )
+        # Neuron compiles once per input shape, so padding bounds the number of compilations. On GPUs where SDPA uses
+        # cuDNN, the trainer resolves "auto" once it knows the model's attention implementation (#8439)
+        cudnn_sdpa_gpu = (
+            torch.version.cuda is not None
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] in (9, 10)
+        )
+        if self.pad_to_multiple_of == "auto" and not cudnn_sdpa_gpu:
+            self.pad_to_multiple_of = 128 if self.device.type == "neuron" else None
