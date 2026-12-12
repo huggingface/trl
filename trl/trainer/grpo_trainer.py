@@ -3008,6 +3008,12 @@ class GRPOTrainer(_BaseTrainer):
             mean_k = torch.nanmean(grouped, dim=1, keepdim=True)
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
+            # A constant reward has a `nanstd` residue instead of 0, which the two divisions below turn into an
+            # order-one advantage. Zero it. NaN maps to -inf/+inf in `amax`/`amin`, so a group that is constant apart
+            # from a missing reward counts as constant too.
+            group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1, keepdim=True)
+            group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1, keepdim=True)
+            reward_k = torch.where(group_max == group_min, torch.zeros_like(reward_k), reward_k)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
             rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
             rewards[unscorable_mask] = torch.nan
