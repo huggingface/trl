@@ -107,6 +107,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-MistralForCausalLM-0.1": "d9e019faaeff83b77b8e047562a22325082a2a18",
     "trl-internal-testing/tiny-MistralForCausalLM-0.2": "49f9e51102f6800add4544c2a6b62f3ed895dd5b",
     "trl-internal-testing/tiny-MistralForCausalLM-0.3": "c13a38062672b0798abee01297a2f0e99a93c63d",
+    "trl-internal-testing/tiny-MistralForCausalLM-Nemo": "90e0a3dc588c918776bc855aeea06fc6539c2269",
     "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "9a878a791b40e08c176aeaaa7c4ee2d9cc19d77b",
     "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration": "958ddba2004e280612427cb79c8f06b8b427b705",
     "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "c9e83e8784d89e7e7f66f78e15adf10e3a93fdbb",
