@@ -852,12 +852,13 @@ class OnlineDPOTrainer(_BaseTrainer):
 
         return completion_ids, prompt_ids
 
-    def _sync_fsdp2_params_to_vllm(self, module: nn.Module, lora_layers: dict):
+    def _iter_fsdp2_params(self, module: nn.Module, lora_layers: dict):
+        """FSDP2-specific parameter iteration."""
         # For FSDP2, module.named_parameters() covers all parameters and yields tied weights once, as vLLM requires
         for name, param in module.named_parameters():
             # When using PEFT, we need to recover the original parameter name
             name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-            # Skip PEFT layers: they don’t exist in vLLM, and they are merged into the weights they adapt.
+            # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
             if is_peft_model(module) and module.prefix in name:
                 continue
             # When module to save, remove its prefix and discard the original module
@@ -872,11 +873,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 param = param.to(self.accelerator.device)
             param = param.full_tensor()
 
-            if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                self.vllm_client.update_named_param(name, param)
-            elif self.vllm_mode == "colocate":
-                llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                llm_model.load_weights([(name, param)])
+            yield name, param
 
     def _move_model_to_vllm(self):
         if self.vllm_mode == "server" and self.accelerator.is_main_process:
@@ -884,9 +881,18 @@ class OnlineDPOTrainer(_BaseTrainer):
             # once per tensor pushed below. Only the main process holds a client; the other ranks only take part in
             # the parameter gathers below.
             with self.vllm_client.weight_update():
-                self._move_model_to_vllm_inner()
-        else:
-            self._move_model_to_vllm_inner()
+                for name, weight in self._iter_named_params():
+                    self.vllm_client.update_named_param(name, weight)
+        elif self.vllm_mode == "server":
+            for _ in self._iter_named_params():  # take part in the gather collectives
+                pass
+        elif self.vllm_mode == "colocate":
+            # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing hook
+            # re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights` directly
+            # skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their checkpoint
+            # layout. See https://github.com/vllm-project/vllm/pull/57011
+            model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
+            model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
 
         # Reset cache on vLLM
         if self.vllm_mode == "server" and self.accelerator.is_main_process:
@@ -894,7 +900,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         elif self.vllm_mode == "colocate":
             self.llm.reset_prefix_cache()
 
-    def _move_model_to_vllm_inner(self):
+    def _iter_named_params(self):
         # For DeepSpeed ZeRO-3 and FSDP, we need to gather all parameters before operations
         deepspeed_plugin = self.accelerator.state.deepspeed_plugin
         zero_stage_3 = deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3
@@ -922,17 +928,17 @@ class OnlineDPOTrainer(_BaseTrainer):
                     fsdp_plugin = getattr(self.accelerator.state, "fsdp_plugin", None)
                     fsdp_version = getattr(fsdp_plugin, "fsdp_version", 1) if fsdp_plugin else 1
                     if fsdp_version == 1:
-                        self._sync_fsdp1_params_to_vllm(
+                        yield from self._iter_fsdp1_params(
                             self.model
                         )  # use memory-efficient post-order traversal for FSDP
                     elif fsdp_version == 2:
-                        self._sync_fsdp2_params_to_vllm(self.model, lora_layers)
+                        yield from self._iter_fsdp2_params(self.model, lora_layers)
                 else:
                     # DeepSpeed ZeRO-3 with PEFT
                     for name, param in self.model.named_parameters():
                         # When using PEFT, we need to recover the original parameter name
                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-                        # Skip PEFT layers: they don’t exist in vLLM, and they are merged into the weights they adapt.
+                        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
                         if self.model.prefix in name:
                             continue
                         # When module to save, remove its prefix and discard the original module
@@ -949,39 +955,32 @@ class OnlineDPOTrainer(_BaseTrainer):
                             weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
-                        if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                            self.vllm_client.update_named_param(name, weight)
-                        elif self.vllm_mode == "colocate":
-                            llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                            llm_model.load_weights([(name, weight)])
+                        yield name, weight
                 # Parameters will automatically be repartitioned when exiting the context
         else:
-            # For non-PEFT models, simply gather (if needed) and update each parameter individually.
+            # For non-PEFT models, simply gather (if needed) and read each parameter individually.
             if self.is_fsdp_enabled:
                 fsdp_plugin = getattr(self.accelerator.state, "fsdp_plugin", None)
                 fsdp_version = getattr(fsdp_plugin, "fsdp_version", 1) if fsdp_plugin else 1
                 if fsdp_version == 1:
-                    self._sync_fsdp1_params_to_vllm(self.model)  # use memory-efficient post-order traversal for FSDP
+                    # Use memory-efficient post-order traversal for FSDP
+                    yield from self._iter_fsdp1_params(self.model)
                 elif fsdp_version == 2:
-                    self._sync_fsdp2_params_to_vllm(self.model, {})
+                    yield from self._iter_fsdp2_params(self.model, {})
             else:
                 for name, param in self.model.named_parameters():
                     name = self._fix_param_name_to_vllm(name)
                     with gather_if_zero3([param]):
-                        if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                            self.vllm_client.update_named_param(name, param.data)
-                        elif self.vllm_mode == "colocate":
-                            llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                            llm_model.load_weights([(name, param.data)])
+                        yield name, param.data
 
-    def _sync_fsdp1_params_to_vllm(self, module: nn.Module, prefix: str = "", visited=None):
-        """Memory-efficient post-order traversal of FSDP modules to extract full parameters and sync with vLLM."""
+    def _iter_fsdp1_params(self, module: nn.Module, prefix: str = "", visited: set[str] | None = None):
+        """Memory-efficient post-order traversal of FSDP modules to extract full parameters."""
         # For FSDP1, we need to recurse into children and also use summon_full_params
         if visited is None:
             visited = set()
         for child_name, child_module in module.named_children():
             child_prefix = f"{prefix}.{child_name}" if prefix else child_name
-            self._sync_fsdp1_params_to_vllm(
+            yield from self._iter_fsdp1_params(
                 child_module, prefix=child_prefix, visited=visited
             )  # recurse into the child
 
@@ -995,11 +994,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                         continue  # skip FSDP subtrees already traversed
                     visited.add(full_name)
 
-                    if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                        self.vllm_client.update_named_param(full_name, param.data)
-                    elif self.vllm_mode == "colocate":
-                        llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                        llm_model.load_weights([(full_name, param.data)])
+                    yield full_name, param.data
 
     def _fix_param_name_to_vllm(self, name, extra_prefixes: list[str] | None = None):
         """Clean parameter names for vLLM compatibility"""
