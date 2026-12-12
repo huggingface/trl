@@ -2717,6 +2717,51 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @require_vllm
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vllm_sleep_mode_multi_turn(self):
+        # With sleep mode, the colocated engine stays awake across the turns of a rollout: the weights are pushed and the
+        # engine is put to sleep once per rollout
+        def rollout_func(prompts, trainer):
+            texts = trainer.processing_class.apply_chat_template(prompts, add_generation_prompt=True, tokenize=False)
+            prompt_ids = trainer.processing_class(text=texts)["input_ids"]
+            for _ in range(2):  # two turns, as an agent that calls a tool once
+                _, completion_ids, logprobs, _, _ = trainer.vllm_generation.generate(
+                    prompts=prompt_ids, images=None, num_generations=1
+                )
+            logprobs = [[lp[0] for lp in seq] for seq in logprobs]
+            return {"prompt_ids": prompt_ids, "completion_ids": completion_ids, "logprobs": logprobs}
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=2,
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="colocate",
+            vllm_enable_sleep_mode=True,
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            rollout_func=rollout_func,
+        )
+        vllm_generation = trainer.vllm_generation
+
+        with (
+            patch.object(vllm_generation, "sync_weights", wraps=vllm_generation.sync_weights) as sync_weights,
+            patch.object(vllm_generation.llm, "sleep", wraps=vllm_generation.llm.sleep) as sleep,
+        ):
+            trainer.train()
+
+        assert sync_weights.call_count == 2  # one per rollout
+        assert sleep.call_count == 2
+
     @pytest.mark.skipif(
         not is_vllm_available(min_version="0.28.0"),
         reason="returning the candidate set of each sampled token requires vLLM >= 0.28",
@@ -4315,7 +4360,9 @@ class TestGRPOTrainer(TrlTestCase):
 
         trainer.use_vllm = True
         trainer._last_loaded_step = trainer.state.global_step
-        trainer.vllm_generation = SimpleNamespace(sync_weights=MagicMock(), generate=fake_server_generate)
+        trainer.vllm_generation = SimpleNamespace(
+            sync_weights=MagicMock(), generate=fake_server_generate, sleep=MagicMock()
+        )
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
