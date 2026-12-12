@@ -996,8 +996,13 @@ class SDPOTrainer(_BaseTrainer):
             )
             prompt_ids = tokenized["input_ids"]
         else:
+            # Prompts rendered with the chat template already start with the BOS token: to avoid adding the BOS twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, add_special_tokens=add_special_tokens
+            )["input_ids"]
         return prompt_ids
 
     def _tokenize_prompts(self, prompts: list[Any]) -> list[list[int]]:

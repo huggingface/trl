@@ -373,9 +373,8 @@ def _tokenize(
     Tokenize a single example for dataset preprocessing.
 
     Dispatches to `apply_chat_template` for conversational input (list of message dicts) and to `__call__` for
-    non-conversational input (str). Text that already starts with the BOS token (e.g. rendered with
-    `apply_chat_template(..., tokenize=False)`) is tokenized without adding special tokens, so the BOS token isn't
-    doubled. For VLMs, normalizes the batch dimension that processors emit even for single examples.
+    non-conversational input (str). For VLMs, normalizes the batch dimension that processors emit even for single
+    examples.
 
     Args:
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`]):
@@ -397,8 +396,7 @@ def _tokenize(
             input, tokenize=True, return_dict=True, **apply_chat_template_kwargs
         )
     else:  # non-conversational: plain text string
-        # Text rendered with a chat template already starts with the BOS token, so special tokens would add it twice,
-        # see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+        # Text rendered with the chat template already starts with the BOS token: to avoid adding the BOS twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
         bos_token = (processing_class.tokenizer if is_vlm else processing_class).bos_token
         add_special_tokens = bos_token is None or not input.startswith(bos_token)
         result = processing_class(text=input, add_special_tokens=add_special_tokens)

@@ -716,6 +716,44 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_train_with_templated_prompts_adds_single_bos(self):
+        # Prompts rendered with the chat template already start with the BOS token, so tokenizing them must not add a
+        # second one
+        model_id = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        dataset = dataset.map(
+            lambda example: {
+                "prompt": tokenizer.apply_chat_template(example["prompt"], tokenize=False, add_generation_prompt=True)
+            }
+        )
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model_id, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
+        )
+        sequences = []
+
+        def record_sequences(_module, _args, kwargs):
+            input_ids, attention_mask = kwargs["input_ids"], kwargs["attention_mask"]
+            if input_ids.shape == attention_mask.shape:  # skip the decoding steps, which only get the last token
+                sequences.extend(ids[mask.bool()] for ids, mask in zip(input_ids, attention_mask, strict=True))
+
+        with trainer.model.register_forward_pre_hook(record_sequences, with_kwargs=True):
+            trainer.train()
+
+        assert sequences  # the hook fired at all
+        for ids in sequences:
+            assert ids[0] == tokenizer.bos_token_id
+            assert ids[1] != tokenizer.bos_token_id
+
     def test_trust_remote_code(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model_id = "trl-internal-testing/tiny-RemoteForCausalLM"
