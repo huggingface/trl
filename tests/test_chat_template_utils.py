@@ -917,7 +917,7 @@ class TestAddResponseSchema:
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="Qwen3-Thinking-2507 only gets a new-style response template, which requires transformers>=5.13",
     )
-    def test_add_response_schema_qwen3_think_prefill(self, completion, expected):
+    def test_add_response_schema_qwen3_thinking_2507_think_prefill(self, completion, expected):
         # The generation prompt pre-fills `<think>\n`, which rendered turns without reasoning lack, so the completion
         # can't be sliced off a rendered conversation.
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
