@@ -5258,6 +5258,43 @@ class TestReconciler(TrlTestCase):
         assert rows[0].completion_mask == [0, 0, 0, 1, 1, 0, 1]
         assert rows[0].sampling_mask == [[], [], [], [10, 12], [11], [], [30, 31, 32]]
 
+    def test_sampler_logprobs_follow_the_sampled_tokens(self):
+        turn1 = TurnRecord(
+            [1, 2, 3],
+            [10, 11],
+            [-0.1, -0.2],
+            output_sampler_ids=np.array([[10, 12], [11, -1]]),
+            output_sampler_logprobs=np.array([[-0.125, -2.5], [-0.25, -np.inf]], dtype=np.float32),
+        )
+        turn2 = TurnRecord(
+            [1, 2, 3, 10, 11, 20],
+            [30],
+            [-0.5],
+            output_sampler_ids=np.array([[31, 30, 32]]),
+            output_sampler_logprobs=np.array([[-0.25, -0.5, -4.0]], dtype=np.float32),
+        )
+        rows = _finalize([turn1, turn2])
+        assert len(rows) == 1
+        assert rows[0].sampler_ids.tolist() == [
+            [-1, -1, -1],
+            [-1, -1, -1],
+            [-1, -1, -1],
+            [10, 12, -1],
+            [11, -1, -1],
+            [-1, -1, -1],
+            [31, 30, 32],
+        ]
+        inf = math.inf
+        assert rows[0].sampler_logprobs.tolist() == [
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-0.125, -2.5, -inf],
+            [-0.25, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-0.25, -0.5, -4.0],
+        ]
+
     def test_clean_chain_stays_one_row(self):
         # Turn 2's re-tokenized prompt starts with the held tokens (gen [10,11] + tool [20,21]), so it extends the row.
         turn1 = TurnRecord([1, 2, 3], [10, 11], [-0.1, -0.2])
@@ -5405,7 +5442,10 @@ class TestGenerateOneTurn(TrlTestCase):
         assert requests[0][1]["logprobs"] == 2
         assert requests[0][1]["return_tokens_as_token_ids"] is True
         assert (turn.output_ids, turn.output_log_probs, turn.output_sampling_mask) == ([4, 5], [-0.1, -0.2], None)
-        assert turn.output_sampler_logprobs == [{7: -0.05, 4: -0.1}, {5: -0.2}]
+        assert turn.output_sampler_ids.tolist() == [[7, 4], [5, -1]]
+        np.testing.assert_array_equal(
+            turn.output_sampler_logprobs, np.array([[-0.05, -0.1], [-0.2, -np.inf]], dtype=np.float32)
+        )
 
     # vLLM 0.32.0 (vllm-project/vllm#58181) changed the entries from `token: "token_id:<id>"` to `token_id: <id>`
     @pytest.mark.parametrize(
@@ -5440,7 +5480,8 @@ class TestGenerateOneTurn(TrlTestCase):
             [-1.0, 0.0],
             [[4, 7, 6], [5]],
         )
-        assert turn.output_sampler_logprobs == [{7: -0.5, 4: -1.0}, {5: 0.0, 8: -9999.0}]
+        assert turn.output_sampler_ids.tolist() == [[7, 4], [5, 8]]
+        assert turn.output_sampler_logprobs.tolist() == [[-0.5, -1.0], [0.0, -9999.0]]
 
     def _check(self, loop, model_config, paths, version="0.31.0"):
         class FakeSession:
@@ -5758,10 +5799,32 @@ class TestScoreGroupOptionThree(TrlTestCase):
 
     def test_one_advantage_per_conversation_stamped_on_every_row(self):
         # conv 0: one row; conv 1: two rows (a fork).
-        seq_a = TrainingSequence([1, 2, 3, 10, 11], [0, 0, 0, 1, 1], [0, 0, 0, -0.1, -0.2], [[]] * 5, [{}] * 5, "c0")
-        seq_b1 = TrainingSequence([1, 2, 3, 20, 21], [0, 0, 0, 1, 1], [0, 0, 0, -0.3, -0.4], [[]] * 5, [{}] * 5, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 3, 10, 11],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, -0.1, -0.2],
+            [[]] * 5,
+            np.zeros((5, 0)),
+            np.zeros((5, 0)),
+            "c0",
+        )
+        seq_b1 = TrainingSequence(
+            [1, 2, 3, 20, 21],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, -0.3, -0.4],
+            [[]] * 5,
+            np.zeros((5, 0)),
+            np.zeros((5, 0)),
+            "c1",
+        )
         seq_b2 = TrainingSequence(
-            [1, 2, 3, 20, 99, 30], [0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, -0.5], [[]] * 6, [{}] * 6, "c1"
+            [1, 2, 3, 20, 99, 30],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 0, -0.5],
+            [[]] * 6,
+            np.zeros((6, 0)),
+            np.zeros((6, 0)),
+            "c1",
         )
         group = _group([[seq_a], [seq_b1, seq_b2]], completions_ids=[[10, 11], [20, 21, 30]])
 
@@ -5790,9 +5853,17 @@ class TestScoreGroupOptionThree(TrlTestCase):
 
     def test_candidate_sets_are_laid_end_to_end(self):
         seq_a = TrainingSequence(
-            [1, 2, 10, 11], [0, 0, 1, 1], [0, 0, -0.1, -0.2], [[], [], [10, 12], [11]], [{}] * 4, "c0"
+            [1, 2, 10, 11],
+            [0, 0, 1, 1],
+            [0, 0, -0.1, -0.2],
+            [[], [], [10, 12], [11]],
+            np.zeros((4, 0)),
+            np.zeros((4, 0)),
+            "c0",
         )
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c1")
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b]], completions_ids=[[10, 11], [20]])
 
         samples = asyncio.run(_rollout_loop(reward_funcs=[two_reward])._score_group(group))
@@ -5803,8 +5874,12 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[1].sampling_mask.tolist() == [] and samples[1].sampling_mask_counts.tolist() == [0, 0, 0]
 
     def test_async_callable_class_reward_func_is_awaited(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
 
         loop = _rollout_loop(reward_funcs=[AsyncTwoReward()])
@@ -5816,9 +5891,15 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[1].advantage == pytest.approx(1.0)
 
     def test_metrics_are_per_conversation_and_independent(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b1 = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        seq_b2 = TrainingSequence([1, 2, 20, 30], [0, 0, 0, 1], [0, 0, 0, -0.3], [[]] * 4, [{}] * 4, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b1 = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
+        seq_b2 = TrainingSequence(
+            [1, 2, 20, 30], [0, 0, 0, 1], [0, 0, 0, -0.3], [[]] * 4, np.zeros((4, 0)), np.zeros((4, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b1, seq_b2]], completions_ids=[[10], [20, 30]])
 
         loop = _rollout_loop(reward_funcs=[two_reward])
@@ -5838,9 +5919,15 @@ class TestScoreGroupOptionThree(TrlTestCase):
         def maybe_none(completions, **kwargs):
             return [None, 2.0, 4.0]
 
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        seq_c = TrainingSequence([1, 2, 30], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c2")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
+        seq_c = TrainingSequence(
+            [1, 2, 30], [0, 0, 1], [0, 0, -0.3], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c2"
+        )
         group = _group([[seq_a], [seq_b], [seq_c]], completions_ids=[[10], [20], [30]])
 
         samples = asyncio.run(_rollout_loop(reward_funcs=[maybe_none])._score_group(group))
@@ -5871,8 +5958,12 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
 
     def _score(self, loop, reward_funcs):
         for group_id, reward_func in enumerate(reward_funcs):
-            seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-            seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
+            seq_a = TrainingSequence(
+                [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+            )
+            seq_b = TrainingSequence(
+                [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+            )
             group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
             group.group_id = group_id
             group.queued_at = time.monotonic()
@@ -5914,7 +6005,14 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
             return [float(ids[0]) if ids[0] else None for ids in completion_ids]
 
         loop = _rollout_loop(reward_funcs=[first_token_reward])
-        seqs = [[TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, f"c{i}")] for i in range(2)]
+        seqs = [
+            [
+                TrainingSequence(
+                    [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), f"c{i}"
+                )
+            ]
+            for i in range(2)
+        ]
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[1, 10], [2, 10]])))  # kept
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[3, 10], [3, 10]])))  # dropped, duplicated
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[0, 10], [4, 10]])))  # dropped, one scored

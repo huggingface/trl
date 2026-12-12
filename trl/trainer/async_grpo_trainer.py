@@ -555,26 +555,64 @@ Messages: TypeAlias = list[dict[str, str]]
 RolloutId: TypeAlias = str
 
 
-def _by_token_id(top_logprobs: list[dict[str, float]]) -> list[dict[int, float]]:
-    """Key each token's top log-probs by token id, which vLLM spells `token_id:<id>` when asked for ids."""
-    return [{int(token.removeprefix("token_id:")): logprob for token, logprob in top.items()} for top in top_logprobs]
-
-
-def _generate_top_logprobs(content: list[dict]) -> list[dict[int, float]]:
+def _by_token_id(top_logprobs: list[dict[str, float]]) -> tuple[np.ndarray, np.ndarray]:
     """
-    Key each token's top log-probs from a `/inference/v1/generate` response by token id.
+    Read each token's top log-probs as token ids, which vLLM spells `token_id:<id>` when asked for ids, and log-probs.
+    Returns both as `(num_tokens, K)` arrays, padded with `-1` and `-inf` past a token's entries.
+    """
+    width = max(map(len, top_logprobs))
+    shape = (len(top_logprobs), width)
+    ids = np.fromiter(
+        chain.from_iterable(
+            chain((int(token.removeprefix("token_id:")) for token in top), repeat(-1, width - len(top)))
+            for top in top_logprobs
+        ),
+        dtype=np.int64,
+        count=shape[0] * width,
+    ).reshape(shape)
+    logprobs = np.fromiter(
+        chain.from_iterable(chain(top.values(), repeat(-math.inf, width - len(top))) for top in top_logprobs),
+        dtype=np.float32,
+        count=shape[0] * width,
+    ).reshape(shape)
+    return ids, logprobs
+
+
+def _generate_top_logprobs(content: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Read each token's top log-probs from a `/inference/v1/generate` response as token ids and log-probs.
 
     vLLM 0.32.0 (vllm-project/vllm#58181) changed the entries of this endpoint from `{"token": "token_id:<id>", ...}`
     to `{"token_id": <id>, ...}`. The shape is read from each entry, not from the installed vLLM, because the server
     can run another version.
+
+    Returns both as `(num_tokens, K)` arrays, padded with `-1` and `-inf` past a token's entries.
     """
-    return [
-        {
-            (top["token_id"] if "token_id" in top else int(top["token"].removeprefix("token_id:"))): top["logprob"]
-            for top in token["top_logprobs"]
-        }
-        for token in content
-    ]
+    tops = [token["top_logprobs"] for token in content]
+    width = max(map(len, tops))
+    shape = (len(tops), width)
+    ids = np.fromiter(
+        chain.from_iterable(
+            chain(
+                (
+                    entry["token_id"] if "token_id" in entry else int(entry["token"].removeprefix("token_id:"))
+                    for entry in top
+                ),
+                repeat(-1, width - len(top)),
+            )
+            for top in tops
+        ),
+        dtype=np.int64,
+        count=shape[0] * width,
+    ).reshape(shape)
+    logprobs = np.fromiter(
+        chain.from_iterable(
+            chain((entry["logprob"] for entry in top), repeat(-math.inf, width - len(top))) for top in tops
+        ),
+        dtype=np.float32,
+        count=shape[0] * width,
+    ).reshape(shape)
+    return ids, logprobs
 
 
 @dataclass(frozen=True)
@@ -595,9 +633,12 @@ class TurnRecord:
         output_sampling_mask (`list[list[int]]`, *optional*):
             One list per token in `output_ids`: the token ids the sampler could draw from under `top_k` / `top_p`
             truncation. If `None`, the full vocabulary.
-        output_sampler_logprobs (`list[dict[int, float]]`, *optional*):
-            One dict per token in `output_ids`: the sampler's log-probabilities of its most likely tokens, keyed by
-            token id. Used by score centering (`num_sampler_logprobs`).
+        output_sampler_ids (`np.ndarray`, *optional*):
+            Array of shape `(len(output_ids), K)`: the ids of the sampler's most likely tokens at each position, padded
+            with `-1`. Used by score centering (`num_sampler_logprobs`).
+        output_sampler_logprobs (`np.ndarray`, *optional*):
+            Array of shape `(len(output_ids), K)`: the sampler's log-probabilities of the tokens in
+            `output_sampler_ids`, padded with `-inf`.
     """
 
     prompt_ids: list[int]
@@ -605,7 +646,8 @@ class TurnRecord:
     output_log_probs: list[float] = field(default_factory=list)
     output_mask: list[int] | None = None
     output_sampling_mask: list[list[int]] | None = None
-    output_sampler_logprobs: list[dict[int, float]] | None = None
+    output_sampler_ids: np.ndarray | None = None
+    output_sampler_logprobs: np.ndarray | None = None
 
 
 @dataclass
@@ -616,7 +658,8 @@ class TrainingSequence:
     completion_mask: list[int]  # 1 = train this token, 0 = context
     old_log_probs: list[float]  # sampled logprobs; prompt-only context is zero-filled
     sampling_mask: list[list[int]]  # per token, the sampler's candidate set; empty for context and without truncation
-    sampler_logprobs: list[dict[int, float]]  # per token, the sampler's top log-probs by id; empty when not asked
+    sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's top token ids, padded with -1; K is 0 when not asked
+    sampler_logprobs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     rollout_id: RolloutId  # which conversation this row came from
 
 
@@ -642,7 +685,8 @@ class _SampleBuilder:
         self.loss_mask: list[int] = []
         self.logprobs: list[float] = []
         self.sampling_mask: list[list[int]] = []
-        self.sampler_logprobs: list[dict[int, float]] = []
+        self.sampler_ids: list[np.ndarray] = []
+        self.sampler_logprobs: list[np.ndarray] = []
 
     def append_turn(self, turn: TurnRecord) -> None:
         self._append(turn.prompt_ids[len(self.tokens) :], mask=0)
@@ -651,6 +695,7 @@ class _SampleBuilder:
             mask=turn.output_mask if turn.output_mask is not None else 1,
             logprobs=turn.output_log_probs,
             sampling_mask=turn.output_sampling_mask,
+            sampler_ids=turn.output_sampler_ids,
             sampler_logprobs=turn.output_sampler_logprobs,
         )
 
@@ -660,7 +705,8 @@ class _SampleBuilder:
         mask: int | list[int],
         logprobs: list[float] | None = None,
         sampling_mask: list[list[int]] | None = None,
-        sampler_logprobs: list[dict[int, float]] | None = None,
+        sampler_ids: np.ndarray | None = None,
+        sampler_logprobs: np.ndarray | None = None,
     ) -> None:
         """Append tokens with a uniform or per-token supervision mask."""
         masks = [mask] * len(ids) if isinstance(mask, int) else mask
@@ -676,18 +722,30 @@ class _SampleBuilder:
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
         self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
+        self.sampler_ids.append(sampler_ids if sampler_ids is not None else np.full((len(ids), 0), -1, dtype=np.int64))
+        self.sampler_logprobs.append(
+            sampler_logprobs if sampler_logprobs is not None else np.full((len(ids), 0), -math.inf, dtype=np.float32)
+        )
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
 
     def to_training_sequence(self) -> TrainingSequence:
+        width = max(top.shape[1] for top in self.sampler_ids)
         return TrainingSequence(
             list(self.tokens),
             list(self.loss_mask),
             list(self.logprobs),
             list(self.sampling_mask),
-            list(self.sampler_logprobs),
+            np.concatenate(
+                [np.pad(top, ((0, 0), (0, width - top.shape[1])), constant_values=-1) for top in self.sampler_ids]
+            ),
+            np.concatenate(
+                [
+                    np.pad(top, ((0, 0), (0, width - top.shape[1])), constant_values=-math.inf)
+                    for top in self.sampler_logprobs
+                ]
+            ),
             self.rollout_id,
         )
 
@@ -1877,11 +1935,14 @@ class AsyncRolloutLoop:
                 label="vllm /v1/completions",
             )
             choice = output["choices"][0]
-            sampler_logprobs = _by_token_id(choice["logprobs"]["top_logprobs"]) if self.num_sampler_logprobs else None
+            sampler_ids, sampler_logprobs = (
+                _by_token_id(choice["logprobs"]["top_logprobs"]) if self.num_sampler_logprobs else (None, None)
+            )
             return TurnRecord(
                 prompt_ids,
                 choice["token_ids"],
                 choice["logprobs"]["token_logprobs"],
+                output_sampler_ids=sampler_ids,
                 output_sampler_logprobs=sampler_logprobs,
             )
         payload = {
@@ -1898,12 +1959,13 @@ class AsyncRolloutLoop:
         choice = output["choices"][0]
         content = choice["logprobs"]["content"]
         logprobs = [token["logprob"] for token in content]
-        sampler_logprobs = _generate_top_logprobs(content) if self.num_sampler_logprobs else None
+        sampler_ids, sampler_logprobs = _generate_top_logprobs(content) if self.num_sampler_logprobs else (None, None)
         return TurnRecord(
             prompt_ids,
             choice["token_ids"],
             logprobs,
             output_sampling_mask=choice["sampling_mask"],
+            output_sampler_ids=sampler_ids,
             output_sampler_logprobs=sampler_logprobs,
         )
 
@@ -2052,19 +2114,6 @@ class AsyncRolloutLoop:
                 },
             }
             for seq in sequences:
-                width = max(map(len, seq.sampler_logprobs))
-                shape = (len(seq.input_ids), width)
-                tops = seq.sampler_logprobs
-                sampler_ids = np.fromiter(
-                    chain.from_iterable(chain(top, repeat(-1, width - len(top))) for top in tops),
-                    dtype=np.int64,
-                    count=shape[0] * width,
-                ).reshape(shape)
-                sampler_log_probs = np.fromiter(
-                    chain.from_iterable(chain(top.values(), repeat(-math.inf, width - len(top))) for top in tops),
-                    dtype=np.float32,
-                    count=shape[0] * width,
-                ).reshape(shape)
                 samples.append(
                     RolloutSample(
                         prompt=prompt,
@@ -2076,8 +2125,8 @@ class AsyncRolloutLoop:
                         sampling_mask_counts=np.fromiter(
                             map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
                         ),
-                        sampler_ids=sampler_ids,
-                        sampler_log_probs=sampler_log_probs,
+                        sampler_ids=seq.sampler_ids,
+                        sampler_log_probs=seq.sampler_logprobs,
                         advantage=float(advantage),
                         model_version=group.model_version,
                         group_id=group.group_id,
