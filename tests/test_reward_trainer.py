@@ -232,6 +232,13 @@ class TestRewardTrainer(TrlTestCase):
             # get a gradient
             if f"layers.{trainer.model.config.num_hidden_layers - 1}.mlp.experts" in n:
                 continue
+            # PhiMoE: from that one token, the router of the last layer gets no gradient in most steps (`mlp.router`,
+            # `block_sparse_moe.gate` before transformers 5.0.0)
+            if model_id == "trl-internal-testing/tiny-PhimoeForCausalLM" and n in (
+                f"model.layers.{trainer.model.config.num_hidden_layers - 1}.mlp.router.weight",
+                f"model.layers.{trainer.model.config.num_hidden_layers - 1}.block_sparse_moe.gate.weight",
+            ):
+                continue
             # RewardTrainer uses a mean-free loss that cancels uniform shifts in output scores, so the bias of a final
             # LayerNorm receives zero gradient
             if n == "model.norm.bias":
