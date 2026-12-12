@@ -21,7 +21,9 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import transformers
 from accelerate import Accelerator
+from packaging.version import Version
 from safetensors.torch import load_file
 from transformers import (
     AutoModelForCausalLM,
@@ -1079,6 +1081,11 @@ class TestVLLMClientServerPEFT(TrlTestCase):
 
 
 @require_torch_multi_accelerator
+@require_vllm
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
 @pytest.mark.xdist_group("vllm_server")
 class TestVLLMClientServerPersistentBuffers(TrlTestCase):
     model_id = "google/gemma-4-E2B-it"  # its decoder layers hold `layer_scalar` in a persistent buffer
@@ -1104,7 +1111,7 @@ class TestVLLMClientServerPersistentBuffers(TrlTestCase):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         vllm_generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="server", server_host="localhost")
 
-        # The server rejects an update that skips a weight it loaded, persistent buffers included
+        # Send the weights, persistent buffers included
         vllm_generation.sync_weights()
         vllm_generation.vllm_client.close_communicator()
 
@@ -1128,7 +1135,7 @@ class TestVLLMClientServerPersistentBuffers(TrlTestCase):
         client = VLLMClient(connection_timeout=240, host="localhost")
         client.init_communicator()
 
-        # The server rejects an update that skips a weight it loaded, persistent buffers included
+        # Send the weights, persistent buffers included
         client.update_model_params(model)
         client.close_communicator()
 
