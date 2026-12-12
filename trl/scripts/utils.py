@@ -148,7 +148,7 @@ class ScriptArguments:
     Arguments common to all scripts.
 
     Args:
-        dataset_name (`str`,, *optional*):
+        dataset_name (`str`, *optional*):
             Path or name of the dataset to load. If `datasets` is provided, this will be ignored.
         dataset_config (`str`, *optional*):
             Dataset configuration name. Corresponds to the `name` argument of the [`~datasets.load_dataset`] function.

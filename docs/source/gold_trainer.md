@@ -108,7 +108,7 @@ GOLD requires a [conversational](dataset_formats#conversational) [language model
 
 `GOLDTrainer` keeps the raw messages so the ChatML collator can construct prompts and completions with the correct boundaries.
 
-## Privileged Context
+## Privileged context
 
 Privileged-context distillation gives the teacher extra information that is unavailable to the student at inference
 time. Add a context column to a normal prompt/completion dataset, then enable the feature explicitly:
@@ -144,7 +144,7 @@ support is intentionally limited to text, off-policy standard JSD distillation: 
 `seq_kd=True`, `use_uld_loss=True`, X-Token KD (`xtoken_loss_type` other than `"none"`), packing, VLMs,
 and Liger Kernel are not supported with privileged context.
 
-## How Token Merging Works
+## How token merging works
 
 When student and teacher use different tokenizers, the same text may be split differently:
 
@@ -153,7 +153,7 @@ When student and teacher use different tokenizers, the same text may be split di
 
 GOLD aligns these sequences and merges the teacher's multi-token probabilities into a single distribution that can be compared with the student's single-token distribution.
 
-### Probability Merging
+### Probability merging
 
 For a teacher sequence of tokens `[token₀, token₁, ..., tokenₖ]` that maps to a single student token, GOLD computes:
 
@@ -206,7 +206,7 @@ python examples/gold_chatbot_arena/gold_chatbot_arena.py \
     --push_to_hub
 ```
 
-## Training Vision Language Models
+## Training vision language models
 
 [`experimental.gold.GOLDTrainer`] supports VLM-to-VLM distillation. Both student and teacher must be vision-language models. To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision datasets](dataset_formats#vision-datasets) section.
 

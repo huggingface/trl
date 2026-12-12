@@ -21,33 +21,6 @@
 # ]
 # ///
 
-"""
-# Full training
-```bash
-python trl/scripts/distillation.py \
-    --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
-    --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
-    --dataset_name trl-lib/ultrafeedback-prompt \
-    --learning_rate 2.0e-5 \
-    --num_train_epochs 1 \
-    --output_dir Qwen2.5-0.5B-Distillation
-```
-
-# LoRA
-```bash
-python trl/scripts/distillation.py \
-    --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
-    --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
-    --dataset_name trl-lib/ultrafeedback-prompt \
-    --learning_rate 2.0e-4 \
-    --num_train_epochs 1 \
-    --output_dir Qwen2.5-0.5B-Distillation \
-    --use_peft \
-    --lora_r 32 \
-    --lora_alpha 16
-```
-"""
-
 import argparse
 
 
@@ -88,9 +61,18 @@ def main(script_args, training_args, model_args, dataset_args):
         attn_implementation=model_args.attn_implementation,
         dtype=model_args.dtype,
     )
-    if training_args.teacher_model_init_kwargs is not None:
-        teacher_model_init_kwargs.update(training_args.teacher_model_init_kwargs)
-    training_args.teacher_model_init_kwargs = teacher_model_init_kwargs
+    if isinstance(training_args.teacher_model_name_or_path, dict):
+        # With several teachers, the per-teacher kwargs override the defaults above. Unknown IDs are kept, so that the
+        # trainer reports them.
+        per_teacher_kwargs = training_args.teacher_model_init_kwargs or {}
+        training_args.teacher_model_init_kwargs = {
+            teacher_id: {**teacher_model_init_kwargs, **per_teacher_kwargs.get(teacher_id, {})}
+            for teacher_id in {**training_args.teacher_model_name_or_path, **per_teacher_kwargs}
+        }
+    else:
+        if training_args.teacher_model_init_kwargs is not None:
+            teacher_model_init_kwargs.update(training_args.teacher_model_init_kwargs)
+        training_args.teacher_model_init_kwargs = teacher_model_init_kwargs
 
     # Load the dataset
     if dataset_args.datasets and script_args.dataset_name:

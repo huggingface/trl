@@ -62,10 +62,10 @@ class DPODataCollatorWithPadding:
     DPO DataCollator class that pads the tokenized inputs to the maximum length of the batch.
 
     Args:
-        pad_token_id (`int` defaults to 0):
+        pad_token_id (`int`, *optional*, defaults to `0`):
             The tokenizer's pad_token_id.
-        is_encoder_decoder (`bool` or `None`, `optional`, defaults to `None`):
-            Whether you model has an encoder_decoder architecture.
+        is_encoder_decoder (`bool`, *optional*, defaults to `False`):
+            Whether your model has an encoder_decoder architecture.
     """
 
     pad_token_id: int = 0
@@ -756,8 +756,8 @@ def first_true_indices(bools: torch.Tensor, dtype=torch.long) -> torch.Tensor:
     Args:
         bools (`torch.Tensor`):
             An N-dimensional boolean tensor.
-        dtype (`torch.dtype`, *optional*):
-            The desired data type of the output tensor. Defaults to `torch.long`.
+        dtype (`torch.dtype`, *optional*, defaults to `torch.long`):
+            The desired data type of the output tensor.
 
     Returns:
         `torch.Tensor`:
@@ -829,44 +829,47 @@ def prepare_model_for_kbit_training(model, use_gradient_checkpointing=True, grad
         model, "hqq_quantized", False
     )
 
-    if gradient_checkpointing_kwargs is None:
-        gradient_checkpointing_kwargs = {}
-
     for _, param in model.named_parameters():
         # freeze all parameters
         param.requires_grad = False
 
     # Enable gradient checkpointing if needed
     if (loaded_in_kbit or is_quantized) and use_gradient_checkpointing:
-        if hasattr(model, "enable_input_require_grads"):
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if Version(transformers.__version__) < Version("5.0.0") or (gradient_checkpointing_kwargs or {}).get(
+            "use_reentrant"
+        ):
             model.enable_input_require_grads()
+
+        # transformers 5.23 renamed `gradient_checkpointing_enable` to `activation_checkpointing_enable` (see #8135)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            model.activation_checkpointing_enable(gradient_checkpointing_kwargs)
         else:
-            # backward-compatible hook
-            def make_inputs_require_grad(module, input, output):
-                output.requires_grad_(True)
-
-            model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
-
-        supports_gc_kwargs = "gradient_checkpointing_kwargs" in list(
-            inspect.signature(model.gradient_checkpointing_enable).parameters
-        )
-        gc_kwargs = {"gradient_checkpointing_kwargs": gradient_checkpointing_kwargs} if supports_gc_kwargs else {}
-        model.gradient_checkpointing_enable(**gc_kwargs)
+            supports_gc_kwargs = "gradient_checkpointing_kwargs" in list(
+                inspect.signature(model.gradient_checkpointing_enable).parameters
+            )
+            gc_kwargs = {"gradient_checkpointing_kwargs": gradient_checkpointing_kwargs} if supports_gc_kwargs else {}
+            model.gradient_checkpointing_enable(**gc_kwargs)
 
     return model
 
 
-def enable_gradient_checkpointing(model: PreTrainedModel) -> PreTrainedModel:
+def enable_gradient_checkpointing(
+    model: PreTrainedModel, gradient_checkpointing_kwargs: dict | None
+) -> PreTrainedModel:
     """Enables gradient checkpointing for the model."""
-    # Enable gradient checkpointing on the base model for PEFT
-    if is_peft_model(model):
-        model.base_model.gradient_checkpointing_enable()
-    # Enable gradient checkpointing for non-PEFT models
+    # Enable gradient checkpointing on the base model for PEFT, and on the model itself otherwise
+    checkpointed_model = model.base_model if is_peft_model(model) else model
+    # transformers 5.23 renamed `gradient_checkpointing_enable` to `activation_checkpointing_enable` (see #8135)
+    if Version(transformers.__version__) >= Version("5.23.0"):
+        checkpointed_model.activation_checkpointing_enable()
     else:
-        model.gradient_checkpointing_enable()
+        checkpointed_model.gradient_checkpointing_enable()
 
-    # transformers enables input gradients itself from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
-    if Version(transformers.__version__) < Version("5.0.0"):
+    # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+    if Version(transformers.__version__) < Version("5.0.0") or (gradient_checkpointing_kwargs or {}).get(
+        "use_reentrant"
+    ):
         model.enable_input_require_grads()
 
     return model
@@ -902,12 +905,16 @@ def prepare_peft_model(
         model = prepare_model_for_kbit_training(
             model,
             use_gradient_checkpointing=args.gradient_checkpointing,
-            gradient_checkpointing_kwargs=args.gradient_checkpointing_kwargs or {},
+            gradient_checkpointing_kwargs=args.gradient_checkpointing_kwargs,
         )
         # Disable gradient checkpointing as it's handled by prepare_model_for_kbit_training
         args.gradient_checkpointing = False
+        # transformers 5.23 renamed `gradient_checkpointing` to `activation_checkpointing` and the Trainer reads the
+        # new name; the old one is only a mirror resolved in `TrainingArguments.__post_init__`
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            args.activation_checkpointing = False
     elif args.gradient_checkpointing:
-        model = enable_gradient_checkpointing(model)
+        model = enable_gradient_checkpointing(model, args.gradient_checkpointing_kwargs)
 
     # Create PEFT model
     if peft_config is not None:
@@ -985,15 +992,17 @@ def create_reference_model(
     Creates a static reference copy of a model. Note that model will be in `.eval()` mode.
 
     Args:
-        model ([`nn.Module`]): The model to be copied.
+        model (`torch.nn.Module`):
+            The model to be copied.
         num_shared_layers (`int`, *optional*):
             The number of initial layers that are shared between both models and kept frozen. Shared layers reference
             the same storage as the source model, so they are not duplicated in memory.
-        pattern (`str`, *optional*): The shared layers are selected with a string pattern
-            (e.g. "transformer.h.{layer}" for GPT2) and if a custom pattern is necessary it can be passed here.
+        pattern (`str`, *optional*):
+            The shared layers are selected with a string pattern (e.g. "transformer.h.{layer}" for GPT2) and if a
+            custom pattern is necessary it can be passed here.
 
     Returns:
-        [`nn.Module`]
+        `torch.nn.Module`
     """
     if is_deepspeed_zero3_enabled():
         raise ValueError(

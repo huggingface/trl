@@ -36,7 +36,7 @@ from datasets import Dataset
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from ...import_utils import is_aiohttp_available
-from ...trainer.utils import print_prompt_completions_sample
+from ...trainer.utils import print_prompt_completions_sample, redact_secrets
 from .csd import CSDTargetBuilder
 
 
@@ -55,13 +55,12 @@ Messages: TypeAlias = list[dict[str, str]]
 class RolloutSample:
     """One training row: a student on-policy completion plus the teacher's sparse per-position scoring.
 
-    Unlike [`~trl.experimental.async_grpo.async_grpo_trainer.RolloutSample`], there is no `advantage` (no
-    group-relative baseline: distillation has no policy-gradient term), no reward metrics, and no student-side
-    generation-time logprobs (nothing in `compute_loss` reads them today; the student side of the divergence is
-    computed fresh from the live model). `teacher_topk_ids` / `teacher_topk_logprobs` carry, per completion position,
-    the teacher's top-`teacher_top_k` candidate tokens (plus the realized token if it fell outside that set), see
-    `_parse_teacher_logprobs_at_position`. Rows are padded to a fixed width with id `-1` / logprob `-inf`, masked out
-    in `compute_loss`.
+    Unlike [`~trainer.async_grpo_trainer.RolloutSample`], there is no `advantage` (no group-relative baseline:
+    distillation has no policy-gradient term), no reward metrics, and no student-side generation-time logprobs (nothing
+    in `compute_loss` reads them today; the student side of the divergence is computed fresh from the live model).
+    `teacher_topk_ids` / `teacher_topk_logprobs` carry, per completion position, the teacher's top-`teacher_top_k`
+    candidate tokens (plus the realized token if it fell outside that set), see `_parse_teacher_logprobs_at_position`.
+    Rows are padded to a fixed width with id `-1` / logprob `-inf`, masked out in `compute_loss`.
     """
 
     prompt: Messages
@@ -196,12 +195,12 @@ def _parse_teacher_logprobs_at_position(position_logprobs: dict[str, dict] | Non
 class _AsyncRolloutLoop:
     """Asyncio generate-and-score loop. Lives entirely inside the spawned child process.
 
-    Structurally this is [`~trl.experimental.async_grpo.async_grpo_trainer.AsyncRolloutLoop`] with the
-    group-relative-advantage machinery removed (distillation has no group baseline: each prompt yields exactly one
-    on-policy sample) and the reward scoring step replaced by a teacher-scoring HTTP call. Because there is no
-    grouping, generation and scoring happen in a single task per sample (`_generate_and_score_one`) rather than two
-    loops connected by an internal queue, concurrency across in-flight samples still comes from running up to
-    `max_concurrent_rollouts` such tasks at once, exactly as in the GRPO worker.
+    Structurally this is [`~trainer.async_grpo_trainer.AsyncRolloutLoop`] with the group-relative-advantage machinery
+    removed (distillation has no group baseline: each prompt yields exactly one on-policy sample) and the reward
+    scoring step replaced by a teacher-scoring HTTP call. Because there is no grouping, generation and scoring happen
+    in a single task per sample (`_generate_and_score_one`) rather than two loops connected by an internal queue,
+    concurrency across in-flight samples still comes from running up to `max_concurrent_rollouts` such tasks at once,
+    exactly as in the GRPO worker.
 
     Every server it talks to is a plain `vllm serve`, reached through the same OpenAI-compatible `/v1/completions`
     endpoint, in two different modes: the student's server samples a real completion (`_generate_one_turn`), and one or
@@ -248,6 +247,7 @@ class _AsyncRolloutLoop:
         log_completions_steps: int = 100,
         num_completions_to_print: int | None = None,
         dataset_start_index: int = 0,
+        trained_prompts: list[int] | None = None,
     ):
         self.model_name = model_name
         self.lora_name = lora_name
@@ -257,6 +257,7 @@ class _AsyncRolloutLoop:
             self._dataset_iter = iter(dataset.select(range(start, len(dataset))))
         else:
             self._dataset_iter = iter(dataset)
+        self._trained_prompts = set(trained_prompts or [])
         self.tokenizer = processing_class
         self.eos_token_ids = eos_token_ids
         self.rollout_buffer = rollout_buffer  # shared mp.Queue
@@ -452,8 +453,8 @@ class _AsyncRolloutLoop:
                     # subsample here without this gate — printing on every sample would flood logs over a long run.
                     if self.log_completions and self._total_samples_scored % self.log_completions_steps == 0:
                         print_prompt_completions_sample(
-                            prompts=[sample.prompt],
-                            completions=[sample.completion],
+                            prompts=redact_secrets([sample.prompt]),
+                            completions=redact_secrets([sample.completion]),
                             rewards={},
                             advantages=None,  # no group-relative advantage in distillation
                             step=self._total_samples_scored,
@@ -480,9 +481,9 @@ class _AsyncRolloutLoop:
 
         A 4xx is raised at once, since sending the same request again gets the same answer.
 
-        Ported from [`~trl.experimental.async_grpo.async_grpo_trainer.AsyncRolloutLoop._retry`]. Every retried call in
-        this loop targets a vLLM server — the student's or a teacher's — so the counter is named for the dependency
-        rather than for the transport.
+        Ported from [`~trainer.async_grpo_trainer.AsyncRolloutLoop._retry`]. Every retried call in this loop targets a
+        vLLM server — the student's or a teacher's — so the counter is named for the dependency rather than for the
+        transport.
         """
         for attempt in range(max_attempts):
             try:
@@ -517,8 +518,8 @@ class _AsyncRolloutLoop:
         """One rollout: what the student generated, and the teacher call that scored it.
 
         A rollout yields exactly one training sample here — one turn, no group baseline, no re-tokenization forking —
-        so unlike [`~trl.experimental.async_grpo.async_grpo_trainer.AsyncRolloutLoop._push_rollout_metrics`] there is
-        no `rollout/samples_per_rollout`, `rollout/turns_*`, drift or tool metrics to report.
+        so unlike [`~trainer.async_grpo_trainer.AsyncRolloutLoop._push_rollout_metrics`] there is no
+        `rollout/samples_per_rollout`, `rollout/turns_*`, drift or tool metrics to report.
         """
         completion_tokens = len(completion_ids)
         self._rates["completions/mean_length"][0] += completion_tokens
@@ -565,7 +566,8 @@ class _AsyncRolloutLoop:
                 self._dataset_iter = iter(self.dataset)
                 row = next(self._dataset_iter)
             # One sample per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
-            yield prompt_id, row
+            if prompt_id not in self._trained_prompts:
+                yield prompt_id, row
             prompt_id += 1
 
     def _resolve_teacher_server_url(self, row: dict[str, Any]) -> tuple[str, str]:
@@ -692,6 +694,8 @@ class _AsyncRolloutLoop:
             "repetition_penalty": self.repetition_penalty,
             "n": 1,
             "return_token_ids": True,
+            # vLLM stops on the checkpoint's own eos only (#8566)
+            "stop_token_ids": list(self.eos_token_ids),
             "cache_salt": f"v{self.model_version}",
             # Unseeded requests draw their sampling seed from an RNG that every data-parallel vLLM engine seeds
             # identically, so samples of the same prompt spread across engines can decode the same text. A unique seed
@@ -721,7 +725,7 @@ class _AsyncRolloutLoop:
         loss here wants one rank-sorted list per position (see `_parse_teacher_logprobs_at_position`).
 
         `temperature` reaches the reported logprobs only on a server started with `--logprobs-mode processed_logprobs`,
-        and a `teacher_top_k` above vLLM's default cap of 20 additionally needs `--max-logprobs -1`; see
+        and a `teacher_top_k` above vLLM's default cap of 20 additionally needs `--max-logprobs teacher_top_k`; see
         `AsyncDistillationConfig.teacher_server_urls` for the full `vllm serve` command.
         """
         payload = {
@@ -774,7 +778,7 @@ class _AsyncRolloutLoop:
 class AsyncRolloutWorker:
     """Parent-side controller: spawns a child process running `_AsyncRolloutLoop`.
 
-    Ported from [`~trl.experimental.async_grpo.async_grpo_trainer.AsyncRolloutWorker`], same lifecycle contract
+    Ported from [`~trainer.async_grpo_trainer.AsyncRolloutWorker`], same lifecycle contract
     (start/stop/check_health/update_model_version), same picklability validation, same `CUDA_VISIBLE_DEVICES=""` child
     isolation. No `reward_funcs`/`tools`/`environment_factory` to forward: distillation's only external calls are the
     vLLM servers already carried by `loop_kwargs` (`vllm_server_url`, `teacher_server_urls`).

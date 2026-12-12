@@ -144,7 +144,7 @@ def start_teacher(name: str, port: int, device: str, memory: float, args: argpar
         "--max-model-len", str(args.teacher_max_model_len or (32768 if args.distillation_method == "csd" else args.max_model_len + 64)),
         "--gpu-memory-utilization", str(memory),
         "--logprobs-mode", "processed_logprobs",
-        "--max-logprobs", "-1",
+        "--max-logprobs", str(args.teacher_top_k),
     ]  # fmt: skip
     log = logs / f"vllm-{name}.log"
     return _spawn(cmd, log, env={"CUDA_VISIBLE_DEVICES": device}), f"http://127.0.0.1:{port}", log
@@ -171,7 +171,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--train-script", type=pathlib.Path)
     p.add_argument("--train-script-url", default=TRAIN_SCRIPT_URL)
     p.add_argument("--logs", default="./logs")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.teacher_top_k is None:
+        args.teacher_top_k = 64 if args.distillation_method == "csd" else 1
+    return args
 
 
 def main() -> None:
@@ -203,6 +206,7 @@ def main() -> None:
         "vllm", "serve", args.student_model,
         "--port", "8000",
         "--max-model-len", str(args.max_model_len),
+        "--gpu-memory-utilization", "0.9",
         "--weight-transfer-config", '{"backend":"nccl"}',
     ]  # fmt: skip
     student = _spawn(student_cmd, student_log, env={"CUDA_VISIBLE_DEVICES": devices[0], "VLLM_SERVER_DEV_MODE": "1"})
@@ -235,8 +239,7 @@ def main() -> None:
         "--output-dir", args.output_dir,
         "--save-steps", str(args.save_steps),
     ]  # fmt: skip
-    if args.teacher_top_k is not None:
-        train_cmd.extend(["--teacher-top-k", str(args.teacher_top_k)])
+    train_cmd.extend(["--teacher-top-k", str(args.teacher_top_k)])
     if args.beta is not None:
         train_cmd.extend(["--beta", str(args.beta)])
     if args.max_concurrent_rollouts is not None:

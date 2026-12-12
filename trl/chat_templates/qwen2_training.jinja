@@ -1,0 +1,15 @@
+{#- Training variant of the Qwen2 chat template (see qwen2.jinja for the original).
+    Modifications vs the original:
+    - Added {% generation %} / {% endgeneration %} around assistant message output to support
+      assistant-only loss masking in SFT training.
+    - Emitted the `\n` that the generation prompt pre-fills after `<|im_start|>assistant` before {% generation %},
+      so that assistant-only loss doesn't train it.
+-#}
+{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system
+You are a helpful assistant.<|im_end|>
+' }}{% endif %}{% if message['role'] == 'assistant' %}{{ '<|im_start|>assistant
+' }}{% generation %}{{ message['content'] + '<|im_end|>' + '
+' }}{% endgeneration %}{% else %}{{'<|im_start|>' + message['role'] + '
+' + message['content'] + '<|im_end|>' + '
+'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant
+' }}{% endif %}
