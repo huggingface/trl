@@ -21,10 +21,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import transformers
 from accelerate import Accelerator
+from packaging.version import Version
 from safetensors.torch import load_file
 from transformers import (
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
     AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
@@ -1069,6 +1072,82 @@ class TestVLLMClientServerPEFT(TrlTestCase):
             received.update(load_file(path))
         for name, weight in expected.items():
             assert torch.equal(received[name], weight), f"The server holds a {name} that is not the merged weight."
+
+    @classmethod
+    def teardown_class(cls):
+        # vLLM x pytest (or Popen) seems not to handle process termination well. To avoid zombie processes, we need to
+        # kill the server process and its children explicitly.
+        kill_process(cls.server_process)
+
+
+@require_torch_multi_accelerator
+@require_vllm
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
+@pytest.mark.xdist_group("vllm_server")
+class TestVLLMClientServerPersistentBuffers(TrlTestCase):
+    model_id = "google/gemma-4-E2B-it"  # its decoder layers hold `layer_scalar` in a persistent buffer
+
+    @classmethod
+    def setup_class(cls):
+        # We want the server to run on accelerator 1, so we set VISIBLE_DEVICES to "1"
+        env = os.environ.copy()
+        VISIBLE_DEVICES = "ZE_AFFINITY_MASK" if torch_device == "xpu" else "CUDA_VISIBLE_DEVICES"
+        env[VISIBLE_DEVICES] = "1"  # Restrict to accelerator 1
+        env["VLLM_SERVER_DEV_MODE"] = "1"
+
+        # Start the server process
+        args = ["--max-model-len", "4096"]
+        cls.server_process = subprocess.Popen(["vllm", "serve", cls.model_id, *VLLM_SERVE_TRL_ARGS, *args], env=env)
+
+    def test_sync_weights_sends_persistent_buffers(self):
+        model = AutoModelForImageTextToText.from_pretrained(
+            self.model_id, dtype=torch.bfloat16, device_map=torch_device
+        )
+        # A value the checkpoint doesn't hold, so that the server holds it only if the sync sends the buffer
+        model.model.language_model.layers[0].layer_scalar.fill_(0.5)
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        vllm_generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="server", server_host="localhost")
+
+        # Send the weights, persistent buffers included
+        vllm_generation.sync_weights()
+        vllm_generation.vllm_client.close_communicator()
+
+        # Read the weights back from the server
+        response = requests.post(
+            "http://localhost:8000/collective_rpc", json={"method": "save_sharded_state", "args": [self.tmp_dir]}
+        )
+        response.raise_for_status()
+        received = {}
+        for path in glob.glob(os.path.join(self.tmp_dir, "*.safetensors")):
+            received.update(load_file(path))
+        assert received["language_model.model.layers.0.layer_scalar"].item() == 0.5
+
+    def test_update_model_params_sends_persistent_buffers(self):
+        model = AutoModelForImageTextToText.from_pretrained(
+            self.model_id, dtype=torch.bfloat16, device_map=torch_device
+        )
+        # A value neither the checkpoint nor the other test holds, so that the server holds it only if the update
+        # sends the buffer
+        model.model.language_model.layers[0].layer_scalar.fill_(0.25)
+        client = VLLMClient(connection_timeout=240, host="localhost")
+        client.init_communicator()
+
+        # Send the weights, persistent buffers included
+        client.update_model_params(model)
+        client.close_communicator()
+
+        # Read the weights back from the server
+        response = requests.post(
+            "http://localhost:8000/collective_rpc", json={"method": "save_sharded_state", "args": [self.tmp_dir]}
+        )
+        response.raise_for_status()
+        received = {}
+        for path in glob.glob(os.path.join(self.tmp_dir, "*.safetensors")):
+            received.update(load_file(path))
+        assert received["language_model.model.layers.0.layer_scalar"].item() == 0.25
 
     @classmethod
     def teardown_class(cls):
