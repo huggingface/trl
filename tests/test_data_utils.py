@@ -537,7 +537,7 @@ class TestApplyChatTemplate(TrlTestCase):
             id="qwen3.5-nothink",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
-                reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
             ),
         ),
         pytest.param(
@@ -545,7 +545,7 @@ class TestApplyChatTemplate(TrlTestCase):
             id="qwen3.6-moe",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
-                reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
             ),
         ),
         pytest.param(
@@ -569,7 +569,7 @@ class TestApplyChatTemplate(TrlTestCase):
             id="qwen3.8",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
-                reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
             ),
         ),
     ]
