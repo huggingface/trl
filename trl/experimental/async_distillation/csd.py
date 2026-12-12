@@ -122,21 +122,14 @@ def hard_special_ids(tokenizer: PreTrainedTokenizerFast) -> set[int]:
     }
 
 
-def byte_bpe_model(tokenizer: PreTrainedTokenizerFast) -> BPE | None:
-    """Return the byte-preserving BPE model, when this tokenizer has one."""
-    backend = tokenizer.backend_tokenizer
-    if isinstance(backend.model, BPE) and isinstance(backend.decoder, ByteLevel):
-        return backend.model
-    return None
-
-
 def require_supported_tokenizer(tokenizer: PreTrainedTokenizerFast, *, label: str) -> None:
     """Reject decoders whose single-token text can change with context.
 
     Metaspace and WordPiece decoders can add or remove whitespace or word markers depending on token position. Isolated
     decoding cannot establish the complete events needed by a static table for those tokenizers.
     """
-    if byte_bpe_model(tokenizer) is None:
+    backend = tokenizer.backend_tokenizer
+    if not isinstance(backend.model, BPE) or not isinstance(backend.decoder, ByteLevel):
         raise ValueError(
             f"{label}: CSD table preparation and validation require a fast "
             "tokenizer with a BPE model and ByteLevel decoder. Other decoder "
@@ -171,69 +164,35 @@ def special_match_is_valid(
     ) and source.convert_ids_to_tokens(source_id) == destination.convert_ids_to_tokens(destination_id)
 
 
-def ordinary_event_matches(
-    source: PreTrainedTokenizerFast,
-    destination: PreTrainedTokenizerFast,
-    *,
-    source_id: int,
-    destination_ids: list[int],
-) -> bool:
-    """Check complete events without replacing incomplete UTF-8 fragments.
-
-    Byte-level BPE pairs compare their reversible byte surfaces. Ordinary added tokens compare decoded text and
-    conservatively reject replacement characters.
-    """
-    if not destination_ids:
-        return False
-    if (
-        byte_bpe_model(source) is not None
-        and byte_bpe_model(destination) is not None
-        and source_id not in source.added_tokens_decoder
-        and not any(i in destination.added_tokens_decoder for i in destination_ids)
-    ):
-        return source.convert_ids_to_tokens(source_id) == "".join(destination.convert_ids_to_tokens(destination_ids))
-    source_text = source.decode([source_id], clean_up_tokenization_spaces=False)
-    destination_text = destination.decode(destination_ids, clean_up_tokenization_spaces=False)
-    return bool(source_text) and "\ufffd" not in source_text and source_text == destination_text
-
-
-def build_subtoks_table(
-    source: PreTrainedTokenizerFast,
-    destination: PreTrainedTokenizerFast,
-    *,
-    max_subtokens: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build complete destination chains for every source vocabulary ID.
-
-    Args:
-        source (`PreTrainedTokenizerFast`):
-            Source tokenizer, including its added tokens.
-        destination (`PreTrainedTokenizerFast`):
-            Tokenizer whose IDs populate each chain.
-        max_subtokens (`int`):
-            Positive maximum chain length; longer events are unmapped.
-
-    Returns:
-        Integer tensors ``subtoks[V_source, max_subtokens]`` and ``lengths[V_source]``, ready for the CSD loss table
-        loader.
-    """
-    if max_subtokens < 1:
-        raise ValueError("max_subtokens must be positive")
-    require_supported_tokenizer(source, label="source tokenizer")
-    require_supported_tokenizer(destination, label="destination tokenizer")
-    subtoks = torch.full((len(source), max_subtokens), -1, dtype=torch.long)
-    lengths = torch.zeros(len(source), dtype=torch.long)
+def _token_chains(source: PreTrainedTokenizerFast, destination: PreTrainedTokenizerFast):
+    """Yield the destination token chain for each source ID, or an empty tuple for an unmapped event."""
     source_specials = hard_special_ids(source)
     destination_specials = hard_special_ids(destination)
+    source_added = source.added_tokens_decoder
+    destination_added = destination.added_tokens_decoder
     roles = role_mapping(source, destination)
     destination_vocab = destination.get_vocab()
-    destination_bpe = byte_bpe_model(destination)
-    byte_pair = byte_bpe_model(source) is not None and destination_bpe is not None
+    destination_bpe = destination.backend_tokenizer.model
+
+    def matches(source_id, destination_ids):
+        if not destination_ids:
+            return False
+        # Compare reversible byte surfaces, including incomplete UTF-8 fragments. Added tokens contain literal text.
+        if source_id not in source_added and not any(i in destination_added for i in destination_ids):
+            return source.convert_ids_to_tokens(source_id) == "".join(
+                destination.convert_ids_to_tokens(destination_ids)
+            )
+        text = source.decode([source_id], clean_up_tokenization_spaces=False)
+        return (
+            bool(text)
+            and "\ufffd" not in text
+            and text == destination.decode(destination_ids, clean_up_tokenization_spaces=False)
+        )
 
     for source_id in range(len(source)):
         surface = source.convert_ids_to_tokens(source_id)
         exact_id = destination_vocab.get(surface)
-        destination_ids: list[int] = []
+        destination_ids = []
         if source_id in source_specials:
             if source_id in roles:
                 destination_ids = [roles[source_id]]
@@ -243,38 +202,18 @@ def build_subtoks_table(
                 and special_match_is_valid(source, destination, source_id=source_id, destination_id=exact_id)
             ):
                 destination_ids = [exact_id]
+        elif exact_id is not None and exact_id not in destination_specials and matches(source_id, [exact_id]):
+            destination_ids = [exact_id]
         else:
-            if (
-                exact_id is not None
-                and exact_id not in destination_specials
-                and ordinary_event_matches(source, destination, source_id=source_id, destination_ids=[exact_id])
-            ):
-                destination_ids = [exact_id]
-            else:
-                text = source.decode([source_id], clean_up_tokenization_spaces=False)
-                candidate = destination.encode(text, add_special_tokens=False)
-                if (
-                    byte_pair
-                    and source_id not in source.added_tokens_decoder
-                    and not ordinary_event_matches(
-                        source,
-                        destination,
-                        source_id=source_id,
-                        destination_ids=candidate,
-                    )
-                ):
-                    # Token-level Unicode decoding can replace incomplete byte
-                    # fragments. BPE on the reversible surface preserves them.
-                    assert destination_bpe is not None
-                    candidate = [piece.id for piece in destination_bpe.tokenize(surface)]
-                if not any(i in destination_specials for i in candidate) and ordinary_event_matches(
-                    source, destination, source_id=source_id, destination_ids=candidate
-                ):
-                    destination_ids = candidate
-        if 0 < len(destination_ids) <= max_subtokens:
-            lengths[source_id] = len(destination_ids)
-            subtoks[source_id, : len(destination_ids)] = torch.tensor(destination_ids)
-    return subtoks, lengths
+            text = source.decode([source_id], clean_up_tokenization_spaces=False)
+            candidate = destination.encode(text, add_special_tokens=False)
+            if source_id not in source_added and not matches(source_id, candidate):
+                # Isolated decoding can replace incomplete bytes. Retry BPE on the reversible surface.
+                candidate = [piece.id for piece in destination_bpe.tokenize(surface)]
+            if not any(i in destination_specials for i in candidate) and matches(source_id, candidate):
+                destination_ids = candidate
+        # Match NeMo's maximum subtoken chain length.
+        yield tuple(destination_ids) if len(destination_ids) <= 8 else ()
 
 
 class CSDTargetBuilder:
@@ -293,16 +232,16 @@ class CSDTargetBuilder:
         self.student_tokenizer = student_tokenizer
         self.teacher_tokenizer = teacher_tokenizer
         self.top_k = top_k
-        self.forward, self.forward_lengths = build_subtoks_table(student_tokenizer, teacher_tokenizer, max_subtokens=8)
-        self.reverse, self.reverse_lengths = build_subtoks_table(teacher_tokenizer, student_tokenizer, max_subtokens=8)
+        require_supported_tokenizer(student_tokenizer, label="student tokenizer")
+        require_supported_tokenizer(teacher_tokenizer, label="teacher tokenizer")
+        self.reverse = list(_token_chains(teacher_tokenizer, student_tokenizer))
         self.common = {}
         self.prefix = defaultdict(list)
-        for sid in (self.forward_lengths > 0).nonzero().flatten().tolist():
-            chain = self.forward[sid, : self.forward_lengths[sid]].tolist()
+        for sid, chain in enumerate(_token_chains(student_tokenizer, teacher_tokenizer)):
             if len(chain) == 1:
                 self.common[chain[0]] = sid
-            else:
-                self.prefix[tuple(chain[:-1])].append((sid, chain[-1]))
+            elif chain:
+                self.prefix[chain[:-1]].append((sid, chain[-1]))
 
         # Chat templates can end an assistant turn with a different token from the tokenizer's EOS.
         self.student_end_of_turn_id = self.teacher_end_of_turn_id = None
@@ -330,6 +269,25 @@ class CSDTargetBuilder:
             else bytes(self.byte_decoder[c] for c in tokenizer.convert_ids_to_tokens(i))
             for i in range(len(tokenizer))
         ]
+
+    def prepare_completion(self, student_ids, eos_token_ids):
+        """Retokenize the generated content and pair the terminal token separately from the byte alignment."""
+        has_stop = bool(student_ids) and student_ids[-1] in eos_token_ids
+        content_ids = student_ids[:-1] if has_stop else student_ids
+        content = self.student_tokenizer.decode(
+            content_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        )
+        teacher_ids = self.teacher_tokenizer.encode(content, add_special_tokens=False)
+        chunks = self.align(content_ids, teacher_ids)
+        # A stop after mismatched content would be scored under a different teacher prefix.
+        if has_stop and (chunks or (not content_ids and not teacher_ids)):
+            stop_id = self.teacher_tokenizer.eos_token_id
+            if student_ids[-1] == self.student_end_of_turn_id and self.teacher_end_of_turn_id is not None:
+                stop_id = self.teacher_end_of_turn_id
+            if stop_id is not None:
+                chunks.append((len(content_ids), len(student_ids), len(teacher_ids), len(teacher_ids) + 1))
+                teacher_ids.append(stop_id)
+        return teacher_ids, chunks
 
     def align(self, student_ids, teacher_ids):
         """Return half-open token spans covering identical byte strings.
@@ -362,7 +320,7 @@ class CSDTargetBuilder:
                 s_start, t_start = s, t
         return chunks
 
-    def build(self, student_ids, teacher_ids, chunks, topk_ids, topk_logprobs, mismatch_weight):
+    def build(self, student_ids, teacher_ids, chunks, topk_ids, topk_logprobs, mismatch_weight, *, prompt_length=0):
         """Map teacher rows to student events and fold in observed teacher prefixes.
 
         Args:
@@ -378,15 +336,18 @@ class CSDTargetBuilder:
                 Full-vocabulary-normalized teacher log-probabilities at those positions.
             mismatch_weight (`float`):
                 Relative loss weight of a chunk spanning multiple tokens on either side.
+            prompt_length (`int`, *optional*, defaults to `0`):
+                Number of masked student prompt positions to reserve before the completion.
 
         Returns:
             `tuple` containing student candidate IDs, teacher event log-probabilities, student prefix lengths, and
             chunk weights, all on the student token axis.
         """
-        candidates = np.full((len(student_ids), self.top_k + 1), -1, dtype=np.int64)
+        length = prompt_length + len(student_ids)
+        candidates = np.full((length, self.top_k + 1), -1, dtype=np.int64)
         logprobs = np.full(candidates.shape, -np.inf, dtype=np.float32)
-        prefix_lengths = np.zeros(len(student_ids), dtype=np.int64)
-        weights = np.zeros(len(student_ids), dtype=np.float32)
+        prefix_lengths = np.zeros(length, dtype=np.int64)
+        weights = np.zeros(length, dtype=np.float32)
         # A padded teacher head can report IDs outside the tokenizer. Leave unmappable and nonfinite scores out
         # of the explicit support. If the realized score is missing, skip the chunk below.
         rows = [
@@ -407,6 +368,7 @@ class CSDTargetBuilder:
                 selected[-1] = actual
             rows[position] = {token: row[token] for token in selected}
         for s0, s1, t0, t1 in chunks:
+            anchor = prompt_length + s1 - 1
             s_chain, t_chain = student_ids[s0:s1], teacher_ids[t0:t1]
             if any(tid not in rows[pos] for pos, tid in enumerate(t_chain, start=t0)):
                 continue
@@ -415,12 +377,12 @@ class CSDTargetBuilder:
             if len(s_chain) == len(t_chain) == 1:
                 possible = [(self.common[tid], tid) for tid in rows[t1 - 1] if tid in self.common]
             elif len(s_chain) == 1:
-                possible = self.prefix[tuple(t_chain[:-1])]
+                possible = self.prefix.get(tuple(t_chain[:-1]), ())
             elif len(t_chain) == 1:
+                student_prefix = tuple(s_chain[:-1])
                 for tid in rows[t1 - 1]:
-                    length = int(self.reverse_lengths[tid])
-                    chain = self.reverse[tid, :length].tolist()
-                    if length == len(s_chain) and chain[:-1] == s_chain[:-1]:
+                    chain = self.reverse[tid]
+                    if len(chain) == len(s_chain) and chain[:-1] == student_prefix:
                         possible.append((chain[-1], tid))
             # Prefix alternatives use exactly the observed prefix. No model
             # forward on a hypothetical continuation is needed on either side.
@@ -450,11 +412,11 @@ class CSDTargetBuilder:
                 # The reference counts aligned 1:1 chunks even when sparse
                 # support contains no common event; both REST buckets are 1.
                 if common_chunk:
-                    weights[s1 - 1] = 1.0
+                    weights[anchor] = 1.0
                 continue
             for k, (sid, tid) in enumerate(pairs):
-                candidates[s1 - 1, k] = sid
-                logprobs[s1 - 1, k] = teacher_prefix + rows[t1 - 1][tid]
-            prefix_lengths[s1 - 1] = len(s_chain) - 1
-            weights[s1 - 1] = 1.0 if len(s_chain) == len(t_chain) == 1 else mismatch_weight
+                candidates[anchor, k] = sid
+                logprobs[anchor, k] = teacher_prefix + rows[t1 - 1][tid]
+            prefix_lengths[anchor] = len(s_chain) - 1
+            weights[anchor] = 1.0 if len(s_chain) == len(t_chain) == 1 else mismatch_weight
         return candidates, logprobs, prefix_lengths, weights

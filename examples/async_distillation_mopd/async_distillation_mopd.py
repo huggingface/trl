@@ -27,8 +27,9 @@ teacher scores it.
 The experts are the ones released with [Open-MOPD](https://huggingface.co/papers/2608.19098): three SmolLM3-3B models
 (math, code and instruction following), each trained with GRPO from the same mixed-domain SFT checkpoint. The student
 starts from that SFT checkpoint, so this is the fusion stage of the paper's recipe. Every prompt of the released RL
-prompt mix has a `domain` label, which becomes the `teacher_id` that routes it to its expert. All checkpoints share one
-tokenizer and chat template, as the trainer requires.
+prompt mix has a `domain` label, which becomes the `teacher_id` that routes it to its expert. The default token objective
+uses their shared tokenizer. For a student with a different tokenizer, pass `--distillation-method csd` and
+`--student-model`. The CSD example requests 64 candidates, so start each teacher with `--max-logprobs 64`.
 
 Runs on 4 GPUs: the student's vLLM server, two teachers sharing a GPU, the third teacher, and training. Each teacher
 gets a larger `--max-model-len` than the student, because scoring sends the student's whole sequence plus one token.

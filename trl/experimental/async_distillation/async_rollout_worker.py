@@ -602,30 +602,14 @@ class _AsyncRolloutLoop:
         completion = [{"role": "assistant", "content": completion_text}]
 
         teacher_id, teacher_server_url = self._resolve_teacher_server_url(row)
-        teacher_prompt_ids, teacher_completion_ids = prompt_ids, completion_ids
-        chunks = None
         if self.distillation_method == "csd":
             builder = self.csd_builders[teacher_id]
-            teacher_tokenizer = builder.teacher_tokenizer
-            teacher_prompt_ids = teacher_tokenizer.apply_chat_template(
+            teacher_prompt_ids = builder.teacher_tokenizer.apply_chat_template(
                 prompt, return_dict=False, add_generation_prompt=True, **self.chat_template_kwargs
             )
-            has_eos = bool(completion_ids) and completion_ids[-1] in self.eos_token_ids
-            content_ids = completion_ids[:-1] if has_eos else completion_ids
-            content = self.tokenizer.decode(content_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-            teacher_completion_ids = teacher_tokenizer.encode(content, add_special_tokens=False)
-            chunks = builder.align(content_ids, teacher_completion_ids)
-            teacher_stop_id = teacher_tokenizer.eos_token_id
-            if (
-                has_eos
-                and completion_ids[-1] == builder.student_end_of_turn_id
-                and builder.teacher_end_of_turn_id is not None
-            ):
-                teacher_stop_id = builder.teacher_end_of_turn_id
-            if has_eos and teacher_stop_id is not None:
-                t_end = len(teacher_completion_ids)
-                teacher_completion_ids.append(teacher_stop_id)
-                chunks.append((len(content_ids), len(completion_ids), t_end, t_end + 1))
+            teacher_completion_ids, chunks = builder.prepare_completion(completion_ids, self.eos_token_ids)
+        else:
+            teacher_prompt_ids, teacher_completion_ids = prompt_ids, completion_ids
         # Scoring sends the whole sequence and asks for one throwaway token. A teacher without room for that rejects
         # the request with a 400 that `_retry` retries for minutes before surfacing it without the cause.
         sequence_length = len(teacher_prompt_ids) + len(teacher_completion_ids)
@@ -644,27 +628,24 @@ class _AsyncRolloutLoop:
 
         input_ids = np.asarray(prompt_ids + completion_ids, dtype=np.int64)
         completion_mask = np.asarray([0] * len(prompt_ids) + [1] * len(completion_ids), dtype=np.int64)
-        full_teacher_ids = np.full((len(input_ids), self.teacher_top_k + 1), -1, dtype=np.int64)
-        full_teacher_logprobs = np.full((len(input_ids), self.teacher_top_k + 1), -np.inf, dtype=np.float32)
         csd_prefix_lengths = csd_weights = None
         metrics = {}
         if self.distillation_method == "csd":
-            ids, lps, lengths, weights = builder.build(
+            # Teacher scores refer to whole events, indexed by the final student token of each chunk.
+            full_teacher_ids, full_teacher_logprobs, csd_prefix_lengths, csd_weights = builder.build(
                 completion_ids,
                 teacher_completion_ids,
                 chunks,
                 teacher_topk_ids,
                 teacher_topk_logprobs,
                 self.csd_mismatch_weight,
+                prompt_length=len(prompt_ids),
             )
-            # CSD candidates are STUDENT IDs; teacher values score the matching
-            # whole events, including their observed teacher prefixes.
-            full_teacher_ids[len(prompt_ids) :] = ids
-            full_teacher_logprobs[len(prompt_ids) :] = lps
-            csd_prefix_lengths = np.concatenate([np.zeros(len(prompt_ids), dtype=np.int64), lengths])
-            csd_weights = np.concatenate([np.zeros(len(prompt_ids), dtype=np.float32), weights])
-            metrics["csd/alignment_coverage"] = float((lengths[weights > 0] + 1).sum()) / max(len(completion_ids), 1)
+            covered = (csd_prefix_lengths[csd_weights > 0] + 1).sum()
+            metrics["csd/alignment_coverage"] = float(covered) / max(len(completion_ids), 1)
         else:
+            full_teacher_ids = np.full((len(input_ids), self.teacher_top_k + 1), -1, dtype=np.int64)
+            full_teacher_logprobs = np.full((len(input_ids), self.teacher_top_k + 1), -np.inf, dtype=np.float32)
             for i, (cand_ids, cand_lps) in enumerate(zip(teacher_topk_ids, teacher_topk_logprobs, strict=True)):
                 full_teacher_ids[len(prompt_ids) + i, : len(cand_ids)] = cand_ids
                 full_teacher_logprobs[len(prompt_ids) + i, : len(cand_lps)] = cand_lps

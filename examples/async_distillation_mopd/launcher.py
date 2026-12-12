@@ -31,9 +31,9 @@ A Job gives you one container and one command, and MOPD needs five processes. Th
     vllm serve RL-Code   (GPU 2)   the code teacher, alone since code prompts are the longest
     async_distillation_mopd.py (GPU 3)   the training script, downloaded and run unmodified
 
-Every teacher gets a larger `--max-model-len` than the student (64 tokens more): scoring sends the student's whole
-sequence plus one token. The two teachers on GPU 1 start one after the other, since vLLM sizes its cache from the memory free at
-startup.
+Scoring needs the full sequence plus one token. Token mode reserves 64 extra positions. CSD defaults to 32768
+teacher positions because retokenization can change the sequence length. Use `--teacher-max-model-len` to adjust it.
+The two teachers on GPU 1 start one after the other, since vLLM sizes its cache from the memory free at startup.
 
 Requirements:
   - A Hugging Face account with a positive credit balance; Jobs is pay-as-you-go.

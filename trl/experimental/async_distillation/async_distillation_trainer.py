@@ -1734,40 +1734,24 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if teacher_id_idx is not None:
             teacher_id_idx = teacher_id_idx[:, 1:]
 
-        # Which candidate ids the student needs a log-prob at, and the teacher's log-prob at those same ids — pure
-        # teacher-side/input_ids bookkeeping, no student logits needed yet, so this happens before the forward pass.
-        valid_candidate_mask_wide = teacher_topk_ids != -1
-        if self.args.beta == 0.0 or self.args.distillation_method == "csd":
-            # Forward KL: the teacher's own top-k support (its weighting is exactly what this sum needs).
-            valid_candidate_mask = valid_candidate_mask_wide
-            target_ids = teacher_topk_ids
-            teacher_target_logps = teacher_topk_logprobs
-        else:
-            # beta != 0.0: narrow the support to just the candidates a mixture/reverse-KL divergence needs,
-            # mirroring `ServerDistillationTrainer`'s beta>0 path (including its beta==1.0 special case). A wider
-            # support would only probabilistically (not guaranteed) cover what the student itself considers likely.
-            actual_token_ids = input_ids[:, 1:]
-            target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
-                teacher_topk_ids, teacher_topk_logprobs, actual_token_ids, valid_candidate_mask_wide, self.args.beta
-            )
-
-        # A completion position can carry no usable teacher signal at all (the teacher returned no `prompt_logprobs`
-        # entry for it, or every candidate was NaN) while still being marked as a completion token. Without this, such a
-        # position would degenerate through `_add_tail_bucket` into a fabricated "100% tail mass" distribution on
-        # both sides, i.e. a synthetic near-zero divergence trained on, instead of being excluded like padding.
-        has_teacher_signal = valid_candidate_mask.any(dim=-1)
-        # The loss is normalized as in AsyncGRPOTrainer.compute_loss (see below): this is infra-level (padding-free
-        # packing, DDP averaging, gradient accumulation), not policy-gradient-specific, so it needs no adaptation here.
-        # The collator counts the trained tokens from `completion_mask` alone, so the count does not shrink when
-        # `has_teacher_signal` excludes a position above; a run with such gaps is very slightly under-scaled rather than
-        # exactly renormalized, which is an acceptable trade-off for what should be a rare, teacher-side data gap.
-        token_mask_1d = (completion_mask.bool() & has_teacher_signal)[0]  # (seq_len - 1,), batch dim always 1
+        target_ids = teacher_topk_ids
+        teacher_target_logps = teacher_topk_logprobs
         if self.args.distillation_method == "csd":
-            # Prefix predictors are needed even where there is no chunk-final
-            # support. The CSD loss selects chunk anchors after projection.
+            # The worker already mapped events to student IDs. Keep prefix positions even when only the last
+            # token of the chunk carries candidates. The loss selects the chunk anchors after projection.
             token_mask_1d = completion_mask.bool()[0]
             csd_prefix_lengths = inputs["csd_prefix_lengths"][mask_bool][1:][token_mask_1d]
             csd_weights = inputs["csd_weights"][mask_bool][1:][token_mask_1d]
+        else:
+            valid_candidate_mask = teacher_topk_ids != -1
+            if self.args.beta != 0.0:
+                target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
+                    teacher_topk_ids, teacher_topk_logprobs, input_ids[:, 1:], valid_candidate_mask, self.args.beta
+                )
+            # Missing teacher scores would produce a synthetic all-tail distribution. Exclude these positions
+            # from the loss, though the collator still counts them in the step's completion token count.
+            token_mask_1d = (completion_mask.bool() & valid_candidate_mask.any(dim=-1))[0]
+            valid_candidate_mask = valid_candidate_mask[0][token_mask_1d]
 
         # Memory-efficient path: get the student's backbone hidden states (skip `lm_head`, so this alone never
         # materializes a vocab-sized tensor), then project only the *valid* positions' hidden states through
@@ -1837,7 +1821,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
 
         target_ids = target_ids[0][token_mask_1d]
         teacher_target_logps = teacher_target_logps[0][token_mask_1d]
-        valid_candidate_mask = valid_candidate_mask[0][token_mask_1d]
         teacher_id_idx_valid = teacher_id_idx[0][token_mask_1d] if teacher_id_idx is not None else None
         hidden_valid = hidden_states[token_mask_1d]
         n_valid = hidden_valid.size(0)
@@ -1930,7 +1913,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
             stats = self.accelerator.reduce(stats, reduction="sum")
             global_jsd_sum, global_entropy_sum, global_teacher_entropy_sum, global_count = stats.unbind(0)
             # A micro-batch can have completion tokens but zero usable teacher signal across every rank (see
-            # `has_teacher_signal` above), making `global_count` 0; NaN then marks the window as having no measurement
+            # the token mask above), making `global_count` 0; NaN then marks the window as having no measurement
             # rather than reporting a divergence of zero, and `log` drops it before reducing.
             if global_count > 0:
                 self._metrics["train"]["jsd"].append((global_jsd_sum / global_count).item())
