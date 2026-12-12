@@ -486,6 +486,7 @@ class TestApplyChatTemplate(TrlTestCase):
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
         pytest.param(
             "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
             id="nemotron3-nano",
