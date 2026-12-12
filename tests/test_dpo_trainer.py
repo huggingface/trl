@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import math
+import os
 
 import pytest
 import torch
 import transformers
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
+from safetensors.torch import load_file
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -281,6 +284,25 @@ class TestDPOTrainer(TrlTestCase):
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp_ref_model_body(self):
+        # With `cpu_ram_efficient_loading`, only rank 0 reads the checkpoint, so sharding the reference model has to
+        # send its weights to the other ranks
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
+            report_to="none",
+        )
+        trainer = DPOTrainer(model=model_id, args=training_args, train_dataset=dataset)
+
+        checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
+        for name, param in trainer.ref_model.named_parameters():
+            if name in checkpoint:
+                torch.testing.assert_close(param.full_tensor().cpu(), checkpoint[name].to(param.dtype), msg=name)
 
     @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
