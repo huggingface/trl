@@ -1605,12 +1605,15 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             assert trainer.state.global_step == 2
             assert not torch.equal(before, trainer.model.get_output_embeddings().weight)
             history = [row for row in trainer.state.log_history if "teacher/llama/chunk_frac" in row]
+            assert len(history) == trainer.state.global_step
             for expert, tokenizer in server.tokenizers.items():
                 assert server.scored[expert]
                 assert server.answer in tokenizer.decode(server.scored[expert][0])
                 assert any(row[f"teacher/{expert}/chunk_frac"] > 0 for row in history)
                 assert all(math.isfinite(row[f"teacher/{expert}/jsd"]) for row in history)
-            assert all(row["csd/alignment_coverage"] == 1.0 for row in history)
+            for row in history:
+                assert row["csd/alignment_coverage"] == 1.0
+                assert sum(row[f"teacher/{expert}/chunk_frac"] for expert in server.models) == pytest.approx(1.0)
         finally:
             trainer.end()
 
@@ -2520,16 +2523,6 @@ class TestCSDTargetBuilder:
         assert (ids[:, 1:] == -1).all()
         assert weights.tolist() == [0.0, 5.0, 1.0]
 
-    def test_prefix_alternatives(self, csd_builder):
-        s = csd_builder.student_tokenizer.convert_tokens_to_ids(["ab"])
-        t = csd_builder.teacher_tokenizer.convert_tokens_to_ids(["a", "b"])
-        c = csd_builder.teacher_tokenizer.convert_tokens_to_ids("c")
-        ids, lps, _, _ = csd_builder.build(
-            s, t, csd_builder.align(s, t), [[t[0]], [t[1], c]], [[-1.0], [-1.0, -2.0]], 5.0
-        )
-        assert ids[0, :2].tolist() == [s[0], csd_builder.student_tokenizer.convert_tokens_to_ids("ac")]
-        np.testing.assert_allclose(lps[0, :2], [-2.0, -3.0])
-
     @pytest.mark.parametrize("top_k", [1, 4])
     def test_does_not_equate_ordinary_and_special_tokens(self, top_k):
         student, teacher = _csd_tokenizer(), _csd_tokenizer(teacher=True)
@@ -2601,46 +2594,51 @@ def csd_mixed_teachers(csd_tiny_model):
     for model, tokenizer in zip(models, teachers, strict=True):
         model.resize_token_embeddings(len(tokenizer))
         model.requires_grad_(False)
-    # Same coverage as NeMo's common/mismatch fixtures, with genuine token
-    # events instead of pseudo tables. Include unequal teacher cohorts and a
-    # sample with no valid teacher scores.
+    # Each completion spans one chunk. Spell out the matching final tokens independently of the builder.
+    # For example, the student events "ab" and "ac" share the teacher prefix "a".
     cases = [
-        (0, ["abc"], ["abc"]),
-        (1, ["ab"], ["a", "b"]),
-        (0, ["b", "c"], ["bc"]),
-        (1, ["ab", "c"], ["a", "bc"]),
-        (1, ["abc"], ["abc"]),
-        (0, ["ab"], ["a", "b"]),
+        # expert, student tokens, teacher tokens, matching (student, teacher) endings, mismatch weight
+        (0, ["abc"], ["abc"], [("abc", "abc"), ("x", "x")], 1),
+        (1, ["ab"], ["a", "b"], [("ab", "b"), ("ac", "c")], 5),
+        (0, ["b", "c"], ["bc"], [("c", "bc"), ("d", "bd")], 5),
+        (1, ["ab", "c"], ["a", "bc"], [("c", "bc")], 5),
+        (1, ["x"], ["x"], [("x", "x"), ("y", "y")], 1),
+        (0, ["ab"], ["a", "b"], [], 0),  # Missing teacher prefix score.
     ]
     samples = []
-    for index, (expert, s_tokens, t_tokens) in enumerate(cases):
+    for index, (expert, s_tokens, t_tokens, endings, weight) in enumerate(cases):
         teacher = teachers[expert]
         s_ids = student.convert_tokens_to_ids(s_tokens)
         t_ids = teacher.convert_tokens_to_ids(t_tokens)
         with torch.no_grad():
             teacher_logits = models[expert](torch.tensor([[teacher.eos_token_id] + t_ids])).logits[0]
             logps = teacher_logits[:-1].log_softmax(-1)
-        # A full teacher row makes the support/mapping oracle independent of
-        # random top-k membership, as in NeMo's full-support transport tests.
-        top_ids = [list(range(len(teacher)))] * len(t_ids)
-        top_lps = logps.tolist()
-        if index == len(cases) - 1:
-            top_ids[0], top_lps[0] = [], []
+        top_ids = [[tid] for tid in t_ids]
+        if endings:
+            # "bc" cannot be a single student token, and "x" cannot complete the teacher prefix "a".
+            extra = ["bc"] if len(s_ids) == len(t_ids) == 1 else ["x"]
+            top_ids[-1] = teacher.convert_tokens_to_ids([t for _, t in endings] + extra)
+        else:
+            top_ids[0] = []
+        top_lps = [row[ids].tolist() for row, ids in zip(logps, top_ids, strict=True)]
         chunks = builders[expert].align(s_ids, t_ids)
-        ids, lps, lengths, weights = builders[expert].build(s_ids, t_ids, chunks, top_ids, top_lps, 5.0)
+        ids, lps, lengths, weights = builders[expert].build(
+            s_ids, t_ids, chunks, top_ids, top_lps, 5.0, prompt_length=1
+        )
         samples.append(
             dict(
                 expert=expert,
                 s_ids=s_ids,
                 t_ids=t_ids,
-                chunks=chunks,
+                endings=endings,
+                weight=weight,
                 teacher_logps=logps,
                 input_ids=np.array([student.eos_token_id] + s_ids),
                 completion_mask=np.array([0] + [1] * len(s_ids)),
-                teacher_topk_ids=np.concatenate([np.full((1, 5), -1), ids]),
-                teacher_topk_logprobs=np.concatenate([np.full((1, 5), -np.inf), lps]),
-                csd_prefix_lengths=np.concatenate([[0], lengths]),
-                csd_weights=np.concatenate([[0.0], weights]).astype(np.float32),
+                teacher_topk_ids=ids,
+                teacher_topk_logprobs=lps,
+                csd_prefix_lengths=lengths,
+                csd_weights=weights,
                 teacher_id=str(expert),
                 prompt_id=index,
                 metrics={},
@@ -2681,28 +2679,21 @@ class TestCSDLoss:
             if softcap is not None:
                 logits = softcap * torch.tanh(logits / softcap)
             dense_logps.append(logits.log_softmax(-1))
-        targets = torch.cat([torch.as_tensor(sample["teacher_topk_ids"][1:]) for sample in samples])
-        teacher_events = torch.cat(
-            [torch.as_tensor(sample["teacher_topk_logprobs"][1:]) for sample in samples]
-        ).float()
-        prefixes = torch.cat([torch.as_tensor(sample["csd_prefix_lengths"][1:]) for sample in samples])
-        weights = torch.cat([torch.as_tensor(sample["csd_weights"][1:]) for sample in samples])
-        actual_ids = torch.tensor([token for sample in samples for token in sample["s_ids"]])
-        expert_ids = torch.tensor([sample["expert"] for sample in samples for _ in sample["s_ids"]])
+        mask = batch["completion_mask"].bool()
         result = _chunked_csd_loss(
             torch.cat(hidden),
             model.get_output_embeddings().weight,
             None,
             logit_scale,
             softcap,
-            targets,
-            teacher_events,
-            actual_ids,
-            prefixes,
-            weights,
+            batch["teacher_topk_ids"][mask],
+            batch["teacher_topk_logprobs"][mask],
+            batch["input_ids"][mask],
+            batch["csd_prefix_lengths"][mask],
+            batch["csd_weights"][mask],
             beta,
             1.0,
-            expert_ids,
+            batch["teacher_id_idx"][mask],
             2,
             1,  # Prefix chains cross checkpoint boundaries.
         )
@@ -2710,54 +2701,38 @@ class TestCSDLoss:
         actual_loss.backward()
         actual_grads = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
         model.zero_grad()
-        reference = dense_logps[0].new_zeros(())
-        expected_stats = reference.new_zeros((2, 3))
-        count = 0
+        # Compute whole-event probabilities from the dense model outputs. Neither the support nor its weights
+        # depend on the production alignment, candidate selection, or collator.
+        weighted_losses = []
+        expected_stats = dense_logps[0].new_zeros((2, 3))
         for sample, student_logps in zip(samples, dense_logps, strict=True):
+            if not sample["endings"]:
+                continue
             teacher = teachers[sample["expert"]]
-            for s0, s1, t0, t1 in sample["chunks"]:
-                if sample["csd_weights"][s1] == 0:
-                    continue
-                q_events, p_events = [], []
-                s_prefix = sample["s_ids"][s0 : s1 - 1]
-                t_prefix = sample["t_ids"][t0 : t1 - 1]
-                for sid in sample["teacher_topk_ids"][s1]:
-                    if sid < 0:
-                        continue
-                    event = "".join(student.convert_ids_to_tokens(s_prefix + [int(sid)]))
-                    # Brute-force vocabulary surfaces form an independent mapping
-                    # oracle: never read the production sub-token tables here.
-                    matching = [
-                        tid
-                        for tid in range(len(teacher))
-                        if "".join(teacher.convert_ids_to_tokens(t_prefix + [tid])) == event
-                    ]
-                    assert len(matching) == 1
-                    tid = matching[0]
-                    s_lp = sum(student_logps[pos, token] for pos, token in enumerate(s_prefix, start=s0))
-                    t_lp = sum(
-                        sample["teacher_logps"][pos, token].double() for pos, token in enumerate(t_prefix, start=t0)
-                    )
-                    q_events.append((s_lp + student_logps[s1 - 1, sid]).exp())
-                    p_events.append((t_lp + sample["teacher_logps"][t1 - 1, tid].double()).exp())
-                q, p = torch.stack(q_events), torch.stack(p_events)
-                q = torch.cat([q, (1 - q.sum()).unsqueeze(0)])
-                p = torch.cat([p, (1 - p.sum()).unsqueeze(0)])
-                divergence = _csd_probability_reference(q, p, beta)
-                reference = reference + sample["csd_weights"][s1] * divergence
-                stats = expected_stats[sample["expert"]]
-                stats[0] += 1
-                stats[1] += divergence.detach()
-                stats[2] -= torch.special.xlogy(p, p).sum()
-                count += 1
-        reference = reference / count
+            teacher_logps = sample["teacher_logps"].double()
+            s_prefix = sum(student_logps[i, token] for i, token in enumerate(sample["s_ids"][:-1]))
+            t_prefix = sum(teacher_logps[i, token] for i, token in enumerate(sample["t_ids"][:-1]))
+            s_ids = student.convert_tokens_to_ids([s for s, _ in sample["endings"]])
+            t_ids = teacher.convert_tokens_to_ids([t for _, t in sample["endings"]])
+            q = (s_prefix + student_logps[-1, s_ids]).exp()
+            p = (t_prefix + teacher_logps[-1, t_ids]).exp()
+            q = torch.cat([q, (1 - q.sum()).unsqueeze(0)])
+            p = torch.cat([p, (1 - p.sum()).unsqueeze(0)])
+            divergence = _csd_probability_reference(q, p, beta)
+            weighted_losses.append(sample["weight"] * divergence)
+            stats = expected_stats[sample["expert"]]
+            stats[0] += 1
+            stats[1] += divergence.detach()
+            stats[2] -= torch.special.xlogy(p, p).sum()
+
+        reference = torch.stack(weighted_losses).mean()
         reference.backward()
-        assert count == 5
-        torch.testing.assert_close(actual_loss.double(), reference, atol=2e-7, rtol=1e-4)
+        torch.testing.assert_close(actual_loss.double(), reference, atol=1e-9, rtol=1e-4)
         for name, param in model.named_parameters():
             if name in actual_grads:
                 assert torch.isfinite(actual_grads[name]).all()
                 torch.testing.assert_close(actual_grads[name], param.grad, atol=2e-6, rtol=3e-4)
+        assert result[4][::3].tolist() == [2.0, 3.0]
         torch.testing.assert_close(result[4].double(), expected_stats.flatten(), atol=2e-7, rtol=1e-4)
 
     @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
