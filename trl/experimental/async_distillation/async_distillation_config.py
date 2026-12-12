@@ -122,15 +122,10 @@ class AsyncDistillationConfig(_BaseConfig):
         beta (`float`, *optional*, defaults to `0.0`):
             Interpolation coefficient for the generalized Jensen-Shannon Divergence. `0.0` is forward KL
             (mean-seeking), `1.0` is reverse KL (mode-seeking), and values in between interpolate, following the same
-            generalized-JSD formulation [`DistillationTrainer`] computes internally. The support the divergence is
-            computed over differs by regime, mirroring
-            [`~trl.experimental.server_distillation.ServerDistillationTrainer`]: at `beta=0.0`, the full
-            `teacher_top_k`-wide teacher-reported support (plus tail bucket) is used, since forward KL's weighting is
-            exactly what that support provides. At `beta != 0.0`, the support is narrowed to just two candidates — the
-            teacher's own top-1 token and the completion's actual/realized token — since those are the only two token
-            identities the wire protocol guarantees a teacher logprob for without transmitting a wider (or full)
-            vocabulary; anything wider would only be a probabilistic approximation of covering the student's own likely
-            tokens, not a guarantee.
+            generalized-JSD formulation [`DistillationTrainer`] computes internally.
+            In token mode, forward KL uses the full reported support, reverse KL uses the realized token, and
+            intermediate values use the teacher's top token and the realized token. CSD uses the selected common
+            events and the remaining probability mass (REST) at every `beta`.
         teacher_temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature of the divergence, applied to *both* sides: sent to the teacher so vLLM computes its
             logprobs at this temperature server-side (exact, not a client-side rescaling), and applied to the student's
@@ -140,12 +135,11 @@ class AsyncDistillationConfig(_BaseConfig):
             with `--logprobs-mode processed_logprobs` for this to reach its returned logprobs at all; without it the
             teacher silently reports raw logprobs and this setting only affects the student's side.
         teacher_top_k (`int`, *optional*, defaults to `8`):
-            Number of per-position candidate tokens requested from the teacher via `prompt_logprobs`. Only these
-            candidates (plus the realized token, which vLLM always reports even when it falls outside the top-k, plus a
-            tail bucket capturing the remaining probability mass, see `add_tail_bucket`) are used to approximate the
-            teacher's distribution, the full vocabulary is never transmitted over HTTP. The student side of the
-            divergence is exact (computed locally, not approximated), since the student is the model being trained and
-            its full logits are already available in `compute_loss`. `8` is a light default for smoke testing;
+            Number of per-position candidate tokens requested from the teacher via `prompt_logprobs`.
+            vLLM also returns the realized token when it falls outside the top-k. In CSD, that token replaces the
+            lowest-ranked candidate before mapping the teacher's support to student events. Both models compute
+            probabilities over their full vocabularies before selecting events.
+            `8` is a light default for smoke testing;
             production on-policy-distillation setups in adjacent RL frameworks use a sparse teacher support in roughly
             the same range (miles defaults to `16`, EasyOPD to `64`), so raising this towards `16`–`64` is reasonable
             once training for real. Anything above `20` requires the teacher's server to have been started with
@@ -342,11 +336,9 @@ class AsyncDistillationConfig(_BaseConfig):
     beta: float = field(
         default=0.0,
         metadata={
-            "help": "Interpolation coefficient for the generalized JSD. At beta=0.0 (forward KL), the divergence is "
-            "computed over the full teacher_top_k-wide teacher-reported support (plus tail bucket). At beta != 0.0, "
-            "the support narrows to two candidates only (the teacher's own top-1 token and the completion's "
-            "actual/realized token), mirroring ServerDistillationTrainer's own beta>0 path, since those are the "
-            "only two token identities the wire protocol guarantees a teacher logprob for."
+            "help": "Interpolation coefficient for the generalized JSD. In token mode, forward KL (0.0) uses "
+            "the full reported support, reverse KL (1.0) uses the realized token, and intermediate values use "
+            "the teacher's top token and the realized token. CSD uses the same common support at every beta."
         },
     )
     teacher_temperature: float = field(

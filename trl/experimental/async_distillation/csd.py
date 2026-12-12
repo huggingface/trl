@@ -16,8 +16,8 @@
 
 """Common-support targets for HTTP teacher-forced distillation.
 
-Table preparation adapted from NVIDIA-NeMo/RL PR #4680 (547d391), ``tools/csd/build_subtoks_table.py``. Tables are
-built once per tokenizer pair in the CPU rollout worker; no NeMo runtime dependency is required.
+Adapted from NVIDIA-NeMo/RL PR #4680 at 83248b478, specifically `tools/csd/build_subtoks_table.py` and
+`nemo_rl/algorithms/loss/csd.py`. TRL builds the tables once per tokenizer pair in the CPU rollout worker.
 """
 
 import math
@@ -28,6 +28,8 @@ import torch
 from tokenizers.decoders import ByteLevel
 from tokenizers.models import BPE
 from transformers import PreTrainedTokenizerFast
+
+from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 
 
 def _expm1_minus_x(x):
@@ -301,6 +303,14 @@ class CSDTargetBuilder:
                 self.common[chain[0]] = sid
             else:
                 self.prefix[tuple(chain[:-1])].append((sid, chain[-1]))
+
+        # Chat templates can end an assistant turn with a different token from the tokenizer's EOS.
+        self.student_end_of_turn_id = self.teacher_end_of_turn_id = None
+        if student_tokenizer.chat_template and teacher_tokenizer.chat_template:
+            self.student_end_of_turn_id = get_chat_template_end_of_turn_token_id(student_tokenizer)
+            self.teacher_end_of_turn_id = get_chat_template_end_of_turn_token_id(teacher_tokenizer)
+            if self.student_end_of_turn_id is not None and self.teacher_end_of_turn_id is not None:
+                self.common[self.teacher_end_of_turn_id] = self.student_end_of_turn_id
 
         # ByteLevel's alphabet is reversible even for tokens that contain only
         # part of a UTF-8 character. Added tokens instead contain literal text.

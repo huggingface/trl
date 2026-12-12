@@ -615,9 +615,16 @@ class _AsyncRolloutLoop:
             content = self.tokenizer.decode(content_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
             teacher_completion_ids = teacher_tokenizer.encode(content, add_special_tokens=False)
             chunks = builder.align(content_ids, teacher_completion_ids)
-            if has_eos and teacher_tokenizer.eos_token_id is not None:
+            teacher_stop_id = teacher_tokenizer.eos_token_id
+            if (
+                has_eos
+                and completion_ids[-1] == builder.student_end_of_turn_id
+                and builder.teacher_end_of_turn_id is not None
+            ):
+                teacher_stop_id = builder.teacher_end_of_turn_id
+            if has_eos and teacher_stop_id is not None:
                 t_end = len(teacher_completion_ids)
-                teacher_completion_ids.append(teacher_tokenizer.eos_token_id)
+                teacher_completion_ids.append(teacher_stop_id)
                 chunks.append((len(content_ids), len(completion_ids), t_end, t_end + 1))
         # Scoring sends the whole sequence and asks for one throwaway token. A teacher without room for that rejects
         # the request with a 400 that `_retry` retries for minutes before surfacing it without the cause.

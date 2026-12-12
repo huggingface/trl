@@ -1371,6 +1371,36 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             assert math.isfinite(record["grad_norm"]), f"grad_norm={record['grad_norm']} leaked -inf into backward"
             assert math.isfinite(record["loss"])
 
+    def test_csd_normalizes_by_aligned_chunks_across_the_step(self, csd_mixed_teachers):
+        _, _, samples = csd_mixed_teachers
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        trainer = AsyncDistillationTrainer(
+            model=model_id,
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                distillation_method="csd",
+                teacher_tokenizers={"default": model_id},
+                teacher_top_k=4,
+                beta=0.5,
+                report_to="none",
+            ),
+            train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
+        )
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        device = trainer.accelerator.device
+        batches = []
+        for group in (samples[:2], samples[2:]):
+            batch = collator([[group]])
+            batches.append({key: value.to(device) for key, value in batch.items()})
+        batches, count = trainer.get_batch_samples(iter(batches), 2, device)
+        # Two chunks in the first batch and three in the second. One sample has no teacher scores.
+        assert count == 5
+        trainer.model.eval()
+        with torch.no_grad():
+            loss = sum(trainer.compute_loss(trainer.model, batch, num_items_in_batch=count) for batch in batches)
+            first, second = [trainer.compute_loss(trainer.model, batch) for batch in batches]
+        torch.testing.assert_close(loss, (2 * first + 3 * second) / 5)
+
     def test_loss_weighs_every_token_of_the_step_equally(self):
         # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
         # holding them all, rather than each micro-batch's mean weighing the same
@@ -2073,6 +2103,20 @@ def _csd_tokenizer(teacher=False, permute_ids=False):
 @pytest.fixture(scope="module")
 def csd_builder():
     return CSDTargetBuilder(_csd_tokenizer(), _csd_tokenizer(teacher=True), top_k=4)
+
+
+def test_csd_maps_chat_template_end_of_turn():
+    student = _csd_tokenizer()
+    teacher = _csd_tokenizer(teacher=True)
+    for tokenizer, stop in ((student, "<stop>"), (teacher, "<turn>")):
+        tokenizer.add_tokens([stop], special_tokens=True)
+        tokenizer.chat_template = "{{ messages[-1]['content'] }}" + stop
+    builder = CSDTargetBuilder(student, teacher, top_k=1)
+    s = student.convert_tokens_to_ids("<stop>")
+    t = teacher.convert_tokens_to_ids("<turn>")
+    ids, _, _, weights = builder.build([s], [t], [(0, 1, 0, 1)], [[t]], [[-0.1]], 5.0)
+    assert ids[0, 0] == s
+    assert weights[0] == 1.0
 
 
 def test_prefix_alternatives(csd_builder):
