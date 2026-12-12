@@ -181,6 +181,6 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     print_config_diff(MODEL_ID, model)
     config.save_pretrained(tmp_dir)
     save_file(state_dict, os.path.join(tmp_dir, "model.safetensors"), metadata={"format": "pt"})
-    model = Glm5NextForConditionalGeneration.from_pretrained(tmp_dir, device_map="cuda")
+    model = Glm5NextForConditionalGeneration.from_pretrained(tmp_dir, device_map="auto")
     smoke_test(model, processor)
     push_dir_to_hub(tmp_dir, model, processor, generation_config, "tiny")
