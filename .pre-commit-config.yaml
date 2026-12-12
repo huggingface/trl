@@ -9,7 +9,7 @@ repos:
         types_or: [ python, pyi ]
 
   - repo: https://github.com/huggingface/doc-builder
-    rev: d26805ec5ec7ff41528e68d4fccbafe495388713  # main
+    rev: 5fa42e9fd204dd1407faa555dfcb44681f44d836  # main
     hooks:
       - id: doc-builder-style
         args: [--max_len, "119"]
