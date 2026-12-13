@@ -597,7 +597,7 @@ class TurnRecord:
             truncation. If `None`, the full vocabulary.
         output_sampler_logprobs (`list[dict[int, float]]`, *optional*):
             One dict per token in `output_ids`: the sampler's log-probabilities of its most likely tokens, keyed by
-            token id. Used by score centering (`num_sampler_logprobs`).
+            token id. Required with `score_centering=True`.
     """
 
     prompt_ids: list[int]
@@ -2053,6 +2053,12 @@ class AsyncRolloutLoop:
             }
             for seq in sequences:
                 width = max(map(len, seq.sampler_logprobs))
+                if self.num_sampler_logprobs and not width:
+                    raise ValueError(
+                        "`score_centering=True` needs the sampler's top log-probabilities of every sampled token, but "
+                        "a rollout has none. Set `TurnRecord.output_sampler_logprobs` in your custom `generate_one` or "
+                        "`generate_one_turn`, or set `score_centering=False`."
+                    )
                 shape = (len(seq.input_ids), width)
                 tops = seq.sampler_logprobs
                 sampler_ids = np.fromiter(
