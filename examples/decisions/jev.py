@@ -27,7 +27,7 @@ python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B --dataset
 """
 
 from datasets import load_dataset
-from transformers import AutoModelForDecision, AutoTokenizer, DecisionProcessor, set_seed
+from transformers import AutoModelForDecision, AutoTokenizer, JevProcessor, set_seed
 
 from trl import ModelConfig, ScriptArguments, TrlParser
 from trl.experimental.decision import DataCollatorForDecision, DecisionConfig, DecisionTrainer
@@ -45,7 +45,7 @@ def main(script_args, training_args, model_args):
         **(training_args.model_init_kwargs or {}),
     )
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
-    processor = DecisionProcessor(tokenizer, model.decision_config)
+    processor = JevProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(processor)
     dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config)
 

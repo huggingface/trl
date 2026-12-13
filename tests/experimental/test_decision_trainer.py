@@ -47,7 +47,7 @@ from ..testing_utils import TrlTestCase, require_peft
 
 HAS_JEVA = "jeva" in CONFIG_MAPPING
 HAS_CLM = "clm" in CONFIG_MAPPING
-HAS_JEV_PREPARATION = "JevForDecision" in LOSS_MAPPING and hasattr(transformers, "DecisionProcessor")
+HAS_JEV_PREPARATION = "JevForDecision" in LOSS_MAPPING and hasattr(transformers, "JevProcessor")
 
 if HAS_JEVA:
     from transformers import AutoModelForDecision, JevaForDecision, JevaProcessor
@@ -552,12 +552,12 @@ class TestDecisionTrainerClm(TrlTestCase):
 @pytest.mark.skipif(not HAS_JEV_PREPARATION, reason="Requires Transformers #51382")
 class TestDecisionTrainerJev(TrlTestCase):
     def test_training_and_predictions(self, tokenizer):
-        from transformers import DecisionProcessor, JevConfig
+        from transformers import JevConfig, JevProcessor
 
         encoder = AutoModel.from_pretrained(MODEL_ID, dtype=torch.float32)
         model = JevForDecision(JevConfig(text_config=encoder.config, hidden_size=encoder.config.hidden_size))
         model.model = encoder
-        processor = DecisionProcessor(tokenizer, model.decision_config)
+        processor = JevProcessor(tokenizer, model.decision_config)
         collator = DataCollatorForDecision(processor)
         rows = [
             (

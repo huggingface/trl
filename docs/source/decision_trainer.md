@@ -7,13 +7,13 @@ Use `DecisionTrainer` to fine-tune a decision model on labeled choices, yes/no q
 `DataCollatorForDecision` uses a Transformers decision processor to render each request. The collator normalizes
 the target against the parsed options, then the processor builds the batch and labels.
 
-For JEV, use `DecisionProcessor` with the tokenizer and the model's decision config.
+For JEV, use `JevProcessor` with the tokenizer and the model's decision config.
 
 ```python
-from transformers import DecisionProcessor
+from transformers import JevProcessor
 from trl.experimental.decision import DataCollatorForDecision, DecisionConfig, DecisionTrainer
 
-processor = DecisionProcessor(tokenizer, model.decision_config)
+processor = JevProcessor(tokenizer, model.decision_config)
 collator = DataCollatorForDecision(processor)
 
 trainer = DecisionTrainer(
@@ -82,7 +82,7 @@ to each device's batch. Context parallelism is unsupported for this example.
 ## JEV
 
 The [JEV training script](https://github.com/huggingface/trl/blob/main/examples/decisions/jev.py) uses the shared
-collator with `DecisionProcessor` from [Transformers #51382](https://github.com/huggingface/transformers/pull/51382).
+collator with `JevProcessor` from [Transformers #51382](https://github.com/huggingface/transformers/pull/51382).
 Use batch size one for training and evaluation, with one question per row. Disable activation checkpointing and
 use gradient accumulation for more decisions per update.
 
