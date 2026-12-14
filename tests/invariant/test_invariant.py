@@ -66,10 +66,9 @@ def _trl_commit() -> str:
 
 
 def env_snapshot() -> dict:
-    accelerator = torch.accelerator.current_accelerator()
-    if accelerator is None:
+    if not torch.accelerator.is_available():
         gpu = "cpu"
-    elif accelerator.type in ("cuda", "xpu"):
+    elif (accelerator := torch.accelerator.current_accelerator()).type in ("cuda", "xpu"):
         gpu = torch.get_device_module(accelerator).get_device_name(0)
     else:
         gpu = accelerator.type

@@ -23,14 +23,14 @@ from transformers.generation import GenerateDecoderOnlyOutput
 
 from trl.experimental.gkd import GKDConfig, GKDTrainer
 
-from ..testing_utils import TrlTestCase, require_torch_accelerator
+from ..testing_utils import TrlTestCase, require_torch_accelerator, torch_device
 
 
 class TestGKDTrainerGenerateOnPolicy(TrlTestCase):
     @classmethod
     def setup_class(cls):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
-        cls.device = "cuda" if torch.cuda.is_available() else "cpu"
+        cls.device = torch_device
         cls.tokenizer = AutoTokenizer.from_pretrained(model_id)
         cls.tokenizer.pad_token = cls.tokenizer.eos_token
         cls.model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32").to(cls.device)

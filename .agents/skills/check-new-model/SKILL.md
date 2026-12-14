@@ -167,13 +167,13 @@ mha = text.num_key_value_heads == text.num_attention_heads  # keep MHA models MH
 text.update({"hidden_size": 64, "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 4 if mha else 2,
              "head_dim": 16, "layer_types": list(dict.fromkeys(text.to_dict().get("layer_types") or ["full_attention"]))})
 text.num_hidden_layers = len(text.layer_types)
-model = getattr(transformers, config.architectures[0])(config).to("cuda", torch.bfloat16)
+model = getattr(transformers, config.architectures[0])(config).to(torch.accelerator.current_accelerator(), torch.bfloat16)
 ```
 
 MoE: TRL computes the load-balancing loss itself (`add_fused_lm_head`), from the router logits of the backbone and `num_experts_per_tok`, so the backbone must return one `(tokens, experts)` tensor per MoE layer. `LoraConfig(task_type="CAUSAL_LM")` without `target_modules` must work (PEFT knows the `model_type`), and LoRA must reach the routed experts:
 
 ```python
-x = torch.randint(0, 100, (1, 16), device="cuda")
+x = torch.randint(0, 100, (1, 16), device=model.device)
 router_logits = model.base_model(x, output_router_logits=True).router_logits
 print(len(router_logits), router_logits[0].shape, text.num_experts_per_tok)
 print([n for n, _ in peft_model.named_parameters() if "lora" in n and "expert" in n][:3])
@@ -195,7 +195,7 @@ else:
 collator = DataCollatorForLanguageModeling(pad_token_id=tok.pad_token_id, padding_free=True)
 def logps(before, doc):  # lists of token ids
     batch = collator([{"input_ids": before}, {"input_ids": doc}])
-    batch = {k: v.cuda() if torch.is_tensor(v) else v for k, v in batch.items() if k != "labels"}
+    batch = {k: v.to(model.device) if torch.is_tensor(v) else v for k, v in batch.items() if k != "labels"}
     return model(**batch).logits[0, len(before):].float().log_softmax(-1)
 print((logps(doc_a, doc) - logps(doc_b, doc)).abs().amax(-1))
 ```
