@@ -1655,13 +1655,15 @@ class TestGRPOTrainer(TrlTestCase):
 
         world_size = int(os.environ["WORLD_SIZE"])
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
         training_args = GRPOConfig(
             output_dir=os.environ["TRL_TEST_TP_OUTPUT_DIR"],
             model_init_kwargs={"distributed_config": DistributedConfig(tp_size=world_size)},
-            per_device_train_batch_size=3,
-            num_generations=3,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
             gradient_accumulation_steps=2,
-            max_completion_length=8,
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=2,
             save_only_model=True,
             report_to="none",
@@ -1674,7 +1676,7 @@ class TestGRPOTrainer(TrlTestCase):
             torch.distributed.all_gather_object(gathered, completions)
             completions_match.append(all(rank_completions == completions for rank_completions in gathered))
             generated_prompts.extend(str(prompt) for prompt in prompts[:: training_args.num_generations])
-            return [0.0] * len(completions)
+            return str_length_reward(completions)
 
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1682,7 +1684,17 @@ class TestGRPOTrainer(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
+
+        previous_trainable_params = {n: param.full_tensor().clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n).full_tensor()
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
         # The ranks of a tensor parallel group hold one model between them, so they sample the same completions
         assert all(completions_match)
