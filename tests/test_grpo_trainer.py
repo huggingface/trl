@@ -3887,7 +3887,7 @@ class TestGRPOTrainer(TrlTestCase):
         )
 
         def fake_generate(input_ids, **kwargs):
-            # 'Blue?\n': the turn ends on the newline, which stays in the token IDs, and the model stopped there
+            # ' bot?\n': the turn ends on the newline token, which vLLM stops on and keeps in the token IDs
             completion_ids = torch.tensor([[10924, 30, 198]] * input_ids.shape[0], device=input_ids.device)
             return torch.cat([input_ids, completion_ids], dim=-1)
 
