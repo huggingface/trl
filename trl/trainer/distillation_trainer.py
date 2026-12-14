@@ -132,6 +132,7 @@ def _chunked_divergence_loss(
     student_final_logit_softcapping: float | None = None,
     teacher_final_logit_softcapping: float | None = None,
     temperature: float = 1.0,
+    vocab_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Memory-efficient generalized JSD over student/teacher hidden states and their `lm_head` weights.
@@ -170,6 +171,8 @@ def _chunked_divergence_loss(
             If set, applies `softcap * tanh(logits / softcap)` to the teacher's logits, after the scale.
         temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature applied to both distributions before the divergence, after any scale/softcapping.
+        vocab_size (`int`, *optional*):
+            Number of leading `lm_head` rows to score, for heads padded beyond the vocabulary. All rows if not set.
 
     Returns:
         `tuple[torch.Tensor, torch.Tensor, torch.Tensor]`: scalar loss, sum of per-token student entropy (in nats), and
@@ -215,6 +218,7 @@ def _chunked_divergence_loss(
         student_final_logit_softcapping,
         teacher_logit_scale,
         teacher_final_logit_softcapping,
+        vocab_size,
     )
     if not compact:
         per_token_divergence = per_token_divergence.masked_fill(~valid, 0)
@@ -444,14 +448,17 @@ class DistillationTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
-        # transformers 5.24.0 on, loading them with Flash Attention raises
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
-            and Version(transformers.__version__) < Version("5.24.0")
-            and model.config.model_type
-            in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
             and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
         ):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
@@ -754,15 +761,13 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_last_hidden_state`, bypassing `PeftModel.forward()` — so PEFT setups that live outside the backbone
         # weights are silently ignored. Fail loudly rather than train on a silently-wrong objective.
         if is_peft_model(model):
-            # When the LM head is targeted by a PEFT adapter (`"lm_head"` in `target_modules`), `lm_head.weight` is the
-            # frozen base weight and the trainable adapter lives in separate submodules the loss never sees, so the head
-            # adapter would receive no gradient.
-            output_embeddings = model.get_output_embeddings()
-            if isinstance(output_embeddings, BaseTunerLayer):
+            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
+                # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so
+                # an adapter on the LM head would be ignored and never trained.
                 raise ValueError(
-                    "Applying a PEFT adapter to `lm_head` is not supported. The distillation loss reads "
-                    "`lm_head.weight` directly, so the adapter on the head is ignored and never trained. Remove "
-                    "`'lm_head'` from your `target_modules`."
+                    "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                    "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                    "`target_modules`."
                 )
             # Prompt-learning methods (PromptTuning, PrefixTuning, P-Tuning) inject virtual tokens via
             # `PeftModel.forward()`, which the loss bypasses by calling the backbone directly, so virtual tokens are
@@ -902,10 +907,6 @@ class DistillationTrainer(_BaseTrainer):
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
         self._multi_teacher = isinstance(teacher_model, dict)
-        if self._multi_teacher and self._is_vlm:
-            raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
-            )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -924,14 +925,17 @@ class DistillationTrainer(_BaseTrainer):
                     f"Distillation compares the teacher's full next-token distribution, which requires a shared "
                     f"vocabulary. Use a teacher with the same vocab_size, or GOLD for cross-tokenizer distillation."
                 )
-            # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325); from
-            # transformers 5.24.0 on, loading them with Flash Attention raises
+            # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
             if (
                 self._is_vlm
-                and Version(transformers.__version__) < Version("5.24.0")
-                and teacher.config.model_type
-                in ("gemma3", "gemma4", "gemma4_unified", "paligemma", "molmo2", "diffusion_gemma", "pi0")
                 and "flash" in teacher.config.get_text_config()._attn_implementation
+                and (
+                    teacher.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                    or (
+                        teacher.config.model_type in ("gemma4", "gemma4_unified")
+                        and teacher.config.get_text_config().use_bidirectional_attention == "vision"
+                    )
+                )
             ):
                 raise ValueError(
                     "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
@@ -1218,7 +1222,7 @@ class DistillationTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             if self.environment_factories is not None:
@@ -1260,6 +1264,7 @@ class DistillationTrainer(_BaseTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
                 **self.chat_template_kwargs,
             )
@@ -1274,7 +1279,8 @@ class DistillationTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
-            prompt_ids = self.processing_class(text=prompts)["input_ids"]
+            # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -1779,6 +1785,7 @@ class DistillationTrainer(_BaseTrainer):
         image_grid_thw=None,
         pixel_attention_mask=None,
         spatial_shapes=None,
+        target_sizes=None,
         image_sizes=None,
         token_type_ids=None,
         mm_token_type_ids=None,
@@ -1801,6 +1808,9 @@ class DistillationTrainer(_BaseTrainer):
         # For LFM2-VL
         if spatial_shapes is not None:
             model_inputs["spatial_shapes"] = spatial_shapes
+        # For MiniCPM-V
+        if target_sizes is not None:
+            model_inputs["target_sizes"] = target_sizes
         # For LLaVa-Next
         if image_sizes is not None:
             model_inputs["image_sizes"] = image_sizes
@@ -2012,6 +2022,10 @@ class DistillationTrainer(_BaseTrainer):
             if self.processing_class.image_processor.use_thumbnail:
                 tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
             num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
+        elif images is not None and "target_sizes" in forward_kwargs:
+            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
         # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
         elif (
@@ -2023,6 +2037,15 @@ class DistillationTrainer(_BaseTrainer):
             num_patches = self.processing_class.image_processor(
                 images=images, crop_to_patches=True, return_tensors="pt"
             )["num_patches"]
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
+        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
+        elif (
+            images is not None
+            and forward_kwargs["pixel_values"].ndim == 5
+            and "pixel_attention_mask" not in forward_kwargs
+            and "image_sizes" not in forward_kwargs
+        ):
+            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
 
         # If token_type_ids are used, extend them with zeros for the completion part
@@ -2123,6 +2146,8 @@ class DistillationTrainer(_BaseTrainer):
             output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
         if "spatial_shapes" in forward_kwargs:
             output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
+        if "target_sizes" in forward_kwargs:
+            output["target_sizes"] = forward_kwargs["target_sizes"]
         if "image_sizes" in forward_kwargs:
             output["image_sizes"] = forward_kwargs["image_sizes"]
         if "token_type_ids" in forward_kwargs:
@@ -2249,6 +2274,7 @@ class DistillationTrainer(_BaseTrainer):
             "image_grid_thw",
             "pixel_attention_mask",
             "spatial_shapes",
+            "target_sizes",
             "image_sizes",
             "token_type_ids",
             "mm_token_type_ids",
@@ -2278,6 +2304,9 @@ class DistillationTrainer(_BaseTrainer):
         if student_logit_scale is None and getattr(student_config, "logits_scaling", None) is not None:
             logits_scaling = student_config.logits_scaling
             student_logit_scale = logits_scaling if student_config.model_type == "hyperclovax" else 1 / logits_scaling
+        # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+        if student_logit_scale is None and getattr(student_config, "logits_mup_width_multiplier", None) is not None:
+            student_logit_scale = 1 / student_config.logits_mup_width_multiplier
         student_logit_scale = 1.0 if student_logit_scale is None else student_logit_scale
 
         # The per-teacher losses are summed, so they share one denominator: the local valid-token count in evaluation
@@ -2293,6 +2322,26 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
+            teacher_multimodal_inputs = multimodal_inputs
+            if self._multi_teacher:
+                # Select the teacher's rows of the multimodal fields, the way `_prepare_inputs` shuffles them
+                batch = {
+                    k: inputs[k] for k in (*multimodal_keys, "num_images", "num_tiles") if inputs.get(k) is not None
+                }
+                batch = split_pixel_values_by_grid(batch)
+                batch = {
+                    k: v[scored] if isinstance(v, torch.Tensor) else [v[i] for i in scored] for k, v in batch.items()
+                }
+                batch = unsplit_pixel_values_by_grid(batch)
+                teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
+                if "num_images" in inputs and not any(inputs["num_images"][i] for i in scored):
+                    # A teacher whose rows hold no image does not take the visual tower, and an empty `pixel_values`
+                    # crashes it. Drop the visual fields, keeping the per-token ones.
+                    teacher_multimodal_inputs = {
+                        k: v
+                        for k, v in teacher_multimodal_inputs.items()
+                        if k in ("token_type_ids", "mm_token_type_ids")
+                    }
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
@@ -2307,7 +2356,7 @@ class DistillationTrainer(_BaseTrainer):
                     input_ids[scored],
                     attention_mask[scored],
                     logits_to_keep,
-                    **multimodal_inputs,
+                    **teacher_multimodal_inputs,
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
@@ -2336,6 +2385,11 @@ class DistillationTrainer(_BaseTrainer):
                     teacher_logit_scale = (
                         logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
                     )
+                if (
+                    teacher_logit_scale is None
+                    and getattr(teacher_config, "logits_mup_width_multiplier", None) is not None
+                ):
+                    teacher_logit_scale = 1 / teacher_config.logits_mup_width_multiplier
                 teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
                 teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
                     student_hidden_states[scored],
@@ -2352,6 +2406,8 @@ class DistillationTrainer(_BaseTrainer):
                     student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
                     teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
                     temperature=self.temperature,
+                    # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+                    vocab_size=getattr(student_config, "unpadded_vocab_size", None),
                 )
             loss = loss + teacher_loss
             entropy_sum = entropy_sum + teacher_entropy_sum

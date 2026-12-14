@@ -76,6 +76,8 @@ from trl.chat_template_utils import (
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_chat_template,
     mistral_medium_3_5_v2_chat_template,
+    mistral_v2_chat_template,
+    mistral_v3_chat_template,
     muse_glimmer_chat_template,
     muse_glimmer_v2_chat_template,
     muse_spark_v2_chat_template,
@@ -486,7 +488,7 @@ class TestAddResponseSchema:
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
     )
-    def test_add_response_schema_think_prefill(self, completion, expected):
+    def test_add_response_schema_lfm2_5_think_prefill(self, completion, expected):
         # The LFM2.5 v3 generation prompt ends with `<think>`, so the model's output starts inside the reasoning block,
         # and closes it right away when it skips reasoning. Rendered history turns have no such prefill, so the
         # completion can't be sliced off a rendered conversation.
@@ -665,6 +667,70 @@ class TestAddResponseSchema:
         assert parse_response(tokenizer, response, prefix=prefix.input_ids, tools=[multiply]) == assistant
 
     @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(olmo3_instruct_chat_template, id="olmo3-instruct"),
+            pytest.param(olmo3_instruct_v2_chat_template, id="olmo3-instruct-v2"),
+            pytest.param(olmo3_instruct_v3_chat_template, id="olmo3-instruct-v3"),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_olmo3(self, chat_template):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Olmo3ForCausalLM")
+        tokenizer.chat_template = chat_template
+        tokenizer = add_response_schema(tokenizer)
+        arguments = {"city": "Paris (FR), France", "days": [1, 2], "options": {"unit": "a, b=c"}, "hourly": True}
+        tool_calls = [
+            {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
+            {"type": "function", "function": {"name": "get_weather", "arguments": arguments}},
+        ]
+        assistant = {"role": "assistant", "content": "Let me check.", "tool_calls": tool_calls}
+        messages = [{"role": "user", "content": "What is 3*4?"}, assistant]
+        prefix = tokenizer.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True
+        )
+        text = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=True)
+        response = text.input_ids[len(prefix.input_ids) :]
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids) == assistant
+
+    @pytest.mark.parametrize(
+        "completion",
+        [
+            pytest.param(
+                '<function_calls>\nmultiply(a=3, b=4)\nget_weather(city="Paris")\n</function_calls><|im_end|>',
+                id="newlines",
+            ),
+            pytest.param(
+                '<function_calls> multiply(a=3, b=4) \n get_weather(city="Paris") </function_calls><|im_end|>',
+                id="spaces",
+            ),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_olmo3_whitespace_around_calls(self, completion):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Olmo3ForCausalLM")
+        tokenizer.chat_template = olmo3_instruct_chat_template
+        tokenizer = add_response_schema(tokenizer)
+        prefix = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What is 3*4?"}], add_generation_prompt=True, tokenize=True, return_dict=True
+        )
+        response = tokenizer(completion, add_special_tokens=False).input_ids
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids) == {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
+                {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+            ],
+        }
+
+    @pytest.mark.parametrize(
         "completion, expected",
         [
             pytest.param("12<｜end▁of▁sentence｜>", {"role": "assistant", "content": "12"}, id="content"),
@@ -694,7 +760,7 @@ class TestAddResponseSchema:
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="DeepSeek-V3 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
     )
-    def test_add_response_schema_deepseekv3(self, completion, expected):
+    def test_add_response_schema_deepseekv3_string_tool_arguments(self, completion, expected):
         # The template only renders string tool-call arguments, so the completion can't be sliced off a rendered
         # conversation with the dict arguments the parser returns.
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-DeepseekV3ForCausalLM")
@@ -915,7 +981,7 @@ class TestAddResponseSchema:
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="Qwen3-Thinking-2507 only gets a new-style response template, which requires transformers>=5.13",
     )
-    def test_add_response_schema_qwen3_thinking_2507(self, completion, expected):
+    def test_add_response_schema_qwen3_thinking_2507_think_prefill(self, completion, expected):
         # The generation prompt pre-fills `<think>\n`, which rendered turns without reasoning lack, so the completion
         # can't be sliced off a rendered conversation.
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
@@ -1138,14 +1204,7 @@ class TestSupportsToolCalling:
                     reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GLM4 tokenizer requires transformers>=5.0.0",
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
             pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
             pytest.param(
@@ -1185,6 +1244,7 @@ class TestSupportsToolCalling:
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 id="mistral-large4",
@@ -1267,7 +1327,7 @@ class TestSupportsToolCalling:
                 id="qwen3.5-nothink",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ),
             pytest.param(
@@ -1275,7 +1335,7 @@ class TestSupportsToolCalling:
                 id="qwen3.5-think",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ),
             pytest.param(
@@ -1283,7 +1343,7 @@ class TestSupportsToolCalling:
                 id="qwen3.6-moe",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ),
             pytest.param(
@@ -1291,7 +1351,7 @@ class TestSupportsToolCalling:
                 id="qwen3.8",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
@@ -1333,11 +1393,16 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+            pytest.param(
+                ("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"
+            ),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
             pytest.param(
                 ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
                 id="smolvlm-v1",
             ),
+            # TemplateError: requires tool call ids of 9 alphanumeric characters
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             # Silently drops both tool_calls and tool messages
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
@@ -1796,22 +1861,8 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 ),
             ],
         ),
-        pytest.param(
-            "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-            id="glm4-moe",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
-        pytest.param(
-            ("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template),
-            id="glm4.7",
-            marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
-            ),
-        ),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(("trl-internal-testing/tiny-Glm4MoeForCausalLM", glm4_7_chat_template), id="glm4.7"),
         pytest.param(
             ("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", glm5_chat_template),
             id="glm5",
@@ -1947,6 +1998,11 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
         ),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+        pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
+        pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
@@ -2169,7 +2225,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2180,7 +2236,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2191,7 +2247,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2202,7 +2258,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2213,7 +2269,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2224,7 +2280,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2236,7 +2292,7 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
                 require_vision,
                 pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                    reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
                 ),
             ],
         ),
@@ -2503,6 +2559,9 @@ class TestGetTrainingChatTemplate:
     def test_behavior_unchanged_assistant_with_tool_calls(self, tokenizer_name):
         tokenizer = self._load(tokenizer_name)
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
+        if tokenizer_name == "trl-internal-testing/tiny-MistralForCausalLM-0.3":
+            # Mistral 7B v0.3 rejects tool calls without a 9-character alphanumeric ID
+            tool_calls[0]["id"] = "call00001"
         messages = [
             {"role": "user", "content": "Multiply 3 by 4."},
             {"role": "assistant", "content": "I will call a tool.", "tool_calls": tool_calls},
@@ -3219,6 +3278,14 @@ class TestNamedChatTemplateVariants:
                 reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
             ),
         ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
+            id="olmo3-instruct",
+            marks=pytest.mark.skipif(
+                not _SUPPORTS_RESPONSE_TEMPLATE,
+                reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
         pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
         pytest.param(
@@ -3353,6 +3420,7 @@ class TestParseResponse:
             "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
             "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
             "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
+            ("trl-internal-testing/tiny-Olmo3ForCausalLM", olmo3_instruct_chat_template),
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
             "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",

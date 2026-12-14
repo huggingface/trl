@@ -74,6 +74,7 @@ logger = get_logger(__name__)
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -464,9 +465,9 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompts actually trained (accumulated in the collator, which runs on the main
-    process just before the model forward). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here
-    yields exactly one training sample, so a prompt and a group are the same thing. Only the main process collates
+    An epoch is counted in distinct prompts actually trained (recorded on the main process once their micro-batch's
+    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here yields exactly
+    one training sample, so a prompt and a group are the same thing. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
     """
 
@@ -674,9 +675,6 @@ class DataCollatorForRollout(DataCollatorMixin):
             Maps each configured `teacher_server_urls` key to a stable integer index, packed per-position (like every
             other per-token field) as `teacher_id_idx` so `compute_loss` can break `jsd`/`entropy`/ `teacher_entropy`
             down per teacher (MOPD). `None` when there's only one teacher (no breakdown needed).
-        prompts_trained (`set[int]`, *optional*):
-            The trainer's set of distinct prompt ids trained so far, shared by reference and updated with this
-            micro-batch's prompts; read by [`_EpochStopCallback`] to decide when an epoch target is met.
         metrics (`dict[str, list]`, *optional*):
             The trainer's metric sink, appended to with this micro-batch's sample and packing metrics.
         token_budget (`int`, *optional*, defaults to `0`):
@@ -687,9 +685,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     num_processes: int = 1
     teacher_id_to_idx: dict[str, int] | None = None
     return_tensors: str = "pt"
-    # Distinct prompts trained so far, shared by reference with the trainer.
-    prompts_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `prompts_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -739,7 +735,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         teacher_topk_logprobs = pad(teacher_topk_logprobs, padding_value=float("-inf"))
 
         all_examples = [example for group in groups for example in group]
-        self.prompts_trained.update(example["prompt_id"] for example in all_examples)
 
         # Total valid completion tokens across the micro-batch. Repeated per rank so that DataLoaderDispatcher
         # (dispatch_batches=True) slices correctly on dim=0.
@@ -764,6 +759,10 @@ class DataCollatorForRollout(DataCollatorMixin):
             "global_n_tokens": global_n_tokens,
             "global_n_forward_tokens": global_n_forward_tokens,
             "mean_seq_len": mean_seq_len_t,
+            # The trainer records these prompts once this micro-batch is trained: the dataloader collates one ahead.
+            "global_prompt_ids": torch.tensor(sorted({example["prompt_id"] for example in all_examples})).repeat(
+                self.num_processes, 1
+            ),
         }
         if teacher_id_idx is not None:
             batch["teacher_id_idx"] = teacher_id_idx
@@ -1219,8 +1218,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
         if not isinstance(attn_implementation, dict):
-            # Models that refuse FlashAttention take it on their language model (#8400)
-            attn_model = model if model._supports_flash_attn else model.get_decoder()
+            # Text-only training: FlashAttention goes on the language model, even if the full model refuses it (#8763)
+            attn_model = model.get_decoder()
             # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
             if (
                 Version(transformers.__version__) < Version("5.24.0")
@@ -1249,17 +1248,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
-        if self._is_vlm:
-            # Train the text model only. It is located through the text config, since module names differ across
-            # architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
-            text_model = next(
-                module
-                for module in model.modules()
-                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
-            )
-            model.requires_grad_(False)
-            text_model.requires_grad_(True)
-            model.get_output_embeddings().requires_grad_(True)
 
         # Processing class
         if processing_class is None:
@@ -1316,20 +1304,31 @@ class AsyncDistillationTrainer(_BaseTrainer):
             # dtype mismatch, and AsyncDistillation is FSDP2-only) and no "ref" adapter (there is no reference model).
             model = get_peft_model(model, peft_config)
 
-        # `compute_loss` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the base
-        # layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist while
-        # the server serves the real one, and the divergence is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration for `loss_type="chunked_nll"`.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncDistillationTrainer` does not support a PEFT adapter on `lm_head`: its chunked divergence "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
+        # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
+        # through the text config, since module names differ across architectures (`model.language_model` for Qwen-VL
+        # and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm:
+            text_model = next(
+                module
+                for module in model.modules()
+                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
+            )
+            trained = {
+                id(param) for module in (text_model, model.get_output_embeddings()) for param in module.parameters()
+            }
+            for param in model.parameters():
+                if id(param) not in trained:
+                    param.requires_grad_(False)
 
         # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
@@ -1577,7 +1576,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     self.processing_class.pad_token_id,
                     num_processes,
                     self._teacher_id_to_idx if len(self._teacher_ids) > 1 else None,
-                    prompts_trained=self._trained_prompts,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -1714,8 +1712,16 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if logit_scale is None and getattr(config, "logits_scaling", None) is not None:
             logits_scaling = config.logits_scaling
             logit_scale = logits_scaling if config.model_type == "hyperclovax" else 1 / logits_scaling
+        # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+        if logit_scale is None and getattr(config, "logits_mup_width_multiplier", None) is not None:
+            logit_scale = 1 / config.logits_mup_width_multiplier
         logit_scale = 1.0 if logit_scale is None else logit_scale
         final_logit_softcapping = getattr(config, "final_logit_softcapping", None)
+        # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+        vocab_size = getattr(config, "unpadded_vocab_size", None)
+        lm_head_weight = lm_head_weight[:vocab_size]
+        if lm_head_bias is not None:
+            lm_head_bias = lm_head_bias[:vocab_size]
 
         target_ids = target_ids[0][token_mask_1d]
         teacher_target_logps = teacher_target_logps[0][token_mask_1d]
@@ -1852,6 +1858,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_prompts.update(inputs["global_prompt_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
