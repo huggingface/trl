@@ -2851,10 +2851,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
                         "transformers-5.25.0 (huggingface/transformers#51481)",
                         strict=True,
                     ),
-                    pytest.mark.xfail(
-                        reason="The online trainers slice Inkling's per-patch `pixel_values` by sample (#8674)",
-                        strict=True,
-                    ),
                 ],
             ),
             pytest.param(
