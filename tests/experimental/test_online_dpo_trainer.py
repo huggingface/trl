@@ -236,6 +236,9 @@ class TestOnlineDPOTrainer(TrlTestCase):
     @require_vllm
     @require_torch_accelerator
     def test_vllm_colocate_and_quantized_checkpoint_raises(self):
+        def str_length_reward(completions, **kwargs):
+            return [float(len(completion)) for completion in completions]
+
         # The model is the MXFP4 checkpoint dequantized, but vLLM would build a quantized engine from it, which the
         # unquantized weights of the sync can't load
         model = AutoModelForCausalLM.from_pretrained(
@@ -244,13 +247,7 @@ class TestOnlineDPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = OnlineDPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="colocate")
         with pytest.raises(ValueError, match="quantized engine"):
-            OnlineDPOTrainer(
-                model=model,
-                reward_funcs=self.reward_model,
-                args=training_args,
-                train_dataset=dataset,
-                reward_processing_classes=self.reward_tokenizer,
-            )
+            OnlineDPOTrainer(model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset)
 
     def test_train_with_ref_model(self):
         training_args = OnlineDPOConfig(
