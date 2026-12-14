@@ -231,7 +231,7 @@ Original Llama 3 chat template.
 
 ### `llama3_1.jinja` / `llama3_2.jinja`
 
-Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
+Llama 3.1 / 3.2 chat templates (as shipped by `meta-llama/Llama-3.1-8B-Instruct` since [8c22764](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/8c22764a7e3675c50d4c7c9a4edb474456022b16) and `meta-llama/Llama-3.2-1B-Instruct` since [0907763](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/commit/0907763fe3a4b2e195d576cbc0144e38cdabdce5)). Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
 
 ### `llama3_1_v2.jinja`
 
@@ -311,15 +311,15 @@ Original Nemotron 3.5 Lightning chat template (as shipped by `nvidia/NVIDIA-Nemo
 
 ### `olmo3_instruct.jinja`
 
-OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct`). Supports tool calling: tool calls render as Python-style calls in `<function_calls>`, tool results as the `environment` role. Closes the last assistant turn with the EOS token instead of `<|im_end|>`.
+OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct`). Supports tool calling: tool calls render as Python-style calls in `<function_calls>`, tool results as the `environment` role. Closes the last assistant turn with the EOS token instead of `<|im_end|>`. Response parsing uses `olmo3_template`.
 
 ### `olmo3_instruct_v2.jinja`
 
-OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct-SFT`, `allenai/Olmo-3-7B-Instruct-DPO`, `allenai/Olmo-3.1-32B-Instruct-SFT` and `allenai/Olmo-3.1-32B-Instruct-DPO`). Same as `olmo3_instruct.jinja`, except that an empty `tools` list renders like no tools.
+OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct-SFT`, `allenai/Olmo-3-7B-Instruct-DPO`, `allenai/Olmo-3.1-32B-Instruct-SFT` and `allenai/Olmo-3.1-32B-Instruct-DPO`). Same as `olmo3_instruct.jinja`, except that an empty `tools` list renders like no tools. Response parsing uses `olmo3_template`.
 
 ### `olmo3_instruct_v3.jinja`
 
-OLMo 3.1 Instruct chat template (as shipped by `allenai/Olmo-3.1-32B-Instruct`). Same as `olmo3_instruct_v2.jinja`, with a different default system prompt.
+OLMo 3.1 Instruct chat template (as shipped by `allenai/Olmo-3.1-32B-Instruct`). Same as `olmo3_instruct_v2.jinja`, with a different default system prompt. Response parsing uses `olmo3_template`.
 
 ### `olmo3_think.jinja`
 
@@ -363,7 +363,7 @@ Qwen2 chat template shipped by the base checkpoints (`Qwen/Qwen2-7B`, `Qwen/Qwen
 
 ### `qwen2_5.jinja`
 
-Original Qwen2.5 chat template.
+Qwen2.5 chat template (as shipped by `Qwen/Qwen2.5-7B-Instruct` and the other Qwen2.5 instruct checkpoints since [acbd965](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/commit/acbd96531cda22292a3ceaa67e984955d3965282)).
 
 ### `qwen2_5_v2.jinja`
 

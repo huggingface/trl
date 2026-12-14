@@ -20,7 +20,7 @@ from torch.nn.attention.flex_attention import and_masks, create_block_mask
 from transformers.integrations.flex_attention import compile_friendly_flex_attention, get_flex_attention_lse_kwargs
 from transformers.utils import is_torch_greater_or_equal
 
-from .tree_paths import tree_path_sources
+from .tree_paths import tree_path_sources, tree_reach
 
 
 _packed_forward = ContextVar("inkling2_packed_forward", default=False)
@@ -48,11 +48,7 @@ class Inkling2Tree:
         segments = torch.arange(len(parents), device=cu_q.device)
         segment = segments.repeat_interleave(cu_q.diff(), output_size=n_tokens)
 
-        # A segment's descendants follow it contiguously in depth-first order, up to the next segment no deeper than
-        # it. A key is then seen by the queries from itself to the end of its segment's subtree.
-        stop = (segments[None] > segments[:, None]) & (depths[None] <= depths[:, None])
-        subtree_end = cu_q[torch.where(stop.any(1), stop.int().argmax(1), len(parents))]
-        self.reach = subtree_end[segment].int()
+        self.reach = tree_reach(cu_q, depths, n_tokens)
         self.position = position_ids.view(-1).int()
         self.block_masks = {}
 
