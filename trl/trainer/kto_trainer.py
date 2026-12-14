@@ -794,15 +794,26 @@ class KTOTrainer(_BaseTrainer):
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        # A zero-initialized adapter computes `base + 0`, so the base model (adapters disabled) is the reference, and a
-        # frozen copy of the adapter would cost memory and launch every LoRA kernel for nothing. Any other adapter (a
-        # pretrained one, or one initialized with PiSSA or OLoRA, which move part of the base weights into the adapter)
-        # needs a "ref" adapter, a copy of the "default" adapter, to use as the reference model during KTO training.
+        # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
+        # adapter, a frozen copy of the "default" one, used as the reference model during KTO training. Disabling falls
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g. pretrained), and for an
+        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
         # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
         # parameters, which holds here since the "ref" adapter reuses the "default" config.
-        if is_peft_model(model) and ref_model is None and not is_adapter_zero_initialized(model):
+        if (
+            is_peft_model(model)
+            and ref_model is None
+            and (
+                (peft_config is None and not is_adapter_zero_initialized(model))
+                or (
+                    isinstance(peft_config, LoraConfig)
+                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                )
+            )
+        ):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
