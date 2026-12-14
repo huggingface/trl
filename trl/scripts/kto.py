@@ -21,66 +21,28 @@
 # ]
 # ///
 
-"""
-Run the KTO training script with the commands below. In general, the optimal configuration for KTO will be similar to
-that of DPO.
-
-# Full training:
-```bash
-python trl/scripts/kto.py \
-    --dataset_name trl-lib/kto-mix-14k \
-    --model_name_or_path=trl-lib/qwen1.5-1.8b-sft \
-    --per_device_train_batch_size 16 \
-    --num_train_epochs 1 \
-    --learning_rate 5e-7 \
-    --lr_scheduler_type=cosine \
-    --gradient_accumulation_steps 1 \
-    --eval_steps 500 \
-    --output_dir=kto-aligned-model \
-    --warmup_steps 0.1 \
-    --logging_first_step
-```
-
-# QLoRA:
-```bash
-# QLoRA:
-python trl/scripts/kto.py \
-    --dataset_name trl-lib/kto-mix-14k \
-    --model_name_or_path=trl-lib/qwen1.5-1.8b-sft \
-    --per_device_train_batch_size 8 \
-    --num_train_epochs 1 \
-    --learning_rate 5e-7 \
-    --lr_scheduler_type=cosine \
-    --gradient_accumulation_steps 1 \
-    --eval_steps 500 \
-    --output_dir=kto-aligned-model-lora \
-    --warmup_steps 0.1 \
-    --logging_first_step \
-    --use_peft \
-    --load_in_4bit \
-    --lora_target_modules=all-linear \
-    --lora_r=16 \
-    --lora_alpha=16
-```
-"""
-
 import argparse
 
 
 def main(script_args, training_args, model_args, dataset_args):
+    import transformers
     from accelerate.logging import get_logger
     from datasets import load_dataset
+    from packaging.version import Version
 
     from trl import KTOTrainer, get_dataset, get_peft_config, get_quantization_config
 
     logger = get_logger(__name__)
 
-    training_args.model_init_kwargs = dict(
+    model_init_kwargs = dict(
         revision=model_args.model_revision,
         trust_remote_code=training_args.trust_remote_code,
         attn_implementation=model_args.attn_implementation,
         dtype=model_args.dtype,
     )
+    if training_args.model_init_kwargs is not None:
+        model_init_kwargs.update(training_args.model_init_kwargs)
+    training_args.model_init_kwargs = model_init_kwargs
 
     # Load the dataset
     if dataset_args.datasets and script_args.dataset_name:
@@ -109,7 +71,7 @@ def main(script_args, training_args, model_args, dataset_args):
     )
 
     # Train the model
-    trainer.train()
+    trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
 
     # Log training complete
     trainer.accelerator.print("✅ Training completed.")
@@ -121,6 +83,10 @@ def main(script_args, training_args, model_args, dataset_args):
     if training_args.push_to_hub:
         trainer.push_to_hub(dataset_name=script_args.dataset_name)
         trainer.accelerator.print(f"🤗 Model pushed to the Hub in https://huggingface.co/{trainer.hub_model_id}.")
+
+    # Finish the trackers and destroy the process group
+    if Version(transformers.__version__) >= Version("5.18.0"):
+        trainer.end()
 
 
 def make_parser(subparsers: argparse._SubParsersAction | None = None, prog: str | None = None):

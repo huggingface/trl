@@ -40,7 +40,7 @@ def _import_openreward():
         return openreward
     except ImportError as e:
         raise ImportError(
-            "trl.experimental.openreward requires the `openreward` package. "
+            "`trl.experimental.openreward` requires the `openreward` package. "
             "Install with `pip install trl[openreward]`."
         ) from e
 
@@ -130,8 +130,8 @@ class _RolloutEnvironment:
             Reserved for future use. The SDK manages its own timeouts.
 
     Attributes:
-        reward (`float`):
-            Last non-null reward in the trajectory (outcome-only convention).
+        reward (`float` or `None`):
+            Last non-null reward in the trajectory (outcome-only convention). `None` if no tool returned a reward.
         rewards (`list[float | None]`):
             Per-step reward sequence in tool-call order.
         metadata (`list[dict | None]`):
@@ -157,7 +157,7 @@ class _RolloutEnvironment:
         _tool_specs: list[Any] | None = None,
     ) -> None:
         if (name is None) == (base_url is None):
-            raise ValueError("Provide exactly one of: name, base_url.")
+            raise ValueError("Provide exactly one of: `name`, `base_url`.")
 
         # Reuse a pre-built client/env when the spec has already discovered
         # them (saves N HTTP calls at trainer init); otherwise build fresh.
@@ -189,7 +189,7 @@ class _RolloutEnvironment:
         self._session = None  # the entered Session object
 
         # Episode state — read by the trainer's reward_func.
-        self.reward: float = 0.0
+        self.reward: float | None = None
         self.rewards: list[float | None] = []
         self.metadata: list[dict[str, Any] | None] = []
         self.finished: bool = False
@@ -216,7 +216,7 @@ class _RolloutEnvironment:
         prompt, and returns its text (which TRL appends to the user message).
         """
         self._teardown_session()
-        self.reward = 0.0
+        self.reward = None
         self.rewards = []
         self.metadata = []
         self.finished = False
@@ -266,7 +266,7 @@ class _RolloutEnvironment:
     def _call_ors_tool(self, tool_name: str, tool_input: dict[str, Any]) -> str:
         """Invoke a server-side tool and update episode state."""
         if self._session is None:
-            raise RuntimeError("Cannot call a tool before reset() opens a session.")
+            raise RuntimeError("Cannot call a tool before `reset()` opens a session.")
 
         try:
             out = self._session.call_tool(tool_name, tool_input)

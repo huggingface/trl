@@ -1,6 +1,6 @@
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.13.3
+    rev: 9c89adb347f6b973f4905a4be0051eb2ecf85dea  # v0.13.3
     hooks:
       - id: ruff-check
         types_or: [ python, pyi ]
@@ -9,7 +9,7 @@ repos:
         types_or: [ python, pyi ]
 
   - repo: https://github.com/huggingface/doc-builder
-    rev: 1b16dac5e33043af565fdf4c1b5b0fe81d0891c8  # main
+    rev: 5fa42e9fd204dd1407faa555dfcb44681f44d836  # main
     hooks:
       - id: doc-builder-style
         args: [--max_len, "119"]

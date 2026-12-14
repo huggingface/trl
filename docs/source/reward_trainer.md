@@ -134,17 +134,17 @@ $$
 
 While training and evaluating, we record the following metrics:
 
-* `global_step`: The total number of optimizer steps taken so far.
-* `epoch`: The current epoch number, based on dataset iteration.
-* `num_tokens`: The total number of tokens processed so far.
-* `loss`: The average loss over the last logging interval.
-* `accuracy`: The proportion of correct predictions (i.e., the model assigned a higher score to the chosen response than to the rejected one) averaged over the last logging interval.
-* `min_reward`: The minimum reward score assigned by the model. This value is averaged over the logging interval.
-* `mean_reward`: The average reward score assigned by the model over the last logging interval.
-* `max_reward`: The maximum reward score assigned by the model. This value is averaged over the logging interval.
-* `margin`: The average margin (difference between chosen and rejected rewards) over the last logging interval.
-* `learning_rate`: The current learning rate, which may change dynamically if a scheduler is used.
-* `grad_norm`: The L2 norm of the gradients, computed before gradient clipping.
+- `global_step`: The total number of optimizer steps taken so far.
+- `epoch`: The current epoch number, based on dataset iteration.
+- `num_tokens`: The total number of tokens processed so far.
+- `loss`: The average loss over the last logging interval.
+- `accuracy`: The proportion of correct predictions (i.e., the model assigned a higher score to the chosen response than to the rejected one) averaged over the last logging interval.
+- `min_reward`: The minimum reward score assigned by the model. This value is averaged over the logging interval.
+- `mean_reward`: The average reward score assigned by the model over the last logging interval.
+- `max_reward`: The maximum reward score assigned by the model. This value is averaged over the logging interval.
+- `margin`: The average margin (difference between chosen and rejected rewards) over the last logging interval.
+- `learning_rate`: The current learning rate, which may change dynamically if a scheduler is used.
+- `grad_norm`: The L2 norm of the gradients, computed before gradient clipping.
 
 ## Customization
 
@@ -186,6 +186,7 @@ trainer = RewardTrainer(
 )
 
 trainer.train()
+trainer.save_model("Qwen3-4B-Reward-LoRA")
 ```
 
 You can also continue training your [`~peft.PeftModel`]. For that, first load a `PeftModel` outside [`RewardTrainer`] and pass it directly to the trainer without the `peft_config` argument being passed.
@@ -193,10 +194,10 @@ You can also continue training your [`~peft.PeftModel`]. For that, first load a 
 ```python
 from datasets import load_dataset
 from trl import RewardTrainer
-from peft import AutoPeftModelForCausalLM
+from peft import AutoPeftModelForSequenceClassification
 
-model = AutoPeftModelForCausalLM.from_pretrained("trl-lib/Qwen3-4B-Reward-LoRA", is_trainable=True)
-dataset = load_dataset("trl-lib/Capybara", split="train")
+model = AutoPeftModelForSequenceClassification.from_pretrained("Qwen3-4B-Reward-LoRA", num_labels=1, is_trainable=True)
+dataset = load_dataset("trl-lib/ultrafeedback_binarized", split="train")
 
 trainer = RewardTrainer(
     model=model,
@@ -213,12 +214,12 @@ trainer.train()
 > RewardConfig(learning_rate=1e-3, ...)
 > ```
 
-## Tool Calling with Reward Modeling
+## Tool calling with reward modeling
 
 The [`RewardTrainer`] fully supports fine-tuning models with _tool calling_ capabilities. In this case, each dataset example should include:
 
-* The conversation messages, including any tool calls (`tool_calls`) and tool responses (`tool` role messages)
-* The list of available tools in the `tools` column, typically provided as JSON schemas
+- The conversation messages, including any tool calls (`tool_calls`) and tool responses (`tool` role messages)
+- The list of available tools in the `tools` column, typically provided as JSON schemas
 
 For details on the expected dataset structure, see the [Dataset Format — Tool Calling](dataset_formats#tool-calling) section.
 

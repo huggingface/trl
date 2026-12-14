@@ -19,7 +19,7 @@ When fine-tuning or post-training with TRL, you typically need to:
 | When can you compare configs? | After all runs finish | Live, from the first chunk |
 | Stop losers / clone winners mid-training | No | Yes (Interactive Control Operations) |
 
-### How It Works
+### How it works
 
 RapidFire AI employs **adaptive chunk-based scheduling**:
 
@@ -37,7 +37,7 @@ This enables:
 - Real-time and automated experiment metrics tracking
 - Dynamic control over runs in flight to incentivize more experimentation
 
-## Key Features
+## Key features
 
 - **16-24× higher experimentation throughput** compared to sequential training.
 - **Almost no code changes** - simple drop-in config APIs that just wrap around existing TRL and PEFT config APIs.
@@ -81,7 +81,7 @@ rapidfireai start
 
 The dashboard will be available at `http://localhost:8853` where you can monitor and control experiments in real-time.
 
-## Quick Start: SFT Training with Multiple Configs
+## Quick start: SFT training with multiple configs
 
 Here's a complete example showing how to train multiple SFT configurations concurrently:
 
@@ -113,7 +113,7 @@ experiment = Experiment(experiment_name="sft-customer-support")
 
 # Define multiple LoRA configurations to compare
 peft_configs = List([
-    RFLoraConfig(r=8, lora_alpha=16, lora_dropout=0.1, 
+    RFLoraConfig(r=8, lora_alpha=16, lora_dropout=0.1,
                  target_modules=["q_proj", "v_proj"], bias="none"),
     RFLoraConfig(r=32, lora_alpha=64, lora_dropout=0.1,
                  target_modules=["q_proj", "k_proj", "v_proj", "o_proj"], bias="none")
@@ -153,7 +153,7 @@ config_set = List([
 # Define model creation function
 def create_model(model_config):
     model = AutoModelForCausalLM.from_pretrained(
-        model_config["model_name"], 
+        model_config["model_name"],
         **model_config["model_kwargs"]
     )
     tokenizer = AutoTokenizer.from_pretrained(model_config["model_name"])
@@ -163,14 +163,14 @@ def create_model(model_config):
 config_group = RFGridSearch(configs=config_set, trainer_type="SFT")
 
 # Run all 4 configurations concurrently with chunk-based scheduling
-experiment.run_fit(config_group, create_model, train_dataset, eval_dataset, 
+experiment.run_fit(config_group, create_model, train_dataset, eval_dataset,
                    num_chunks=4, seed=42)
 
 # End experiment
 experiment.end()
 ```
 
-### What Happens During Execution
+### What happens during execution
 
 When you run this example:
 
@@ -182,7 +182,7 @@ When you run this example:
 
 This delivers **16-24× higher throughput** compared to training each configuration sequentially!
 
-## Supported TRL Trainers
+## Supported TRL trainers
 
 ### SFTTrainer
 
@@ -237,9 +237,9 @@ training_args = RFGRPOConfig(
 
 **Example Notebook**: [GRPO for Math Reasoning](https://github.com/RapidFireAI/rapidfireai/blob/main/tutorial_notebooks/post-training/rf-tutorial-grpo-mathreasoning-lite.ipynb)
 
-## Core Concepts
+## Core concepts
 
-### Chunk-Based Concurrent Training
+### Chunk-based concurrent training
 
 RapidFire AI divides training data into chunks and alternates between configurations:
 
@@ -253,7 +253,7 @@ Chunk 3: [Config A] → [Config B] → [Config C] → [Config D]
 
 This approach maximizes GPU utilization and enables early comparison of configurations while maintaining training stability through automatic checkpointing.
 
-### Interactive Control Operations (IC Ops)
+### Interactive control operations (IC Ops)
 
 Through the RapidFire AI dashboard, you can dynamically control running experiments:
 
@@ -265,7 +265,7 @@ Through the RapidFire AI dashboard, you can dynamically control running experime
 
 This enables adaptive experimentation where you can stop underperforming configs early and clone promising ones with tweaked hyperparameters.
 
-### Multi-Config Experimentation
+### Multi-config experimentation
 
 Use `RFGridSearch` or `RFRandomSearch` to automatically generate configuration combinations:
 
@@ -277,9 +277,9 @@ config_group = RFGridSearch(configs=config_list, trainer_type="SFT")
 config_group = RFRandomSearch(configs=config_list, trainer_type="DPO", num_samples=10)
 ```
 
-## Advanced Features
+## Advanced features
 
-### PEFT/LoRA Integration
+### PEFT/LoRA integration
 
 Full support for parameter-efficient fine-tuning:
 
@@ -297,7 +297,7 @@ lora_config = RFLoraConfig(
 )
 ```
 
-### Custom Reward Functions (GRPO)
+### Custom reward functions (GRPO)
 
 Define multiple reward functions for GRPO training:
 
@@ -323,13 +323,13 @@ config = RFModelConfig(
 )
 ```
 
-### Multi-GPU Support
+### Multi-GPU support
 
 RapidFire AI automatically detects and utilizes all available GPUs. By default, the scheduler distributes independent configurations across GPUs (data-parallel across configs), so no special setup is required to run `N` configs on `N` GPUs concurrently.
 
 For models that do not fit on a single GPU, RapidFire AI also supports **Fully Sharded Data Parallel (FSDP)** to shard a single configuration across multiple GPUs — see the next section.
 
-### Multi-GPU Training with FSDP
+### Multi-GPU training with FSDP
 
 When a model is too large for a single GPU, enable FSDP directly through the training args of `RFSFTConfig` or `RFDPOConfig` — the same `fsdp` and `fsdp_config` fields exposed by Hugging Face `TrainingArguments`:
 
@@ -376,7 +376,7 @@ Key points:
 - [SFT with FSDP (large model)](https://github.com/RapidFireAI/rapidfireai/blob/main/tutorial_notebooks/fine-tuning/rf-tutorial-sft-chatqa-fsdp-large.ipynb)
 - [DPO with FSDP](https://github.com/RapidFireAI/rapidfireai/blob/main/tutorial_notebooks/post-training/rf-tutorial-dpo-alignment-fsdp-lite.ipynb)
 
-### Experiment Tracking Backends
+### Experiment tracking backends
 
 RapidFire AI supports three metric logging backends that can be used individually or together: **MLflow** (the default for local installs), **TensorBoard** (the default in Google Colab), and **Trackio**.
 
@@ -407,9 +407,9 @@ RapidFire AI runs on free Google Colab T4 GPUs, with tutorial notebooks for SFT,
 
 Get started: [RapidFire AI in Google Colab](http://tinyurl.com/rapidfireai-colab).
 
-## Best Practices
+## Best practices
 
-### Tuning Chunk Granularity
+### Tuning chunk granularity
 
 The `num_chunks` parameter controls swap frequency:
 
@@ -423,7 +423,7 @@ experiment.run_fit(..., num_chunks=16)
 
 **Rule of thumb**: Start with `num_chunks=4` and adjust based on dataset size and number of configurations.
 
-### Memory Management
+### Memory management
 
 For large models, use quantization:
 
@@ -444,7 +444,7 @@ model_kwargs = {
 }
 ```
 
-## Performance Benchmarks
+## Performance benchmarks
 
 Based on internal benchmarks comparing sequential vs. RapidFire AI concurrent training:
 
@@ -461,7 +461,7 @@ Based on internal benchmarks comparing sequential vs. RapidFire AI concurrent tr
 
 For troubleshooting guidance, see the [RapidFire AI Troubleshooting Guide](https://oss-docs.rapidfire.ai/en/latest/troubleshooting.html).
 
-## Additional Resources
+## Additional resources
 - **Colab Notebook**: [RapidFire AI in Google Colab](http://tinyurl.com/rapidfireai-colab)
 - **Documentation**: [oss-docs.rapidfire.ai](https://oss-docs.rapidfire.ai)
 - **GitHub**: [RapidFireAI/rapidfireai](https://github.com/RapidFireAI/rapidfireai)

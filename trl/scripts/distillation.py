@@ -21,39 +21,14 @@
 # ]
 # ///
 
-"""
-# Full training
-```
-python trl/scripts/distillation.py \
-    --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
-    --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
-    --dataset_name trl-lib/ultrafeedback-prompt \
-    --learning_rate 2.0e-5 \
-    --num_train_epochs 1 \
-    --output_dir Qwen2.5-0.5B-Distillation
-```
-
-# LoRA
-```
-python trl/scripts/distillation.py \
-    --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
-    --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
-    --dataset_name trl-lib/ultrafeedback-prompt \
-    --learning_rate 2.0e-4 \
-    --num_train_epochs 1 \
-    --output_dir Qwen2.5-0.5B-Distillation \
-    --use_peft \
-    --lora_r 32 \
-    --lora_alpha 16
-```
-"""
-
 import argparse
 
 
 def main(script_args, training_args, model_args, dataset_args):
+    import transformers
     from accelerate.logging import get_logger
     from datasets import load_dataset
+    from packaging.version import Version
 
     from trl import DistillationTrainer, get_dataset, get_peft_config, get_quantization_config
 
@@ -66,25 +41,38 @@ def main(script_args, training_args, model_args, dataset_args):
 
     quantization_config = get_quantization_config(model_args)
     # The student's quantization is passed via the trainer's `quantization_config` argument (below), so it must NOT
-    # also be set in `model_init_kwargs` — the trainer rejects that combination. Only the teacher, which has no
-    # dedicated trainer argument, carries it in `teacher_model_init_kwargs`.
-    training_args.model_init_kwargs = dict(
+    # also be set in `model_init_kwargs` — the trainer rejects that combination.
+    model_init_kwargs = dict(
         revision=model_args.model_revision,
         trust_remote_code=training_args.trust_remote_code,
         attn_implementation=model_args.attn_implementation,
         dtype=model_args.dtype,
     )
+    if training_args.model_init_kwargs is not None:
+        model_init_kwargs.update(training_args.model_init_kwargs)
+    training_args.model_init_kwargs = model_init_kwargs
 
+    # The teacher is deliberately left unquantized: quantizing it degrades the reference distribution the student is
+    # trained to match. To quantize it anyway, override the default below with
+    # `--teacher_model_init_kwargs '{"quantization_config": {...}}'`.
     teacher_model_init_kwargs = dict(
         revision=training_args.teacher_model_revision,
         trust_remote_code=training_args.trust_remote_code,
         attn_implementation=model_args.attn_implementation,
         dtype=model_args.dtype,
-        quantization_config=quantization_config,
     )
-    if training_args.teacher_model_init_kwargs is not None:
-        teacher_model_init_kwargs.update(training_args.teacher_model_init_kwargs)
-    training_args.teacher_model_init_kwargs = teacher_model_init_kwargs
+    if isinstance(training_args.teacher_model_name_or_path, dict):
+        # With several teachers, the per-teacher kwargs override the defaults above. Unknown IDs are kept, so that the
+        # trainer reports them.
+        per_teacher_kwargs = training_args.teacher_model_init_kwargs or {}
+        training_args.teacher_model_init_kwargs = {
+            teacher_id: {**teacher_model_init_kwargs, **per_teacher_kwargs.get(teacher_id, {})}
+            for teacher_id in {**training_args.teacher_model_name_or_path, **per_teacher_kwargs}
+        }
+    else:
+        if training_args.teacher_model_init_kwargs is not None:
+            teacher_model_init_kwargs.update(training_args.teacher_model_init_kwargs)
+        training_args.teacher_model_init_kwargs = teacher_model_init_kwargs
 
     # Load the dataset
     if dataset_args.datasets and script_args.dataset_name:
@@ -114,7 +102,7 @@ def main(script_args, training_args, model_args, dataset_args):
     )
 
     # Train the model
-    trainer.train()
+    trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
 
     # Log training complete
     trainer.accelerator.print("✅ Training completed.")
@@ -126,6 +114,10 @@ def main(script_args, training_args, model_args, dataset_args):
     if training_args.push_to_hub:
         trainer.push_to_hub(dataset_name=script_args.dataset_name)
         trainer.accelerator.print(f"🤗 Model pushed to the Hub in https://huggingface.co/{trainer.hub_model_id}.")
+
+    # Finish the trackers and destroy the process group
+    if Version(transformers.__version__) >= Version("5.18.0"):
+        trainer.end()
 
 
 def make_parser(subparsers: argparse._SubParsersAction | None = None, prog: str | None = None):
