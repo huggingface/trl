@@ -1554,7 +1554,7 @@ class RLOOTrainer(_BaseTrainer):
 
         return completion_ids
 
-    def _is_truncated(self, completion_ids, prompt_ids):
+    def _is_truncated(self, completion_ids, prompt_lengths):
         """Whether each completion ran out of room, rather than ending on its own.
 
         A completion stopped by a stop string keeps the stop tokens in its token IDs, so its last token is not EOS even
@@ -1570,7 +1570,7 @@ class RLOOTrainer(_BaseTrainer):
         return [
             len(ids) > 0
             and ids[-1] not in eos_and_pad
-            and len(ids) >= min(self.max_completion_length, max_model_len - len(prompt_ids[i]))
+            and len(ids) >= min(self.max_completion_length, max_model_len - prompt_lengths[i])
             for i, ids in enumerate(completion_ids)
         ]
 
@@ -1616,7 +1616,7 @@ class RLOOTrainer(_BaseTrainer):
         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
         # Identify sequences that terminated with EOS and log their lengths
-        is_truncated = torch.tensor(self._is_truncated(completion_ids, prompt_ids), device=device)
+        is_truncated = torch.tensor(self._is_truncated(completion_ids, prompt_lengths), device=device)
         agg_is_truncated = self.accelerator.gather(is_truncated)
         self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
         term_completion_lengths = agg_completion_lengths[~agg_is_truncated]
@@ -1690,7 +1690,8 @@ class RLOOTrainer(_BaseTrainer):
 
         # If mask_truncated_completions is enabled, zero out truncated completions in completion_mask
         if self.mask_truncated_completions:
-            is_truncated = torch.tensor(self._is_truncated(completion_ids_list, prompt_ids_list), device=device)
+            prompt_lengths = [len(ids) for ids in prompt_ids_list]
+            is_truncated = torch.tensor(self._is_truncated(completion_ids_list, prompt_lengths), device=device)
             # Mask completion_mask for attention masking
             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
 

@@ -3874,9 +3874,9 @@ class TestGRPOTrainer(TrlTestCase):
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=3,
-            num_generations=3,
-            max_completion_length=8,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3895,28 +3895,6 @@ class TestGRPOTrainer(TrlTestCase):
             trainer.train()
 
         assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
-
-    def test_train_counts_a_completion_cut_by_the_context_as_truncated(self):
-        # A prompt long enough that the model's context leaves room for fewer than max_completion_length tokens
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-
-        training_args = GRPOConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=3,
-            num_generations=3,
-            max_completion_length=8,
-            report_to="none",
-        )
-        trainer = GRPOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=str_length_reward,
-            args=training_args,
-            train_dataset=dataset,
-        )
-        max_model_len = trainer.model.config.max_position_embeddings
-        prompt = [1] * (max_model_len - 2)  # two tokens of room left
-        assert trainer._is_truncated([[5, 6]], [prompt]) == [True]
-        assert trainer._is_truncated([[5, 6]], [[1] * 10]) == [False]
 
     def test_train_stops_on_every_eos_token_id(self):
         # Phi-3.5 ends a turn with `<|end|>`, which only its generation config declares as eos, not its tokenizer

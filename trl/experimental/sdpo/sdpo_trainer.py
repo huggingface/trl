@@ -954,8 +954,8 @@ class SDPOTrainer(_BaseTrainer):
         completion_mask = pad(completion_mask, padding_value=0, padding_side="right").to(device=device)
 
         if self.mask_truncated_completions:
-            eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
-            is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
+            prompt_lengths = [len(ids) for ids in prompt_ids_list]
+            is_truncated = torch.tensor(self._is_truncated(completion_ids_list, prompt_lengths), device=device)
             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
 
         old_per_token_logps = self._compute_rollout_logps(
@@ -1005,6 +1005,22 @@ class SDPOTrainer(_BaseTrainer):
         if self.max_prompt_length is not None:
             prompt_ids = [ids[-self.max_prompt_length :] for ids in prompt_ids]
         return prompt_ids
+
+    def _is_truncated(self, completion_ids, prompt_lengths):
+        """Whether each completion ran out of room, rather than ending on its own.
+
+        A completion stopped by a stop string keeps the stop tokens in its token IDs, so its last token is not EOS even
+        though the model chose to end there. Only hitting a length limit means it was cut: `max_completion_length`
+        tokens, or fewer when the prompt leaves less than that within the model's context.
+        """
+        max_model_len = self.model.config.max_position_embeddings
+        eos_and_pad = (*self.eos_token_ids, self._tokenizer.pad_token_id)
+        return [
+            len(ids) > 0
+            and ids[-1] not in eos_and_pad
+            and len(ids) >= min(self.max_completion_length, max_model_len - prompt_lengths[i])
+            for i, ids in enumerate(completion_ids)
+        ]
 
     def _generate(self, prompt_ids: list[list[int]]) -> tuple[list[list[int]], list[list[int]]]:
         if self.use_vllm:
@@ -1526,8 +1542,8 @@ class SDPOTrainer(_BaseTrainer):
         self._metrics[mode]["completions/min_length"].append(agg_completion_lengths.float().min().item())
         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
-        eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
-        is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
+        prompt_lengths = batch["prompt_mask"].sum(dim=1).tolist()
+        is_truncated = torch.tensor(self._is_truncated(completion_ids_list, prompt_lengths), device=device)
         agg_is_truncated = self.accelerator.gather(is_truncated)
         self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
         term_completion_lengths = agg_completion_lengths[~agg_is_truncated]
