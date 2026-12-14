@@ -1966,6 +1966,8 @@ _PEAK_FLOPS_BY_DEVICE = (
     ("MI325X", {"bfloat16": 1300e12}),
     ("MI300X", {"bfloat16": 1300e12}),
     ("MI250X", {"bfloat16": 191.5e12}),
+    # Intel
+    ("Arc(TM) Pro B70", {"float16": 183.5e12, "bfloat16": 183.5e12}),
 )
 
 
@@ -2002,7 +2004,11 @@ def get_peak_flops_per_device(accelerator: Accelerator, dtype: str) -> float | N
     Returns:
         `float` or `None`: Local device peak FLOPs, or `None` if the device or precision is unsupported.
     """
-    device_name = torch.cuda.get_device_name(accelerator.device)
+    device = accelerator.device
+    if device.type in ("cuda", "xpu"):
+        device_name = torch.get_device_module(device).get_device_name(device)
+    else:
+        device_name = device.type
     peak_flops = get_peak_flops(device_name, dtype)
     if peak_flops is None:
         logger.info(
