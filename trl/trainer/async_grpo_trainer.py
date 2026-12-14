@@ -910,7 +910,7 @@ def _child_main(
             logger.warning("Stop watcher did not exit within 1s.")
         # The parent stops draining the queues once it stops this process, so a feeder thread still writing blocks at
         # exit, joining it forever. Mark the queues so the buffered writes are dropped instead.
-        for queue in (samples_queue, metrics_queue, exception_info_queue):
+        for queue in (samples_queue, metrics_queue):
             queue.cancel_join_thread()
 
 
