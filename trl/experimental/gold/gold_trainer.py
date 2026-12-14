@@ -807,6 +807,7 @@ class ULDLoss(nn.Module):
 # Per-process lazy caches keyed by (path, device, vocab_sizes).
 _SPARSE_PROJ_CACHE: dict = {}
 _EXACT_MAP_CACHE: dict = {}
+_AMP_DEVICE_TYPE = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cuda"
 
 
 class _Fp32SparseMM(torch.autograd.Function):
@@ -818,13 +819,13 @@ class _Fp32SparseMM(torch.autograd.Function):
     """
 
     @staticmethod
-    @torch.amp.custom_fwd(device_type="cuda", cast_inputs=torch.float32)
+    @torch.amp.custom_fwd(device_type=_AMP_DEVICE_TYPE, cast_inputs=torch.float32)
     def forward(ctx, sparse_M, dense):
         ctx.sparse_M = sparse_M
         return torch.sparse.mm(sparse_M.t(), dense)
 
     @staticmethod
-    @torch.amp.custom_bwd(device_type="cuda")
+    @torch.amp.custom_bwd(device_type=_AMP_DEVICE_TYPE)
     def backward(ctx, grad_out):
         return None, torch.sparse.mm(ctx.sparse_M, grad_out)
 
