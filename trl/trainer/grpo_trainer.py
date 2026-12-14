@@ -26,6 +26,7 @@ import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
@@ -534,13 +535,15 @@ class GRPOTrainer(_BaseTrainer):
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        elif is_peft_model(model) and args.beta != 0.0:
-            # If the model is a PEFT model with a pretrained adapter, we need to create a "ref" adapter that is a copy
-            # of the "default" adapter, so that we can use it as the reference model during GRPO training. Before PEFT
-            # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
-            # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-            # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        # A zero-initialized adapter computes `base + 0`, so the base model (adapters disabled) is the reference, and a
+        # frozen copy of the adapter would cost memory and launch every LoRA kernel for nothing. Any other adapter (a
+        # pretrained one, or one initialized with PiSSA or OLoRA, which move part of the base weights into the adapter)
+        # needs a "ref" adapter, a copy of the "default" adapter, to use as the reference model during GRPO training.
+        # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
+        # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
+        # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
+        # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        if is_peft_model(model) and args.beta != 0.0 and not is_adapter_zero_initialized(model):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
@@ -549,18 +552,16 @@ class GRPOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "PEFT<0.20.0 can't add a frozen reference adapter alongside one that uses `target_parameters` "
-                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled). "
-                    "Upgrade to `peft>=0.20.0` to train against a copy of your adapter instead. If you wrapped the "
-                    "model only to apply LoRA, pass a `peft_config` to the trainer instead; if you wrapped it "
-                    "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
-                    "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
+                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled), "
+                    "which doesn't match your adapter at the start of training. Upgrade to `peft>=0.20.0` to train "
+                    "against a copy of your adapter instead."
                 )
-            elif is_adapter_zero_initialized(model):
-                # The adapter is still zero-initialized, so it computes `base + 0`: the base model is the reference,
-                # and a frozen copy of the adapter would cost memory and launch every LoRA kernel for nothing.
-                pass
             else:
-                model.add_adapter("ref", default_config)
+                ref_config = default_config
+                if isinstance(default_config, LoraConfig):
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
+                    ref_config = replace(default_config, init_lora_weights=True)
+                model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
                         ref_name = name.replace(".default.", ".ref.")
@@ -2941,8 +2942,8 @@ class GRPOTrainer(_BaseTrainer):
                     )
                 else:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
-                    # - New adapter: disabling adapters yields the base model.
-                    # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
+                    # - Zero-initialized adapter: disabling adapters yields the base model.
+                    # - Any other adapter (pretrained, PiSSA, ...): an initial copy is loaded under the name "ref".
                     model = self.accelerator.unwrap_model(self.model)
                     with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
                         ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(

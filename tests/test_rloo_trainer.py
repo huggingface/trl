@@ -877,6 +877,33 @@ class TestRLOOTrainer(TrlTestCase):
         assert "ref" not in trainer.model.peft_config
 
     @require_peft
+    def test_peft_ref_adapter_is_added_for_a_pissa_adapter(self):
+        # PiSSA moves the top singular directions of the base weights into the adapter, so the base model is no longer
+        # the initial model and a frozen copy of the adapter serves as the reference. Adding that copy must leave the
+        # trained model unchanged. `r=2`, below the rank of the tiny model's layers, so that PiSSA splits them.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        with torch.no_grad():
+            expected_logits = model(input_ids).logits
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
+        )
+
+        trainer = RLOOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(r=2, init_lora_weights="pissa"),
+        )
+
+        assert "ref" in trainer.model.peft_config
+        with torch.no_grad():
+            logits = trainer.model(input_ids.to(trainer.model.device)).logits
+        torch.testing.assert_close(logits.cpu(), expected_logits)
+
+    @require_peft
     def test_train_peft_model(self):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
