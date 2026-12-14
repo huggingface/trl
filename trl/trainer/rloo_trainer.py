@@ -837,8 +837,8 @@ class RLOOTrainer(_BaseTrainer):
         self._pending_extra_logs = defaultdict(list)
         self._pending_metrics = defaultdict(list)
 
-        # Tensor parallel ranks hold one model between them and are given the same batch, so they must sample the same
-        # completions: only data-parallel groups consume distinct prompts and need distinct seeds
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
         if self.accelerator.parallelism_config is not None:
             self._tp_size = self.accelerator.parallelism_config.tp_size
         else:
@@ -854,8 +854,9 @@ class RLOOTrainer(_BaseTrainer):
             )
 
         # Ensure each data-parallel group receives a unique seed to prevent duplicate completions when generating with
-        # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
-        # it's safer to set it in all cases.
+        # transformers if num_generations exceeds per_device_train_batch_size, while the ranks of a tensor parallel group
+        # share one so they sample the same completions. We could skip it if we use vLLM, but it's safer to set it in all
+        # cases.
         set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         if self.use_vllm:

@@ -975,15 +975,16 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_train_sampler` and `_prepare_inputs`.
         self._buffered_inputs = None
 
-        # Tensor parallel ranks hold one model between them and are given the same batch, so they must sample the same
-        # completions: only data-parallel groups consume distinct prompts and need distinct seeds
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
         if self.accelerator.parallelism_config is not None:
             self._tp_size = self.accelerator.parallelism_config.tp_size
         else:
             self._tp_size = 1
 
         # Ensure each data-parallel group receives a unique seed so different groups generate different completions
-        # when generating with transformers. We could skip it if we use vLLM, but it's safer to set it in all cases.
+        # when generating with transformers, while the ranks of a tensor parallel group share one so they sample the same
+        # completions. We could skip it if we use vLLM, but it's safer to set it in all cases.
         set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         # Generation config
