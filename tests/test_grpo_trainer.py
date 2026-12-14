@@ -3187,7 +3187,7 @@ class TestGRPOTrainer(TrlTestCase):
         """
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        # Two prompts, each with a constant reward, and different between the two.
+        # Each group gets a constant reward, alternating between two values from one group to the next.
         constants = {0: 0.3, 1: 0.9}
 
         def constant_reward(completions, **kwargs):
@@ -3198,10 +3198,10 @@ class TestGRPOTrainer(TrlTestCase):
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,  # two prompts, so that the groups have different constants
+            per_device_train_batch_size=2,
             num_generations=num_generations,
             max_completion_length=8,
-            generation_batch_size=24,  # divisible by every num_generations below
+            generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
             multi_objective_aggregation="normalize_then_sum",
             max_steps=1,
             report_to="none",
