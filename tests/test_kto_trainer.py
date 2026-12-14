@@ -1834,6 +1834,14 @@ class TestKTOTrainerVLM(TrlTestCase):
                         "(huggingface/transformers#50595, huggingface/transformers#50271)",
                         strict=True,
                     ),
+                    pytest.mark.xfail(
+                        Version("5.24.0") <= Version(transformers.__version__) < Version("5.28.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        raises=AssertionError,
+                        reason="transformers 5.18 to 5.27 load GLM-5.3-Flash's conv1d in bfloat16 even with "
+                        "dtype=torch.float32, so it isn't updated (#8873), fixed in huggingface/transformers#51889",
+                        strict=True,
+                    ),
                 ],
             ),
             pytest.param(
