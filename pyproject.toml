@@ -93,8 +93,7 @@ vllm = [
 vlm = [
     "Pillow",
     "torchvision",
-    "num2words==0.5.14",
-    "scipy"
+    "num2words==0.5.14"
 ]
 dev = [
     # deepspeed
@@ -125,6 +124,7 @@ dev = [
     "Pillow",
     "torchvision",
     "num2words==0.5.14",
+    # Inkling 1: transformers builds its vision tower with scipy but installs it in no extra (#8981)
     "scipy",
     # for response parsing (required for training with tools)
     "jmespath",
