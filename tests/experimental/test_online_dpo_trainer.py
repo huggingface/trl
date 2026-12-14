@@ -35,6 +35,11 @@ if is_vision_available():
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
 
+def str_length_reward(completions, **kwargs):
+    """Reward function that rewards longer completions, whatever their format."""
+    return [float(len(str(completion))) for completion in completions]
+
+
 class TestOnlineDPOTrainer(TrlTestCase):
     def setup_method(self):
         self.model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
@@ -162,6 +167,31 @@ class TestOnlineDPOTrainer(TrlTestCase):
             assert set(trainer.eval_dataset.keys()) == {"data1", "data2"}
         else:
             assert trainer.eval_dataset is eval_dataset
+
+    def test_train_with_eval(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only")
+
+        training_args = OnlineDPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            per_device_eval_batch_size=2,
+            max_steps=3,
+            eval_strategy="steps",
+            eval_steps=2,
+            report_to="none",
+        )
+        trainer = OnlineDPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset["train"],
+            eval_dataset=dataset["test"],
+        )
+
+        trainer.train()
+
+        eval_logs = [log for log in trainer.state.log_history if "eval_loss" in log]
+        assert "eval_rewards/margins" in eval_logs[0]
 
     def test_train_model_str(self):
         training_args = OnlineDPOConfig(
