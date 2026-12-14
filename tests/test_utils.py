@@ -729,6 +729,29 @@ class TestRepeatRandomSampler(TrlTestCase):
         assert sampled[12:16] == sampled[16:20] == sampled[20:24]
         assert sampled[24:28] == sampled[28:32] == sampled[32:36]
 
+    def test_set_epoch_makes_the_order_depend_only_on_seed_and_epoch(self):
+        # The Trainer calls `set_epoch` before every epoch. A run resuming into epoch 3 builds a fresh sampler and is
+        # told the epoch directly, so it must produce the same order as a run that got there by iterating.
+        dataset = list(range(8))
+        kwargs = dict(mini_repeat_count=1, batch_size=2, repeat_count=1, seed=42)
+
+        resuming = RepeatSampler(dataset, **kwargs)
+        resuming.set_epoch(2)
+        resumed_order = list(resuming)
+
+        uninterrupted = RepeatSampler(dataset, **kwargs)
+        for epoch in range(3):
+            uninterrupted.set_epoch(epoch)
+            order = list(uninterrupted)
+        assert order == resumed_order
+
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_set_epoch_without_seed_is_a_no_op(self, shuffle):
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, shuffle=shuffle)
+        sampler.set_epoch(3)
+        assert sorted(set(sampler)) == list(range(8))
+
 
 class TestRepeatIterableDataset(TrlTestCase):
     @staticmethod

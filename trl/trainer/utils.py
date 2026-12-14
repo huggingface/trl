@@ -984,11 +984,22 @@ class RepeatSampler(Sampler):
         self.num_samples = len(data_source)
         self.shuffle = shuffle
         self.seed = seed
+        self.epoch = -1
 
         if shuffle:
             self.generator = torch.Generator()  # Create a local random generator
             if seed is not None:
                 self.generator.manual_seed(seed)
+
+    def set_epoch(self, epoch: int):
+        # Reseed so that the order of an epoch depends only on `seed` and `epoch`. A run resuming mid-epoch rebuilds its
+        # sampler, but the `Trainer` still tells it which epoch it resumes into, so it replays the same order and skipping
+        # the batches already trained on lands on the right prompts.
+        # Only ever move forward: the wrapper built to skip the trained batches starts its own epoch counter at 0 and
+        # would otherwise rewind the sampler to the first epoch.
+        if self.shuffle and self.seed is not None and epoch > self.epoch:
+            self.epoch = epoch
+            self.generator.manual_seed(self.seed + epoch)
 
     def __iter__(self):
         if self.shuffle:
