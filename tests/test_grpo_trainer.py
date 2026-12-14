@@ -1685,7 +1685,7 @@ class TestGRPOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
-        previous_trainable_params = {n: param.full_tensor().clone() for n, param in trainer.model.named_parameters()}
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         trainer.train()
 
@@ -1693,7 +1693,7 @@ class TestGRPOTrainer(TrlTestCase):
 
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
-            new_param = trainer.model.get_parameter(n).full_tensor()
+            new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
         # The ranks of a tensor parallel group hold one model between them, so they sample the same completions
