@@ -900,6 +900,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
@@ -3935,6 +3936,50 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", id="qwen3-vl"),
+        ],
+    )
+    @require_peft
+    def test_train_vlm_peft_model(self, model_id, make_vllm_server):
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="float32")
+        model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"]))
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=make_vllm_server(model_id).url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        previous_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the adapter params have changed and all the other params have not changed
+        for n, param in previous_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if "lora_" in n:
+                assert not torch.equal(param, new_param), f"Adapter parameter {n} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {n} has changed."
+
     @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
     def test_train_vlm_multi_image(self, make_vllm_server):
         model_id = "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration"
@@ -4846,7 +4891,7 @@ class TestTreeIndexedAttention(TrlTestCase):
         # Each token's path as packed positions, from its root to itself
         token_paths = []
         for segment in range(len(paths.parents)):
-            path = paths.kv_index[paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
+            path = tree["tree_kv_index"][paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
             own = int(paths.cu_q[segment + 1] - paths.cu_q[segment])
             token_paths += [path[: len(path) - own + k + 1] for k in range(own)]
         return batch["input_ids"][:, : paths.n_tokens], tree, token_paths
@@ -4855,10 +4900,11 @@ class TestTreeIndexedAttention(TrlTestCase):
         _, tree, token_paths = self._tree()
         paths = tree["tree_paths"]
 
-        expected_visible = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
+        expected_sees = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
         for token, path in enumerate(token_paths):
-            expected_visible[token, path] = True
-        assert torch.equal(paths.visible, expected_visible)
+            expected_sees[token, path] = True
+        tokens = torch.arange(paths.n_tokens)
+        assert torch.equal(paths.sees(tokens, tokens), expected_sees)
         assert paths.depth.tolist() == [len(path) - 1 for path in token_paths]
         assert paths.sources(5).tolist() == [
             [path[-1 - k] if k < len(path) else -1 for k in range(5)] for path in token_paths
@@ -4999,10 +5045,17 @@ class TestTreeIndexedAttention(TrlTestCase):
         pytest.param(
             "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5", {}, id="lfm2.5-moe", marks=_LFM2_CONV_BEFORE_5_22
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            {},
+            id="lfm2.5-vl",
+            marks=_LFM2_CONV_BEFORE_5_22,
+        ),
         pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", {}, id="qwen2-vl"),
         pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, id="qwen2.5-vl"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", {}, id="llama3.1"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", {}, id="llama3.2"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", {}, id="minicpm5"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", {}, id="mistral0.2"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", {}, id="mistral0.3"),
         pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", {}, id="gemma"),

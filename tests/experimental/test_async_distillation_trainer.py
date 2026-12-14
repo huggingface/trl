@@ -34,7 +34,7 @@ from datasets import Dataset, load_dataset
 from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerControl
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, TrainerControl
 from transformers.testing_utils import torch_device
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
@@ -1118,11 +1118,151 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         ("model_id", "instantiated"),
         [
+            pytest.param(
+                "trl-internal-testing/tiny-BeamForCausalLM",
+                False,
+                id="beam",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.1"),
+                    reason="Beam was introduced in transformers-5.20.1",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", False, id="cohere2"),
+            pytest.param("trl-internal-testing/tiny-CohereForCausalLM", False, id="cohere"),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+                False,
+                id="deepseek-v3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Saving a dequantized FP8 model requires transformers>=5.5.0 (see transformers#44983)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+                False,
+                id="deepseek-v3-0528",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Saving a dequantized FP8 model requires transformers>=5.5.0 (see transformers#44983)",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", False, id="gemma2"),
+            pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", False, id="gemma"),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", False, id="glm4-moe"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeForCausalLM",
+                False,
+                id="granite-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="GraniteMoe passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    "transformers-5.0.0 (see transformers#40132)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                False,
+                id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="GraniteMoeHybrid passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    "transformers-5.0.0 (see transformers#40132)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-LagunaForCausalLM",
+                False,
+                id="laguna",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", False, id="lfm2"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+                False,
+                id="lfm2.5",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+                False,
+                id="lfm2.5-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2-MoE requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", False, id="llama3.1"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", False, id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", False, id="mistral0.1"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", False, id="mistral0.2"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", False, id="mistral0.3"),
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
+                False,
+                id="nemotron3.5-lightning",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+                False,
+                id="nemotron3-nano",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-super",
+                False,
+                id="nemotron3-super",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
+                False,
+                id="nemotron3-ultra",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
+            pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", False, id="phi3.5"),
+            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", False, id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", False, id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
             # an already instantiated model
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", True, id="qwen2.5-instantiated"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", False, id="qwen2-r1-distill"),
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", False, id="qwen3"),
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", False, id="qwen3-instruct-2507"),
             # MoE: the load-balancing loss is on
             pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", False, id="qwen3-moe"),
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", False, id="qwen3-coder"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
+                False,
+                id="qwen3-coder-next",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Qwen3-Next was introduced in transformers-4.57.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", False, id="smollm3"),
         ],
     )
     def test_train(self, model_id, instantiated):
@@ -1132,6 +1272,12 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             model = AutoModelForCausalLM.from_pretrained(
                 model_id, dtype="float32", device_map=None, attn_implementation="eager"
             )
+        # The token budget fits any two samples, whatever the chat template adds: a longer sample is dropped, and a row
+        # must close before the stub's 10 samples per weight sync run out
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        longest = max(
+            len(tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False)) for row in dataset
+        )
 
         training_args = AsyncDistillationConfig(
             output_dir=self.tmp_dir,
@@ -1140,7 +1286,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             teacher_top_k=TEACHER_TOP_K,
             max_completion_length=8,
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
-            token_budget=160,
+            token_budget=2 * longest,
             logging_steps=1,
             report_to="none",
         )
@@ -1159,14 +1305,19 @@ class TestAsyncDistillationTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.rollout_worker.token_allowance.value > trainer._rollout_dataset.consumed_tokens > 0
-        if "Moe" in model_id:
-            # The MoE config declares a `router_aux_loss_coef`, so the load-balancing loss is on by default
+        if trainer.aux_loss_enabled:
+            # The MoE config declares a `router_aux_loss_coef`, so the load-balancing loss is on by default (0 for a
+            # hybrid checkpoint without experts)
             aux_losses = [log["aux_loss"] for log in trainer.state.log_history if "aux_loss" in log]
-            assert aux_losses and all(math.isfinite(aux) and aux > 0 for aux in aux_losses)
+            assert aux_losses and all(math.isfinite(aux) and aux >= 0 for aux in aux_losses)
 
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            if model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_vlm(self):
         # Gemma3 refuses FlashAttention, which its language model takes instead (#8400)
@@ -1593,6 +1744,7 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
         data_parallel_size=1,
         weight_transfer=_StubWeightTransfer,
         rollout_worker=_StubRolloutWorker,
+        model=None,
         **config_kwargs,
     ):
         """Build a trainer against `fake`, configured to look like a server started with the given flags.
@@ -1622,11 +1774,38 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             patch.object(async_distillation_trainer_module, "AsyncRolloutWorker", rollout_worker),
         ):
             return AsyncDistillationTrainer(
-                model=self.model_id, args=args, train_dataset=dataset, peft_config=peft_config
+                model=self.model_id if model is None else model,
+                args=args,
+                train_dataset=dataset,
+                peft_config=peft_config,
             )
 
     def test_train_peft_config(self, fake_vllm):
         trainer = self._build(fake_vllm, self._lora_config())
+        previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for name, param in previous_params.items():
+            new_param = trainer.model.get_parameter(name)
+            if "lora_" in name:
+                assert not torch.equal(param, new_param), f"Adapter parameter {name} has not changed."
+            else:
+                assert torch.equal(param, new_param), f"Base parameter {name} has changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    def test_train_vlm_peft_model(self, fake_vllm):
+        from peft import get_peft_model
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", dtype="float32"
+        )
+        model = get_peft_model(model, self._lora_config())
+        trainer = self._build(fake_vllm, None, model=model)
         previous_params = {n: p.clone() for n, p in trainer.model.named_parameters()}
 
         trainer.train()

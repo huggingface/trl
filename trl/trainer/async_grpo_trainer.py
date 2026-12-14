@@ -55,6 +55,14 @@ from accelerate.logging import get_logger
 from accelerate.utils import broadcast_object_list, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
+
+
+if Version(transformers.__version__) < Version("5.2.0"):
+    raise ImportError(
+        "`AsyncGRPOTrainer` requires transformers version 5.2.0 or higher. Please upgrade transformers with "
+        "`pip install --upgrade transformers`."
+    )
+
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
@@ -113,6 +121,7 @@ if is_aiohttp_available():
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -365,7 +374,7 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
         "tree_paths": TreePaths(
             row["tree_cu_seqlens_q"][: n_segments + 1],
             row["tree_segment_parents"][:n_segments],
-            row["tree_kv_index"][:n_kv],
+            row["tree_segment_depths"][:n_segments],
             row["tree_cu_seqlens_k"][: n_segments + 1],
         ),
     }
@@ -472,7 +481,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
             The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
 
     Returns:
-        `bool`: whether the model's modeling module has all the functions of a family of its layer type.
+        `bool`: whether the modeling module of the model's decoder has all the functions of a family of its layer type.
     """
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
     from ..kernels.tree_indexed_attention import (
@@ -496,7 +505,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
     }
-    modeling = sys.modules[type(model).forward.__module__]
+    modeling = sys.modules[type(model.get_decoder()).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
         tree_ops = short_conv
@@ -941,6 +950,7 @@ class AsyncRolloutLoop:
         score_queue_maxsize: int = 16,
         lora_name: str | None = None,
         dataset_start_index: int = 0,
+        consumed_groups: list[int] | None = None,
         max_dropped_groups: int | None = None,
     ):
         self.config = config
@@ -954,6 +964,7 @@ class AsyncRolloutLoop:
         if dataset_start_index > 0:
             self._epoch, self._row_index = divmod(dataset_start_index, len(dataset))
             self._dataset_iter = iter(dataset.select(range(self._row_index, len(dataset))))
+        self._consumed_groups = set(consumed_groups or [])
         self.reward_funcs = reward_funcs
         self.reward_func_names = [get_callable_name(f) for f in reward_funcs]
         self.tokenizer = processing_class
@@ -1299,7 +1310,8 @@ class AsyncRolloutLoop:
                     if starts_group and not self._fits_token_allowance():
                         break
                     group_id, row_index, row = next(work_iter)
-                    if row is None:  # rejected by filter_prompt: the trainer counts it as consumed
+                    # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
+                    if row is None:
                         self._put_in_buffer(group_id)
                         await asyncio.sleep(0)
                         continue
@@ -1672,7 +1684,7 @@ class AsyncRolloutLoop:
 
     def _repeat_iterator(self) -> Iterator[tuple[int, int, dict[str, Any] | None]]:
         """Yield `(group_id, row_index, row)` once per generation of each prompt, or `(group_id, row_index, None)` once
-        for a prompt that `filter_prompt` rejects."""
+        for a prompt that `filter_prompt` rejects or that was consumed before the resume."""
         group_id = 0
         accepted_in_epoch = self._row_index > 0
         while True:
@@ -1688,7 +1700,10 @@ class AsyncRolloutLoop:
                 self._row_index, self._epoch = 0, self._epoch + 1
                 accepted_in_epoch = False
                 row = next(self._dataset_iter)
-            if self.filter_prompt(self._row_index, row, self._epoch):
+            if group_id in self._consumed_groups:
+                accepted_in_epoch = True
+                yield group_id, self._row_index, None
+            elif self.filter_prompt(self._row_index, row, self._epoch):
                 accepted_in_epoch = True
                 for _ in range(self.config.num_generations):
                     yield group_id, self._row_index, row
@@ -3266,7 +3281,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "indexed attention layers tree packing routes along each sample's own path before "
                     "transformers 5.27.0."
                 )
-        modeling = sys.modules[type(model).forward.__module__]
+        modeling = sys.modules[type(model.get_decoder()).forward.__module__]
         if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
             # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
             build_mask = modeling.build_attention_mask_from_topk
@@ -3303,17 +3318,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
-        if self._is_vlm:
-            # Train the text model only. It is located through the text config, since module names differ across
-            # architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
-            text_model = next(
-                module
-                for module in model.modules()
-                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
-            )
-            model.requires_grad_(False)
-            text_model.requires_grad_(True)
-            model.get_output_embeddings().requires_grad_(True)
 
         add_fused_lm_head(
             model.get_base_model() if is_peft_model(model) else model,
@@ -3365,20 +3369,31 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "generate without them. Use a weight-based adapter such as LoRA instead."
             )
 
-        # `add_fused_lm_head` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the
-        # base layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist
-        # while the server serves the real one, and the importance ratio is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncGRPOTrainer` does not support a PEFT adapter on `lm_head`: its chunked log-probability "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
+        # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
+        # through the text config, since module names differ across architectures (`model.language_model` for Qwen-VL
+        # and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm:
+            text_model = next(
+                module
+                for module in model.modules()
+                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
+            )
+            trained = {
+                id(param) for module in (text_model, model.get_output_embeddings()) for param in module.parameters()
+            }
+            for param in model.parameters():
+                if id(param) not in trained:
+                    param.requires_grad_(False)
 
         # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
@@ -4194,9 +4209,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             consumed = self._trained_groups | self._dropped_groups
             first_unconsumed = next(g for g in itertools.count() if g not in consumed)
             prompt_index = self.rollout_worker._loop_kwargs["dataset_start_index"] + first_unconsumed
+            consumed_groups = sorted(g - first_unconsumed for g in consumed if g > first_unconsumed)
             # `model_version` rides along so adapter names keep counting across a resume: restarting at v1 would
             # republish a different adapter under a name a still-running server already holds.
-            rollout_state = {"prompt_index": prompt_index, "model_version": self.model_version}
+            rollout_state = {
+                "prompt_index": prompt_index,
+                "consumed_groups": consumed_groups,
+                "model_version": self.model_version,
+            }
             with open(os.path.join(checkpoint_dir, "rollout_state.json"), "w", encoding="utf-8") as f:
                 json.dump(rollout_state, f)
         super()._save_checkpoint(model, trial)
@@ -4207,6 +4227,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Always reset first so a stale value from a prior train() call is never carried over.
         if self.accelerator.is_main_process:
             self.rollout_worker._loop_kwargs["dataset_start_index"] = 0
+            self.rollout_worker._loop_kwargs["consumed_groups"] = []
             self._groups_before_resume = 0
             resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
             if resume_from_checkpoint is not None:
@@ -4223,6 +4244,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)
                     self.rollout_worker._loop_kwargs["dataset_start_index"] = rollout_state["prompt_index"]
+                    self.rollout_worker._loop_kwargs["consumed_groups"] = rollout_state.get("consumed_groups", [])
+                    self._dropped_groups.update(rollout_state.get("consumed_groups", []))
                     self._groups_before_resume = rollout_state["prompt_index"]
                     # Older checkpoints predate this field; resuming from one restarts numbering at v1, which is
                     # only safe against a freshly started server.
