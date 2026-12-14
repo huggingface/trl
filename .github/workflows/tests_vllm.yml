@@ -77,7 +77,7 @@ jobs:
           print(versions[0] if sys.argv[1] == "floor" else versions[-1])
           EOF
           )
-          extras="test,vllm,vlm,peft"
+          extras="test,vllm,vlm,peft,quantization"
           # The async distillation trainer loads FlashAttention from the Hub; its tests only run at the latest end
           if [ "$VLLM_END" != "floor" ]; then
             extras="$extras,kernels"
