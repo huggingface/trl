@@ -652,7 +652,7 @@ class VLLMGeneration:
         Args:
             prompts: List of token ID lists, one per prompt (already tokenized).
             images: Optional list of image lists for VLM support. Each element is a list of PIL images for the
-                corresponding prompt, or `None` if no images for that prompt. `None` if no images at all.
+                corresponding prompt, empty or `None` if no images for that prompt. `None` if no images at all.
             num_generations: Number of generations per prompt.
             profiler: Optional profiler for performance tracking.
 
@@ -809,7 +809,7 @@ class VLLMGeneration:
             if all_images is not None:
                 for ids, img_list in zip(all_prompts, all_images, strict=True):
                     row = {"prompt_token_ids": ids}
-                    if img_list is not None:
+                    if img_list:
                         row["multi_modal_data"] = {"image": img_list if len(img_list) > 1 else img_list[0]}
                     vllm_prompts.append(row)
             else:

@@ -1582,6 +1582,7 @@ class GRPOTrainer(_BaseTrainer):
         pixel_attention_mask=None,
         spatial_shapes=None,
         num_tiles=None,
+        target_sizes=None,
         image_sizes=None,
         token_type_ids=None,
         mm_token_type_ids=None,
@@ -1621,8 +1622,15 @@ class GRPOTrainer(_BaseTrainer):
                 model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
                 model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
                 model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
+            elif target_sizes is not None and pixel_values is not None:
+                # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
+                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
+                model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
+                model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
             elif num_tiles is not None and pixel_values is not None:
-                # InternVL tensors are tile-indexed.
+                # InternVL and Inkling tensors are tile-indexed.
                 cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
                 tile_start, tile_end = cum_tiles[start], cum_tiles[end]
                 model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
@@ -1797,7 +1805,7 @@ class GRPOTrainer(_BaseTrainer):
         if self.environments is not None:
             reward_kwargs["environments"] = self.environments
 
-        async_funcs_info = []  # async custom functions for asyncio.gather
+        async_reward_funcs = []  # async custom functions for asyncio.gather
 
         for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names, strict=True)
@@ -1819,47 +1827,51 @@ class GRPOTrainer(_BaseTrainer):
                     with torch.inference_mode():
                         rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             elif is_async_callable(reward_func):  # Separate async reward funcs to run them in parallel later
-                async_funcs_info.append((i, reward_func, reward_func_name))
+                async_reward_funcs.append((i, reward_func, reward_func_name))
             else:
                 # Run synchronous reward function
                 with profiling_context(self, reward_func_name):
-                    output_reward_func = reward_func(
+                    rewards = reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
                     # Convert None values to NaN
-                    output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                    if len(output_reward_func) != len(prompts):
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function `'{reward_func_name}'` returned {len(output_reward_func)} rewards, "
-                            f"but {len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            "function returns exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
+                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            f"function returns exactly one reward per completion."
                         )
-                    rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                    rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # Execute async custom functions in parallel using asyncio.gather
-        if async_funcs_info:
+        if async_reward_funcs:
 
-            async def _invoke_async(index, func, func_name):
-                with profiling_context(self, func_name):
-                    output = await func(
+            async def _invoke_async(i, reward_func, reward_func_name):
+                with profiling_context(self, reward_func_name):
+                    rewards = await reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
-                    output = [r if r is not None else torch.nan for r in output]
-                    if len(output) != len(prompts):
+                    # Convert None values to NaN
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function `'{func_name}'` returned {len(output)} rewards, but {len(prompts)} "
-                            f"were expected (one per prompt-completion pair). Make sure the reward function returns "
-                            f"exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
+                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            f"function returns exactly one reward per completion."
                         )
-                    return index, output
+                    return i, rewards
 
             async def _run_async_funcs():
-                coros = [_invoke_async(i, func, func_name) for (i, func, func_name) in async_funcs_info]
+                coros = [
+                    _invoke_async(i, reward_func, reward_func_name)
+                    for i, reward_func, reward_func_name in async_reward_funcs
+                ]
                 return await asyncio.gather(*coros)
 
             async_results = asyncio.run_coroutine_threadsafe(_run_async_funcs(), self.async_loop).result()
-            for idx, output_reward_func in async_results:
-                rewards_per_func[:, idx] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+            for i, rewards in async_results:
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # If all reward functions return None for a given row, issue a detailed warning
         if torch.isnan(rewards_per_func).all(dim=1).any():
@@ -1899,7 +1911,7 @@ class GRPOTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             if self.environment_factories is not None:
@@ -2807,6 +2819,10 @@ class GRPOTrainer(_BaseTrainer):
             if self.processing_class.image_processor.use_thumbnail:
                 tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
             num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
+        elif images is not None and "target_sizes" in forward_kwargs:
+            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
         # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
         elif (
@@ -2818,6 +2834,15 @@ class GRPOTrainer(_BaseTrainer):
             num_patches = self.processing_class.image_processor(
                 images=images, crop_to_patches=True, return_tensors="pt"
             )["num_patches"]
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
+        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
+        elif (
+            images is not None
+            and forward_kwargs["pixel_values"].ndim == 5
+            and "pixel_attention_mask" not in forward_kwargs
+            and "image_sizes" not in forward_kwargs
+        ):
+            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
 
         # If token_type_ids are used, extend them with zeros for the completion part
@@ -3009,6 +3034,12 @@ class GRPOTrainer(_BaseTrainer):
             mean_k = torch.nanmean(grouped, dim=1, keepdim=True)
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
+            # A constant reward has a `nanstd` residue instead of 0, which the two divisions below turn into an
+            # order-one advantage. Zero it. NaN maps to -inf/+inf in `amax`/`amin`, so a group that is constant apart
+            # from a missing reward counts as constant too.
+            group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1, keepdim=True)
+            group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1, keepdim=True)
+            reward_k = torch.where(group_max == group_min, torch.zeros_like(reward_k), reward_k)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
             rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
             rewards[unscorable_mask] = torch.nan
@@ -3098,6 +3129,8 @@ class GRPOTrainer(_BaseTrainer):
             output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
         if "spatial_shapes" in forward_kwargs:
             output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
+        if "target_sizes" in forward_kwargs:
+            output["target_sizes"] = forward_kwargs["target_sizes"]
         if "image_sizes" in forward_kwargs:
             output["image_sizes"] = forward_kwargs["image_sizes"]
         if "token_type_ids" in forward_kwargs:
@@ -3219,6 +3252,7 @@ class GRPOTrainer(_BaseTrainer):
             pixel_attention_mask=inputs.get("pixel_attention_mask"),
             spatial_shapes=inputs.get("spatial_shapes"),
             num_tiles=inputs.get("num_tiles"),
+            target_sizes=inputs.get("target_sizes"),
             image_sizes=inputs.get("image_sizes"),
             token_type_ids=inputs.get("token_type_ids"),
             mm_token_type_ids=inputs.get("mm_token_type_ids"),

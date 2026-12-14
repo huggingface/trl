@@ -48,6 +48,9 @@ from trl.chat_template_utils import (
     glm5_3_chat_template,
     glm5_3_v2_chat_template,
     glm5_chat_template,
+    olmo3_instruct_chat_template,
+    olmo3_instruct_v2_chat_template,
+    olmo3_instruct_v3_chat_template,
 )
 from trl.generation.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
@@ -577,6 +580,17 @@ class TestGRPOTrainer(TrlTestCase):
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.16.0"),
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
+                id="minicpm5",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -3177,6 +3191,48 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("num_generations", [6, 12])
+    def test_train_normalize_then_sum_constant_rewards(self, num_generations):
+        """A reward that is constant within its group must not leak a residue into the advantages.
+
+        The groups' constants (0.3 and 0.9) have different float32 `nanstd` residues, and the two normalisations of
+        `normalize_then_sum` turn them into advantages of order 0.6 to 0.8, which look like real signal and pass the
+        zero-variance filter.
+        """
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        # Each group gets a constant reward, alternating between two values from one group to the next.
+        constants = {0: 0.3, 1: 0.9}
+
+        def constant_reward(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        def constant_reward_2(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            num_generations=num_generations,
+            max_completion_length=8,
+            generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
+            multi_objective_aggregation="normalize_then_sum",
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=[constant_reward, constant_reward_2],
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        log = trainer.state.log_history[-1]
+        # Every reward is constant within its group, so every advantage is 0 and the step is filtered as zero-variance
+        assert log["frac_reward_zero_std"] == 1.0
+
     @pytest.mark.parametrize("scale_rewards", [False, "group", "batch", True, "none"])
     def test_train_scale_rewards(self, scale_rewards):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -4139,6 +4195,65 @@ class TestGRPOTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(olmo3_instruct_chat_template, id="olmo3-instruct"),
+            pytest.param(olmo3_instruct_v2_chat_template, id="olmo3-instruct-v2"),
+            pytest.param(olmo3_instruct_v3_chat_template, id="olmo3-instruct-v3"),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="OLMo 3 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    @require_response_parsing
+    def test_train_with_tools_olmo3(self, chat_template):
+        # OLMo 3 writes Python-style calls in `<function_calls>` and renders the tool result as the `environment` role
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Olmo3ForCausalLM")
+        tokenizer.chat_template = chat_template
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Olmo3ForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=tokenizer,
+            tools=[multiply_tool],
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                "<function_calls>multiply_tool(a=3, b=4)</function_calls><|im_end|>",
+                "I don't know any tool<|im_end|>",
+            ],
+            tool_response_marker="<|im_start|>environment\n",
+        )
+
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
         reason="Tool parsing is not supported in transformers versions below 5.0.0",
@@ -5064,7 +5179,16 @@ class TestGRPOTrainerVLM(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                id="gemma3",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.3.0"),
+                    raises=ValueError,
+                    reason="Gemma 3 image prompts of different lengths crash with transformers<5.3 (#8924)",
+                    strict=True,
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
                 id="gemma4",
@@ -5126,16 +5250,18 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
                 id="mistral3",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 id="mistral-large4",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
@@ -5184,6 +5310,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
@@ -5738,6 +5865,31 @@ class TestGRPOTrainerVLM(TrlTestCase):
         )
         trainer = GRPOTrainer(
             model=model_id,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+    @require_vllm
+    @require_torch_accelerator
+    def test_vllm_generation_mixed_image_and_text_prompts(self):
+        dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([2, 7])  # a two-image example and a text-only one
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="colocate",
+            max_steps=1,
+            per_device_train_batch_size=4,  # both prompts in one batch
+            num_generations=2,
+            max_completion_length=8,
+            shuffle_dataset=False,
+        )
+        trainer = GRPOTrainer(
+            model="HuggingFaceTB/SmolVLM-256M-Instruct",  # tiny models are too small for vLLM
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,

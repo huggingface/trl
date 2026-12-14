@@ -795,9 +795,12 @@ class SFTTrainer(_BaseTrainer):
                     processing_class.chat_template = chat_template_file.read()
                 added_tokens = []
             else:
-                model, processing_class, added_tokens = clone_chat_template(
-                    model, processing_class, args.chat_template_path
+                model, self._tokenizer, added_tokens = clone_chat_template(
+                    model, self._tokenizer, args.chat_template_path
                 )
+                # A processor renders with its own chat template, not its tokenizer's
+                if self._is_vlm:
+                    processing_class.chat_template = self._tokenizer.chat_template
         else:
             added_tokens = []
 
@@ -1667,6 +1670,19 @@ class SFTTrainer(_BaseTrainer):
                 eval_dataset = self._prepare_dataset(
                     eval_dataset, self.processing_class, self.args, packing, self._formatting_func, "eval"
                 )
+            # Call `super().evaluate()` once per split ourselves instead of handing the whole dict to it: `Trainer.evaluate`
+            # would otherwise recurse into `self.evaluate` per split, re-entering this override on an already-prepared dataset.
+            if isinstance(eval_dataset, dict):
+                metrics = {}
+                for name, dataset in eval_dataset.items():
+                    metrics.update(
+                        super().evaluate(
+                            eval_dataset=dataset,
+                            ignore_keys=ignore_keys,
+                            metric_key_prefix=f"{metric_key_prefix}_{name}",
+                        )
+                    )
+                return metrics
         eval_datasets = (
             eval_dataset
             if isinstance(eval_dataset, dict)
