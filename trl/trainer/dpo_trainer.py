@@ -1527,7 +1527,7 @@ class DPOTrainer(_BaseTrainer):
                 # completion tokens (average per token) to make β/loss comparable across variable lengths. This length
                 # normalization is not explicitly discussed in the IPO paper; we confirmed this choice with the IPO
                 # authors, and the results reported in the paper correspond to this normalized form.
-                chosen_mask, rejected_mask = completion_mask.chunk(2, dim=0)
+                chosen_mask, rejected_mask = shift_completion_mask.chunk(2, dim=0)
                 chosen_avg_score = chosen_scores / chosen_mask.sum(dim=1).clamp(min=1.0)
                 rejected_avg_score = rejected_scores / rejected_mask.sum(dim=1).clamp(min=1.0)
                 ipo_delta = chosen_avg_score - rejected_avg_score
@@ -1633,7 +1633,7 @@ class DPOTrainer(_BaseTrainer):
                 per_sequence_loss = batch_loss.expand(batch_size)
 
             elif loss_type == "sigmoid_norm":
-                chosen_mask, rejected_mask = completion_mask.chunk(2, dim=0)
+                chosen_mask, rejected_mask = shift_completion_mask.chunk(2, dim=0)
                 chosen_avg_score = chosen_scores / chosen_mask.sum(dim=1).clamp(min=1.0)
                 rejected_avg_score = rejected_scores / rejected_mask.sum(dim=1).clamp(min=1.0)
                 delta = chosen_avg_score - rejected_avg_score
