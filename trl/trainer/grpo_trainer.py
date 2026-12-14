@@ -3702,6 +3702,10 @@ class GRPOTrainer(_BaseTrainer):
                 else:
                     df = df_base
 
+                if logging_backend.__name__ == "wandb":
+                    # wandb.Table can't type messages whose keys differ, e.g. image and text blocks (#8983)
+                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
+
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text
                     df = df[~df["prompt"].astype(str).duplicated()]
