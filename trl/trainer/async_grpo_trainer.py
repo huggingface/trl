@@ -3247,11 +3247,11 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
-        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.26.0"):
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.27.0"):
             raise ValueError(
-                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.26.0: "
-                "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
-                "computes along each sample's path, so its selection would read across samples."
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.27.0: "
+                "before it, these layers do not select their keys through the module-level functions tree packing "
+                "patches, so their selection would read across samples."
             )
         recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:
@@ -3268,22 +3268,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
                 "across samples."
             )
-        if "indexed_attention" in layer_types and Version(transformers.__version__) >= Version("5.27.0"):
-            if not patch_tree_ops(model, "indexed_attention"):
-                raise ValueError(
-                    f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
-                    "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
-                    "selection would read across samples."
-                )
-        elif "indexed_attention" in layer_types:
-            from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
-
-            if not patch_tree_qwen4_exp(model):
-                raise ValueError(
-                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
-                    "indexed attention layers tree packing routes along each sample's own path before "
-                    "transformers 5.27.0."
-                )
+        if "indexed_attention" in layer_types and not patch_tree_ops(model, "indexed_attention"):
+            raise ValueError(
+                f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
+                "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
+                "selection would read across samples."
+            )
         modeling = sys.modules[type(model.get_decoder()).forward.__module__]
         if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
             # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
