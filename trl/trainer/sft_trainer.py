@@ -795,9 +795,12 @@ class SFTTrainer(_BaseTrainer):
                     processing_class.chat_template = chat_template_file.read()
                 added_tokens = []
             else:
-                model, processing_class, added_tokens = clone_chat_template(
-                    model, processing_class, args.chat_template_path
+                model, self._tokenizer, added_tokens = clone_chat_template(
+                    model, self._tokenizer, args.chat_template_path
                 )
+                # A processor renders with its own chat template, not its tokenizer's
+                if self._is_vlm:
+                    processing_class.chat_template = self._tokenizer.chat_template
         else:
             added_tokens = []
 

@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import math
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
+import transformers
 from accelerate import PartialState
+from packaging.version import Version
 from transformers.testing_utils import torch_device
 from transformers.utils import is_triton_available
 
@@ -30,7 +33,9 @@ from .testing_utils import require_torch_accelerator, require_triton
 
 
 if is_triton_available():
-    from trl.kernels import selective_log_softmax_and_entropy
+    import triton
+
+    from trl.kernels import selective_log_softmax_and_entropy, tree_gated_delta_rule
     from trl.kernels.chunked_logprob import _addmm_fp32
     from trl.kernels.sparse_attention import sparse_attention
 
@@ -242,6 +247,31 @@ class TestChunkedLogProbFunction:
                 torch.testing.assert_close(y, x)
             else:
                 assert y is None
+        torch.testing.assert_close(hidden.grad, grads[0])
+        torch.testing.assert_close(weight.grad, grads[1])
+
+    def test_vocab_size(self):
+        # A head padded past `vocab_size` scores like its first `vocab_size` rows, and its padded rows get no gradient
+        torch.manual_seed(42)
+        vocab_size = self.V - 10
+        hidden = torch.randn(self.N, self.H, device=torch_device, requires_grad=True)
+        weight = torch.randn(self.V, self.H, device=torch_device, requires_grad=True)
+        labels = torch.randint(0, vocab_size, (self.N,), device=torch_device)
+        outputs = ("entropy", "mean_logits")
+
+        expected = ChunkedLogProbFunction.apply(
+            hidden, weight[:vocab_size], None, labels, 0.7, self.CHUNK_SIZE, None, 1.0, outputs
+        )
+        (expected[0].sum() + expected[1].sum()).backward()
+        grads = hidden.grad.clone(), weight.grad.clone()
+        hidden.grad = weight.grad = None
+        out = ChunkedLogProbFunction.apply(
+            hidden, weight, None, labels, 0.7, self.CHUNK_SIZE, None, 1.0, outputs, None, None, vocab_size
+        )
+        (out[0].sum() + out[1].sum()).backward()
+
+        for x, y in zip(out[:4], expected[:4], strict=True):
+            torch.testing.assert_close(x, y)
         torch.testing.assert_close(hidden.grad, grads[0])
         torch.testing.assert_close(weight.grad, grads[1])
 
@@ -680,6 +710,44 @@ class TestChunkedDivergenceFunction:
 
         torch.testing.assert_close(student_hidden.grad, expected_grad)
 
+    @pytest.mark.parametrize("beta", [0.0, 0.7, 1.0])
+    def test_vocab_size(self, beta):
+        # Padded heads score like their first `vocab_size` rows, and the student's padded rows get no gradient
+        torch.manual_seed(42)
+        vocab_size = 118
+        student_hidden = torch.randn(64, 32, device=torch_device, requires_grad=True)
+        student_weight = torch.randn(128, 32, device=torch_device, requires_grad=True)
+        teacher_hidden = torch.randn(64, 48, device=torch_device)
+        teacher_weight = torch.randn(128, 48, device=torch_device)
+
+        expected = ChunkedDivergenceFunction.apply(
+            student_hidden, student_weight[:vocab_size], None, teacher_hidden, teacher_weight[:vocab_size], None, beta
+        )
+        expected[0].sum().backward()
+        grads = student_hidden.grad.clone(), student_weight.grad.clone()
+        student_hidden.grad = student_weight.grad = None
+        out = ChunkedDivergenceFunction.apply(
+            student_hidden,
+            student_weight,
+            None,
+            teacher_hidden,
+            teacher_weight,
+            None,
+            beta,
+            1.0,
+            1.0,
+            None,
+            1.0,
+            None,
+            vocab_size,
+        )
+        out[0].sum().backward()
+
+        torch.testing.assert_close(out[0], expected[0])
+        torch.testing.assert_close(out[1], expected[1])
+        torch.testing.assert_close(student_hidden.grad, grads[0])
+        torch.testing.assert_close(student_weight.grad, grads[1])
+
 
 class TestHeadLossNumerics:
     @pytest.mark.parametrize("device", ["cpu", torch_device])
@@ -895,3 +963,43 @@ class TestSparseAttention:
         indices = torch.zeros(2, 4, 1, dtype=torch.long, device=torch_device)
         with pytest.raises(ValueError, match="single packed row"):
             sparse_attention(query, key, value, indices, 0.125)
+
+
+@require_torch_accelerator
+@require_triton
+@pytest.mark.skipif(torch.version.cuda is None, reason="reads the stack limit through the CUDA driver API")
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.15.0"),
+    reason="Tree packing of gated DeltaNet layers requires transformers>=5.15.0",
+)
+class TestTreeGatedDeltaRule:
+    def test_autotune_keeps_cuda_stack_limit(self, monkeypatch):
+        # A config that spills registers raises the CUDA stack limit, which the driver keeps for the whole process (#8832)
+        for kernel in vars(tree_gated_delta_rule).values():
+            if isinstance(kernel, triton.runtime.autotuner.Autotuner):
+                monkeypatch.setattr(kernel, "cache", {})  # autotune again, launching every config
+        cuda = ctypes.CDLL("libcuda.so.1")
+        torch.cuda.synchronize()
+        assert cuda.cuCtxSetLimit(0, ctypes.c_size_t(1024)) == 0  # CU_LIMIT_STACK_SIZE
+        # A root segment of 100 tokens with two children, in Qwen3.5's Gated DeltaNet dimensions
+        tree = {
+            "tree_cu_seqlens_q": torch.tensor([0, 100, 160, 200], dtype=torch.int32, device="cuda"),
+            "tree_segment_parents": torch.tensor([-1, 0, 0], dtype=torch.int32, device="cuda"),
+            "tree_segment_depths": torch.tensor([0, 1, 1], device="cuda"),
+            "tree_level_sizes": [1, 2],
+            "tree_n_chunks": 4,
+        }
+        query, key = (
+            torch.randn(1, 200, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2)
+        )
+        value = torch.randn(1, 200, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        g = -torch.rand(1, 200, 4, device="cuda", requires_grad=True)
+        beta = torch.rand(1, 200, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        output, _ = tree_gated_delta_rule.tree_chunk_gated_delta_rule(
+            None, query, key, value, g, beta, use_qk_l2norm_in_kernel=True, **tree
+        )
+        output.float().sum().backward()
+        torch.cuda.synchronize()
+        limit = ctypes.c_size_t()
+        assert cuda.cuCtxGetLimit(ctypes.byref(limit), 0) == 0
+        assert limit.value == 1024
