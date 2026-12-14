@@ -1029,6 +1029,46 @@ class TestRLOOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.skipif("TRL_TEST_TP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_train_tensor_parallel_body(self):
+        from transformers.distributed import DistributedConfig
+
+        world_size = int(os.environ["WORLD_SIZE"])
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(
+            output_dir=os.environ["TRL_TEST_TP_OUTPUT_DIR"],
+            model_init_kwargs={"distributed_config": DistributedConfig(tp_size=world_size)},
+            per_device_train_batch_size=3,
+            num_generations=3,
+            gradient_accumulation_steps=2,
+            max_completion_length=8,
+            max_steps=2,
+            save_only_model=True,
+            report_to="none",
+        )
+        generated_prompts = []
+        completions_match = []
+
+        def reward_func(prompts, completions, **kwargs):
+            gathered = [None] * world_size
+            torch.distributed.all_gather_object(gathered, completions)
+            completions_match.append(all(rank_completions == completions for rank_completions in gathered))
+            generated_prompts.extend(str(prompt) for prompt in prompts[:: training_args.num_generations])
+            return [0.0] * len(completions)
+
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=reward_func,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        # The ranks of a tensor parallel group hold one model between them, so they sample the same completions
+        assert all(completions_match)
+        # Each of the 2 generations (2 prompts each) gets new prompts instead of repeating the previous ones
+        assert len(set(generated_prompts)) == len(generated_prompts) == 4
+
     @pytest.mark.parametrize("config_name", ["standard_prompt_only", "conversational_prompt_only"])
     def test_train_with_reward_model(self, config_name):
         dataset = load_dataset("trl-internal-testing/zen", config_name, split="train")
@@ -2401,47 +2441,6 @@ class TestRLOOTrainer(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
-
-    @pytest.mark.skipif("TRL_TEST_TP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
-    def test_train_tensor_parallel_body(self):
-        import torch.distributed as dist
-        from transformers.distributed import DistributedConfig
-
-        world_size = int(os.environ["WORLD_SIZE"])
-        generated_prompts = []
-        completions_match = []
-
-        def reward_func(prompts, completions, **kwargs):
-            gathered = [None] * world_size
-            dist.all_gather_object(gathered, completions)
-            completions_match.append(all(rank_completions == completions for rank_completions in gathered))
-            generated_prompts.extend(str(prompt) for prompt in prompts[:: training_args.num_generations])
-            return [0.0] * len(completions)
-
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=os.environ["TRL_TEST_TP_OUTPUT_DIR"],
-            model_init_kwargs={"distributed_config": DistributedConfig(tp_size=world_size)},
-            per_device_train_batch_size=3,
-            num_generations=3,
-            gradient_accumulation_steps=2,
-            max_completion_length=8,
-            max_steps=2,
-            save_strategy="no",  # sharded at load time, so the optimizer state can't be checkpointed
-            report_to="none",
-        )
-        trainer = RLOOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=reward_func,
-            args=training_args,
-            train_dataset=dataset,
-        )
-        trainer.train()
-
-        # The ranks of a tensor parallel group hold one model between them, so they sample the same completions
-        assert all(completions_match)
-        # Only data-parallel groups consume distinct prompts, so the two generations cover four distinct prompts
-        assert len(set(generated_prompts)) == len(generated_prompts) == 4
 
 
 @require_vision

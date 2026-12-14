@@ -1433,7 +1433,7 @@ class GRPOTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=self.num_generations,
-                # Tensor parallel ranks share their prompts, only data-parallel groups consume distinct ones
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
                 batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
                 repeat_count=self.num_iterations * self.args.steps_per_generation,
             )
@@ -1477,7 +1477,7 @@ class GRPOTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
-            # Tensor parallel ranks share their prompts, only data-parallel groups consume distinct ones
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
             batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
             repeat_count=self.num_iterations * self.args.steps_per_generation,
             shuffle=self.shuffle_dataset,

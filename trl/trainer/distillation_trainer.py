@@ -1116,7 +1116,7 @@ class DistillationTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=1,
-                # Tensor parallel ranks share their prompts, only data-parallel groups consume distinct ones
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
                 batch_size=generation_batch_size // self._tp_size,
                 repeat_count=self.args.gradient_accumulation_steps,
             )
@@ -1144,7 +1144,7 @@ class DistillationTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=1,
-            # Tensor parallel ranks share their prompts, only data-parallel groups consume distinct ones
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
             batch_size=generation_batch_size // self._tp_size,
             repeat_count=self.args.gradient_accumulation_steps,
             shuffle=self.shuffle_dataset,
