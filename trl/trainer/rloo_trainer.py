@@ -1558,9 +1558,14 @@ class RLOOTrainer(_BaseTrainer):
         """Whether each completion ran out of room, rather than ending on its own.
 
         A completion stopped by a stop string keeps the stop tokens in its token IDs, so its last token is not EOS even
-        though the model chose to end there. Only hitting a length limit means it was cut: `max_completion_length`
-        tokens, or fewer when the prompt leaves less than that within the model's context.
+        though the model chose to end there. Only hitting a length limit means it was cut: the generation budget, which
+        is `max_completion_length` unless `generation_kwargs` overrides it, or fewer tokens when the prompt leaves less
+        than that within the model's context.
         """
+        if self.use_vllm:
+            budget = self.vllm_generation.generation_kwargs.get("max_tokens", self.max_completion_length)
+        else:
+            budget = self.generation_kwargs.get("max_new_tokens", self.max_completion_length)
         if self.use_vllm and self.vllm_mode == "colocate":
             max_model_len = self.vllm_generation.llm.llm_engine.model_config.max_model_len
         else:
@@ -1568,9 +1573,7 @@ class RLOOTrainer(_BaseTrainer):
             max_model_len = config.max_position_embeddings
         eos_and_pad = (*self.eos_token_ids, self._tokenizer.pad_token_id)
         return [
-            len(ids) > 0
-            and ids[-1] not in eos_and_pad
-            and len(ids) >= min(self.max_completion_length, max_model_len - prompt_lengths[i])
+            len(ids) > 0 and ids[-1] not in eos_and_pad and len(ids) >= min(budget, max_model_len - prompt_lengths[i])
             for i, ids in enumerate(completion_ids)
         ]
 

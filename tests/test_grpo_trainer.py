@@ -477,6 +477,8 @@ class TestGRPORolloutDispatch(TrlTestCase):
         trainer.use_vllm = True
         trainer.vllm_generation = MagicMock()
         trainer.vllm_generation.llm.llm_engine.model_config.max_model_len = 32768
+        # `generation_kwargs` is read to know the completion budget, so it must not be a mock
+        trainer.vllm_generation.generation_kwargs = {}
         trainer._last_loaded_step = -1
 
         trainer._generate(["prompt"])
