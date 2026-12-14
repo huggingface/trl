@@ -3868,8 +3868,8 @@ class TestGRPOTrainer(TrlTestCase):
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_does_not_count_a_stop_string_completion_as_truncated(self):
-        # vLLM keeps the stop tokens in the token IDs and only trims the text, so a completion the model chose to end
-        # still ends on a non-EOS token. Only reaching a length limit means it was cut.
+        # A completion the model chose to end still ends on a non-EOS token, because vLLM keeps the token that completed
+        # the stop string in the token IDs and only trims the text. Only reaching a length limit means it was cut.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = GRPOConfig(
@@ -3887,7 +3887,9 @@ class TestGRPOTrainer(TrlTestCase):
         )
 
         def fake_generate(input_ids, **kwargs):
-            # ' bot?\n': the turn ends on the newline token, which vLLM stops on and keeps in the token IDs
+            # '\n' is not an EOS token, so a real run only produces this completion with
+            # `generation_kwargs={"stop": ["\n"]}`: vLLM stops on the decoded text ' bot?\n' and keeps the newline token
+            # in the token IDs
             completion_ids = torch.tensor([[10924, 30, 198]] * input_ids.shape[0], device=input_ids.device)
             return torch.cat([input_ids, completion_ids], dim=-1)
 
