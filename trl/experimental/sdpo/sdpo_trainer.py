@@ -958,6 +958,8 @@ class SDPOTrainer(_BaseTrainer):
             is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
 
+        num_items_in_batch = self.accelerator.gather(completion_mask.sum()).sum()
+
         old_per_token_logps = self._compute_rollout_logps(
             prompt_ids=prompt_ids,
             prompt_mask=prompt_mask,
@@ -969,6 +971,7 @@ class SDPOTrainer(_BaseTrainer):
             "prompt_mask": prompt_mask,
             "completion_ids": completion_ids,
             "completion_mask": completion_mask,
+            "num_items_in_batch": num_items_in_batch,
             "raw_completion_lengths": torch.tensor(
                 [len(ids) for ids in completion_ids_list], device=device, dtype=torch.long
             ),
@@ -1185,6 +1188,7 @@ class SDPOTrainer(_BaseTrainer):
         coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
         per_token_loss = -torch.min(coef_1 * advantages, coef_2 * advantages)
 
+        mode = "train" if self.model.training else "eval"
         if self.loss_type == "grpo":
             loss = (per_token_loss * completion_mask).sum(-1) / completion_mask.sum(-1).clamp(min=1.0)
             loss = loss.mean()
@@ -1193,11 +1197,14 @@ class SDPOTrainer(_BaseTrainer):
         elif self.loss_type == "dr_grpo":
             loss = (per_token_loss * completion_mask).sum() / (per_token_loss.size(0) * self.max_completion_length)
         elif self.loss_type == "dapo":
-            loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
+            # `num_items_in_batch` spans the generation batch, so rescale it to one micro-batch (#8967)
+            normalizer = inputs["num_items_in_batch"].clamp(min=1.0) / self.accelerator.num_processes
+            if mode == "train":  # in eval, the batch is not split across steps
+                normalizer = normalizer / self.args.steps_per_generation
+            loss = (per_token_loss * completion_mask).sum() / normalizer
         else:
             raise ValueError(f"Unsupported loss_type: {self.loss_type}")
 
-        mode = "train" if self.model.training else "eval"
         self._metrics[mode]["self_distillation/policy_loss"].append(
             self.accelerator.gather(loss.detach()).mean().item()
         )
