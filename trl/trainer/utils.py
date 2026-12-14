@@ -1545,14 +1545,17 @@ def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default
         `bool`: whether the adapter is zero-initialized.
     """
     for name, param in model.named_parameters():
-        if f".{adapter_name}." not in name:
+        # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or last
+        # (`lora_embedding_B.default`)
+        if adapter_name not in name.split("."):
             continue
-        # `lora_B` is zero and `lora_A` is random, so their product is zero. Anything else in the adapter (DoRA
-        # magnitudes, trainable tokens, `modules_to_save`) changes the output, so it counts as initialized.
-        if "lora_B" in name or "lora_embedding_B" in name:
+        # One matrix of each pair starts at zero, so their product is zero: `lora_B` for linear layers,
+        # `lora_embedding_A` for embeddings. Anything else in the adapter (DoRA magnitudes, trainable tokens,
+        # `modules_to_save`) changes the output, so it counts as initialized.
+        if "lora_B" in name or "lora_embedding_A" in name:
             if param.abs().max() != 0:
                 return False
-        elif "lora_A" not in name and "lora_embedding_A" not in name:
+        elif "lora_A" not in name and "lora_embedding_B" not in name:
             return False
     return True
 

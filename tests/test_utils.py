@@ -148,6 +148,18 @@ class TestIsAdapterZeroInitialized(TrlTestCase):
         next(p for n, p in model.named_parameters() if "lora_B" in n).data.fill_(0.5)
         assert not is_adapter_zero_initialized(model)
 
+    def test_fresh_embedding_adapter_is_zero_initialized(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model = get_peft_model(model, LoraConfig(r=4, target_modules=["embed_tokens"], task_type=TaskType.CAUSAL_LM))
+        assert is_adapter_zero_initialized(model)
+
+    def test_trained_embedding_adapter_is_not_zero_initialized(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model = get_peft_model(model, LoraConfig(r=4, target_modules=["embed_tokens"], task_type=TaskType.CAUSAL_LM))
+        # What a checkpoint written after a step holds
+        next(p for n, p in model.named_parameters() if "lora_embedding_A" in n).data.fill_(0.5)
+        assert not is_adapter_zero_initialized(model)
+
     def test_adapter_initialized_with_noise_is_not_zero_initialized(self):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         lora_config = LoraConfig(r=4, target_modules=["q_proj"], task_type=TaskType.CAUSAL_LM, init_lora_weights=False)
