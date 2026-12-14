@@ -1674,6 +1674,7 @@ class TestGRPOTrainer(TrlTestCase):
             gradient_accumulation_steps=2,
             max_completion_length=8,
             max_steps=2,
+            save_strategy="no",  # sharded at load time, so the optimizer state can't be checkpointed
             report_to="none",
         )
         trainer = GRPOTrainer(
