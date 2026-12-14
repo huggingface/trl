@@ -907,10 +907,6 @@ class DistillationTrainer(_BaseTrainer):
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
         self._multi_teacher = isinstance(teacher_model, dict)
-        if self._multi_teacher and self._is_vlm:
-            raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
-            )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -1226,7 +1222,7 @@ class DistillationTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             if self.environment_factories is not None:
@@ -1789,6 +1785,7 @@ class DistillationTrainer(_BaseTrainer):
         image_grid_thw=None,
         pixel_attention_mask=None,
         spatial_shapes=None,
+        target_sizes=None,
         image_sizes=None,
         token_type_ids=None,
         mm_token_type_ids=None,
@@ -1811,6 +1808,9 @@ class DistillationTrainer(_BaseTrainer):
         # For LFM2-VL
         if spatial_shapes is not None:
             model_inputs["spatial_shapes"] = spatial_shapes
+        # For MiniCPM-V
+        if target_sizes is not None:
+            model_inputs["target_sizes"] = target_sizes
         # For LLaVa-Next
         if image_sizes is not None:
             model_inputs["image_sizes"] = image_sizes
@@ -2022,6 +2022,10 @@ class DistillationTrainer(_BaseTrainer):
             if self.processing_class.image_processor.use_thumbnail:
                 tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
             num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
+        elif images is not None and "target_sizes" in forward_kwargs:
+            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
         # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
         elif (
@@ -2033,6 +2037,15 @@ class DistillationTrainer(_BaseTrainer):
             num_patches = self.processing_class.image_processor(
                 images=images, crop_to_patches=True, return_tensors="pt"
             )["num_patches"]
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
+        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
+        elif (
+            images is not None
+            and forward_kwargs["pixel_values"].ndim == 5
+            and "pixel_attention_mask" not in forward_kwargs
+            and "image_sizes" not in forward_kwargs
+        ):
+            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
 
         # If token_type_ids are used, extend them with zeros for the completion part
@@ -2133,6 +2146,8 @@ class DistillationTrainer(_BaseTrainer):
             output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
         if "spatial_shapes" in forward_kwargs:
             output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
+        if "target_sizes" in forward_kwargs:
+            output["target_sizes"] = forward_kwargs["target_sizes"]
         if "image_sizes" in forward_kwargs:
             output["image_sizes"] = forward_kwargs["image_sizes"]
         if "token_type_ids" in forward_kwargs:
@@ -2259,6 +2274,7 @@ class DistillationTrainer(_BaseTrainer):
             "image_grid_thw",
             "pixel_attention_mask",
             "spatial_shapes",
+            "target_sizes",
             "image_sizes",
             "token_type_ids",
             "mm_token_type_ids",
@@ -2306,6 +2322,26 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
+            teacher_multimodal_inputs = multimodal_inputs
+            if self._multi_teacher:
+                # Select the teacher's rows of the multimodal fields, the way `_prepare_inputs` shuffles them
+                batch = {
+                    k: inputs[k] for k in (*multimodal_keys, "num_images", "num_tiles") if inputs.get(k) is not None
+                }
+                batch = split_pixel_values_by_grid(batch)
+                batch = {
+                    k: v[scored] if isinstance(v, torch.Tensor) else [v[i] for i in scored] for k, v in batch.items()
+                }
+                batch = unsplit_pixel_values_by_grid(batch)
+                teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
+                if "num_images" in inputs and not any(inputs["num_images"][i] for i in scored):
+                    # A teacher whose rows hold no image does not take the visual tower, and an empty `pixel_values`
+                    # crashes it. Drop the visual fields, keeping the per-token ones.
+                    teacher_multimodal_inputs = {
+                        k: v
+                        for k, v in teacher_multimodal_inputs.items()
+                        if k in ("token_type_ids", "mm_token_type_ids")
+                    }
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
@@ -2320,7 +2356,7 @@ class DistillationTrainer(_BaseTrainer):
                     input_ids[scored],
                     attention_mask[scored],
                     logits_to_keep,
-                    **multimodal_inputs,
+                    **teacher_multimodal_inputs,
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
