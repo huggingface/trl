@@ -2921,12 +2921,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
                         "huggingface/transformers#49089",
                         strict=True,
                     ),
-                    pytest.mark.xfail(
-                        Version(transformers.__version__) >= Version("5.23.0"),
-                        raises=TypeError,
-                        reason="The online trainers pass `crop_to_patches` to the MiniCPM-V image processor, fixed in #8903",
-                        strict=True,
-                    ),
                 ],
             ),
             pytest.param(

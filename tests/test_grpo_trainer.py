@@ -5264,9 +5264,11 @@ class TestGRPOTrainerVLM(TrlTestCase):
                         strict=True,
                     ),
                     pytest.mark.xfail(
-                        Version(transformers.__version__) >= Version("5.23.0"),
+                        Version("5.24.0") <= Version(transformers.__version__) < Version("5.28.0")
+                        and not Version(transformers.__version__).is_devrelease,
                         raises=TypeError,
-                        reason="The online trainers pass `crop_to_patches` to the MiniCPM-V image processor, fixed in #8903",
+                        reason="transformers 5.24 to 5.27 fail the MiniCPM-V 4.7 forward on the router logits of its MoE backbone, "
+                        "fixed in huggingface/transformers#51943",
                         strict=True,
                     ),
                 ],
