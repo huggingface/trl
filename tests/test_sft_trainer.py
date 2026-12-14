@@ -3024,6 +3024,37 @@ class TestSFTTrainer(TrlTestCase):
         batch = next(iter(trainer.get_train_dataloader()))
         assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
 
+    @pytest.mark.parametrize("column", ["tools", "chat_template_kwargs"])
+    @require_vision
+    def test_vlm_raises_when_a_batch_mixes_template_arguments(self, column):
+        # The examples of a conversational batch are rendered together, so they must share `tools` and
+        # `chat_template_kwargs`
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        values = {
+            "tools": [json.dumps([tool]), json.dumps([])],
+            "chat_template_kwargs": [{"enable_thinking": True}, {"enable_thinking": False}],
+        }[column]
+        dataset = dataset.add_column(column, [values[i % 2] for i in range(len(dataset))])
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with pytest.raises(ValueError, match="must have the same `tools` and `chat_template_kwargs`"):
+            next(iter(trainer.get_train_dataloader()))
+
     @pytest.mark.parametrize(
         "model_id",
         [

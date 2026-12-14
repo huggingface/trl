@@ -336,6 +336,9 @@ trainer.train()
 >
 > Only use `max_length` when you've verified that truncation won't remove image tokens for the entire dataset.
 
+> [!NOTE]
+> Conversational examples of a vision dataset (a `messages` column) are rendered together, batch by batch, so all the examples of a batch must have the same `tools` and `chat_template_kwargs`.
+
 ## SFTTrainer
 
 [[autodoc]] SFTTrainer
