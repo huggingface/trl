@@ -476,6 +476,7 @@ class TestGRPORolloutDispatch(TrlTestCase):
         # Stand in for the vLLM server, which cannot run here, and start from the step __init__ sets with use_vllm=True
         trainer.use_vllm = True
         trainer.vllm_generation = MagicMock()
+        trainer.vllm_generation.llm.llm_engine.model_config.max_model_len = 32768
         trainer._last_loaded_step = -1
 
         trainer._generate(["prompt"])
@@ -3865,6 +3866,57 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_train_does_not_count_a_stop_string_completion_as_truncated(self):
+        # vLLM keeps the stop tokens in the token IDs and only trims the text, so a completion the model chose to end
+        # still ends on a non-EOS token. Only reaching a length limit means it was cut.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        def fake_generate(input_ids, **kwargs):
+            # 'Blue?\n': the turn ends on the newline, which stays in the token IDs, and the model stopped there
+            completion_ids = torch.tensor([[10924, 30, 198]] * input_ids.shape[0], device=input_ids.device)
+            return torch.cat([input_ids, completion_ids], dim=-1)
+
+        with patch.object(trainer.model, "generate", side_effect=fake_generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
+
+    def test_train_counts_a_completion_cut_by_the_context_as_truncated(self):
+        # A prompt long enough that the model's context leaves room for fewer than max_completion_length tokens
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        max_model_len = trainer.model.config.max_position_embeddings
+        prompt = [1] * (max_model_len - 2)  # two tokens of room left
+        assert trainer._is_truncated([[5, 6]], [prompt]) == [True]
+        assert trainer._is_truncated([[5, 6]], [[1] * 10]) == [False]
 
     def test_train_stops_on_every_eos_token_id(self):
         # Phi-3.5 ends a turn with `<|end|>`, which only its generation config declares as eos, not its tokenizer
