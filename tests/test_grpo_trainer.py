@@ -4431,11 +4431,68 @@ class TestGRPOTrainer(TrlTestCase):
 
         trainer.use_vllm = True
         trainer._last_loaded_step = trainer.state.global_step
-        trainer.vllm_generation = SimpleNamespace(sync_weights=MagicMock(), generate=fake_server_generate)
+        trainer.vllm_generation = SimpleNamespace(
+            sync_weights=MagicMock(), generate=fake_server_generate, sleep=MagicMock()
+        )
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(2 / 3)
+
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+        strict=True,
+    )
+    @require_response_parsing
+    @require_vllm
+    def test_train_with_tools_vllm_sleep_mode(self):
+        # With sleep mode, the colocated engine stays awake across the turns of a rollout: the weights are pushed and the
+        # engine is put to sleep once per rollout, not once per turn
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            max_steps=2,
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="colocate",
+            vllm_enable_sleep_mode=True,
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+        vllm_generation = trainer.vllm_generation
+
+        # Every rollout calls the tool once, so it has two turns
+        tool_call = '<tool_call>\n{"name": "multiply_tool", "arguments": {"a": 3, "b": 4}}\n</tool_call><|im_end|>'
+        script = ScriptedTurns(trainer.processing_class, first_turns=[tool_call])
+        generate = vllm_generation.generate
+
+        def scripted_generate(prompts, images, num_generations, profiler):
+            # Run the real engine, so that it wakes up as in training, then answer with the scripted turns
+            generate(prompts=prompts, images=images, num_generations=num_generations, profiler=profiler)
+            completion_ids = [script(prompt) for prompt in prompts]
+            logprobs = [[[-0.1]] * len(ids) for ids in completion_ids]
+            return prompts, completion_ids, logprobs, None, None
+
+        with (
+            patch.object(vllm_generation, "generate", scripted_generate),
+            patch.object(vllm_generation, "sync_weights", wraps=vllm_generation.sync_weights) as sync_weights,
+            patch.object(vllm_generation.llm, "sleep", wraps=vllm_generation.llm.sleep) as sleep,
+        ):
+            trainer.train()
+
+        assert script.turns_after_tool == 6  # each of the 2 rollouts of 3 samples has a turn after the tool result
+        assert sync_weights.call_count == 2  # one per rollout
+        assert sleep.call_count == 2
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.13.0"),

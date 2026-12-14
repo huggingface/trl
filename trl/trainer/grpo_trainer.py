@@ -2527,6 +2527,10 @@ class GRPOTrainer(_BaseTrainer):
             # Internally treated as tool_mask - marks model tokens (1) vs external tokens (0)
             tool_mask = extra_fields.pop("env_mask", None)
 
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
+
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
         if tool_mask is not None:  # count only model-generated tokens (tool_mask=1)
