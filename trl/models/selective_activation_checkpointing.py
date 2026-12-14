@@ -93,6 +93,11 @@ def enable_selective_activation_checkpointing(model: nn.Module) -> None:
         # SAC intercepts saved tensors, which only happens under non-reentrant checkpointing.
         checkpointing_kwargs["use_reentrant"] = False
         checkpointing_kwargs["context_fn"] = context_fn
+        # Activation offloading wraps the SAC region in a `saved_tensors_hooks` context, and from torch 2.16 the
+        # checkpoint must then say whether the tensors SAC saves go through the hooks. `False` keeps the behavior of
+        # earlier versions. The argument exists since torch 2.14.
+        if Version(torch.__version__) >= Version("2.14.0"):
+            checkpointing_kwargs.setdefault("respect_saved_tensors_hooks", False)
         return checkpointing_kwargs
 
     if renamed:

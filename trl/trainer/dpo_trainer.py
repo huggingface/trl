@@ -76,9 +76,13 @@ from .utils import (
 )
 
 
+# peft<0.22 remaps MoE LoRA `target_modules` only for Mixtral and models mapped to it or to Qwen2-MoE (#8427)
+if Version(transformers.__version__) >= Version("5.0.0"):
+    from transformers.conversion_mapping import _MODEL_TO_CONVERSION_PATTERN
+
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PeftConfig, PeftModel, PrefixTuningConfig, get_peft_model
+    from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
     from peft.tuners.tuners_utils import BaseTunerLayer
 
 
@@ -160,7 +164,7 @@ class DataCollatorForPreference(DataCollatorMixin):
                 sl = slice(-self.max_length, None)
             else:
                 raise ValueError(
-                    f"Unsupported truncation mode: {self.truncation_mode}, expected 'keep_start' or 'keep_end'"
+                    f"Unsupported truncation mode: {self.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
                 )
             prompt_chosen_ids = [ids[sl] for ids in prompt_chosen_ids]
             prompt_rejected_ids = [ids[sl] for ids in prompt_rejected_ids]
@@ -298,11 +302,6 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
     return_tensors: str = "pt"
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        if self.pad_to_multiple_of is not None:
-            raise NotImplementedError(
-                "Padding to a multiple of a value is not yet implemented for vision-language modeling and "
-                "prompt-completion data."
-            )
         if "image" in examples[0]:
             for example in examples:
                 example["images"] = [example.pop("image")]
@@ -392,6 +391,38 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
             if "mm_token_type_ids" in processed_prompts:
                 mm_token_type_ids = mm_token_type_ids[:, : self.max_length]
 
+        # Pad to a multiple of `pad_to_multiple_of` if necessary
+        if self.pad_to_multiple_of is not None:
+            input_ids = pad(
+                list(input_ids),
+                padding_value=self.processor.tokenizer.pad_token_id,
+                padding_side="right",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
+            attention_mask = pad(
+                list(attention_mask), padding_value=0, padding_side="right", pad_to_multiple_of=self.pad_to_multiple_of
+            )
+            completion_mask = pad(
+                list(completion_mask),
+                padding_value=0,
+                padding_side="right",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
+            if "token_type_ids" in processed_prompts:
+                token_type_ids = pad(
+                    list(token_type_ids),
+                    padding_value=0,
+                    padding_side="right",
+                    pad_to_multiple_of=self.pad_to_multiple_of,
+                )
+            if "mm_token_type_ids" in processed_prompts:
+                mm_token_type_ids = pad(
+                    list(mm_token_type_ids),
+                    padding_value=0,
+                    padding_side="right",
+                    pad_to_multiple_of=self.pad_to_multiple_of,
+                )
+
         # Build the output dictionary
         output = processed_prompts  # we take processed_prompts because it contains the images
         output["input_ids"] = input_ids
@@ -463,7 +494,7 @@ class DPOTrainer(_BaseTrainer):
             When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. The padding side must be set to "left". If `None`, the
@@ -473,7 +504,7 @@ class DPOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function that will be used to compute metrics at evaluation. Must take a
             [`~transformers.EvalPrediction`] and return a dictionary string to metric values. When passing
-            [`SFTConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
+            [`DPOConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
             `compute_result` argument. This will be triggered after the last eval batch to signal that the function
             needs to calculate and return the global summary statistics rather than accumulating the batch-level
             statistics. The logits it receives are recomputed with an extra forward pass. This is deprecated and will
@@ -489,7 +520,7 @@ class DPOTrainer(_BaseTrainer):
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
     """
@@ -658,25 +689,16 @@ class DPOTrainer(_BaseTrainer):
             get_peft_model_kwargs = {}
             if args.deepspeed_plugin is not None and args.deepspeed_plugin.zero_stage == 3 and not _is_quantized_model:
                 get_peft_model_kwargs["autocast_adapter_dtype"] = False
-            # Prefix tuning moves the cache onto the model's device map, which reads `Cache.key_cache`, removed
-            # from transformers. Fixed in PEFT 0.18.0 (peft#2821).
-            if (
-                isinstance(peft_config, PrefixTuningConfig)
-                and Version(peft.__version__) <= Version("0.17.1")
-                and hasattr(model, "hf_device_map")
-            ):
-                raise ValueError(
-                    "Prefix tuning requires `peft>=0.18.0` when the model is loaded with a device map. Upgrade "
-                    "peft, or load the model with `device_map=None`. See "
-                    "https://github.com/huggingface/peft/issues/2821."
-                )
             # With transformers v5, peft<0.19 doesn't apply `target_modules` to the fused MoE routed experts (#7765)
             if (
                 isinstance(peft_config, LoraConfig)
                 and Version(transformers.__version__) >= Version("5.0.0")
                 and Version(peft.__version__) < Version("0.19.0")
                 and not peft_config.target_parameters
-                and any(param.ndim == 3 for name, param in model.named_parameters() if ".experts." in name)
+                and (
+                    model.config.model_type == "mixtral"
+                    or _MODEL_TO_CONVERSION_PATTERN.get(model.config.model_type) in ("mixtral", "qwen2_moe")
+                )
                 and (
                     peft_config.target_modules == "all-linear"
                     or any(
@@ -696,7 +718,10 @@ class DPOTrainer(_BaseTrainer):
                 isinstance(peft_config, LoraConfig)
                 and Version(transformers.__version__) >= Version("5.0.0")
                 and Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0")
-                and any(param.ndim == 3 for name, param in model.named_parameters() if ".experts." in name)
+                and (
+                    model.config.model_type == "mixtral"
+                    or _MODEL_TO_CONVERSION_PATTERN.get(model.config.model_type) in ("mixtral", "qwen2_moe")
+                )
                 and any(
                     isinstance(module, torch.nn.Linear)
                     and name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
@@ -772,25 +797,32 @@ class DPOTrainer(_BaseTrainer):
             if Version(transformers.__version__) >= Version("5.23.0"):
                 args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer handles
-        # this from 5.0.0 (https://github.com/huggingface/transformers/pull/42558)
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
             is_peft_model(model)
             and args.gradient_checkpointing
-            and Version(transformers.__version__) < Version("5.0.0")
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
         ):
             model.enable_input_require_grads()
 
-        # When using QLoRA, the PEFT adapter weights are converted to bf16 to follow the recommendations from the
-        # original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be done by
-        # passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
         # quantized models. See: https://github.com/huggingface/peft/issues/2889
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
         # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
         # represent, silently freezing it, see #7268.
-        if _is_quantized_model:
+        if _is_quantized_model and args.bf16:
             for name, param in model.named_parameters():
                 if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
+
+        # cuDNN SDPA (H100, B200) caches a graph per input shape: padding bounds them (#8439)
+        if args.pad_to_multiple_of == "auto":
+            args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
 
         # Data collator
         self.padding_free = args.padding_free
@@ -805,7 +837,7 @@ class DPOTrainer(_BaseTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
@@ -832,13 +864,30 @@ class DPOTrainer(_BaseTrainer):
                 "forward pass of the reference model over the entire dataset is not supported for large "
                 "multimodal models. Set `precompute_ref_log_probs=False`."
             )
+        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        if (
+            self._is_vision_dataset
+            and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
+        ):
+            raise ValueError(
+                "Flash Attention does not support the bidirectional attention over image tokens of "
+                f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
+            )
         if data_collator is None:
             # Get the pad token: if not provided, use the one from the processing class or the eos token
             # if the processing class does not have a pad token.
             pad_token = args.pad_token or self._tokenizer.pad_token or self._tokenizer.eos_token
             if pad_token not in self._tokenizer.get_vocab():
                 raise ValueError(
-                    f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                    f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                     "in the vocabulary before using it as a padding token."
                 )
@@ -892,24 +941,24 @@ class DPOTrainer(_BaseTrainer):
         self.use_weighting = args.use_weighting
         if self.use_weighting and any(loss_type in {"aot", "aot_unpaired"} for loss_type in self.loss_types):
             raise NotImplementedError(
-                "WPO-style weighting is not implemented for 'aot' or 'aot_unpaired' because those losses sort "
+                "WPO-style weighting is not implemented for `'aot'` or `'aot_unpaired'` because those losses sort "
                 "samples, which would misalign per-pair weights."
             )
         if "robust" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
             logger.warning(
-                "The `label_smoothing` parameter should lie in [0.0, 0.5) for the 'robust' loss. You provided "
+                "The `label_smoothing` parameter should lie in [0.0, 0.5) for the `'robust'` loss. You provided "
                 f"{self.label_smoothing}."
             )
         if "udpo" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
             # With ε >= 0.5, a = ε / (1 - ε) >= 1 and the UDPO loss no longer prefers the chosen completions
             raise ValueError(
-                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the 'udpo' loss, as it is the probability "
-                f"ε that a preference label is flipped. You provided {self.label_smoothing}. To use the parameter a "
-                "of the UDPO paper, set `label_smoothing=a / (1 + a)`."
+                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the `'udpo'` loss, as it is the "
+                f"probability ε that a preference label is flipped. You provided {self.label_smoothing}. To use the "
+                "parameter a of the UDPO paper, set `label_smoothing=a / (1 + a)`."
             )
         if "exo_pair" in self.loss_types and self.label_smoothing == 0.0:
             raise ValueError(
-                "Label smoothing must be greater than 0.0 when using 'exo_pair' loss. The EXO paper recommends a "
+                "Label smoothing must be greater than 0.0 when using `'exo_pair'` loss. The EXO paper recommends a "
                 "value of 1e-3."
             )
 
@@ -1074,7 +1123,7 @@ class DPOTrainer(_BaseTrainer):
             if is_peft_model(self.model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, DPOTrainer does not keep a separate reference model in memory; instead, it recovers "
+                    "With PEFT, `DPOTrainer` does not keep a separate reference model in memory; instead, it recovers "
                     "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
                     "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
                     "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
@@ -1156,6 +1205,7 @@ class DPOTrainer(_BaseTrainer):
             def tokenize_fn(example, processing_class):
                 tools = example.get("tools")
                 tools = json.loads(tools) if isinstance(tools, str) else tools
+                tools = tools or None  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
                 apply_chat_template_kwargs = {"tools": tools, **example.get("chat_template_kwargs", {})}
                 output = {}
                 if is_conversational(example):
@@ -1249,7 +1299,7 @@ class DPOTrainer(_BaseTrainer):
     def _precompute_ref_logps(self, dataset: Dataset, name: str, batch_size: int) -> Dataset:
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "`precompute_ref_log_probs=True` is not supported with IterableDataset. Please use a map-style "
+                "`precompute_ref_log_probs=True` is not supported with `IterableDataset`. Please use a map-style "
                 "Dataset or set `precompute_ref_log_probs=False`."
             )
         model_hash = self._precompute_model_hash
@@ -1459,7 +1509,7 @@ class DPOTrainer(_BaseTrainer):
                 chosen_scores = (torch.exp(t_chosen_float) - 1.0).to(dtype) * coef
                 rejected_scores = (torch.exp(t_rejected_float) - 1.0).to(dtype) * coef
         else:
-            raise ValueError(f"Unknown f_divergence_type: {self.f_divergence_type}")
+            raise ValueError(f"Unknown `f_divergence_type`: {self.f_divergence_type}")
 
         delta_score = chosen_scores - rejected_scores
 
@@ -1603,9 +1653,9 @@ class DPOTrainer(_BaseTrainer):
 
             else:
                 raise ValueError(
-                    f"Unknown loss type: {loss_type}. Should be one of ['sigmoid', 'hinge', 'ipo', 'exo_pair', "
+                    f"Unknown loss type: {loss_type}. Should be one of `['sigmoid', 'hinge', 'ipo', 'exo_pair', "
                     "'nca_pair', 'robust', 'bco_pair', 'sppo_hard', 'aot', 'aot_unpaired', 'apo_zero', 'apo_down', "
-                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']"
+                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']`"
                 )
 
             if self.use_weighting:

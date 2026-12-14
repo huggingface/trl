@@ -161,7 +161,7 @@ class RichProgressCallback(TrainerCallback):
 
     def __init__(self):
         if not is_rich_available():
-            raise ImportError("RichProgressCallback requires the `rich` extra. To install, run `pip install rich`.")
+            raise ImportError("`RichProgressCallback` requires the `rich` extra. To install, run `pip install rich`.")
 
         self.training_bar = None
         self.evaluation_bar = None
@@ -303,7 +303,7 @@ class LogCompletionsCallback(TrainerCallback):
         self._last_logged_step = -1
 
         if self.trainer.eval_dataset is None:
-            raise ValueError("Trainer must have an evaluation dataset to use the LogCompletionsCallback.")
+            raise ValueError("`Trainer` must have an evaluation dataset to use the `LogCompletionsCallback`.")
         else:
             self.eval_dataset = self.trainer.eval_dataset
 
@@ -442,7 +442,7 @@ class WeaveCallback(TrainerCallback):
         self._weave_initialized = False
 
         if self.trainer.eval_dataset is None:
-            raise ValueError("Trainer must have an evaluation dataset to use the WeaveCallback.")
+            raise ValueError("`Trainer` must have an evaluation dataset to use the `WeaveCallback`.")
         else:
             self.eval_dataset = self.trainer.eval_dataset
 
@@ -467,9 +467,9 @@ class WeaveCallback(TrainerCallback):
 
                     if self.project_name is None:
                         raise ValueError(
-                            "No existing Weave client found and no project_name provided. "
+                            "No existing Weave client found and no `project_name` provided. "
                             "Please either initialize weave with `weave.init('project-name')`, "
-                            "provide a project_name to the `WeaveTraceCallback`, "
+                            "provide a `project_name` to the `WeaveTraceCallback`, "
                             "or ensure an active wandb run exists."
                         )
 
@@ -554,7 +554,7 @@ class WeaveCallback(TrainerCallback):
                                 total_score_values[scorer_name].append(score)
 
                             except Exception as scorer_e:
-                                logger.warning(f"Failed to apply scorer '{scorer_name}': {scorer_e}")
+                                logger.warning(f"Failed to apply scorer `'{scorer_name}'`: {scorer_e}")
 
                     pred_logger.finish()
                     successful_predictions += 1
@@ -737,9 +737,10 @@ class BEMACallback(TrainerCallback):
         alpha = self._bema_alpha(step)
 
         # Compute EMA + BEMA in-place and write directly to running_model
-        for thetat, theta0, ema, run_param in zip(
-            self.thetat_params, self.theta0_params, self.ema_params, self.running_model.parameters(), strict=True
+        for name, thetat, theta0, ema in zip(
+            self.param_names, self.thetat_params, self.theta0_params, self.ema_params, strict=True
         ):
+            run_param = self.running_model.get_parameter(name)
             thetat = thetat.detach().to(self.device)
             ema.mul_(1 - beta).add_(thetat, alpha=beta)  # EMA update: ema = (1 - beta) * ema + beta * θₜ
             run_param.copy_(ema + alpha * (thetat - theta0))  # BEMA update: run_param = ema + alpha * (θₜ - θ₀)

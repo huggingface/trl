@@ -1,6 +1,6 @@
 # Distributing Training
 
-## Multi-GPU Training with TRL
+## Multi-GPU training with TRL
 
 The trainers in TRL are launched with [torchrun](https://docs.pytorch.org/docs/stable/elastic/run.html), PyTorch's distributed launcher. It starts one process per GPU:
 
@@ -40,11 +40,11 @@ Example, these configurations are equivalent, and should yield the same results:
 > [!TIP]
 > Training on very long sequences has its own guide: [Training Beyond 1M Tokens](long_context_training).
 
-## Multi-Node Training
+## Multi-node training
 
 When a single machine doesn't have enough GPUs, torchrun can scale training across multiple machines (nodes). Every node runs the same command with the total number of nodes, its own rank, and a rendezvous endpoint on the main node.
 
-### Option 1: Manual Launch (Non-HPC)
+### Option 1: Manual launch (non-HPC)
 
 Run the following on each node manually:
 
@@ -59,7 +59,7 @@ torchrun --nnodes 2 --nproc_per_node 8 --node_rank 1 --rdzv_backend c10d --rdzv_
 > [!NOTE]
 > Replace `10.0.0.1` with the actual IP address of the rank 0 (main) node.
 
-### Option 2: SLURM Launch (HPC Clusters)
+### Option 2: SLURM launch (HPC clusters)
 
 For clusters using SLURM job scheduler, create a job script (e.g., `slurm_job.sh`):
 
@@ -88,7 +88,7 @@ sbatch slurm_job.sh
 
 You can combine multi-node with DeepSpeed by setting `deepspeed` in the training config. See the [DeepSpeed integration guide](deepspeed_integration).
 
-### Further Reading
+### Further reading
 
 - [torchrun (Elastic Launch)](https://docs.pytorch.org/docs/stable/elastic/run.html)
 - [SLURM Workload Manager Documentation](https://slurm.schedmd.com/) - For cluster job scheduling
