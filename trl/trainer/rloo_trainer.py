@@ -1568,6 +1568,10 @@ class RLOOTrainer(_BaseTrainer):
         else:
             completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
 
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
+
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
         completion_lengths = torch.tensor([len(ids) for ids in completion_ids], device=device)
@@ -1640,8 +1644,6 @@ class RLOOTrainer(_BaseTrainer):
             ]
 
         prompt_ids_list, completion_ids_list, completions = self._generate(prompts)
-        if self.use_vllm:
-            self.vllm_generation.sleep()
 
         # Convert lists of token IDs to padded tensors
         prompt_ids = [torch.tensor(ids) for ids in prompt_ids_list]

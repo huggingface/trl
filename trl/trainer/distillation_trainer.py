@@ -1724,6 +1724,10 @@ class DistillationTrainer(_BaseTrainer):
         else:
             tool_mask = None
 
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
+
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
         if tool_mask is not None:  # count only model-generated tokens (tool_mask=1)
@@ -1939,8 +1943,6 @@ class DistillationTrainer(_BaseTrainer):
             ]
 
         prompt_ids_list, completion_ids_list, tool_mask_list, images, tool_images = self._generate(prompts)
-        if self.use_vllm:
-            self.vllm_generation.sleep()
 
         # Distillation has no reward: `get_reward` is logged under the environment's class name, never used in the loss
         for env_type in self._env_reward_types:
