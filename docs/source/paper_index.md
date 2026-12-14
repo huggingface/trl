@@ -490,6 +490,21 @@ $$
 
 TRL exposes the Importance Sampling granularity level through the `vllm_importance_sampling_mode` configuration parameter where `"sequence_*"` modes implement a sequence-level importance sampling ratio and `"token_*"` a per-token ratio.
 
+### MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention
+
+**📜 Paper**: https://huggingface.co/papers/2506.13585
+
+Introduces CISPO (Clipped IS-weight Policy Optimization), which clips the importance sampling weights instead of the token updates. Unlike the PPO-style clipping of GRPO, no token is dropped from the gradient, including the low-probability tokens that tend to drive reasoning. The clipped weight is detached and multiplies the advantage and the token log-probability, and the token losses are normalized over the active tokens of the global accumulated batch. Used in TRL via [`GRPOTrainer`] with `loss_type="cispo"`:
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    loss_type="cispo",
+    epsilon_high=5.0,  # upper bound of the importance sampling weight, the default with "cispo"
+)
+```
+
 ### The Art of Scaling Reinforcement Learning
 
 **📜 Paper**: https://huggingface.co/papers/2510.13786
