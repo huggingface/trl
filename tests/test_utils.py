@@ -745,6 +745,24 @@ class TestRepeatRandomSampler(TrlTestCase):
             order = list(uninterrupted)
         assert order == resumed_order
 
+    def test_set_epoch_keeps_the_order_a_run_without_resume_has(self):
+        # `set_epoch(0)` is a no-op for the first epoch, so an uninterrupted run samples exactly what it sampled before.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(0)
+        assert list(sampler) == list(RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42))
+
+    def test_set_epoch_never_rewinds(self):
+        # Accelerate's skip wrapper starts its own counter at 0 and calls set_epoch(0) on a sampler already told the
+        # epoch it resumes into; that late call must not send it back to the first epoch.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(2)
+        sampler.set_epoch(0)  # a late call from the skip wrapper
+        reference = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        reference.set_epoch(2)
+        assert list(sampler) == list(reference)
+
     @pytest.mark.parametrize("shuffle", [False, True])
     def test_set_epoch_without_seed_is_a_no_op(self, shuffle):
         dataset = list(range(8))

@@ -992,14 +992,15 @@ class RepeatSampler(Sampler):
                 self.generator.manual_seed(seed)
 
     def set_epoch(self, epoch: int):
-        # Reseed so that the order of an epoch depends only on `seed` and `epoch`. A run resuming mid-epoch rebuilds its
-        # sampler, but the `Trainer` still tells it which epoch it resumes into, so it replays the same order and skipping
-        # the batches already trained on lands on the right prompts.
-        # Only ever move forward: the wrapper built to skip the trained batches starts its own epoch counter at 0 and
-        # would otherwise rewind the sampler to the first epoch.
+        # Replay the permutations up to `epoch` so that the order of an epoch depends only on `seed` and `epoch`. A run
+        # resuming mid-epoch rebuilds its sampler, but the `Trainer` still tells it which epoch it resumes into, so it
+        # replays the same order and skipping the batches already trained on lands on the right prompts.
+        # Never rewind: the dataloader built to skip the trained batches starts its own epoch counter at 0 (accelerate).
         if self.shuffle and self.seed is not None and epoch > self.epoch:
+            self.generator.manual_seed(self.seed)
+            for _ in range(epoch):
+                torch.randperm(self.num_samples, generator=self.generator)
             self.epoch = epoch
-            self.generator.manual_seed(self.seed + epoch)
 
     def __iter__(self):
         if self.shuffle:
