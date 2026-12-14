@@ -363,7 +363,6 @@ def generate_model_card(
         base_model=base_model,
         datasets=dataset_name,
         library_name="transformers",
-        licence="license",
         model_name=model_name,
         tags=["generated_from_trainer", *tags],
     )
