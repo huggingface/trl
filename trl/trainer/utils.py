@@ -1249,9 +1249,10 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
     For models with `image_grid_thw` (e.g. Qwen), the grid dimensions determine how many rows of `pixel_values` belong
     to each image. For models with `image_position_ids` instead (e.g. Gemma), `pixel_values` is indexed directly by
     image count. For models with `spatial_shapes` (e.g. LFM2-VL) or with `num_tiles` alone (e.g. InternVL),
-    tile-indexed tensors are split using `num_tiles`. Models with none of these store `pixel_values` either flat, one
-    row per image (e.g. LLaVA), in which case it is split by image count, or already padded to one row per sample (e.g.
-    Idefics), in which case it is left as is.
+    tile-indexed tensors are split using `num_tiles`. For models with `target_sizes` (e.g. MiniCPM-V), `pixel_values`
+    packs every slice along its last dim and is split there, using `num_tiles` slices per sample. Models with none of
+    these store `pixel_values` either flat, one row per image (e.g. LLaVA), in which case it is split by image count,
+    or already padded to one row per sample (e.g. Idefics), in which case it is left as is.
     """
     if "pixel_values" not in batch or "num_images" not in batch:
         return batch
@@ -1293,6 +1294,15 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
             "spatial_shapes": split_spatial_shapes,
         }
 
+    if "target_sizes" in batch:
+        num_tiles = batch["num_tiles"]
+        target_sizes = batch["target_sizes"]
+        # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
+        sections = [s.prod(-1).sum().item() * pixel_values.size(2) for s in torch.split(target_sizes, num_tiles)]
+        split_pixel_values = list(torch.split(pixel_values, sections, dim=-1))
+        split_target_sizes = list(torch.split(target_sizes, num_tiles, dim=0))
+        return {**batch, "pixel_values": split_pixel_values, "target_sizes": split_target_sizes}
+
     if "num_tiles" in batch:
         num_tiles = batch["num_tiles"]
         return {**batch, "pixel_values": list(torch.split(pixel_values, num_tiles, dim=0))}
@@ -1315,7 +1325,8 @@ def unsplit_pixel_values_by_grid(batch: dict[str, torch.Tensor | list[torch.Tens
     """
     pixel_values = batch.get("pixel_values")
     if isinstance(pixel_values, list):
-        merged = torch.cat(pixel_values, dim=0)
+        # MiniCPM-V (with `target_sizes`) packs pixel_values along the last dim (#8900)
+        merged = torch.cat(pixel_values, dim=-1 if "target_sizes" in batch else 0)
         batch = {**batch, "pixel_values": merged}
 
     image_grid_thw = batch.get("image_grid_thw")
@@ -1337,6 +1348,11 @@ def unsplit_pixel_values_by_grid(batch: dict[str, torch.Tensor | list[torch.Tens
     if isinstance(spatial_shapes, list):
         merged = torch.cat(spatial_shapes, dim=0)
         batch = {**batch, "spatial_shapes": merged}
+
+    target_sizes = batch.get("target_sizes")
+    if isinstance(target_sizes, list):
+        merged = torch.cat(target_sizes, dim=0)
+        batch = {**batch, "target_sizes": merged}
 
     image_sizes = batch.get("image_sizes")
     if isinstance(image_sizes, list):
@@ -1718,7 +1734,12 @@ def add_fused_lm_head(
     if logit_scale is None and getattr(text_config, "logits_scaling", None) is not None:
         logits_scaling = text_config.logits_scaling
         logit_scale = logits_scaling if text_config.model_type == "hyperclovax" else 1 / logits_scaling
+    # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+    if logit_scale is None and getattr(text_config, "logits_mup_width_multiplier", None) is not None:
+        logit_scale = 1 / text_config.logits_mup_width_multiplier
     logit_scale = 1.0 if logit_scale is None else logit_scale
+    # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+    vocab_size = getattr(text_config, "unpadded_vocab_size", None)
     # Before transformers 5, vision-language models expose their language backbone as `model` rather than through
     # `base_model_prefix`.
     backbone_attr = "base_model"
@@ -1807,6 +1828,7 @@ def add_fused_lm_head(
                     outputs,
                     support_ids,
                     score_ids,
+                    vocab_size,
                 )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an
@@ -1869,8 +1891,9 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose attention `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention
-# in every layer. The weights are counted from the model itself, so any MLP or experts layout works.
+# Model types whose layers `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention,
+# with linear attention, Mamba or convolution layers in between. The weights are counted from the model itself, so any
+# MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "beam",
     "deepseek_v3",
@@ -1881,16 +1904,20 @@ _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "gpt_oss",
     "granite",
     "granitemoe",
+    "lfm2",
     "llama",
     "ministral",
     "mistral",
     "mixtral",
+    "nemotron_h",
     "olmo2",
     "phi3",
     "phimoe",
     "qwen2",
     "qwen2_moe",
     "qwen3",
+    "qwen3_5_moe_text",
+    "qwen3_5_text",
     "qwen3_moe",
     "qwen3_vl_moe_text",
     "qwen3_vl_text",
@@ -1923,6 +1950,9 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # `input_linear`), so the routed experts below can't be told apart
     if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
         return None
+    # Nemotron-H's config has no `layer_types` before transformers 5.5, so its attention layers can't be told apart
+    if config.model_type == "nemotron_h" and Version(transformers.__version__) < Version("5.5.0"):
+        return None
 
     # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
     # first dimension, and a token only goes through `num_experts_per_tok` of them.
@@ -1942,14 +1972,16 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # doesn't. Derive it when missing, like transformers' own modeling code does.
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     # A token attends to at most `sliding_window` tokens on sliding-window layers. Configs without `layer_types`
-    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer.
+    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer. The other layers (linear attention, Mamba,
+    # convolution, MLP only) have no attention score: their projections and convolutions are in the weights, and their
+    # recurrent state updates, about 1% of the total, are left out.
     sliding_window = getattr(config, "sliding_window", None)
     layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
         "sliding_attention" if sliding_window else "full_attention"
     ]
     attended = 0
     for layer_type in layer_types:
-        if layer_type == "full_attention":
+        if layer_type in ("full_attention", "attention"):  # `attention`: Nemotron-H's name before transformers 5.13
             attended += seq_len
         elif layer_type == "sliding_attention":
             attended += min(seq_len, sliding_window)

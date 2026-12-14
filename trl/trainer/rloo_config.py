@@ -59,8 +59,7 @@ class RLOOConfig(_BaseConfig):
             Whether to only keep the column `"prompt"` in the dataset. If you use a custom reward function that
             requires any column other than `"prompts"` and `"completions"`, you should keep this to `False`.
         num_generations (`int`, *optional*, defaults to `2`):
-            Number of generations per prompt to sample. The effective batch size (num_processes * per_device_batch_size
-            * gradient_accumulation_steps) must be evenly divisible by this value.
+            Number of generations per prompt to sample. `generation_batch_size` must be divisible by this value.
         num_generations_eval (`int`, *optional*):
             Number of generations to sample during evaluation. This allows using fewer generations during evaluation to
             save computation. If `None`, uses the value of `num_generations`.
@@ -302,11 +301,11 @@ class RLOOConfig(_BaseConfig):
             "that requires any column other than 'prompts' and 'completions', you should keep this to `False`."
         },
     )
-    num_generations: int | None = field(
+    num_generations: int = field(
         default=2,
         metadata={
-            "help": "Number of generations per prompt to sample. The effective batch size (num_processes * "
-            "per_device_batch_size * gradient_accumulation_steps) must be evenly divisible by this value."
+            "help": "Number of generations per prompt to sample. `generation_batch_size` must be divisible by "
+            "this value."
         },
     )
     num_generations_eval: int | None = field(

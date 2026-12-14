@@ -1550,6 +1550,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -1755,6 +1756,47 @@ class TestAddFusedLMHead:
         out = model(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
 
         torch.testing.assert_close(out["log_probs"], expected, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.14.0"),
+        reason="Inkling models were introduced in transformers-5.14.0",
+    )
+    def test_mup_width_multiplier_and_padded_vocab(self):
+        """Inkling divides the hidden states by its muP width multiplier and drops its padded LM head rows (#8675)."""
+        config = AutoConfig.for_model(
+            "inkling_text",
+            vocab_size=512,
+            unpadded_vocab_size=500,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=4,
+            swa_head_dim=16,
+            moe_intermediate_size=32,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+        )
+        ref_model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).to(torch_device)
+        model = copy.deepcopy(ref_model)
+        add_fused_lm_head(model)
+        input_ids = torch.randint(0, config.unpadded_vocab_size, (2, 16), device=torch_device)
+
+        logps = ref_model(input_ids=input_ids).logits[:, :-1].log_softmax(-1)
+        expected = logps.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+        expected.sum().backward()
+        out = model(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
+        out["log_probs"].sum().backward()
+
+        torch.testing.assert_close(out["log_probs"], expected, rtol=1e-5, atol=1e-5)
+        ref_grad = ref_model.lm_head.weight.grad
+        torch.testing.assert_close(
+            model.lm_head.weight.grad, ref_grad, atol=1e-4 * ref_grad.abs().max().item(), rtol=1e-5
+        )
 
     def test_cast_lm_head_to_fp32(self):
         """Under bf16 autocast, the projection runs in fp32 and matches an fp32 projection of the same hidden states."""
@@ -2039,6 +2081,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -2601,12 +2644,31 @@ class TestComputeFlopsPerToken(TrlTestCase):
         ("model_id", "num_full_attention_layers"),
         [
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", 1, id="gemma2"),  # alternating `layer_types`
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM-2.5", 1, id="lfm2.5"),  # convolution layers
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", 0, id="mistral0.1"),  # window everywhere
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-nano",  # Mamba layers
+                1,
+                id="nemotron3-nano",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Nemotron-H's config has `layer_types` from transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",  # linear attention layers
+                1,
+                id="qwen3.5-nothink",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
         ],
     )
     def test_only_attention_layers_grow_with_seq_len(self, model_id, num_full_attention_layers):
         # Past every window, only the full-attention layers keep growing with `seq_len`: sliding-window layers are
-        # capped.
+        # capped, and linear attention, Mamba and convolution layers have no attention score.
         model = AutoModelForCausalLM.from_pretrained(model_id)
         cfg = model.config.get_text_config()
         seq_len = 32768
@@ -2670,11 +2732,11 @@ class TestComputeFlopsPerToken(TrlTestCase):
         "model_id",
         [
             pytest.param(
-                "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",  # linear attention, shared experts
-                id="qwen3.6-moe",
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",  # per-layer `head_dim`
+                id="gemma4",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.2.0"),
-                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
                 ),
             ),
         ],
