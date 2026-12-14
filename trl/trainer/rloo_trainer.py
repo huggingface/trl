@@ -1401,7 +1401,7 @@ class RLOOTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
@@ -1807,7 +1807,7 @@ class RLOOTrainer(_BaseTrainer):
         # Include the KL penalty in the reward
         if self.beta != 0.0:
             # RLOO uses the first-order log ratio for the per-token KL estimate, following the original RLOO paper
-            # (Ahmadian et al., 2024, https://huggingface.co/papers/2405.14782). Unlike GRPOTrainer's Schulman
+            # (Ahmadian et al., 2024, https://huggingface.co/papers/2402.14740). Unlike GRPOTrainer's Schulman
             # approximation (always >= 0), this can be negative per token. The divergence is intentional: RLOO applies
             # KL as a reward penalty (summed across tokens per sequence), while GRPO adds it to the per-token loss.
             per_token_kl = old_per_token_logps - ref_per_token_logps
