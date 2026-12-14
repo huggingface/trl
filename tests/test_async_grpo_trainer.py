@@ -929,6 +929,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
@@ -4576,7 +4577,7 @@ class TestTreeIndexedAttention(TrlTestCase):
         # Each token's path as packed positions, from its root to itself
         token_paths = []
         for segment in range(len(paths.parents)):
-            path = paths.kv_index[paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
+            path = tree["tree_kv_index"][paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
             own = int(paths.cu_q[segment + 1] - paths.cu_q[segment])
             token_paths += [path[: len(path) - own + k + 1] for k in range(own)]
         return batch["input_ids"][:, : paths.n_tokens], tree, token_paths
@@ -4585,10 +4586,11 @@ class TestTreeIndexedAttention(TrlTestCase):
         _, tree, token_paths = self._tree()
         paths = tree["tree_paths"]
 
-        expected_visible = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
+        expected_sees = torch.zeros(paths.n_tokens, paths.n_tokens, dtype=torch.bool)
         for token, path in enumerate(token_paths):
-            expected_visible[token, path] = True
-        assert torch.equal(paths.visible, expected_visible)
+            expected_sees[token, path] = True
+        tokens = torch.arange(paths.n_tokens)
+        assert torch.equal(paths.sees(tokens, tokens), expected_sees)
         assert paths.depth.tolist() == [len(path) - 1 for path in token_paths]
         assert paths.sources(5).tolist() == [
             [path[-1 - k] if k < len(path) else -1 for k in range(5)] for path in token_paths
@@ -4730,10 +4732,17 @@ class TestTreeIndexedAttention(TrlTestCase):
         pytest.param(
             "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5", {}, id="lfm2.5-moe", marks=_LFM2_CONV_BEFORE_5_22
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            {},
+            id="lfm2.5-vl",
+            marks=_LFM2_CONV_BEFORE_5_22,
+        ),
         pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", {}, id="qwen2-vl"),
         pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, id="qwen2.5-vl"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", {}, id="llama3.1"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", {}, id="llama3.2"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", {}, id="minicpm5"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", {}, id="mistral0.2"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", {}, id="mistral0.3"),
         pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", {}, id="gemma"),
