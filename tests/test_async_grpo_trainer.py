@@ -3741,28 +3741,49 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
         # Identical completions for the prompts asking what is better than something: their groups are dropped
         dropped = [row["prompt"][0]["content"] for row in dataset if "better than" in row["prompt"][0]["content"]]
-        server.script = ScriptedTurns(
-            trainer.processing_class,
-            first_turns=lambda prompt: (
-                ["A<|im_end|>"]
-                if any(content in prompt for content in dropped)
-                else ["A<|im_end|>", "AB<|im_end|>", "ABC<|im_end|>"]
-            ),
-        )
+
+        def first_turns(prompt):
+            if any(content in prompt for content in dropped):
+                return ["A<|im_end|>"]
+            return ["A<|im_end|>", "AB<|im_end|>", "ABC<|im_end|>"]
+
+        server.script = ScriptedTurns(trainer.processing_class, first_turns=first_turns)
         trainer.train()
 
-        # The run stops once two passes over the prompts are trained or dropped, which the last checkpoint records
-        with open(os.path.join(self.tmp_dir, f"checkpoint-{trainer.state.global_step}", "rollout_state.json")) as f:
-            consumed = json.load(f)["prompt_index"]
-        assert consumed >= 2 * len(dataset)
+        # The run stops once two passes over the prompts are trained or dropped, which the last checkpoint records: the
+        # prompts before `prompt_index`, and the groups after it already consumed, counted from it
+        checkpoint = os.path.join(self.tmp_dir, f"checkpoint-{trainer.state.global_step}")
+        with open(os.path.join(checkpoint, "rollout_state.json")) as f:
+            rollout_state = json.load(f)
+        prompt_index, consumed_groups = rollout_state["prompt_index"], rollout_state["consumed_groups"]
+        consumed = [*range(prompt_index), *(prompt_index + group for group in consumed_groups)]
+        assert len(consumed) >= 2 * len(dataset)
         # Every prompt consumed was trained but those of the dropped groups, which count toward the epochs too
         trained = sum(
             log["batch/groups_per_step"] for log in trainer.state.log_history if "batch/groups_per_step" in log
         )
-        assert trained == sum(
-            dataset[i % len(dataset)]["prompt"][0]["content"] not in dropped for i in range(consumed)
-        )
+        assert trained == sum(dataset[i % len(dataset)]["prompt"][0]["content"] not in dropped for i in consumed)
         assert trained < 2 * len(dataset)
+
+        # The next batch is fetched before a step trains, so groups past `prompt_index` were dropped already. A resumed
+        # run generates from `prompt_index` and skips them
+        assert consumed_groups
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        server.script = ScriptedTurns(trainer.processing_class, first_turns=first_turns)
+        trainer.train(resume_from_checkpoint=checkpoint)
+
+        not_consumed = [
+            i for i in range(prompt_index, prompt_index + len(dataset)) if i - prompt_index not in consumed_groups
+        ]
+        generated = list(server.script.seen)
+        assert len(generated) >= 2
+        for i, prompt in zip(not_consumed, generated, strict=False):
+            assert dataset[i % len(dataset)]["prompt"][0]["content"] in prompt
 
 
 def _vision_parameter_names(model) -> set[str]:
