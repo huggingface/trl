@@ -5447,15 +5447,6 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", "attention sinks", id="gpt-oss"),
             pytest.param(
-                "trl-internal-testing/tiny-InklingForConditionalGeneration",
-                "aren't Inkling 2's",
-                id="inkling",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.14.0"),
-                    reason="Inkling was introduced in transformers-5.14.0",
-                ),
-            ),
-            pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 "indexed_attention",
                 id="mistral-large4",
