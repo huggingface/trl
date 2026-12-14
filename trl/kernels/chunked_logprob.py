@@ -37,9 +37,11 @@ TOKEN_CHUNK_SIZE = 4096
 OPTIONAL_OUTPUTS = ("entropy", "log_sum_sq_probs", "mean_logits", "is_top1")
 _BLOCK_SIZE = 1024
 # Devices supporting `torch.addmm(..., out_dtype=torch.float32)` from bf16/fp16 inputs: CUDA since torch 2.8, XPU since 2.15
-_MM_OUT_DTYPE_DEVICES = ("cuda",) * (Version(torch.__version__) >= Version("2.8.0")) + ("xpu",) * (
-    Version(torch.__version__) >= Version("2.15.0")
-)
+_MM_OUT_DTYPE_DEVICES = []
+if Version(torch.__version__) >= Version("2.8.0"):
+    _MM_OUT_DTYPE_DEVICES.append("cuda")
+if Version(torch.__version__) >= Version("2.15.0"):
+    _MM_OUT_DTYPE_DEVICES.append("xpu")
 
 
 def _jit(fn):
