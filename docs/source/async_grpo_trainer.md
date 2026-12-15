@@ -275,7 +275,7 @@ VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> 
 Some models hold large weights that training never changes, such as the 41 GB n-gram table of Qwen4. Start the server with `--sleep-preserve-parameter-names '<pattern>'` (vLLM 0.32 or later) and it keeps its own copy of the weights whose name matches, which the trainer then leaves out of every weight sync. vLLM matches the pattern against its weight names and the trainer against the checkpoint's, so pick one that matches both, such as `'*.ple_embedding.*'` for Qwen4. On Qwen4-35B-A3B, this takes a weight sync from 22.6 s to 1.75 s.
 
 > [!WARNING]
-> Make sure that the server is using different GPUs than the trainer, otherwise you may run into NCCL errors. You can specify the GPUs to use with the `CUDA_VISIBLE_DEVICES` environment variable.
+> Make sure that the server is using different GPUs than the trainer, otherwise you may run into NCCL errors. You can specify the GPUs to use with the `CUDA_VISIBLE_DEVICES` environment variable (`ZE_AFFINITY_MASK` on Intel XPU).
 
 > [!WARNING]
 > Serializing the top log-probabilities is CPU work in vLLM's API server, and with its default single API server `num_sampler_logprobs=8` halves generation throughput. Start the server with `--api-server-count 8` on vLLM 0.32 or later: measured on one H100 with 1.5B to 7B models, the top-8 log-probabilities then cost under 3% of generation throughput. On vLLM 0.31 the same flag still leaves a 20 to 40% loss, fixed upstream by [vllm-project/vllm#58181](https://github.com/vllm-project/vllm/pull/58181).
