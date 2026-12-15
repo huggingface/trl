@@ -1,0 +1,5 @@
+# Runs every task sandbox from the math image of math_image/, built on this node as swarm-math-py312:1.
+# config.yaml passes it to async_grpo_swarm.py as `sandbox_compose`.
+services:
+  main:
+    image: swarm-math-py312:1
