@@ -356,7 +356,9 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -1789,7 +1791,7 @@ class TestSFTTrainer(TrlTestCase):
         training_args = SFTConfig(
             output_dir=self.tmp_dir, dataset_kwargs={"skip_prepare_dataset": True}, report_to="none"
         )
-        with pytest.raises(ValueError, match="Add a 'labels' column"):
+        with pytest.raises(ValueError, match="Add a `'labels'` column"):
             SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
             )
@@ -2059,6 +2061,19 @@ class TestSFTTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+
+    def test_evaluate_dict_with_packing(self):
+        # Each split of a dict passed to `evaluate` is prepared once: preparing a packed split again would re-pack it
+        # and merge the boundaries between its sequences, changing the loss.
+        train_dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=128, report_to="none")
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
+        )
+
+        metrics = trainer.evaluate(eval_dataset=train_dataset)
+        dict_metrics = trainer.evaluate(eval_dataset={"data1": train_dataset})
+        assert dict_metrics["eval_data1_loss"] == metrics["eval_loss"]
 
     def test_train_with_metric_for_best_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")

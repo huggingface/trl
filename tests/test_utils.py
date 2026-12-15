@@ -1550,9 +1550,11 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+    pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",
@@ -2080,9 +2082,11 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+    pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
     pytest.param(
         "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
         id="nemotron3-nano",

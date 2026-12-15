@@ -679,7 +679,19 @@ class TestDistillationTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
+                id="minicpm5",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -2190,7 +2202,7 @@ class TestDistillationTrainer(TrlTestCase):
 
     def test_teacher_vocab_size_mismatch_raises_with_multiple_teachers(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        with pytest.raises(ValueError, match="teacher model 'b' has vocab_size"):
+        with pytest.raises(ValueError, match="teacher model 'b' has `vocab_size`"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model={
