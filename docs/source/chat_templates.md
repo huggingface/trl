@@ -252,6 +252,10 @@ Wrap the assistant output with `{% generation %}` / `{% endgeneration %}`, in bo
 
 Patched LFM2-24B-A2B template, earlier revision. Same diff as `lfm2_training.jinja`, applied to `lfm2_v3.jinja`.
 
+### `lfm2_2_5_v3_training.jinja`
+
+Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged.
+
 ### `llama3_training.jinja`
 
 Patched Llama 3 template. Diff vs `llama3.jinja`:

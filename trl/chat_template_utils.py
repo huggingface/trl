@@ -1164,7 +1164,12 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_template
-    elif chat_template in [lfm2_2_5_v3_chat_template, lfm2_2_5_v4_chat_template, lfm2_2_5_vl_chat_template]:
+    elif chat_template in [
+        lfm2_2_5_v3_chat_template,
+        lfm2_2_5_v3_training_chat_template,
+        lfm2_2_5_v4_chat_template,
+        lfm2_2_5_vl_chat_template,
+    ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_v3_template
@@ -1573,6 +1578,8 @@ lfm2_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v2_training.jinja"
 
 lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja").read_text(encoding="utf-8")
 
+lfm2_2_5_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3_training.jinja").read_text(encoding="utf-8")
+
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
@@ -1934,6 +1941,9 @@ def get_training_chat_template(
 
     if chat_template == lfm2_v3_chat_template:
         return lfm2_v3_training_chat_template
+
+    if chat_template == lfm2_2_5_v3_chat_template:
+        return lfm2_2_5_v3_training_chat_template
 
     if chat_template == llama3_chat_template:
         return llama3_training_chat_template
