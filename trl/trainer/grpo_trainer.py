@@ -1621,44 +1621,47 @@ class GRPOTrainer(_BaseTrainer):
             if num_images is not None:
                 cum_imgs = torch.tensor([0] + num_images).cumsum(0)
                 img_start, img_end = cum_imgs[start], cum_imgs[end]
-            if image_grid_thw is not None and pixel_values is not None:
-                rows_per_image = image_grid_thw.prod(dim=-1)
-                rows_per_sample = torch.split(rows_per_image, num_images)
-                rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
-                cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
-                row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
-                model_inputs["pixel_values"] = pixel_values[row_start:row_end]
-                model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
-            elif image_position_ids is not None and pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-                model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
-            elif spatial_shapes is not None and pixel_values is not None:
-                # LFM2-VL tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
-                model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
-            elif target_sizes is not None and pixel_values is not None:
-                # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
-                model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
-                model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
-            elif num_tiles is not None and pixel_values is not None:
-                # InternVL and Inkling tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-            elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-            elif pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[start:end]
-            if pixel_attention_mask is not None and spatial_shapes is None:
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
-            if image_sizes is not None:
-                model_inputs["image_sizes"] = image_sizes[img_start:img_end]
+            # A chunk of text-only rows gets no image inputs: the vision tower rejects empty ones
+            if pixel_values is not None and img_end > img_start:
+                if image_grid_thw is not None:
+                    rows_per_image = image_grid_thw.prod(dim=-1)
+                    rows_per_sample = torch.split(rows_per_image, num_images)
+                    rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
+                    cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
+                    row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
+                    model_inputs["pixel_values"] = pixel_values[row_start:row_end]
+                    model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
+                elif image_position_ids is not None:
+                    model_inputs["pixel_values"] = pixel_values[img_start:img_end]
+                    model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
+                elif spatial_shapes is not None:
+                    # LFM2-VL tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
+                    model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
+                    model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
+                elif target_sizes is not None:
+                    # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per
+                    # patch (#8900)
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
+                    model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
+                    model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
+                elif num_tiles is not None:
+                    # InternVL and Inkling tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
+                elif pixel_values.size(0) == sum(num_images):
+                    model_inputs["pixel_values"] = pixel_values[img_start:img_end]
+                else:
+                    model_inputs["pixel_values"] = pixel_values[start:end]
+                if pixel_attention_mask is not None and spatial_shapes is None:
+                    model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
+                if image_sizes is not None:
+                    model_inputs["image_sizes"] = image_sizes[img_start:img_end]
             if token_type_ids is not None:
                 model_inputs["token_type_ids"] = token_type_ids[start:end]
             if mm_token_type_ids is not None:
