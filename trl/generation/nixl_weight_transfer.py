@@ -15,11 +15,11 @@
 """
 Weight sync over NIXL, for vllm-neuron.
 
-  - The trainer stages its weights in host memory registered with NIXL, laid out as the data section of a safetensors
-    file.
-  - Each vLLM worker reads them with one RDMA READ into a safetensors file in `/dev/shm`, then loads that file with the
-    model's own `load_weights`, which fuses and shards each tensor for its rank, and copies the result into the live
-    parameters.
+The trainer stages its weights in host memory registered with NIXL, laid out as the data section of a safetensors file.
+
+Each vLLM worker reads them with one RDMA READ into a safetensors file in `/dev/shm`, then loads that file with the
+model's own `load_weights`, which fuses and shards each tensor for its rank, and copies the result into the live
+parameters.
 
 The transfer goes over LIBFABRIC, the NIXL backend vllm-neuron: on EFA across instances, and on any libfabric provider
 on a single one.
