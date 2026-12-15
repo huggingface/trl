@@ -21,6 +21,7 @@ import os
 import queue
 import time
 from collections import OrderedDict, defaultdict
+from functools import partial
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -1074,7 +1075,9 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 train_dataset=dataset,
             )
 
-    def _train_one_step_and_save(self, model_id="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", fsdp=False):
+    def _train_one_step_and_save(
+        self, model_id="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", fsdp=False, token_budget=160
+    ):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
         training_args = AsyncDistillationConfig(
@@ -1085,7 +1088,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             teacher_top_k=TEACHER_TOP_K,
             max_completion_length=8,
             vllm_server_timeout=5.0,
-            token_budget=160,
+            token_budget=token_budget,
             fsdp=fsdp,
             report_to="none",
         )
@@ -1109,9 +1112,18 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             assert json.load(f)["dtype"] == "float32"
 
     @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
-    def test_fsdp_checkpoint_body(self):
+    def test_fsdp_checkpoint_body(self, monkeypatch):
+        # GLM4's chat template has no default system prompt (~17 tokens/sample), so seed enough samples and use a
+        # tighter budget for `DataLoaderDispatcher` to close and prefetch 2-rank micro-batches without stalling.
+        monkeypatch.setattr(
+            async_distillation_trainer_module,
+            "AsyncRolloutWorker",
+            partial(_StubRolloutWorker, samples_per_weight_sync=30),
+        )
         self.tmp_dir = os.environ["TRL_TEST_FSDP_OUTPUT_DIR"]
-        trainer = self._train_one_step_and_save(model_id="trl-internal-testing/tiny-Glm4MoeForCausalLM", fsdp=True)
+        trainer = self._train_one_step_and_save(
+            model_id="trl-internal-testing/tiny-Glm4MoeForCausalLM", fsdp=True, token_budget=48
+        )
         assert trainer.is_fsdp_enabled
 
     @pytest.mark.parametrize(
