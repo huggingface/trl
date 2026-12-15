@@ -864,6 +864,11 @@ class VLLMClient:
         ...         client.update_named_param(name, param.data)
         ```
         """
+        if self._use_nixl:
+            raise NotImplementedError(
+                "Weight synchronization over NIXL sends the whole model at once. Use `update_named_params` or "
+                "`update_model_params` instead of `weight_update`."
+            )
         self._start_weight_update()
         self._updating_weights = True
         try:
@@ -932,11 +937,9 @@ class VLLMClient:
                 )
             # The workers read the staging buffer while handling the request, so it is filled first.
             self._nixl_sender.write(named_params)
-            if not self._updating_weights:
-                self._start_weight_update()
+            self._start_weight_update()
             self._post(f"{self.base_url}/update_weights", json={"update_info": {}})
-            if not self._updating_weights:
-                self._finish_weight_update()
+            self._finish_weight_update()
             return
 
         if not self._updating_weights:
