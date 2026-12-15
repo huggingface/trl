@@ -1165,9 +1165,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="granite-moe-hybrid",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GraniteMoeHybrid passes a 4D attention mask to Flash Attention kernels from the Hub before "
-                    "transformers-5.0.0 (see transformers#40132)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1179,14 +1178,22 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", False, id="lfm2"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM",
+                False,
+                id="lfm2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 False,
                 id="lfm2.5",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
                 ),
             ),
             pytest.param(
@@ -1194,8 +1201,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="lfm2.5-moe",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2-MoE requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
@@ -1209,8 +1216,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3.5-lightning",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1218,8 +1225,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3-nano",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1227,8 +1234,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3-super",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1236,8 +1243,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3-ultra",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
@@ -1258,8 +1265,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="qwen3-coder-next",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="Qwen3-Next was introduced in transformers-4.57.0",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", False, id="smollm3"),
@@ -1530,6 +1537,109 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             means = [trainer.compute_loss(trainer.model, batch) for batch in batches]
         expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
         torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.parametrize(
+        ("model_id", "attn_implementation"),
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", "sdpa", id="qwen2.5-sdpa"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+                {"text_config": "eager"},
+                id="qwen3-vl-eager",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+                ),
+            ),
+        ],
+    )
+    def test_non_flash_attn_implementation_raises(self, model_id, attn_implementation):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="FlashAttention implementation"):
+            AsyncDistillationTrainer(
+                model=model_id,
+                args=AsyncDistillationConfig(
+                    output_dir=self.tmp_dir,
+                    model_init_kwargs={"attn_implementation": attn_implementation},
+                    report_to="none",
+                ),
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        ("model_id", "fake_version", "match"),
+        [
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM", "5.21.0", "transformers>=5.22.0", id="lfm2-old-tf"
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                "5.14.0",
+                "transformers>=5.15.0",
+                id="granite-moe-hybrid-old-tf",
+            ),
+        ],
+    )
+    def test_packed_recurrent_layers_require_min_transformers(self, model_id, fake_version, match):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with patch("transformers.__version__", fake_version), pytest.raises(ValueError, match=match):
+            AsyncDistillationTrainer(
+                model=model_id,
+                args=AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM",
+                id="lfm2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
+                ),
+            ),
+        ],
+    )
+    def test_packed_samples_do_not_leak_across_boundaries(self, model_id):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model=model_id,
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                dtype="bfloat16",
+                teacher_top_k=TEACHER_TOP_K,
+                router_aux_loss_coef=0.0,
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        prefix_a = _rollout_sample(8, prompt_id=0)
+        prefix_a["completion_mask"][:] = 0
+        prefix_b = _rollout_sample(8, prompt_id=0)
+        prefix_b["input_ids"] = np.arange(10, 18, dtype=np.int64)
+        prefix_b["completion_mask"][:] = 0
+        target = _rollout_sample(10, prompt_id=1)
+
+        batch_a = {k: v.to(trainer.accelerator.device) for k, v in collator([[[prefix_a, target]]]).items()}
+        batch_b = {k: v.to(trainer.accelerator.device) for k, v in collator([[[prefix_b, target]]]).items()}
+
+        trainer.model.eval()
+        with torch.no_grad():
+            loss_a = trainer.compute_loss(trainer.model, batch_a)
+            loss_b = trainer.compute_loss(trainer.model, batch_b)
+        torch.testing.assert_close(loss_a, loss_b, rtol=0.0, atol=0.0)
 
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):
