@@ -2144,7 +2144,11 @@ def cast_state_dict_to_dtype(
     for name, tensor in state_dict.items():
         if not tensor.is_floating_point():
             continue
-        match_name = re.sub(r"\.(?:modules_to_save\.[^.]+|original_module)\.", ".", name) if is_peft else name
+        if is_peft:
+            match_name = re.sub(r"^base_model\.(?:model\.)?", "", name)
+            match_name = re.sub(r"\.(?:modules_to_save\.[^.]+|original_module|base_layer)\.", ".", match_name)
+        else:
+            match_name = name
         match = dtype_policy_alt.search(match_name) if dtype_policy_alt is not None else None
         if match is not None:
             target_dtype = (
