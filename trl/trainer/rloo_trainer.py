@@ -356,7 +356,7 @@ class RLOOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -929,17 +929,17 @@ class RLOOTrainer(_BaseTrainer):
             if self.beta == 0.0:
                 raise ValueError(
                     "You passed `sync_ref_model=True` while `beta=0.0`, which means the reference model is not used "
-                    "during training. Consequently, RLOOTrainer does not create a `ref_model` instance, and there is "
-                    "nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
+                    "during training. Consequently, `RLOOTrainer` does not create a `ref_model` instance, and there "
+                    "is nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
                 )
             if is_peft_model(model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, RLOOTrainer does not keep a separate reference model in memory; instead, it recovers "
-                    "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
-                    "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
-                    "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
-                    "feature request at https://github.com/huggingface/trl/issues."
+                    "With PEFT, `RLOOTrainer` does not keep a separate reference model in memory; instead, it "
+                    "recovers reference behavior by temporarily disabling the adapter. As a result, there is no "
+                    "standalone `ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full "
+                    "fine-tuning if you need a synced reference model. If you need `sync_ref_model` to work with "
+                    "PEFT, please open a feature request at https://github.com/huggingface/trl/issues."
                 )
             self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
 
@@ -1311,7 +1311,7 @@ class RLOOTrainer(_BaseTrainer):
         # Allow reward functions to log additional scalar metrics.
         reward_kwargs["log_metric"] = self._log_metric
 
-        async_funcs_info = []  # async custom functions for asyncio.gather
+        async_reward_funcs = []  # async custom functions for asyncio.gather
 
         for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names, strict=True)
@@ -1333,47 +1333,51 @@ class RLOOTrainer(_BaseTrainer):
                     with torch.inference_mode():
                         rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             elif is_async_callable(reward_func):  # Separate async reward funcs to run them in parallel later
-                async_funcs_info.append((i, reward_func, reward_func_name))
+                async_reward_funcs.append((i, reward_func, reward_func_name))
             else:
                 # Run synchronous reward function
                 with profiling_context(self, reward_func_name):
-                    output_reward_func = reward_func(
+                    rewards = reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
                     # Convert None values to NaN
-                    output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                    if len(output_reward_func) != len(prompts):
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(output_reward_func)} rewards, but "
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
                             f"function returns exactly one reward per completion."
                         )
-                    rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                    rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # Execute async custom functions in parallel using asyncio.gather
-        if async_funcs_info:
+        if async_reward_funcs:
 
-            async def _invoke_async(index, func, func_name):
-                with profiling_context(self, func_name):
-                    output = await func(
+            async def _invoke_async(i, reward_func, reward_func_name):
+                with profiling_context(self, reward_func_name):
+                    rewards = await reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
-                    output = [r if r is not None else torch.nan for r in output]
-                    if len(output) != len(prompts):
+                    # Convert None values to NaN
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{func_name}' returned {len(output)} rewards, but {len(prompts)} "
-                            f"were expected (one per prompt-completion pair). Make sure the reward function returns "
-                            f"exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
+                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            f"function returns exactly one reward per completion."
                         )
-                    return index, output
+                    return i, rewards
 
             async def _run_async_funcs():
-                coros = [_invoke_async(i, func, func_name) for (i, func, func_name) in async_funcs_info]
+                coros = [
+                    _invoke_async(i, reward_func, reward_func_name)
+                    for i, reward_func, reward_func_name in async_reward_funcs
+                ]
                 return await asyncio.gather(*coros)
 
             async_results = asyncio.run_coroutine_threadsafe(_run_async_funcs(), self.async_loop).result()
-            for idx, output_reward_func in async_results:
-                rewards_per_func[:, idx] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+            for i, rewards in async_results:
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # If all reward functions return None for a given row, issue a detailed warning
         if torch.isnan(rewards_per_func).all(dim=1).any():
@@ -1386,7 +1390,7 @@ class RLOOTrainer(_BaseTrainer):
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
             row_reward_kwargs["completion"] = completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
 
@@ -1412,10 +1416,10 @@ class RLOOTrainer(_BaseTrainer):
                 images.append(prompt_images)
             images = images if has_images else None
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
@@ -1567,6 +1571,10 @@ class RLOOTrainer(_BaseTrainer):
             completions = [[{"role": "assistant", "content": content}] for content in contents]
         else:
             completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
 
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -1955,7 +1963,7 @@ class RLOOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The RLOOTrainer does not support returning outputs")
+            raise ValueError("The `RLOOTrainer` does not support returning outputs")
         return self._compute_loss(model, inputs)
 
     def _compute_loss(self, model, inputs):

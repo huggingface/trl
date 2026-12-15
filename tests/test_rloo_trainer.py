@@ -123,6 +123,7 @@ class TestRLOOTrainer(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -1937,7 +1938,7 @@ class TestRLOOTrainer(TrlTestCase):
         with caplog.at_level("WARNING", logger="trl.trainer.rloo_trainer"):
             trainer.train()
 
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in caplog.text
 
     def test_train_num_generations_larger_than_batch_size(self):
@@ -2410,12 +2411,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 id="gemma3",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.3.0"),
-                    raises=ValueError,
-                    reason="Gemma 3 image prompts of different lengths crash with transformers<5.3 (#8924)",
-                    strict=True,
-                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",

@@ -1403,6 +1403,7 @@ class TestSupportsToolCalling:
             ),
             # TemplateError: requires tool call ids of 9 alphanumeric characters
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             # Silently drops both tool_calls and tool messages
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
@@ -1997,6 +1998,17 @@ _GEMMA4_EMPTY_THOUGHT = tuple(
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            id="minicpm-v4.7",
+            marks=[
+                require_vision,
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                ),
+            ],
         ),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),

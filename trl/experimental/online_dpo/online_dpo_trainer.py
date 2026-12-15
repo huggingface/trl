@@ -15,6 +15,7 @@
 import os
 import re
 import textwrap
+from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
@@ -70,10 +71,6 @@ from ...trainer.utils import (
 )
 from ..utils import DPODataCollatorWithPadding, create_reference_model, empty_cache, prepare_peft_model, truncate_right
 from .online_dpo_config import OnlineDPOConfig
-
-
-if Version(transformers.__version__) >= Version("5.2.0"):
-    from transformers.trainer_pt_utils import nested_gather
 
 
 if is_bitsandbytes_available():
@@ -310,8 +307,8 @@ class OnlineDPOTrainer(_BaseTrainer):
                 model_init_kwargs["dtype"] = dtype
             else:
                 raise ValueError(
-                    "Invalid `dtype` passed to `OnlineDPOConfig`. Expected either 'auto' or a string "
-                    f"representing a `torch.dtype` (e.g., 'float32'), but got {dtype}."
+                    "Invalid `dtype` passed to `OnlineDPOConfig`. Expected either `'auto'` or a string "
+                    f"representing a `torch.dtype` (e.g., `'float32'`), but got {dtype}."
                 )
             model_init_kwargs["device_map"] = model_init_kwargs.get("device_map", "auto")
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
@@ -385,23 +382,8 @@ class OnlineDPOTrainer(_BaseTrainer):
 
         self.max_length = args.max_length
 
-        self.stats = {
-            "objective/kl": [],
-            "objective/entropy": [],
-            "objective/non_score_reward": [],
-            "rewards/chosen": [],
-            "rewards/rejected": [],
-            "rewards/accuracies": [],
-            "rewards/margins": [],
-            "logps/chosen": [],
-            "logps/rejected": [],
-            "val/contain_eos_token": [],
-            "beta": [],
-        }
-        if self.reward_funcs is not None:
-            self.stats["objective/rlhf_reward"] = []
-            self.stats["objective/scores_margin"] = []
-            self.stats["objective/scores"] = []
+        # Initialize the metrics
+        self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
 
         # Store generation parameters for later use
         self.use_vllm = args.use_vllm
@@ -496,7 +478,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install trl[vllm]` to use it."
                 )
 
@@ -573,7 +555,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 if self.args.vllm_enable_sleep_mode:
                     self.llm.sleep(level=2)
             else:
-                raise ValueError(f"vllm_mode must be either 'server' or 'colocate', got '{self.vllm_mode}'.")
+                raise ValueError(f"`vllm_mode` must be either `'server'` or `'colocate'`, got `'{self.vllm_mode}'`.")
             # vLLM specific sampling arguments
             self.structured_outputs_regex = args.vllm_structured_outputs_regex
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
@@ -1154,12 +1136,12 @@ class OnlineDPOTrainer(_BaseTrainer):
                     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             else:
                 # Custom reward function
-                output_reward_func = reward_func(
+                rewards = reward_func(
                     prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                 )
                 # Convert None values to NaN
-                output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # Weight and sum across all reward functions
         if self.reward_weights is not None:
@@ -1212,11 +1194,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         logprobs = torch.take_along_dim(logits.log_softmax(dim=-1), completion_ids.unsqueeze(-1), dim=2).squeeze(-1)
         return logprobs
 
-    def training_step(
-        self, model: nn.Module, inputs: dict[str, torch.Tensor | Any], num_items_in_batch: int | None = None
-    ) -> torch.Tensor:
-        model.train()
-
+    def _compute_loss(self, model: nn.Module, inputs: dict[str, torch.Tensor | Any]) -> torch.Tensor:
         prompts = inputs["prompt"]
         batch_size = len(prompts)
 
@@ -1329,44 +1307,64 @@ class OnlineDPOTrainer(_BaseTrainer):
 
         loss = losses.mean()
 
+        mode = "train" if self.model.training else "eval"
         # Log everything
         if self.reward_funcs is not None:
             # When using reward_funcs, we have rewards instead of scores
             scores_margin = rewards[chosen_indices] - rewards[rejected_indices]
-            self.stats["objective/scores_margin"].append(
+            self._metrics[mode]["objective/scores_margin"].append(
                 self.accelerator.gather_for_metrics(scores_margin.mean()).mean().item()
             )
-            self.stats["objective/scores"].append(self.accelerator.gather_for_metrics(rewards.mean()).mean().item())
-        self.stats["val/contain_eos_token"].append(contain_eos_token.float().mean().item())
-        self.stats["logps/chosen"].append(self.accelerator.gather_for_metrics(chosen_logprobs_sum).mean().item())
-        self.stats["logps/rejected"].append(self.accelerator.gather_for_metrics(rejected_logprobs_sum).mean().item())
+            self._metrics[mode]["objective/scores"].append(
+                self.accelerator.gather_for_metrics(rewards.mean()).mean().item()
+            )
+        self._metrics[mode]["val/contain_eos_token"].append(contain_eos_token.float().mean().item())
+        self._metrics[mode]["logps/chosen"].append(
+            self.accelerator.gather_for_metrics(chosen_logprobs_sum).mean().item()
+        )
+        self._metrics[mode]["logps/rejected"].append(
+            self.accelerator.gather_for_metrics(rejected_logprobs_sum).mean().item()
+        )
 
         kl = logprobs - ref_logprobs
         mean_kl = kl.sum(1).mean()
-        self.stats["objective/kl"].append(self.accelerator.gather_for_metrics(mean_kl).mean().item())
+        self._metrics[mode]["objective/kl"].append(self.accelerator.gather_for_metrics(mean_kl).mean().item())
         non_score_reward = (-self.beta * kl).sum(1)
         mean_non_score_reward = non_score_reward.mean()
-        self.stats["objective/non_score_reward"].append(
+        self._metrics[mode]["objective/non_score_reward"].append(
             self.accelerator.gather_for_metrics(mean_non_score_reward).mean().item()
         )
         if self.reward_funcs is not None:
             # Calculate RLHF reward by combining rewards with non_score_reward
             rlhf_reward = rewards + non_score_reward
-            self.stats["objective/rlhf_reward"].append(self.accelerator.gather_for_metrics(rlhf_reward).mean().item())
+            self._metrics[mode]["objective/rlhf_reward"].append(
+                self.accelerator.gather_for_metrics(rlhf_reward).mean().item()
+            )
 
         mean_entropy = -logprobs.sum(1).mean()
-        self.stats["objective/entropy"].append(self.accelerator.gather_for_metrics(mean_entropy).mean().item())
+        self._metrics[mode]["objective/entropy"].append(
+            self.accelerator.gather_for_metrics(mean_entropy).mean().item()
+        )
         chosen_rewards = self.beta * (chosen_logprobs_sum - chosen_ref_logprobs_sum)
         gathered_chosen_rewards = self.accelerator.gather_for_metrics(chosen_rewards)
-        self.stats["rewards/chosen"].append(gathered_chosen_rewards.mean().item())
+        self._metrics[mode]["rewards/chosen"].append(gathered_chosen_rewards.mean().item())
         rejected_rewards = self.beta * (rejected_logprobs_sum - rejected_ref_logprobs_sum)
         gathered_rejected_rewards = self.accelerator.gather_for_metrics(rejected_rewards)
-        self.stats["rewards/rejected"].append(gathered_rejected_rewards.mean().item())
+        self._metrics[mode]["rewards/rejected"].append(gathered_rejected_rewards.mean().item())
         margin = gathered_chosen_rewards - gathered_rejected_rewards
-        self.stats["rewards/margins"].append(margin.mean().item())
+        self._metrics[mode]["rewards/margins"].append(margin.mean().item())
         accuracy = margin > 0
-        self.stats["rewards/accuracies"].append(accuracy.float().mean().item())
-        self.stats["beta"].append(self.beta)
+        self._metrics[mode]["rewards/accuracies"].append(accuracy.float().mean().item())
+        self._metrics[mode]["beta"].append(self.beta)
+
+        return loss
+
+    def training_step(
+        self, model: nn.Module, inputs: dict[str, torch.Tensor | Any], num_items_in_batch: int | None = None
+    ) -> torch.Tensor:
+        model.train()
+
+        loss = self._compute_loss(model, inputs)
 
         if (
             self.args.torch_empty_cache_steps is not None
@@ -1387,51 +1385,24 @@ class OnlineDPOTrainer(_BaseTrainer):
 
         return loss.detach() / self.args.gradient_accumulation_steps
 
-    # Same as Trainer._maybe_log_save_evaluate but log our metrics
-    def _maybe_log_save_evaluate(
-        self, tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time, learning_rate=None
-    ):
-        if self.control.should_log and self.state.global_step > self._globalstep_last_logged:
-            logs: dict[str, float] = {}
+    # During eval, Trainer calls prediction_step. If no labels are present in the inputs, it only runs forward and
+    # returns logits. We override prediction_step to force the loss computation, because this trainer doesn't involve
+    # labels.
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys: list[str] | None = None):
+        with torch.no_grad():
+            loss = self._compute_loss(model, inputs)
+        return loss.detach(), None, None
 
-            # all_gather + mean() to get average loss over all processes
-            if Version(transformers.__version__) >= Version("5.2.0"):
-                tr_loss_scalar = nested_gather(tr_loss, self.args.parallel_mode).mean().item()
-            else:
-                tr_loss_scalar = self._nested_gather(tr_loss).mean().item()
-
-            # reset tr_loss to zero
-            tr_loss -= tr_loss
-
-            logs["loss"] = round(tr_loss_scalar / (self.state.global_step - self._globalstep_last_logged), 4)
-            if grad_norm is not None:
-                logs["grad_norm"] = grad_norm.detach().item() if isinstance(grad_norm, torch.Tensor) else grad_norm
-            if learning_rate is not None:
-                logs["learning_rate"] = learning_rate
-            else:
-                logs["learning_rate"] = self._get_learning_rate()
-
-            # Add our metrics
-            for key, val in self.stats.items():
-                logs[key] = sum(val) / len(val)
-            self.stats = {key: [] for key in self.stats}  # reset stats
-
-            self._total_loss_scalar += tr_loss_scalar
-            self._globalstep_last_logged = self.state.global_step
-            self.store_flos()
-            self.log(logs, start_time)
-
-        metrics = None
-        if self.control.should_evaluate:
-            metrics = self._evaluate(trial, ignore_keys_for_eval)
-            is_new_best_metric = self._determine_best_metric(metrics=metrics, trial=trial)
-
-            if self.args.save_strategy == "best":
-                self.control.should_save = is_new_best_metric
-
-        if self.control.should_save:
-            self._save_checkpoint(model, trial)
-            self.control = self.callback_handler.on_save(self.args, self.state, self.control)
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        mode = "train" if self.model.training else "eval"
+        metrics = {key: sum(val) / len(val) for key, val in self._metrics[mode].items()}  # average the metrics
+        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
+        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        if mode == "eval":
+            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+        logs.update(metrics)
+        super().log(logs, start_time)
+        self._metrics[mode].clear()
 
     # Ensure the model card is saved along with the checkpoint
     def _save_checkpoint(self, model, trial):

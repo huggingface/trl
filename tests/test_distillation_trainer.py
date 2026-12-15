@@ -30,6 +30,7 @@ from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl import DistillationConfig, DistillationTrainer
+from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
 from trl.experimental.gkd.gkd_trainer import GKDTrainer
 from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
@@ -691,6 +692,7 @@ class TestDistillationTrainer(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -2201,7 +2203,7 @@ class TestDistillationTrainer(TrlTestCase):
 
     def test_teacher_vocab_size_mismatch_raises_with_multiple_teachers(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        with pytest.raises(ValueError, match="teacher model 'b' has vocab_size"):
+        with pytest.raises(ValueError, match="teacher model 'b' has `vocab_size`"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model={
@@ -2807,10 +2809,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 id="gemma3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="transformers<4.57 Gemma3 image processor can't batch variable-size images",
-                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -3187,10 +3185,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",  # image_position_ids path
                 id="gemma3",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="transformers<4.57 Gemma3 image processor can't batch variable-size images",
-                ),
             ),
         ],
     )
@@ -3529,4 +3523,52 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="LFM2.5 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
+    )
+    @require_response_parsing
+    def test_train_with_tools_text_response_multimodal_prompt_tiled(self):
+        # LFM2-VL splits each image into tiles, so the turn after the tool call needs the tile counts (#8935)
+        def screenshot_tool() -> str:
+            """Simple text-returning tool."""
+            return "The image shows a red square."
+
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=512,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            teacher_model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            args=training_args,
+            train_dataset=dataset,
+            tools=[screenshot_tool],
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=["<|tool_call_start|>[screenshot_tool()]<|tool_call_end|><|im_end|>"],
+            tool_response_marker="<|im_start|>tool",
+        )
+
+        def generate(input_ids, **kwargs):
+            # Each prompt's image is a single tile, so every turn gets one tile per prompt
+            assert kwargs["pixel_values"].shape[0] == kwargs["spatial_shapes"].shape[0] == input_ids.shape[0]
+            return script.generate(input_ids, **kwargs)
+
+        with patch.object(trainer.model, "generate", generate):
+            trainer.train()
+
+        assert script.turns_after_tool > 0
+        train_loss = trainer.state.log_history[-1]["train_loss"]
+        assert train_loss is not None
+        assert torch.isfinite(torch.tensor(train_loss))
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)

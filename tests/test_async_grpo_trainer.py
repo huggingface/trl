@@ -980,6 +980,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning", id="nemotron3.5-lightning"),
             pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", id="nemotron3-nano"),
             pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-super", id="nemotron3-super"),
@@ -2115,7 +2116,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         trainer.train()
 
         # The rollout worker scores in a child process, which logs to the stderr it inherits
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in capfd.readouterr().err
 
     def test_train_num_generations_larger_than_batch_size(self, make_vllm_server):
@@ -5184,6 +5185,7 @@ class TestTreeIndexedAttention(TrlTestCase):
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", {}, id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", {}, id="mistral0.2"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", {}, id="mistral0.3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", {}, id="mistral-nemo"),
         pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", {}, id="gemma"),
         pytest.param(
             "trl-internal-testing/tiny-Gemma2ForCausalLM",
