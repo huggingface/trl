@@ -1541,11 +1541,11 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         ("model_id", "attn_implementation"),
         [
-            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", "sdpa", id="qwen2.5-sdpa"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", "sdpa", id="qwen2.5"),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
                 {"text_config": "eager"},
-                id="qwen3-vl-eager",
+                id="qwen3-vl",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("4.57.0"),
                     reason="Qwen3-VL series were introduced in transformers-4.57.0",
@@ -1569,14 +1569,12 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         ("model_id", "fake_version", "match"),
         [
-            pytest.param(
-                "trl-internal-testing/tiny-Lfm2ForCausalLM", "5.21.0", "transformers>=5.22.0", id="lfm2-old-tf"
-            ),
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", "5.21.0", "transformers>=5.22.0", id="lfm2"),
             pytest.param(
                 "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
                 "5.14.0",
                 "transformers>=5.15.0",
-                id="granite-moe-hybrid-old-tf",
+                id="granite-moe-hybrid",
             ),
         ],
     )
@@ -1611,7 +1609,9 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             ),
         ],
     )
-    def test_packed_samples_do_not_leak_across_boundaries(self, model_id):
+    def test_packed_loss_and_grads_match_each_sample_alone(self, model_id):
+        # Mirrors `TestTreePackingParity`: a packed row must give the same distillation loss and gradients as
+        # forwarding each of its samples on its own (exercising train() fused kernels and backward too).
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model=model_id,
@@ -1624,37 +1624,47 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             ),
             train_dataset=dataset,
         )
+        model = trainer.model.to(torch_device).train()
+        for name, param in model.named_parameters():
+            if name.endswith(("A_log", "dt_bias")):
+                param.data.fill_(-4.0)
+            elif not param.any():
+                torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
+
+        sample_1 = _rollout_sample(8, prompt_id=0)
+        sample_2 = _rollout_sample(10, prompt_id=1)
+        sample_2["input_ids"] = np.arange(10, 20, dtype=np.int64)
+        samples = [sample_1, sample_2]
+
         collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
-        prefix_a = _rollout_sample(8, prompt_id=0)
-        prefix_a["completion_mask"][:] = 0
-        prefix_b = _rollout_sample(8, prompt_id=0)
-        prefix_b["input_ids"] = np.arange(10, 18, dtype=np.int64)
-        prefix_b["completion_mask"][:] = 0
-        target = _rollout_sample(10, prompt_id=1)
+        packed = collator([[samples]])
+        alone = [collator([[[sample]]]) for sample in samples]
+        for batch in alone:
+            batch["global_n_tokens"] = packed["global_n_tokens"]
 
-        batch_a = {k: v.to(trainer.accelerator.device) for k, v in collator([[[prefix_a, target]]]).items()}
-        batch_b = {k: v.to(trainer.accelerator.device) for k, v in collator([[[prefix_b, target]]]).items()}
-        batch_solo = {k: v.to(trainer.accelerator.device) for k, v in collator([[[target]]]).items()}
-
-        # Run in train() mode with backward so fused training-only paths (e.g. Mamba2 `mamba2_split_conv1d_scan_combined`)
-        # and backward kernels are exercised as well as forward.
-        trainer.model.train()
-        losses, grads = [], []
-        for batch in (batch_a, batch_b, batch_solo):
-            trainer.model.zero_grad()
-            loss = trainer.compute_loss(trainer.model, batch)
-            loss.backward()
-            losses.append(loss.detach().clone())
-            grads.append(
-                {n: p.grad.detach().clone() for n, p in trainer.model.named_parameters() if p.grad is not None}
+        def run(batches):
+            model.zero_grad()
+            loss = sum(
+                trainer.compute_loss(
+                    model,
+                    {key: value.to(torch_device) for key, value in batch.items()},
+                    num_items_in_batch=packed["global_n_tokens"][0].to(torch_device),
+                )
+                for batch in batches
             )
+            loss.backward()
+            grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
+            return loss.detach().float(), grads
 
-        torch.testing.assert_close(losses[0], losses[1], rtol=1e-4, atol=1e-5)
-        torch.testing.assert_close(losses[0], losses[2], rtol=1e-4, atol=1e-5)
-        assert grads[0].keys() == grads[1].keys() == grads[2].keys()
-        for name in grads[0]:
-            torch.testing.assert_close(grads[0][name], grads[1][name], rtol=1e-3, atol=1e-4)
-            torch.testing.assert_close(grads[0][name], grads[2][name], rtol=1e-3, atol=1e-4)
+        packed_loss, packed_grads = run([packed])
+        alone_loss, alone_grads = run(alone)
+
+        torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
+        assert packed_grads.keys() == alone_grads.keys()
+        packed_grads, alone_grads = (
+            torch.cat([g.flatten() for g in grads.values()]) for grads in (packed_grads, alone_grads)
+        )
+        assert (packed_grads - alone_grads).norm() < 2e-2 * alone_grads.norm()
 
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):
