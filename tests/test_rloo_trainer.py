@@ -2437,6 +2437,23 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.14.0"),
+                        reason="Inkling models were introduced in transformers-5.14.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.25.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        reason="The SDPA position bias mask overflows under bfloat16 autocast, fixed in "
+                        "transformers-5.25.0 (huggingface/transformers#51481)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -2554,6 +2571,9 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+            # Inkling: no dataset here feeds `audio_tower`, which stays frozen.
+            elif model_id == "trl-internal-testing/tiny-InklingForConditionalGeneration" and "audio_tower" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
             # reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
@@ -2973,6 +2993,14 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.14.0"),
+                    reason="Inkling models were introduced in transformers-5.14.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=pytest.mark.skipif(
@@ -3027,6 +3055,23 @@ class TestRLOOTrainerVLM(TrlTestCase):
         "model_id",
         [
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param(
+                "trl-internal-testing/tiny-InklingForConditionalGeneration",
+                id="inkling",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.14.0"),
+                        reason="Inkling models were introduced in transformers-5.14.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.25.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        reason="The SDPA position bias mask overflows under bfloat16 autocast, fixed in "
+                        "transformers-5.25.0 (huggingface/transformers#51481)",
+                        strict=True,
+                    ),
+                ],
+            ),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
@@ -3069,6 +3114,9 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+            # Inkling: no dataset here feeds `audio_tower`, which stays frozen.
+            elif model_id == "trl-internal-testing/tiny-InklingForConditionalGeneration" and "audio_tower" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
