@@ -26,7 +26,13 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from transformers import PreTrainedModel, PreTrainedTokenizerBase, ProcessorMixin, is_bitsandbytes_available
+from transformers import (
+    AutoConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    ProcessorMixin,
+    is_bitsandbytes_available,
+)
 from transformers.utils import (
     is_peft_available,
     is_torch_mlu_available,
@@ -370,7 +376,7 @@ class VLLMGeneration:
 
         if not is_vllm_available():
             raise ImportError(
-                "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                 "`pip install trl[vllm]` to use it."
             )
 
@@ -390,7 +396,7 @@ class VLLMGeneration:
             # the same number of ranks
             if not accelerator.num_processes % self.tensor_parallel_size == 0:
                 raise ValueError(
-                    f"tensor_parallel_size ({self.tensor_parallel_size}) must divide world size "
+                    f"`tensor_parallel_size` ({self.tensor_parallel_size}) must divide world size "
                     f"({accelerator.num_processes}) evenly."
                 )
 
@@ -415,6 +421,17 @@ class VLLMGeneration:
                 for _, module in model.named_modules():
                     if isinstance(module, bnb.nn.Linear8bitLt):
                         raise ValueError("vLLM does not support in-flight 8-bit quantization.")
+
+            # vLLM builds the engine from the checkpoint, quantized if the checkpoint is, but the weight sync sends
+            # unquantized weights, which a quantized engine can't load
+            config = AutoConfig.from_pretrained(model.name_or_path, trust_remote_code=self.trust_remote_code)
+            quant_method = config.to_dict().get("quantization_config", {}).get("quant_method")
+            if quant_method is not None:
+                raise ValueError(
+                    f"`{model.name_or_path}` is quantized ({quant_method}), so vLLM would build a quantized engine "
+                    "from it, but the weight sync sends unquantized weights, which a quantized engine can't load. "
+                    "Train from an unquantized checkpoint of the model."
+                )
 
             # Build LLM initialization kwargs
             self.llm = LLM(
@@ -444,10 +461,12 @@ class VLLMGeneration:
             )
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
-            # Sleep level 2 discards the weights; track it so that generate() knows it must re-push them
+            # Sleep level 2 discards the weights and the KV cache; track them so that generate() knows it must re-push
+            # the weights and wake the KV cache up
             self._llm_weights_sleeping = self.enable_sleep_mode
+            self._llm_kv_cache_sleeping = self.enable_sleep_mode
         else:
-            raise ValueError(f"vllm_mode must be either 'server' or 'colocate', got '{self.mode}'.")
+            raise ValueError(f"`vllm_mode` must be either `'server'` or `'colocate'`, got `'{self.mode}'`.")
 
         # When using vLLM, the main process is responsible for loading the model weights. This can cause process
         # desynchronization and seems to lead to DeepSpeed hanging during initialization. To prevent this, we
@@ -600,8 +619,12 @@ class VLLMGeneration:
                 for _ in self._iter_named_params():  # take part in the gather collectives
                     pass
         elif self.mode == "colocate":
-            for name, param in self._iter_named_params():
-                self.llm.llm_engine.model_executor.driver_worker.model_runner.model.load_weights([(name, param)])
+            # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing hook
+            # re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights` directly
+            # skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their checkpoint
+            # layout. See https://github.com/vllm-project/vllm/pull/57011
+            model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
+            model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
 
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
@@ -679,8 +702,7 @@ class VLLMGeneration:
         max_completion_length = self.max_completion_length
 
         # Sleep level 2 discards the weights, so waking up isn't enough: they must be re-pushed from the training
-        # model. vLLM's `reload_weights` can't be used here, as it reloads the initial checkpoint from disk rather
-        # than the current training weights. See https://github.com/vllm-project/vllm/issues/29341
+        # model
         if self.mode == "colocate" and self.enable_sleep_mode and self._llm_weights_sleeping:
             self.sync_weights()
 
@@ -801,8 +823,9 @@ class VLLMGeneration:
                 all_prompts = prompts
                 all_images = images
 
-            if self.enable_sleep_mode:
+            if self._llm_kv_cache_sleeping:
                 self.llm.wake_up(tags=["kv_cache"])
+                self._llm_kv_cache_sleeping = False
 
             # Build vLLM-compatible prompt inputs with token IDs and optional multi-modal data
             vllm_prompts = []
@@ -856,8 +879,16 @@ class VLLMGeneration:
                 logprob_token_ids = all_logprob_token_ids
                 sampling_mask = all_sampling_mask
 
-            if self.enable_sleep_mode:
-                self.llm.sleep(level=2)
-                self._llm_weights_sleeping = True
-
         return prompt_ids, completion_ids, logprobs, logprob_token_ids, sampling_mask
+
+    def sleep(self):
+        """Put the colocated vLLM engine to sleep, to free its memory for training.
+
+        The engine stays awake between the calls to [`~VLLMGeneration.generate`] of one rollout, so that the turns of a
+        multi-turn rollout share the weights and the prefix cache. The trainer calls this once the rollout is done.
+        Does nothing unless `mode="colocate"` and `enable_sleep_mode=True`.
+        """
+        if self.mode == "colocate" and self.enable_sleep_mode and not self._llm_weights_sleeping:
+            self.llm.sleep(level=2)
+            self._llm_weights_sleeping = True
+            self._llm_kv_cache_sleeping = True
