@@ -91,13 +91,6 @@
         {%- set keep_thinking = preserve_thinking or loop.index0 > ns.last_user_index -%}
         {%- set thinking = message.thinking or message.reasoning or message.reasoning_content -%}
         {%- set thinking = thinking if thinking is string else "" -%}
-        {%- if thinking and keep_thinking -%}
-            {{- "<think>" -}}
-        {%- endif -%}
-        {%- generation -%}
-        {%- if thinking and keep_thinking -%}
-            {{- thinking + "</think>" -}}
-        {%- endif -%}
         {%- set _cfm_tag = "CONTINUE_FINAL_MESSAGE_TAG " -%}
         {%- set _has_cfm = false -%}
         {%- set content = "" -%}
@@ -107,6 +100,14 @@
         {%- if not keep_thinking and "</think>" in content -%}
             {%- set content = content.split("</think>")[-1] | trim -%}
         {%- endif -%}
+        {%- if thinking and keep_thinking -%}
+            {%- set content = "<think>" + thinking + "</think>" + content -%}
+        {%- endif -%}
+        {%- if content.startswith("<think>") -%}
+            {{- "<think>" -}}
+            {%- set content = content[7:] -%}
+        {%- endif -%}
+        {%- generation -%}
         {%- if content.endswith(_cfm_tag) -%}
             {%- set _has_cfm = true -%}
             {%- set _trunc_len = (content | length) - (_cfm_tag | length) -%}
