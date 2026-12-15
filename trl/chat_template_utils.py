@@ -63,9 +63,9 @@ def clone_chat_template(
     - Copies the chat template from a source tokenizer to the target tokenizer.
     - Adds any new tokens from the source tokenizer to the target tokenizer.
     - Sets and synchronizes the EOS token across the tokenizer and model.
-    - Resizes the model's token embeddings to match the new vocabulary size, optionally rounding it up to a multiple of
-      a specified value. In such cases, dummy tokens are added to the tokenizer to ensure the vocabulary size matches
-      the embedding dimensions.
+    - If the vocabulary no longer fits in the model's token embeddings, resizes them to match the new vocabulary size,
+      optionally rounding it up to a multiple of a specified value. In such cases, dummy tokens are added to the
+      tokenizer to ensure the vocabulary size matches the embedding dimensions. Embeddings are never shrunk.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -75,7 +75,7 @@ def clone_chat_template(
         source_tokenizer_path (`str`):
             Path or identifier of the pretrained tokenizer to clone from.
         resize_to_multiple_of (`int` or `None`, *optional*, defaults to `64`):
-            The embedding layer will be resized to the new vocabulary size. If this is not `None`, it will round up the
+            If the embedding layer is resized to the new vocabulary size and this is not `None`, it will round up the
             new vocabulary size to the nearest multiple of this value.
 
     Returns:
@@ -114,31 +114,36 @@ def clone_chat_template(
     if model.can_generate():  # Non-generative models (e.g. SequenceClassification) may not have a generation_config
         model.generation_config.eos_token_id = tokenizer.eos_token_id
 
-    # Resize model embeddings to include any new tokens, optionally rounding up to a multiple
-    model.resize_token_embeddings(
-        # After studying many tokenizers, we found that len(tokenizer.vocab) is the most reliable way to get the vocab
-        # size. Avoid using tokenizer.vocab_size or tokenizer.vocab_size + len(tokenizer.added_tokens_encoder),
-        # as handling of special and added tokens varies across tokenizers.
-        new_num_tokens=len(tokenizer.vocab),
-        pad_to_multiple_of=resize_to_multiple_of if resize_to_multiple_of is not None else None,
-    )
-
-    # After resizing, the embedding matrix size may exceed the vocabulary size. Add dummy tokens to the tokenizer to
-    # ensure vocabulary size matches the embedding matrix dimensions.
-    idx = 0
-    while model.vocab_size > len(tokenizer.vocab):
-        dummy_token = AddedToken(f"<extra_id_{idx}>")
-        is_added = tokenizer.add_tokens(dummy_token)
-        idx += 1
-        if is_added == 1:
-            added_tokens.append(dummy_token)
-
-    # Verify that vocabulary size now matches embedding dimensions
-    if len(tokenizer.vocab) != model.vocab_size:
-        raise RuntimeError(
-            f"Vocabulary size mismatch after resizing: tokenizer vocab size is {len(tokenizer.vocab)}, but model "
-            f"embedding size is {model.vocab_size}. This indicates an internal error in the token alignment process."
+    # Resize model embeddings to include any new tokens, optionally rounding up to a multiple. Only grow them: base
+    # models often pad their embeddings past the vocabulary, and the new tokens may already fit in those rows.
+    if len(tokenizer.vocab) > model.get_input_embeddings().weight.shape[0]:
+        model.resize_token_embeddings(
+            # After studying many tokenizers, we found that len(tokenizer.vocab) is the most reliable way to get the
+            # vocab size. Avoid using tokenizer.vocab_size or
+            # tokenizer.vocab_size + len(tokenizer.added_tokens_encoder), as handling of special and added tokens
+            # varies across tokenizers.
+            new_num_tokens=len(tokenizer.vocab),
+            pad_to_multiple_of=resize_to_multiple_of if resize_to_multiple_of is not None else None,
         )
+
+        # After resizing, the embedding matrix size may exceed the vocabulary size. Add dummy tokens to the tokenizer
+        # to ensure vocabulary size matches the embedding matrix dimensions.
+        idx = 0
+        while model.vocab_size > len(tokenizer.vocab):
+            dummy_token = AddedToken(f"<extra_id_{idx}>")
+            is_added = tokenizer.add_tokens(dummy_token)
+            idx += 1
+            if is_added == 1:
+                added_tokens.append(dummy_token)
+
+        # Verify that vocabulary size now matches embedding dimensions
+        if len(tokenizer.vocab) != model.vocab_size:
+            raise RuntimeError(
+                f"Vocabulary size mismatch after resizing: tokenizer vocab size is {len(tokenizer.vocab)}, but model "
+                f"embedding size is {model.vocab_size}. This indicates an internal error in the token alignment "
+                "process."
+            )
+
     added_tokens = [token.content for token in added_tokens]
     added_tokens = tokenizer.convert_tokens_to_ids(added_tokens)
     return model, tokenizer, added_tokens

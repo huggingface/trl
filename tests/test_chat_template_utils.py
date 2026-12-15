@@ -202,15 +202,48 @@ class TestCloneChatTemplate(TrlTestCase):
         modified_model, modified_tokenizer, _ = clone_chat_template(
             model, tokenizer, source, resize_to_multiple_of=123
         )
-        # Try if we can resize a tokenizer that already has extra these extra tokens
-        modified_model, modified_tokenizer, _ = clone_chat_template(
+        # Try if we can clone again into a tokenizer that already has these extra tokens
+        modified_model, modified_tokenizer, added_tokens = clone_chat_template(
             modified_model, modified_tokenizer, source, resize_to_multiple_of=124
         )
 
-        # Check that the input embeddings have been resized to a multiple of 123
-        assert (modified_model.vocab_size % 124) == 0
+        # Check that nothing was added and the input embeddings were left as they are
+        assert added_tokens == []
+        assert (modified_model.vocab_size % 123) == 0
         # Check that the input embeddings size matches the tokenizer vocabulary size
         assert model.vocab_size == len(modified_tokenizer.vocab)
+
+    def test_clone_without_new_tokens_keeps_padded_embeddings(self):
+        # The embeddings of this model are padded past its vocabulary (152064 rows for 151665 tokens)
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        vocab_size = len(tokenizer.vocab)
+        # The source adds no new token
+        modified_model, modified_tokenizer, added_tokens = clone_chat_template(
+            model, tokenizer, "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        )
+
+        assert added_tokens == []
+        assert modified_model.get_input_embeddings().weight.shape[0] == 152064
+        assert len(modified_tokenizer.vocab) == vocab_size
+
+    def test_clone_with_new_tokens_that_fit_in_padded_embeddings(self):
+        # The embeddings of this model are padded past its vocabulary (152064 rows for 151665 tokens)
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        vocab_size = len(tokenizer.vocab)
+        # The source adds a few new tokens (<think>, </think>, ...), which fit in the padded rows
+        modified_model, modified_tokenizer, added_tokens = clone_chat_template(
+            model, tokenizer, "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        )
+
+        assert len(added_tokens) > 0
+        assert all(token_id >= vocab_size for token_id in added_tokens)
+        assert len(modified_tokenizer.vocab) == vocab_size + len(added_tokens)
+        assert modified_model.get_input_embeddings().weight.shape[0] == 152064
+        assert not any(
+            token.startswith("<extra_id_") for token in modified_tokenizer.convert_ids_to_tokens(added_tokens)
+        )
 
     def test_apply_new_chat_template(self):
         # This tokenizer doesn't have a chat_template by default
