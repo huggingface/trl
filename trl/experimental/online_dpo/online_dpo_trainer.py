@@ -33,6 +33,7 @@ from packaging.version import Version
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.utils.data import IterableDataset
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
     AutoProcessor,
@@ -519,6 +520,16 @@ class OnlineDPOTrainer(_BaseTrainer):
                     for _, module in model.named_modules():
                         if isinstance(module, bnb.nn.Linear8bitLt):
                             raise ValueError("vLLM does not support in-flight 8-bit quantization.")
+                # vLLM builds the engine from the checkpoint, quantized if the checkpoint is, but the weight sync sends
+                # unquantized weights, which a quantized engine can't load
+                config = AutoConfig.from_pretrained(model.name_or_path, trust_remote_code=args.trust_remote_code)
+                quant_method = config.to_dict().get("quantization_config", {}).get("quant_method")
+                if quant_method is not None:
+                    raise ValueError(
+                        f"`{model.name_or_path}` is quantized ({quant_method}), so vLLM would build a quantized engine "
+                        "from it, but the weight sync sends unquantized weights, which a quantized engine can't load. "
+                        "Train from an unquantized checkpoint of the model."
+                    )
                 vllm_kwargs = {
                     "model": model.name_or_path,
                     "tensor_parallel_size": self.vllm_tensor_parallel_size,
