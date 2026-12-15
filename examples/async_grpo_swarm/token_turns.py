@@ -13,8 +13,8 @@
 # limitations under the License.
 
 """
-Append-only prompts with token-id completions: a trained member's model calls go straight to vLLM's `/v1/completions` with prompt token
-ids, not through OpenEnv's capture server. The next prompt is the previous prompt, the sampled ids (closed with
+Append-only prompts with token-id completions: a trained member's model calls go straight to vLLM's
+`/v1/completions` with prompt token ids, not through OpenEnv's capture server. The next prompt is the previous prompt, the sampled ids (closed with
 <|im_end|> if the reply was cut) and only the new messages, rendered alone. No turn re-renders or re-tokenizes the
 history, vLLM neither templates nor parses tool calls, nothing decodes and re-encodes each reply in between, and an
 agent's turns extend one training row instead of forking a row per turn. Earlier replies keep their think blocks, as
