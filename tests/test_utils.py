@@ -2798,11 +2798,13 @@ class TestCastStateDictToDtype(TrlTestCase):
 
         cast_state_dict_to_dtype(state_dict, fp32_model, dtype)
 
-        ref_dtypes = {k: v.dtype for k, v in ref_model.state_dict().items()}
-        assert {k: v.dtype for k, v in state_dict.items()} == ref_dtypes
-        for k, ref_dtype in ref_dtypes.items():
-            if ref_dtype == torch.float32:
-                assert torch.equal(state_dict[k], original[k])
+        # Before transformers 5.23.0, MXFP4 dequantization leaves expert weights in bf16 regardless of `dtype`, so
+        # compare which keys stay fp32 and verify all other floating-point keys cast to `dtype`.
+        fp32_keys = {k for k, v in ref_model.state_dict().items() if v.dtype == torch.float32}
+        assert {k for k, v in state_dict.items() if v.dtype == torch.float32} == fp32_keys
+        assert {v.dtype for k, v in state_dict.items() if v.is_floating_point() and k not in fp32_keys} == {dtype}
+        for k in fp32_keys:
+            assert torch.equal(state_dict[k], original[k])
 
     @require_peft
     @pytest.mark.skipif(
