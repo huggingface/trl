@@ -22,6 +22,7 @@ import random
 import threading
 import time
 import traceback
+import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
@@ -244,6 +245,9 @@ class _AsyncRolloutLoop:
     ):
         self.model_name = model_name
         self.lora_name = lora_name
+        # Prefix every `cache_salt` with a per-run id so restarting against a long-lived vLLM server (or shared KV
+        # cache) cannot reuse stale prefix blocks from an earlier run at the same `model_version`.
+        self._cache_salt_prefix = uuid.uuid4().hex[:8]
         self.dataset = dataset
         if dataset_start_index > 0:
             start = dataset_start_index % len(dataset)
@@ -302,6 +306,10 @@ class _AsyncRolloutLoop:
     @property
     def model_version(self) -> int:
         return int(self._model_version_value.value)
+
+    @property
+    def _cache_salt(self) -> str:
+        return f"{self._cache_salt_prefix}-v{self.model_version}"
 
     @property
     def _request_model(self) -> str:
@@ -638,7 +646,7 @@ class _AsyncRolloutLoop:
             "return_token_ids": True,
             # vLLM stops on the checkpoint's own eos only (#8566)
             "stop_token_ids": list(self.eos_token_ids),
-            "cache_salt": f"v{self.model_version}",
+            "cache_salt": self._cache_salt,
             # Unseeded requests draw their sampling seed from an RNG that every data-parallel vLLM engine seeds
             # identically, so samples of the same prompt spread across engines can decode the same text. A unique seed
             # per request keeps them independent.
