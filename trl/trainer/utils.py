@@ -582,9 +582,13 @@ def selective_log_softmax(
         index = index.unsqueeze(-1)
 
     if logits.dtype in [torch.float32, torch.float64]:
-        selected_logits = torch.gather(logits, dim=-1, index=index)
+        # Subtract the max first: with large logits, x_i - logsumexp(x) cancels to the precision of the logits
+        max_logits = logits.amax(dim=-1, keepdim=True).detach()
+        selected_logits = torch.gather(logits, dim=-1, index=index) - max_logits
         # loop to reduce peak mem consumption
-        logsumexp_values = torch.stack([torch.logsumexp(lg, dim=-1) for lg in logits])
+        logsumexp_values = torch.stack(
+            [torch.logsumexp(lg - m, dim=-1) for lg, m in zip(logits, max_logits, strict=True)]
+        )
         per_token_logps = selected_logits - logsumexp_values.unsqueeze(-1)  # log_softmax(x_i) = x_i - logsumexp(x)
     else:
         # logsumexp approach is unstable with bfloat16, fall back to slightly less efficient approach

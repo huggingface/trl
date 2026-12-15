@@ -1201,6 +1201,23 @@ class TestSelectiveLogSoftmax(TrlTestCase):
         else:
             torch.testing.assert_close(actual_output, expected_output, rtol=1e-5, atol=1e-5)
 
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+    def test_selective_log_softmax_large_logits(self, dtype):
+        # Adding the same offset to every logit doesn't change the log-probabilities or their gradient. The logits are
+        # multiples of 1/16, so that they stay exact in float32 after the offset.
+        logits = torch.randint(-32, 32, (2, 3, 17)).to(dtype) / 16
+        index = torch.randint(17, (2, 3))
+        offset_logits = (logits + 1e6).requires_grad_()
+
+        actual_output = selective_log_softmax(offset_logits, index)
+        actual_output.sum().backward()
+
+        expected_logits = logits.clone().requires_grad_()
+        expected_output = expected_logits.log_softmax(-1).gather(-1, index.unsqueeze(-1)).squeeze(-1)
+        expected_output.sum().backward()
+        torch.testing.assert_close(actual_output, expected_output, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(offset_logits.grad, expected_logits.grad, rtol=1e-5, atol=1e-5)
+
 
 class TestShuffleSequenceDict(TrlTestCase):
     def test_shuffle_preserves_shape(self):
