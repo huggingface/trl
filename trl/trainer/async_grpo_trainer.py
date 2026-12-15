@@ -97,6 +97,7 @@ from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
     add_fused_lm_head,
+    cast_state_dict_to_dtype,
     compute_flops_per_token,
     compute_mfu,
     create_model_from_path,
@@ -4190,11 +4191,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
             return super()._save(output_dir, state_dict)
         output_dir = output_dir if output_dir is not None else self.args.output_dir
         dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}[self.compute_dtype]
-        for name, tensor in state_dict.items():
-            if tensor.is_floating_point():
-                state_dict[name] = tensor.to(dtype)
-        super()._save(output_dir, state_dict)
         model = self.accelerator.unwrap_model(self.model)
+        cast_state_dict_to_dtype(state_dict, model, dtype)
+        super()._save(output_dir, state_dict)
         if not is_peft_model(model):
             config = copy.deepcopy(model.config)
             config.dtype = self.compute_dtype

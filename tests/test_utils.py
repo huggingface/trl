@@ -34,6 +34,7 @@ from trl import ModelConfig
 from trl.trainer.utils import (
     RepeatSampler,
     add_fused_lm_head,
+    cast_state_dict_to_dtype,
     compute_flops_per_token,
     compute_mfu,
     create_model_from_path,
@@ -2776,3 +2777,59 @@ class TestComputeMfu(TrlTestCase):
         world_size = 8
         tps = peak * world_size / flops
         assert compute_mfu(flops, tps, world_size, peak_flops_per_device=peak) == pytest.approx(100.0)
+
+
+class TestCastStateDictToDtype(TrlTestCase):
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+            pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
+        ],
+    )
+    def test_matches_transformers_dtype_plan(self, model_id, dtype):
+        fp32_model = create_model_from_path(model_id, dtype=torch.float32, device_map=None)
+        ref_model = create_model_from_path(model_id, dtype=dtype, device_map=None)
+        # Perturb by 1e-5 so any unintended bf16/fp16 round-trip on kept fp32 weights would lose precision.
+        original = {k: (v + 1e-5 if v.is_floating_point() else v.clone()) for k, v in fp32_model.state_dict().items()}
+        state_dict = {k: v.clone() for k, v in original.items()}
+
+        cast_state_dict_to_dtype(state_dict, fp32_model, dtype)
+
+        ref_dtypes = {k: v.dtype for k, v in ref_model.state_dict().items()}
+        assert {k: v.dtype for k, v in state_dict.items()} == ref_dtypes
+        for k, ref_dtype in ref_dtypes.items():
+            if ref_dtype == torch.float32:
+                assert torch.equal(state_dict[k], original[k])
+
+    @require_peft
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"),
+        reason="Glm4Moe `_keep_in_fp32_modules_strict` was introduced in transformers-5.0.0",
+    )
+    def test_peft_modules_to_save(self):
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Glm4MoeForCausalLM", dtype=torch.float32
+        )
+        peft_model = get_peft_model(
+            model, LoraConfig(target_modules=["q_proj", "v_proj"], modules_to_save=["gate"], r=4)
+        )
+        state_dict = {k: v.clone() for k, v in peft_model.state_dict().items()}
+        cast_state_dict_to_dtype(state_dict, peft_model, torch.bfloat16)
+
+        assert (
+            state_dict["base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight"].dtype
+            == torch.bfloat16
+        )
+        assert (
+            state_dict["base_model.model.model.layers.1.mlp.gate.modules_to_save.default.weight"].dtype
+            == torch.float32
+        )
+        assert (
+            state_dict[
+                "base_model.model.model.layers.1.mlp.gate.modules_to_save.default.e_score_correction_bias"
+            ].dtype
+            == torch.float32
+        )

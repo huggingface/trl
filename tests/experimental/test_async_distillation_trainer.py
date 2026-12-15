@@ -1074,8 +1074,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 train_dataset=dataset,
             )
 
-    def _train_one_step_and_save(self, fsdp=False):
-        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+    def _train_one_step_and_save(self, model_id="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", fsdp=False):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
         training_args = AsyncDistillationConfig(
@@ -1112,7 +1111,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
     def test_fsdp_checkpoint_body(self):
         self.tmp_dir = os.environ["TRL_TEST_FSDP_OUTPUT_DIR"]
-        trainer = self._train_one_step_and_save(fsdp=True)
+        trainer = self._train_one_step_and_save(model_id="trl-internal-testing/tiny-Glm4MoeForCausalLM", fsdp=True)
         assert trainer.is_fsdp_enabled
 
     @pytest.mark.parametrize(

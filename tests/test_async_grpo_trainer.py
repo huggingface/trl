@@ -2756,8 +2756,9 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
         assert [kwargs["topic"] for kwargs in sent] == [topic]
 
-    def _train_one_step_and_save(self, peft_config=None, **config_kwargs):
-        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+    def _train_one_step_and_save(
+        self, model_id="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", peft_config=None, **config_kwargs
+    ):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
         training_args = AsyncGRPOConfig(
@@ -2816,7 +2817,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     @pytest.mark.usefixtures("stub_rollout_worker", "stub_weight_transfer")
     def test_fsdp_checkpoint_body(self):
         self.tmp_dir = os.environ["TRL_TEST_FSDP_OUTPUT_DIR"]
-        trainer = self._train_one_step_and_save(fsdp=True)
+        trainer = self._train_one_step_and_save(model_id="trl-internal-testing/tiny-Glm4MoeForCausalLM", fsdp=True)
         assert trainer.is_fsdp_enabled
 
     @pytest.mark.skipif("TRL_TEST_EP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
