@@ -157,7 +157,7 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     print_config_diff(MODEL_ID, model)
     config.save_pretrained(tmp_dir)
     save_file(state_dict, os.path.join(tmp_dir, "model.safetensors"), metadata={"format": "pt"})
-    # Dequantized, as TRL loads it: on Hopper, the FP8 kernel rejects the ue8m0 scales of the 32x32 blocks
+    # Dequantized, as TRL loads it: the FP8 kernel fails on single-block weights (huggingface/kernels-community#1426)
     model = DeepseekV41ForCausalLM.from_pretrained(
         tmp_dir, device_map="cuda", quantization_config=FineGrainedFP8Config(dequantize=True)
     )
