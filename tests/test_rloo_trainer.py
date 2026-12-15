@@ -111,7 +111,19 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
+                id="minicpm5",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -1926,7 +1938,7 @@ class TestRLOOTrainer(TrlTestCase):
         with caplog.at_level("WARNING", logger="trl.trainer.rloo_trainer"):
             trainer.train()
 
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in caplog.text
 
     def test_train_num_generations_larger_than_batch_size(self):
@@ -2396,7 +2408,10 @@ class TestRLOOTrainerVLM(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                id="gemma3",
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
                 id="gemma4",
@@ -2451,16 +2466,18 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
                 id="mistral3",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 id="mistral-large4",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
@@ -2509,6 +2526,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )

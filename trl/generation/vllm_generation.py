@@ -370,7 +370,7 @@ class VLLMGeneration:
 
         if not is_vllm_available():
             raise ImportError(
-                "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                 "`pip install trl[vllm]` to use it."
             )
 
@@ -390,7 +390,7 @@ class VLLMGeneration:
             # the same number of ranks
             if not accelerator.num_processes % self.tensor_parallel_size == 0:
                 raise ValueError(
-                    f"tensor_parallel_size ({self.tensor_parallel_size}) must divide world size "
+                    f"`tensor_parallel_size` ({self.tensor_parallel_size}) must divide world size "
                     f"({accelerator.num_processes}) evenly."
                 )
 
@@ -444,10 +444,12 @@ class VLLMGeneration:
             )
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
-            # Sleep level 2 discards the weights; track it so that generate() knows it must re-push them
+            # Sleep level 2 discards the weights and the KV cache; track them so that generate() knows it must re-push
+            # the weights and wake the KV cache up
             self._llm_weights_sleeping = self.enable_sleep_mode
+            self._llm_kv_cache_sleeping = self.enable_sleep_mode
         else:
-            raise ValueError(f"vllm_mode must be either 'server' or 'colocate', got '{self.mode}'.")
+            raise ValueError(f"`vllm_mode` must be either `'server'` or `'colocate'`, got `'{self.mode}'`.")
 
         # When using vLLM, the main process is responsible for loading the model weights. This can cause process
         # desynchronization and seems to lead to DeepSpeed hanging during initialization. To prevent this, we
@@ -652,7 +654,7 @@ class VLLMGeneration:
         Args:
             prompts: List of token ID lists, one per prompt (already tokenized).
             images: Optional list of image lists for VLM support. Each element is a list of PIL images for the
-                corresponding prompt, or `None` if no images for that prompt. `None` if no images at all.
+                corresponding prompt, empty or `None` if no images for that prompt. `None` if no images at all.
             num_generations: Number of generations per prompt.
             profiler: Optional profiler for performance tracking.
 
@@ -801,15 +803,16 @@ class VLLMGeneration:
                 all_prompts = prompts
                 all_images = images
 
-            if self.enable_sleep_mode:
+            if self._llm_kv_cache_sleeping:
                 self.llm.wake_up(tags=["kv_cache"])
+                self._llm_kv_cache_sleeping = False
 
             # Build vLLM-compatible prompt inputs with token IDs and optional multi-modal data
             vllm_prompts = []
             if all_images is not None:
                 for ids, img_list in zip(all_prompts, all_images, strict=True):
                     row = {"prompt_token_ids": ids}
-                    if img_list is not None:
+                    if img_list:
                         row["multi_modal_data"] = {"image": img_list if len(img_list) > 1 else img_list[0]}
                     vllm_prompts.append(row)
             else:
@@ -856,8 +859,16 @@ class VLLMGeneration:
                 logprob_token_ids = all_logprob_token_ids
                 sampling_mask = all_sampling_mask
 
-            if self.enable_sleep_mode:
-                self.llm.sleep(level=2)
-                self._llm_weights_sleeping = True
-
         return prompt_ids, completion_ids, logprobs, logprob_token_ids, sampling_mask
+
+    def sleep(self):
+        """Put the colocated vLLM engine to sleep, to free its memory for training.
+
+        The engine stays awake between the calls to [`~VLLMGeneration.generate`] of one rollout, so that the turns of a
+        multi-turn rollout share the weights and the prefix cache. The trainer calls this once the rollout is done.
+        Does nothing unless `mode="colocate"` and `enable_sleep_mode=True`.
+        """
+        if self.mode == "colocate" and self.enable_sleep_mode and not self._llm_weights_sleeping:
+            self.llm.sleep(level=2)
+            self._llm_weights_sleeping = True
+            self._llm_kv_cache_sleeping = True

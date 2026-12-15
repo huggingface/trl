@@ -231,7 +231,7 @@ Original Llama 3 chat template.
 
 ### `llama3_1.jinja` / `llama3_2.jinja`
 
-Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
+Llama 3.1 / 3.2 chat templates (as shipped by `meta-llama/Llama-3.1-8B-Instruct` since [8c22764](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/8c22764a7e3675c50d4c7c9a4edb474456022b16) and `meta-llama/Llama-3.2-1B-Instruct` since [0907763](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/commit/0907763fe3a4b2e195d576cbc0144e38cdabdce5)). Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
 
 ### `llama3_1_v2.jinja`
 
@@ -256,6 +256,10 @@ Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mist
 ### `mistral_v3.jinja`
 
 Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6e4b](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/dca6e4b60aca009ed25ffa70c9bb65e46960a573) until [1296dc8](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/1296dc8fd9b21e6424c9c305c06db9ae60c03ace) and by `mistralai/Mixtral-8x7B-Instruct-v0.1` from [e177272](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/e1772729e81114d6916dc5bb709738b07dae76e1) until [cdb3642](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/cdb3642376309383d09fcd55b4cc462f9dccefa9), and still by its re-uploads (e.g. `TheBloke/Mistral-7B-Instruct-v0.2-AWQ`). Same `[INST] ... [/INST]` format as `mistral.jinja`, without the system message, and without the space before the assistant content. Does not support tool calling.
+
+### `mistral_7b_v0_3.jinja`
+
+Original Mistral 7B v0.3 chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.3` and `mistralai/Mixtral-8x22B-Instruct-v0.1`). Renders the `[INST] ... [/INST]` format, with the system message prepended to the user turn only when it is the last message (a conversation that ends with an assistant turn drops it), and `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` blocks for tool calling. It raises unless every tool call ID is a 9-character alphanumeric string, so `supports_tool_calling` reports that it does not support tool calling.
 
 ### `mistral_large_4.jinja`
 
@@ -311,15 +315,15 @@ Original Nemotron 3.5 Lightning chat template (as shipped by `nvidia/NVIDIA-Nemo
 
 ### `olmo3_instruct.jinja`
 
-OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct`). Supports tool calling: tool calls render as Python-style calls in `<function_calls>`, tool results as the `environment` role. Closes the last assistant turn with the EOS token instead of `<|im_end|>`.
+OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct`). Supports tool calling: tool calls render as Python-style calls in `<function_calls>`, tool results as the `environment` role. Closes the last assistant turn with the EOS token instead of `<|im_end|>`. Response parsing uses `olmo3_template`.
 
 ### `olmo3_instruct_v2.jinja`
 
-OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct-SFT`, `allenai/Olmo-3-7B-Instruct-DPO`, `allenai/Olmo-3.1-32B-Instruct-SFT` and `allenai/Olmo-3.1-32B-Instruct-DPO`). Same as `olmo3_instruct.jinja`, except that an empty `tools` list renders like no tools.
+OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct-SFT`, `allenai/Olmo-3-7B-Instruct-DPO`, `allenai/Olmo-3.1-32B-Instruct-SFT` and `allenai/Olmo-3.1-32B-Instruct-DPO`). Same as `olmo3_instruct.jinja`, except that an empty `tools` list renders like no tools. Response parsing uses `olmo3_template`.
 
 ### `olmo3_instruct_v3.jinja`
 
-OLMo 3.1 Instruct chat template (as shipped by `allenai/Olmo-3.1-32B-Instruct`). Same as `olmo3_instruct_v2.jinja`, with a different default system prompt.
+OLMo 3.1 Instruct chat template (as shipped by `allenai/Olmo-3.1-32B-Instruct`). Same as `olmo3_instruct_v2.jinja`, with a different default system prompt. Response parsing uses `olmo3_template`.
 
 ### `olmo3_think.jinja`
 
@@ -363,7 +367,7 @@ Qwen2 chat template shipped by the base checkpoints (`Qwen/Qwen2-7B`, `Qwen/Qwen
 
 ### `qwen2_5.jinja`
 
-Original Qwen2.5 chat template.
+Qwen2.5 chat template (as shipped by `Qwen/Qwen2.5-7B-Instruct` and the other Qwen2.5 instruct checkpoints since [acbd965](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/commit/acbd96531cda22292a3ceaa67e984955d3965282)).
 
 ### `qwen2_5_v2.jinja`
 
@@ -675,6 +679,10 @@ Patched Mistral template. Diff vs `mistral.jinja`: wraps the assistant turn (the
 ### `mistral_v3_training.jinja`
 
 Patched earlier Mistral template. Diff vs `mistral_v3.jinja`: wraps the assistant turn (the content and `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `mistral_7b_v0_3_training.jinja`
+
+Patched Mistral 7B v0.3 template. Diff vs `mistral_7b_v0_3.jinja`: wraps both assistant branches (the `[TOOL_CALLS] [...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_large_4_training.jinja`
 
