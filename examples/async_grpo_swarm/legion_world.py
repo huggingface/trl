@@ -59,9 +59,9 @@ from shlex import quote
 import legion.harbor
 import yaml
 from legion.harbor.instructions import build_agent_instructions
-from legion.harbor.resources import Resources
+from legion.harbor.resources import Resources, for_backend
 from legion.harbor.tools.bundle import build_tool_bundle
-from legion.harbor.tools.setup import TOOLS_MANIFEST, TOOLS_ROOT
+from legion.harbor.tools.setup import TOOLS_ROOT
 from openenv.harbor.swarm.world import ToolError
 from openenv.harbor.swarm.worlds import SandboxWorld
 
@@ -98,6 +98,8 @@ class LegionWorld(SandboxWorld):
         tools_dir=None,
         resources_dir=None,
         boards=BOARDS,
+        public_url=None,
+        packages=(),
         legion_names=False,
         timeout_s=120,
         bash_memory_gb=8,
@@ -119,6 +121,22 @@ class LegionWorld(SandboxWorld):
         self.resources_dir = Path(resources_dir or BUILTIN / "resources").resolve()
         self.boards = Path(boards)
         self.boards.mkdir(mode=0o700, exist_ok=True)
+        # Remote sandboxes (hf-sandbox) mount nothing: each team's board is reached through its own Legion gateway on a
+        # local port, which board_router.py serves under `public_url` (or LEGION_PUBLIC_URL) as `/<port>/board`
+        self.public_url = public_url or os.environ.get("LEGION_PUBLIC_URL")
+        # Remote sandboxes run unprivileged: the tools go to a folder they can write, put on PATH
+        self.tools_root = "/tmp/legion-tools" if self.public_url else TOOLS_ROOT
+        # Python packages pip installs in each sandbox, for an image without them (an HF Sandbox runs a public image)
+        self.packages = list(packages)
+        if self.public_url:
+            self.resource_options = for_backend(
+                {
+                    **self.resource_options,
+                    "gateway": {"host": "127.0.0.1", "port": 0},
+                    "message_board": {**self.resource_options.get("message_board", {}), "transport": "gateway"},
+                },
+                "hf-sandbox",
+            )
         self.legion_names = legion_names
         self.resources = None
         self.bindings = {}  # member name -> environment of its commands
@@ -155,13 +173,24 @@ class LegionWorld(SandboxWorld):
                 secrets=[],
                 required=self.bundle.manifest["requires"],
             )
+            gateway = resources.providers.get("gateway")
+            if gateway is not None:
+                gateway.board = resources.providers.get("message_board")
             await resources.start()
             self.resources = resources
             board = resources.providers.get("message_board")
-            if board is not None:  # each member's rule-proxy socket, in the directory every sandbox mounts
+            if (
+                board is not None and gateway is None
+            ):  # each member's rule-proxy socket, in the directory every sandbox mounts
                 board.proxy_directory = tempfile.TemporaryDirectory(dir=directory, prefix="proxies-")
             for display, name in names.items():
-                environment = {"LEGION_TOOLS_MANIFEST": TOOLS_MANIFEST}
+                environment = {"LEGION_TOOLS_MANIFEST": f"{self.tools_root}/manifest.json"}
+                if self.packages:
+                    environment["PYTHONPATH"] = f"{self.tools_root}/python"
+                if self.public_url:
+                    environment["PATH"] = (
+                        f"{self.tools_root}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    )
                 for provider in resources.providers.values():
                     binding = provider.bind(display)
                     environment.update(binding["env"])
@@ -170,6 +199,12 @@ class LegionWorld(SandboxWorld):
                         environment.update(
                             {key: str(target) for key, value in binding["env"].items() if value == mount["target"]}
                         )
+                if gateway is not None:  # the gateway's local URL, as the sandboxes reach it
+                    port = gateway.url.rsplit(":", 1)[1]
+                    environment = {
+                        key: value.replace(gateway.url, f"{self.public_url.rstrip('/')}/{port}")
+                        for key, value in environment.items()
+                    }
                 self.bindings[name] = environment
 
     async def install(self, env, agent):
@@ -177,19 +212,27 @@ class LegionWorld(SandboxWorld):
         await self.start()
         # Through exec, not upload_file: rootless Docker's `docker cp` cannot chown the file it copies.
         data = base64.b64encode(Path(self.bundle.archive).read_bytes()).decode()
-        await env.exec("rm -f /opt/legion-tools.tar.b64", timeout_sec=60)
+        root = self.tools_root
+        await env.exec(f"rm -f {root}.tar.b64", timeout_sec=60)
         for start in range(0, len(data), 96_000):  # each under the kernel's 128 KiB limit on one argument
-            await env.exec(f"printf %s {data[start : start + 96_000]} >> /opt/legion-tools.tar.b64", timeout_sec=60)
+            await env.exec(f"printf %s {data[start : start + 96_000]} >> {root}.tar.b64", timeout_sec=60)
+        link = "" if self.public_url else f"&& ln -sf {root}/bin/legion-tool /usr/local/bin/legion-tool "
         res = await env.exec(
-            "base64 -d /opt/legion-tools.tar.b64 > /opt/legion-tools.tar.gz && rm /opt/legion-tools.tar.b64 "
-            f"&& mkdir -p {TOOLS_ROOT} && python3 -m tarfile -e /opt/legion-tools.tar.gz {TOOLS_ROOT} "
-            f"&& chmod -R a+rX {TOOLS_ROOT} && ln -sf {TOOLS_ROOT}/bin/legion-tool /usr/local/bin/legion-tool "
+            f"base64 -d {root}.tar.b64 > {root}.tar.gz && rm {root}.tar.b64 "
+            f"&& mkdir -p {root} && python3 -m tarfile -e {root}.tar.gz {root} "
+            f"&& chmod -R a+rX {root} {link}"
             "&& legion-tool --list",
             env=self.bindings[agent.name],
             timeout_sec=60,
         )
         if res.return_code:
             raise RuntimeError(f"legion-tool setup failed: {(res.stdout or '') + (res.stderr or '')}")
+        if self.packages:  # once per sandbox: members sharing one wait on the lock, then find the stamp
+            pip = f"python3 -m pip install -q --no-cache-dir --target {root}/python {' '.join(map(quote, self.packages))}"
+            script = f"test -f {root}/python/.done || ({pip} && touch {root}/python/.done)"
+            res = await env.exec(f"flock {root}.lock sh -c {quote(script)}", timeout_sec=600)
+            if res.return_code:
+                raise RuntimeError(f"package setup failed: {(res.stdout or '') + (res.stderr or '')}")
         self.installed.add(agent.name)
 
     async def call(self, tool_name, args, agent):
