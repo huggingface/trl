@@ -716,9 +716,6 @@ class SDFTTrainer(_BaseTrainer):
             "raw_completion_lengths": torch.tensor(
                 [len(ids) for ids in completion_ids_list], device=device, dtype=torch.long
             ),
-            "raw_generation_prompt_lengths": torch.tensor(
-                [len(ids) for ids in generation_prompt_ids_list], device=device, dtype=torch.long
-            ),
         }
         if old_per_token_logps is not None:
             batch["old_per_token_logps"] = old_per_token_logps
@@ -748,28 +745,6 @@ class SDFTTrainer(_BaseTrainer):
         if self.max_prompt_length is not None:
             prompt_ids = [ids[-self.max_prompt_length :] for ids in prompt_ids]
         return prompt_ids
-
-    def _is_truncated(self, completion_ids, prompt_lengths):
-        """Whether each completion ran out of room, rather than ending on its own.
-
-        A completion stopped by a stop string keeps the stop tokens in its token IDs, so its last token is not EOS even
-        though the model chose to end there. Only hitting a length limit means it was cut: the generation budget, which
-        is `max_completion_length` unless `generation_kwargs` overrides it, or fewer tokens when the prompt leaves less
-        than that within the model's context.
-        """
-        if self.use_vllm:
-            budget = self.vllm_generation.generation_kwargs.get("max_tokens", self.max_completion_length)
-        else:
-            budget = self.generation_kwargs.get("max_new_tokens", self.max_completion_length)
-        if self.use_vllm and self.args.vllm_mode == "colocate":
-            max_model_len = self.vllm_generation.llm.llm_engine.model_config.max_model_len
-        else:
-            max_model_len = self.model.config.max_position_embeddings
-        eos_and_pad = (*self.eos_token_ids, self._tokenizer.pad_token_id)
-        return [
-            len(ids) > 0 and ids[-1] not in eos_and_pad and len(ids) >= min(budget, max_model_len - prompt_lengths[i])
-            for i, ids in enumerate(completion_ids)
-        ]
 
     def _generate(self, prompt_ids: list[list[int]]) -> tuple[list[list[int]], list[list[int]]]:
         if self.use_vllm:
@@ -1187,8 +1162,8 @@ class SDFTTrainer(_BaseTrainer):
         self._metrics[mode]["completions/min_length"].append(agg_completion_lengths.float().min().item())
         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
-        prompt_lengths = batch["raw_generation_prompt_lengths"].tolist()
-        is_truncated = torch.tensor(self._is_truncated(completion_ids_list, prompt_lengths), device=device)
+        eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
+        is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
         agg_is_truncated = self.accelerator.gather(is_truncated)
         self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
         term_completion_lengths = agg_completion_lengths[~agg_is_truncated]
