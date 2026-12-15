@@ -79,11 +79,11 @@ def test_lossless_capture_preserves_rewritten_tail_and_partial_mask():
     turns = convert(entries)
     rows, drifts = _chain_to_sequences(Rollout([], [], turns))
     assert len(rows) == 2 and drifts == [1]
-    assert rows[0].input_ids == [1, 2, 3, 4, 5]
-    assert rows[0].completion_mask == [0, 0, 1, 0, 1]
-    assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
-    assert rows[1].input_ids == [1, 2, 3, 4, 99, 6, 7]
-    assert rows[1].completion_mask == [0, 0, 0, 0, 0, 0, 1]
+    assert rows[0].input_ids.tolist() == [1, 2, 3, 4, 5]
+    assert rows[0].completion_mask.tolist() == [0, 0, 1, 0, 1]
+    assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
+    assert rows[1].input_ids.tolist() == [1, 2, 3, 4, 99, 6, 7]
+    assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 0, 1]
     assert sum(sum(row.completion_mask) for row in rows) == 3
 
 
@@ -339,8 +339,8 @@ def test_timeout_preserves_verifier_reward_and_tokens(make_loop):
     result, _ = loop._run_session([])
     rows, _ = _chain_to_sequences(result)
     assert result.reward == 0.25
-    assert rows[0].input_ids == [1, 2, 3]
-    assert rows[0].completion_mask == [0, 1, 0]
+    assert rows[0].input_ids.tolist() == [1, 2, 3]
+    assert rows[0].completion_mask.tolist() == [0, 1, 0]
 
 
 def test_capture_error_closes_other_inflight_sessions(make_loop):
@@ -514,9 +514,9 @@ def test_harbor_producer_defaults_and_partial_masks_round_trip():
     assert factory.sampling == policy
     turns = openenv_harness._turns_from_training_trace(trace)
     rows, _ = _chain_to_sequences(Rollout([], [], turns))
-    assert rows[0].input_ids == [10, 11, 12, 13, 14]
-    assert rows[0].completion_mask == [0, 0, 1, 0, 1]
-    assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
+    assert rows[0].input_ids.tolist() == [10, 11, 12, 13, 14]
+    assert rows[0].completion_mask.tolist() == [0, 0, 1, 0, 1]
+    assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
 
 
 def test_reconciliation_error_reaches_worker_failure_channel(make_loop, monkeypatch):
@@ -582,9 +582,9 @@ def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward)
     assert actual.tool_call_count == 2  # Usage includes the zero-masked agent call.
     rows, _ = _chain_to_sequences(actual)
     assert len(rows) == 1
-    assert rows[0].input_ids == [10, 11, 12]
-    assert rows[0].completion_mask == [0, 1, 0]
-    assert rows[0].old_log_probs == [0.0, -0.1, -0.2]
+    assert rows[0].input_ids.tolist() == [10, 11, 12]
+    assert rows[0].completion_mask.tolist() == [0, 1, 0]
+    assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, -0.1, -0.2])
     env.close.assert_called_once()
 
 

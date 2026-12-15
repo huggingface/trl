@@ -394,8 +394,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             n = len(sample["input_ids"])
             if n > self.token_budget:
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
@@ -1007,7 +1007,15 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
     tmp_dir = os.path.join(os.path.dirname(dest_dir), f".{os.path.basename(dest_dir)}.tmp")
     shutil.rmtree(tmp_dir, ignore_errors=True)
     os.makedirs(tmp_dir, exist_ok=True)
-    model.save_pretrained(tmp_dir, selected_adapters=[adapter_name], state_dict=materialized, safe_serialization=True)
+    # `materialized` holds only adapter weights, so `save_embedding_layers="auto"` has nothing to add, but it resolves
+    # itself by asking the Hub whether the base model's vocabulary was resized, on every sync.
+    model.save_pretrained(
+        tmp_dir,
+        selected_adapters=[adapter_name],
+        state_dict=materialized,
+        safe_serialization=True,
+        save_embedding_layers=False,
+    )
     # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
     # of the path it is handed.
     saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
@@ -1158,11 +1166,12 @@ class AsyncDistillationTrainer(_BaseTrainer):
         "id": "2306.13649",
         # docstyle-ignore
         "citation": textwrap.dedent("""\
-            @inproceedings{agarwal2024onpolicy,
-                title        = {On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes},
+            @inproceedings{agarwal2024on-policy,
+                title        = {{On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes}},
                 author       = {Rishabh Agarwal and Nino Vieillard and Yongchao Zhou and Piotr Stanczyk and Sabela Ramos Garea and Matthieu Geist and Olivier Bachem},
-                booktitle    = {The Twelfth International Conference on Learning Representations},
                 year         = 2024,
+                booktitle    = {The Twelfth International Conference on Learning Representations, {ICLR} 2024, Vienna, Austria, May 7-11, 2024},
+                publisher    = {OpenReview.net},
                 url          = {https://openreview.net/forum?id=3zKtaqxLhW},
             }"""),
     }
@@ -1464,7 +1473,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self.train_dataset is None:
-                raise ValueError("train_dataset is required for AsyncDistillationTrainer")
+                raise ValueError("`train_dataset` is required for `AsyncDistillationTrainer`")
 
             if self._lora_sync:
                 # The adapter reaches the server as a directory path over HTTP, so there is no NCCL transfer group to
@@ -2154,11 +2163,13 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # IterableDataset is skipped deliberately: streaming datasets have no len() and can't be repositioned.
                 if not os.path.isfile(rollout_state_file):
                     logger.warning(
-                        "rollout_state.json not found in the checkpoint; "
+                        "`rollout_state.json` not found in the checkpoint; "
                         "the rollout worker will restart from prompt 0."
                     )
                 elif not isinstance(self.train_dataset, Dataset):
-                    logger.warning("Resuming with an IterableDataset; the rollout worker will restart from prompt 0.")
+                    logger.warning(
+                        "Resuming with an `IterableDataset`; the rollout worker will restart from prompt 0."
+                    )
                 else:
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)

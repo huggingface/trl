@@ -26,6 +26,7 @@ import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
@@ -86,6 +87,7 @@ from .utils import (
     get_callable_name,
     get_config_model_id,
     identity,
+    is_adapter_zero_initialized,
     is_async_callable,
     model_accepts_images,
     nanmax,
@@ -214,7 +216,7 @@ class GRPOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            ignored. The format of the samples can be either:
+            passed to the reward functions as keyword arguments. The format of the samples can be either:
 
             - [Standard](dataset_formats#standard): Each sample contains plain text.
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
@@ -423,7 +425,7 @@ class GRPOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -533,13 +535,26 @@ class GRPOTrainer(_BaseTrainer):
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        elif is_peft_model(model) and args.beta != 0.0:
-            # If the model is a PEFT model with a pretrained adapter, we need to create a "ref" adapter that is a copy
-            # of the "default" adapter, so that we can use it as the reference model during GRPO training. Before PEFT
-            # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
-            # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-            # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
+        # adapter, a frozen copy of the "default" one, used as the reference model during GRPO training. Disabling falls
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g. pretrained), and for an
+        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
+        # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
+        # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
+        # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
+        # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        if (
+            is_peft_model(model)
+            and args.beta != 0.0
+            and (
+                (peft_config is None and not is_adapter_zero_initialized(model))
+                or (
+                    isinstance(peft_config, LoraConfig)
+                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                )
+            )
+        ):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
@@ -548,14 +563,16 @@ class GRPOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "PEFT<0.20.0 can't add a frozen reference adapter alongside one that uses `target_parameters` "
-                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled). "
-                    "Upgrade to `peft>=0.20.0` to train against a copy of your adapter instead. If you wrapped the "
-                    "model only to apply LoRA, pass a `peft_config` to the trainer instead; if you wrapped it "
-                    "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
-                    "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
+                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled), "
+                    "which doesn't match your adapter at the start of training. Upgrade to `peft>=0.20.0` to train "
+                    "against a copy of your adapter instead."
                 )
             else:
-                model.add_adapter("ref", default_config)
+                ref_config = default_config
+                if isinstance(default_config, LoraConfig):
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
+                    ref_config = replace(default_config, init_lora_weights=True)
+                model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
                         ref_name = name.replace(".default.", ".ref.")
@@ -680,18 +697,18 @@ class GRPOTrainer(_BaseTrainer):
         # Rollout function
         if rollout_func is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'rollout_func', which is an experimental feature. This API may change or be removed at "
+                "You are using `rollout_func`, which is an experimental feature. This API may change or be removed at "
                 "any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
         self.rollout_func = rollout_func
         if environment_factory is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'environment_factory', which is an experimental feature. This API may change or be "
+                "You are using `environment_factory`, which is an experimental feature. This API may change or be "
                 "removed at any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -700,13 +717,13 @@ class GRPOTrainer(_BaseTrainer):
         if tools:
             if not Version(transformers.__version__) >= Version("5.0.0"):
                 raise ImportError(
-                    "Using tools with GRPOTrainer requires transformers version 5.0.0 or higher. Please upgrade "
+                    "Using tools with `GRPOTrainer` requires transformers version 5.0.0 or higher. Please upgrade "
                     "transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if environment_factory:
             if not Version(transformers.__version__) >= Version("5.2.0"):
                 raise ImportError(
-                    "Using `environment_factory` with GRPOTrainer requires transformers version 5.2.0 or higher. "
+                    "Using `environment_factory` with `GRPOTrainer` requires transformers version 5.2.0 or higher. "
                     "Please upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if tools or environment_factory:
@@ -714,14 +731,14 @@ class GRPOTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with GRPOTrainer on transformers below 5.13.0 requires the jmespath library for "
+                    "Using tools with `GRPOTrainer` on transformers below 5.13.0 requires the jmespath library for "
                     "response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
                     "5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # Set up the environments and extract their methods to be used as tools.
@@ -1032,8 +1049,8 @@ class GRPOTrainer(_BaseTrainer):
         if self.loss_type == "vespo" and self.use_vllm and self.vllm_importance_sampling_correction:
             if self.vllm_importance_sampling_mode not in ["token_truncate", "token_mask"]:
                 raise ValueError(
-                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either 'token_truncate' or "
-                    f"'token_mask'. Got: {self.vllm_importance_sampling_mode}."
+                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either `'token_truncate'` or "
+                    f"`'token_mask'`. Got: {self.vllm_importance_sampling_mode}."
                 )
 
         # Multi-step
@@ -1112,7 +1129,7 @@ class GRPOTrainer(_BaseTrainer):
 
                 if is_peft_available() and isinstance(target_model.lm_head, BaseTunerLayer):
                     raise ValueError(
-                        "`cast_lm_head_to_fp32=True` is not supported when the lm_head carries a PEFT "
+                        "`cast_lm_head_to_fp32=True` is not supported when the `lm_head` carries a PEFT "
                         "adapter (e.g. `target_modules` includes `lm_head`). Remove `lm_head` from the "
                         "adapter's target modules, or set `cast_lm_head_to_fp32=False`."
                     )
@@ -1342,17 +1359,17 @@ class GRPOTrainer(_BaseTrainer):
             if self.beta == 0.0:
                 raise ValueError(
                     "You passed `sync_ref_model=True` while `beta=0.0`, which means the reference model is not used "
-                    "during training. Consequently, GRPOTrainer does not create a `ref_model` instance, and there is "
-                    "nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
+                    "during training. Consequently, `GRPOTrainer` does not create a `ref_model` instance, and there "
+                    "is nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
                 )
             if is_peft_model(model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, GRPOTrainer does not keep a separate reference model in memory; instead, it recovers "
-                    "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
-                    "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
-                    "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
-                    "feature request at https://github.com/huggingface/trl/issues."
+                    "With PEFT, `GRPOTrainer` does not keep a separate reference model in memory; instead, it "
+                    "recovers reference behavior by temporarily disabling the adapter. As a result, there is no "
+                    "standalone `ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full "
+                    "fine-tuning if you need a synced reference model. If you need `sync_ref_model` to work with "
+                    "PEFT, please open a feature request at https://github.com/huggingface/trl/issues."
                 )
             self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
 
@@ -1838,7 +1855,7 @@ class GRPOTrainer(_BaseTrainer):
                     rewards = [reward if reward is not None else torch.nan for reward in rewards]
                     if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(rewards)} rewards, but "
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
                             f"function returns exactly one reward per completion."
                         )
@@ -1856,7 +1873,7 @@ class GRPOTrainer(_BaseTrainer):
                     rewards = [reward if reward is not None else torch.nan for reward in rewards]
                     if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(rewards)} rewards, but "
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
                             f"function returns exactly one reward per completion."
                         )
@@ -1884,7 +1901,7 @@ class GRPOTrainer(_BaseTrainer):
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
             row_reward_kwargs["completion"] = completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
 
@@ -1942,10 +1959,10 @@ class GRPOTrainer(_BaseTrainer):
                 }
                 return prompt_ids, images, multimodal_fields
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
@@ -2333,6 +2350,17 @@ class GRPOTrainer(_BaseTrainer):
                         **multimodal_fields,
                         "num_images": [len(img_list) if img_list else 0 for img_list in images],
                     }
+                # LFM2-VL needs its tile counts to split pixel_values per sample (#8935)
+                if images is not None and "spatial_shapes" in multimodal_fields:
+                    num_images = multimodal_fields["num_images"]
+                    image_info = self.processing_class.image_processor(
+                        images=images, return_tensors="pt", return_row_col_info=True
+                    )
+                    tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
+                    if self.processing_class.image_processor.use_thumbnail:
+                        tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
+                    num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
                 split_fields = split_pixel_values_by_grid(multimodal_fields)
                 loop_multimodal_fields = {}
                 for k, v in split_fields.items():
@@ -2353,6 +2381,7 @@ class GRPOTrainer(_BaseTrainer):
                     loop_multimodal_fields[k] = selected
                 loop_multimodal_fields = unsplit_pixel_values_by_grid(loop_multimodal_fields)
                 loop_multimodal_fields.pop("num_images", None)
+                loop_multimodal_fields.pop("num_tiles", None)
                 if "pixel_values" in loop_multimodal_fields and loop_multimodal_fields["pixel_values"].numel() == 0:
                     for key in ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]:
                         loop_multimodal_fields.pop(key, None)
@@ -2466,7 +2495,7 @@ class GRPOTrainer(_BaseTrainer):
             missing_keys = required_keys - output.keys()
             if missing_keys:
                 missing_keys_list = sorted(missing_keys)
-                raise ValueError(f"rollout_func must return keys {missing_keys_list} in its output dict.")
+                raise ValueError(f"`rollout_func` must return keys {missing_keys_list} in its output dict.")
             extra_fields = {k: v for k, v in output.items() if k not in required_keys}
             prompt_ids, completion_ids, logprobs = output["prompt_ids"], output["completion_ids"], output["logprobs"]
             sampling_mask = None
@@ -2526,6 +2555,10 @@ class GRPOTrainer(_BaseTrainer):
             # Support custom env_mask from rollout_func (e.g., for environment feedback masking)
             # Internally treated as tool_mask - marks model tokens (1) vs external tokens (0)
             tool_mask = extra_fields.pop("env_mask", None)
+
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
 
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -2961,8 +2994,8 @@ class GRPOTrainer(_BaseTrainer):
                     )
                 else:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
-                    # - New adapter: disabling adapters yields the base model.
-                    # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
+                    # - Adapter that starts as the base model: disabling adapters yields it.
+                    # - Otherwise (pretrained adapter, PiSSA, ...): an initial copy is loaded under the name "ref".
                     model = self.accelerator.unwrap_model(self.model)
                     with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
                         ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
@@ -3020,7 +3053,8 @@ class GRPOTrainer(_BaseTrainer):
                     std_rewards = torch.zeros_like(rewards)
             else:
                 raise ValueError(
-                    f"Invalid value for scale_rewards: {self.scale_rewards}. Must be one of 'batch', 'group', or 'none'."
+                    f"Invalid value for `scale_rewards`: {self.scale_rewards}. Must be one of `'batch'`, `'group'`, "
+                    "or `'none'`."
                 )
 
             advantages = rewards - mean_grouped_rewards
@@ -3048,8 +3082,8 @@ class GRPOTrainer(_BaseTrainer):
 
         else:
             raise ValueError(
-                f"Invalid multi_objective_aggregation: {self.multi_objective_aggregation}. Must be "
-                "'sum_then_normalize' or 'normalize_then_sum'."
+                f"Invalid `multi_objective_aggregation`: {self.multi_objective_aggregation}. Must be "
+                "`'sum_then_normalize'` or `'normalize_then_sum'`."
             )
 
         # Unscorable completions (every reward func returned None) carry no learning signal: their reward is NaN here,
@@ -3149,7 +3183,7 @@ class GRPOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The GRPOTrainer does not support returning outputs")
+            raise ValueError("The `GRPOTrainer` does not support returning outputs")
         return self._compute_loss(model, inputs)
 
     @staticmethod
@@ -3326,7 +3360,8 @@ class GRPOTrainer(_BaseTrainer):
                 )
             else:
                 raise ValueError(
-                    f"Unknown vLLM importance sampling level: {self.vllm_importance_sampling_mode}. Possible values are 'token_truncate', 'token_mask', 'sequence_truncate', and 'sequence_mask'."
+                    f"Unknown vLLM importance sampling level: {self.vllm_importance_sampling_mode}. Possible values "
+                    "are `'token_truncate'`, `'token_mask'`, `'sequence_truncate'`, and `'sequence_mask'`."
                 )
 
         if self.off_policy_mask_threshold is not None:
@@ -3352,8 +3387,8 @@ class GRPOTrainer(_BaseTrainer):
             log_importance_weights = log_importance_weights.unsqueeze(-1)
         else:
             raise ValueError(
-                f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are 'token' "
-                "and 'sequence'."
+                f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are `'token'` "
+                "and `'sequence'`."
             )
 
         coef_1 = torch.exp(log_importance_weights)

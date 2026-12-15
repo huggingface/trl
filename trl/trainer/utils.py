@@ -184,7 +184,7 @@ def pad(
         elif padding_side == "right":
             seq_start = 0
         else:
-            raise ValueError("padding_side must be 'left' or 'right'")
+            raise ValueError("`padding_side` must be `'left'` or `'right'`")
 
         # Define the slices
         seq_slice = slice(seq_start, seq_start + t.shape[0])
@@ -437,7 +437,7 @@ def log_table_to_comet_experiment(name: str, table: pd.DataFrame) -> None:
             The Pandas DataFrame containing the table to log.
     """
     if not is_comet_available():
-        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: pip install comet-ml")
+        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: `pip install comet-ml`")
 
     experiment = comet_ml.get_running_experiment()
     if experiment is not None:
@@ -570,7 +570,7 @@ def selective_log_softmax(
             Gathered log probabilities with the same shape as `index`.
     """
     if temperature <= 0:
-        raise ValueError("temperature must be positive")
+        raise ValueError("`temperature` must be positive")
     if is_triton_available() and _supports_trl_loss_kernel(logits, index, row_mask):
         logprobs, _ = _fused_logprob_entropy(logits, index, temperature=temperature, row_mask=row_mask)
         return logprobs
@@ -697,7 +697,7 @@ def selective_log_softmax_and_entropy(
             The selected log-probabilities and per-row entropies.
     """
     if temperature <= 0:
-        raise ValueError("temperature must be positive")
+        raise ValueError("`temperature` must be positive")
     if is_triton_available() and _supports_trl_loss_kernel(logits, index, row_mask):
         logprobs, entropy = _fused_logprob_entropy(logits, index, temperature=temperature, row_mask=row_mask)
         return logprobs, entropy if entropy_requires_grad else entropy.detach()
@@ -1264,7 +1264,7 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
         lengths = batch["image_grid_thw"].prod(-1).tolist()  # [num_images]
         if sum(lengths) != pixel_values.size(0):
             raise ValueError(
-                f"Mismatch: sum(lengths) = {sum(lengths)} != pixel_values.size(0) = {pixel_values.size(0)}"
+                f"Mismatch: `sum(lengths)` = {sum(lengths)} != `pixel_values.size(0)` = {pixel_values.size(0)}"
             )
 
         boundaries = [0, *accumulate(num_images)]
@@ -1447,8 +1447,8 @@ def create_model_from_path(
         kwargs["dtype"] = getattr(torch, dtype)
     else:
         raise ValueError(
-            "Invalid `dtype` passed to the config. Expected either 'auto' or a string representing "
-            f"a valid `torch.dtype` (e.g., 'float32'), but got {dtype}."
+            "Invalid `dtype` passed to the config. Expected either `'auto'` or a string representing "
+            f"a valid `torch.dtype` (e.g., `'float32'`), but got {dtype}."
         )
     # transformers 5.2/5.3 pin a kernels<0.11 that fails to load the Hub kernels (fixed in 5.4.0, transformers#44887)
     if kwargs.get("use_kernels") and Version("5.2.0") <= Version(transformers.__version__) < Version("5.4.0"):
@@ -1541,6 +1541,39 @@ def global_then_local_main_first():
     state = PartialState()
     with state.main_process_first(), state.local_main_process_first():
         yield
+
+
+def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default") -> bool:
+    """
+    Whether an adapter still carries its initialization, i.e. every `lora_B`-style matrix is zero, so that the adapter
+    computes `base + 0` and the model's output equals the base model's.
+
+    This is what lets an adapter-based trainer use the base model as its reference instead of keeping a frozen copy of
+    an untrained adapter.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model to inspect.
+        adapter_name (`str`, *optional*, defaults to `"default"`):
+            Name of the adapter to inspect.
+
+    Returns:
+        `bool`: whether the adapter is zero-initialized.
+    """
+    for name, param in model.named_parameters():
+        # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or last
+        # (`lora_embedding_B.default`)
+        if adapter_name not in name.split("."):
+            continue
+        # One matrix of each pair starts at zero, so their product is zero: `lora_B` for linear layers,
+        # `lora_embedding_A` for embeddings. Anything else in the adapter (DoRA magnitudes, trainable tokens,
+        # `modules_to_save`) changes the output, so it counts as initialized.
+        if "lora_B" in name or "lora_embedding_A" in name:
+            if param.abs().max() != 0:
+                return False
+        elif "lora_A" not in name and "lora_embedding_B" not in name:
+            return False
+    return True
 
 
 @contextmanager
