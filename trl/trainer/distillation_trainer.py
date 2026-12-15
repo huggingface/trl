@@ -463,7 +463,7 @@ class DistillationTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -490,9 +490,9 @@ class DistillationTrainer(_BaseTrainer):
 
         if environment_factory is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'environment_factory', which is an experimental feature. This API may change or be "
+                "You are using `environment_factory`, which is an experimental feature. This API may change or be "
                 "removed at any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -501,13 +501,13 @@ class DistillationTrainer(_BaseTrainer):
         if tools:
             if not Version(transformers.__version__) >= Version("5.0.0"):
                 raise ImportError(
-                    "Using tools with DistillationTrainer requires transformers version 5.0.0 or higher. Please "
+                    "Using tools with `DistillationTrainer` requires transformers version 5.0.0 or higher. Please "
                     "upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if environment_factory:
             if not Version(transformers.__version__) >= Version("5.2.0"):
                 raise ImportError(
-                    "Using `environment_factory` with DistillationTrainer requires transformers version 5.2.0 or "
+                    "Using `environment_factory` with `DistillationTrainer` requires transformers version 5.2.0 or "
                     "higher. Please upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if tools or environment_factory:
@@ -515,14 +515,14 @@ class DistillationTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with DistillationTrainer on transformers below 5.13.0 requires the jmespath library "
-                    "for response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
-                    "5.13.0 or higher, which doesn't need it."
+                    "Using tools with `DistillationTrainer` on transformers below 5.13.0 requires the jmespath "
+                    "library for response parsing. Please install it with `pip install jmespath`, or upgrade "
+                    "transformers to 5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # Set up the environments and extract their methods to be used as tools.
@@ -816,7 +816,7 @@ class DistillationTrainer(_BaseTrainer):
                 teacher_models[teacher_id] = create_model_from_path(teacher, **init_kwargs)
             elif teacher_id in teacher_models_init_kwargs:
                 raise ValueError(
-                    "You passed teacher_model_init_kwargs to the config, but your teacher_model is already "
+                    "You passed `teacher_model_init_kwargs` to the config, but your `teacher_model` is already "
                     "instantiated. Pass the teacher as a model id, or remove its `teacher_model_init_kwargs`."
                 )
 
@@ -920,10 +920,10 @@ class DistillationTrainer(_BaseTrainer):
             teacher_vocab_size = teacher.config.get_text_config().vocab_size
             if student_vocab_size != teacher_vocab_size:
                 raise ValueError(
-                    f"The student model has vocab_size {student_vocab_size} but the teacher model "
-                    f"{'' if teacher_id is None else f'{teacher_id!r} '}has vocab_size {teacher_vocab_size}. "
+                    f"The student model has `vocab_size` {student_vocab_size} but the teacher model "
+                    f"{'' if teacher_id is None else f'{teacher_id!r} '}has `vocab_size` {teacher_vocab_size}. "
                     f"Distillation compares the teacher's full next-token distribution, which requires a shared "
-                    f"vocabulary. Use a teacher with the same vocab_size, or GOLD for cross-tokenizer distillation."
+                    f"vocabulary. Use a teacher with the same `vocab_size`, or GOLD for cross-tokenizer distillation."
                 )
             # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
             if (
@@ -940,7 +940,7 @@ class DistillationTrainer(_BaseTrainer):
                 raise ValueError(
                     "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
                     f"{teacher.__class__.__name__}, so the teacher would score image tokens with causal attention. "
-                    "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                    "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                     "`teacher_model_init_kwargs` instead."
                 )
             if self.is_deepspeed_enabled:
@@ -1038,7 +1038,7 @@ class DistillationTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install trl[vllm]` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -1253,10 +1253,10 @@ class DistillationTrainer(_BaseTrainer):
                 }
                 return prompt_ids, images, multimodal_fields
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
@@ -1582,6 +1582,17 @@ class DistillationTrainer(_BaseTrainer):
                         **multimodal_fields,
                         "num_images": [len(img_list) if img_list else 0 for img_list in images],
                     }
+                # LFM2-VL needs its tile counts to split pixel_values per sample (#8935)
+                if images is not None and "spatial_shapes" in multimodal_fields:
+                    num_images = multimodal_fields["num_images"]
+                    image_info = self.processing_class.image_processor(
+                        images=images, return_tensors="pt", return_row_col_info=True
+                    )
+                    tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
+                    if self.processing_class.image_processor.use_thumbnail:
+                        tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
+                    num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
                 split_fields = split_pixel_values_by_grid(multimodal_fields)
                 loop_multimodal_fields = {}
                 for k, v in split_fields.items():
@@ -1602,6 +1613,7 @@ class DistillationTrainer(_BaseTrainer):
                     loop_multimodal_fields[k] = selected
                 loop_multimodal_fields = unsplit_pixel_values_by_grid(loop_multimodal_fields)
                 loop_multimodal_fields.pop("num_images", None)
+                loop_multimodal_fields.pop("num_tiles", None)
                 if "pixel_values" in loop_multimodal_fields and loop_multimodal_fields["pixel_values"].numel() == 0:
                     for key in ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]:
                         loop_multimodal_fields.pop(key, None)
@@ -1723,6 +1735,10 @@ class DistillationTrainer(_BaseTrainer):
                     images = [(existing or []) + new for existing, new in zip(images, tool_images, strict=True)]
         else:
             tool_mask = None
+
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
 
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -2037,6 +2053,15 @@ class DistillationTrainer(_BaseTrainer):
             num_patches = self.processing_class.image_processor(
                 images=images, crop_to_patches=True, return_tensors="pt"
             )["num_patches"]
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
+        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
+        elif (
+            images is not None
+            and forward_kwargs["pixel_values"].ndim == 5
+            and "pixel_attention_mask" not in forward_kwargs
+            and "image_sizes" not in forward_kwargs
+        ):
+            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
 
         # If token_type_ids are used, extend them with zeros for the completion part

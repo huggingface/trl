@@ -871,6 +871,8 @@ llama3_2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2.jinja").read_text(enco
 
 llava_next_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next.jinja").read_text(encoding="utf-8")
 
+minicpmv4_7_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7.jinja").read_text(encoding="utf-8")
+
 mistral_chat_template = (_CHAT_TEMPLATES_DIR / "mistral.jinja").read_text(encoding="utf-8")
 
 mistral_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v2.jinja").read_text(encoding="utf-8")
@@ -1583,6 +1585,8 @@ llama3_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2_training.jinj
 
 llava_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next_training.jinja").read_text(encoding="utf-8")
 
+minicpmv4_7_training_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7_training.jinja").read_text(encoding="utf-8")
+
 mistral_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_training.jinja").read_text(encoding="utf-8")
 
 mistral_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3_training.jinja").read_text(encoding="utf-8")
@@ -1792,7 +1796,7 @@ def get_training_chat_template(
         )
         processing_class = tokenizer
     if processing_class is None:
-        raise TypeError("get_training_chat_template() missing required argument: 'processing_class'")
+        raise TypeError("`get_training_chat_template()` missing required argument: `processing_class`")
 
     # A chat template shipped as named variants loads as a dict, whose `default` variant is the one stored here
     chat_template = processing_class.chat_template
@@ -1949,6 +1953,9 @@ def get_training_chat_template(
 
     if chat_template == llava_next_chat_template:
         return llava_next_training_chat_template
+
+    if chat_template == minicpmv4_7_chat_template:
+        return minicpmv4_7_training_chat_template
 
     if chat_template == mistral_chat_template:
         return mistral_training_chat_template
@@ -2127,26 +2134,26 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
     if tool_calls is None:
         return None
     if not isinstance(tool_calls, list):
-        raise ValueError("tool_calls must be a list or None.")
+        raise ValueError("`tool_calls` must be a list or `None`.")
 
     for idx, tool_call in enumerate(tool_calls):
         if not isinstance(tool_call, dict):
-            raise ValueError(f"tool_calls[{idx}] must be a dict.")
+            raise ValueError(f"`tool_calls[{idx}]` must be a dict.")
 
         # Handle nested function structure: {"type": "function", "function": {"name": ..., "arguments": ...}}
         if "function" in tool_call:
             func = tool_call["function"]
             if not isinstance(func, dict):
-                raise ValueError(f"tool_calls[{idx}]['function'] must be a dict.")
+                raise ValueError(f"`tool_calls[{idx}]['function']` must be a dict.")
             if not isinstance(func.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['function']['name'] must be a string.")
+                raise ValueError(f"`tool_calls[{idx}]['function']['name']` must be a string.")
             # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in func or func["arguments"] is None:
                 func["arguments"] = {}
         else:
             # Handle flat structure: {"name": ..., "arguments": ...}
             if not isinstance(tool_call.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['name'] must be a string.")
+                raise ValueError(f"`tool_calls[{idx}]['name']` must be a string.")
             # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in tool_call or tool_call["arguments"] is None:
                 tool_call["arguments"] = {}
@@ -2215,7 +2222,7 @@ def parse_response(
         else:
             parsed = tokenizer.parse_response(ids)
         if parsed is None:  # this can happen if the response is heavily truncated and even the content is lost
-            raise ValueError("parse_response returned None")
+            raise ValueError("`parse_response` returned `None`")
         # Hotfix: remove incorrectly appended EOS token from tool calls
         # See https://github.com/huggingface/transformers/issues/42249
         if isinstance(parsed.get("content"), str):
