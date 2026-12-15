@@ -3090,8 +3090,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            ignored. The samples must be in [conversational](dataset_formats#conversational) format: each sample
-            contains structured messages (e.g., role and content).
+            passed to the reward functions as keyword arguments. The samples must be in
+            [conversational](dataset_formats#conversational) format: each sample contains structured messages (e.g.,
+            role and content).
 
             May be omitted only when an `environment_factory` is provided and the environment owns (or procedurally
             generates) the data, returning the prompt from its `reset()` method. In that case, `max_steps` must be set
