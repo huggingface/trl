@@ -3055,6 +3055,27 @@ class TestSFTTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="must have the same `tools` and `chat_template_kwargs`"):
             next(iter(trainer.get_train_dataloader()))
 
+    @require_vision
+    def test_vlm_batch_mixes_empty_and_missing_tools(self):
+        # An empty tool list and a missing one both render without tools, so a batch can mix them
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        dataset = dataset.add_column("tools", [[json.dumps([]), None][i % 2] for i in range(len(dataset))])
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "<tools>" not in trainer.processing_class.decode(batch["input_ids"][0])
+
     @pytest.mark.parametrize(
         "model_id",
         [

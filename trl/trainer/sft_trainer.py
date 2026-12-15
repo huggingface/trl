@@ -403,18 +403,20 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
                 prepare_multimodal_messages(example["messages"], images=example["images"]) for example in examples
             ]
             # `apply_chat_template` renders the whole batch with one set of template arguments
-            tools = examples[0].get("tools")
+            all_tools = [example.get("tools") for example in examples]
+            all_tools = [json.loads(tools) if isinstance(tools, str) else tools for tools in all_tools]
+            # `or None`: Llama bug: it renders tool boilerplate for tools=[]
+            all_tools = [tools or None for tools in all_tools]
+            tools = all_tools[0]
             chat_template_kwargs = examples[0].get("chat_template_kwargs", {})
             if any(
-                example.get("tools") != tools or example.get("chat_template_kwargs", {}) != chat_template_kwargs
-                for example in examples
+                example_tools != tools or example.get("chat_template_kwargs", {}) != chat_template_kwargs
+                for example, example_tools in zip(examples, all_tools, strict=True)
             ):
                 raise ValueError(
                     "Conversational vision-language examples are rendered together, so all the examples of a batch "
                     "must have the same `tools` and `chat_template_kwargs`."
                 )
-            tools = json.loads(tools) if isinstance(tools, str) else tools
-            tools = tools or None  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
             # transformers 5.4.0 moved processor kwargs to the `processor_kwargs` argument (transformers#44881)
             if Version(transformers.__version__) >= Version("5.4.0"):
                 template_kwargs = {"processor_kwargs": processor_kwargs}
