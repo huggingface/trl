@@ -128,7 +128,7 @@ class OpenRewardSpec:
         task_tools_discovery_index: int | None = None,
     ) -> None:
         if num_tasks is not None and indices is not None:
-            raise ValueError("Provide num_tasks or indices, not both.")
+            raise ValueError("Provide `num_tasks` or `indices`, not both.")
 
         self._target = target
         self._is_url = "://" in target
@@ -281,7 +281,7 @@ class OpenRewardSpec:
         try:
             n = env.num_tasks(self._split)
         except Exception as e:  # noqa: BLE001
-            logger.warning("OpenRewardSpec: num_tasks failed (%s); using shared tools only.", e)
+            logger.warning("`OpenRewardSpec`: `num_tasks` failed (%s); using shared tools only.", e)
             return shared
 
         if n <= 0:
@@ -291,14 +291,15 @@ class OpenRewardSpec:
         bad = [idx for idx in probe_indices if idx < 0 or idx >= n]
         if bad:
             logger.warning(
-                "OpenRewardSpec: task tool probe index(es) %s out of range for split=%r (num_tasks=%s); ignoring them.",
+                "`OpenRewardSpec`: task tool probe index(es) %s out of range for `split=%r` (`num_tasks=%s`); "
+                "ignoring them.",
                 bad,
                 self._split,
                 n,
             )
         probe_indices = [idx for idx in probe_indices if 0 <= idx < n]
         if not probe_indices:
-            logger.warning("OpenRewardSpec: no valid task indices for tool discovery; using shared tools only.")
+            logger.warning("`OpenRewardSpec`: no valid task indices for tool discovery; using shared tools only.")
             return shared
 
         secrets = self._effective_secrets()
@@ -312,7 +313,7 @@ class OpenRewardSpec:
                     specs = _tool_specs_from_session_list_tools(sess.list_tools())
             except Exception as e:  # noqa: BLE001
                 logger.warning(
-                    "OpenRewardSpec: session tool discovery failed for task_index=%s (%s); skipping.",
+                    "`OpenRewardSpec`: session tool discovery failed for `task_index=%s` (%s); skipping.",
                     idx,
                     e,
                 )
@@ -326,12 +327,12 @@ class OpenRewardSpec:
                     merged.append(spec)
                 elif _spec_to_dict(seen[name]) != d:
                     logger.warning(
-                        "OpenRewardSpec: tool %r has differing schemas across probe tasks; keeping first.",
+                        "`OpenRewardSpec`: tool %r has differing schemas across probe tasks; keeping first.",
                         name,
                     )
 
         if not any_probe_ok:
-            logger.warning("OpenRewardSpec: all task tool probes failed; using shared tools only.")
+            logger.warning("`OpenRewardSpec`: all task tool probes failed; using shared tools only.")
             return shared
         return merged
 
