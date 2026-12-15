@@ -71,6 +71,10 @@ def is_mergekit_available() -> bool:
     return _is_package_available("mergekit")
 
 
+def is_nixl_available() -> bool:
+    return _is_package_available("nixl")
+
+
 def is_openreward_available() -> bool:
     return _is_package_available("openreward")
 

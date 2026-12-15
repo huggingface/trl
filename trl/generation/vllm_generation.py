@@ -26,6 +26,7 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.tensor import DTensor
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, ProcessorMixin, is_bitsandbytes_available
 from transformers.utils import (
     is_peft_available,
@@ -569,7 +570,10 @@ class VLLMGeneration:
                 for name, param in model.named_parameters():
                     name = self._fix_param_name_to_vllm(name)
                     with self._dist.gather_params([param]):
-                        yield name, param.data
+                        weight = param.data
+                        if isinstance(weight, DTensor):  # FSDP2 sharding at load time, with a `DistributedConfig`
+                            weight = weight.full_tensor()
+                        yield name, weight
 
     def sync_weights(self):
         """Synchronize model weights to vLLM.

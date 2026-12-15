@@ -32,6 +32,7 @@ from torch import nn
 from transformers.utils import get_json_schema
 
 from ..import_utils import is_requests_available, is_vllm_available
+from .nixl_weight_transfer import NixlWeightSender
 
 
 if is_requests_available():
@@ -291,6 +292,8 @@ class VLLMClient:
             self.base_url = f"http://{self.host}:{self.server_port}"
         self.group_port = group_port
         self.communicator = None
+        self._nixl_sender = None  # set on the first update when weights are synced over NIXL, see `init_communicator`
+        self._use_nixl = False
         self._updating_weights = False  # set while inside `weight_update`
         self._preserved = []  # the server's `--sleep-preserve-parameter-names`, read in `init_communicator`
         self.check_server(connection_timeout)  # check server and fail after timeout
@@ -793,8 +796,9 @@ class VLLMClient:
                 be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
         """
         server_info = self.get_server_info()
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
-        if server_info["weight_transfer_config"] is None:
+        if device.type != "neuron" and server_info["weight_transfer_config"] is None:
             raise RuntimeError(
                 f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
                 """`--weight-transfer-config '{"backend": "nccl"}'`."""
@@ -802,6 +806,12 @@ class VLLMClient:
         # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
         # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
         self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
+
+        # vllm-neuron has no weight-transfer engine: its workers read the weights over NIXL instead, through
+        # `NeuronNixlWorkerExtension`. The sender is built on the first update, once the tensors to send are known.
+        if device.type == "neuron":
+            self._use_nixl = True
+            return
 
         # The trainer joins the vLLM workers as an extra rank; it is rank 0, so the workers are offset by one.
         world_size = self.get_world_size() + 1
@@ -816,7 +826,6 @@ class VLLMClient:
 
         # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
         # without an index (e.g. `torch.device("cuda")`) means the current device, which is already the right one.
-        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if device.type != "cuda":
             raise NotImplementedError(
                 f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
@@ -914,6 +923,21 @@ class VLLMClient:
             for (name, tensor), dtype, keep in zip(named_params, dtypes, sent, strict=True)
             if keep
         )
+
+        if self._use_nixl:
+            if self._nixl_sender is None:
+                self._nixl_sender = NixlWeightSender(list(zip(names, dtype_names, shapes, strict=True)))
+                self._post(
+                    f"{self.base_url}/init_weight_transfer_engine", json={"init_info": self._nixl_sender.init_info}
+                )
+            # The workers read the staging buffer while handling the request, so it is filled first.
+            self._nixl_sender.write(named_params)
+            if not self._updating_weights:
+                self._start_weight_update()
+            self._post(f"{self.base_url}/update_weights", json={"update_info": {}})
+            if not self._updating_weights:
+                self._finish_weight_update()
+            return
 
         if not self._updating_weights:
             self._start_weight_update()
