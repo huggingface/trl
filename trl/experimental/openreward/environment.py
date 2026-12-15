@@ -40,7 +40,7 @@ def _import_openreward():
         return openreward
     except ImportError as e:
         raise ImportError(
-            "trl.experimental.openreward requires the `openreward` package. "
+            "`trl.experimental.openreward` requires the `openreward` package. "
             "Install with `pip install trl[openreward]`."
         ) from e
 
@@ -157,7 +157,7 @@ class _RolloutEnvironment:
         _tool_specs: list[Any] | None = None,
     ) -> None:
         if (name is None) == (base_url is None):
-            raise ValueError("Provide exactly one of: name, base_url.")
+            raise ValueError("Provide exactly one of: `name`, `base_url`.")
 
         # Reuse a pre-built client/env when the spec has already discovered
         # them (saves N HTTP calls at trainer init); otherwise build fresh.
@@ -266,7 +266,7 @@ class _RolloutEnvironment:
     def _call_ors_tool(self, tool_name: str, tool_input: dict[str, Any]) -> str:
         """Invoke a server-side tool and update episode state."""
         if self._session is None:
-            raise RuntimeError("Cannot call a tool before reset() opens a session.")
+            raise RuntimeError("Cannot call a tool before `reset()` opens a session.")
 
         try:
             out = self._session.call_tool(tool_name, tool_input)

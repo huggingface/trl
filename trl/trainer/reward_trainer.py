@@ -434,7 +434,7 @@ class RewardTrainer(_BaseTrainer):
         if args.eos_token is not None:
             if args.eos_token not in processing_class.get_vocab():
                 raise ValueError(
-                    f"The specified `eos_token` ('{args.eos_token}') is not found in the vocabulary of the given "
+                    f"The specified `eos_token` (`'{args.eos_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `eos_token` exists "
                     "in the vocabulary before using it as an EOS token."
                 )
@@ -607,7 +607,7 @@ class RewardTrainer(_BaseTrainer):
         pad_token = args.pad_token or processing_class.pad_token or processing_class.eos_token
         if pad_token not in processing_class.get_vocab():
             raise ValueError(
-                f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                 f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                 "in the vocabulary before using it as a padding token."
             )
@@ -820,6 +820,19 @@ class RewardTrainer(_BaseTrainer):
                 }
             else:
                 eval_dataset = self._prepare_dataset(eval_dataset, self.processing_class, self.args, "eval")
+            # Call `super().evaluate()` once per split ourselves instead of handing the whole dict to it: `Trainer.evaluate`
+            # would otherwise recurse into `self.evaluate` per split, re-entering this override on an already-prepared dataset.
+            if isinstance(eval_dataset, dict):
+                metrics = {}
+                for name, dataset in eval_dataset.items():
+                    metrics.update(
+                        super().evaluate(
+                            eval_dataset=dataset,
+                            ignore_keys=ignore_keys,
+                            metric_key_prefix=f"{metric_key_prefix}_{name}",
+                        )
+                    )
+                return metrics
         return super().evaluate(
             eval_dataset=eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix
         )
