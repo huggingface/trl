@@ -6137,6 +6137,18 @@ class TestSaveLoraAdapter(TrlTestCase):
 
         assert not os.path.exists(dest)
 
+    def test_does_not_ask_the_hub_whether_the_vocabulary_was_resized(self):
+        # PEFT's `save_embedding_layers="auto"` resolves itself by asking the Hub for the base model's `config.json`,
+        # and the trainer saves once per weight sync, so at the default cadence that is a round trip per step. TRL
+        # hands it adapter weights only, so the answer never changes what is written.
+        model, accelerator = self._model_and_env()
+        dest = os.path.join(self.tmp_dir, "trl-policy-v1")
+
+        with patch("peft.utils.save_and_load.check_file_exists_on_hf_hub", side_effect=AssertionError("Hub call")):
+            save_lora_adapter(model, accelerator, "default", dest)
+
+        assert os.path.isfile(os.path.join(dest, "adapter_model.safetensors"))
+
 
 class TestRolloutRequestModel(TrlTestCase):
     def _loop(self, lora_name):
