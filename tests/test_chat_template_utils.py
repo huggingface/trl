@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import functools
 import re
 import textwrap
 from pathlib import Path
@@ -147,6 +148,25 @@ def get_weather(zip_code: str, days: int, threshold: float, metric: bool, fields
         fields: The fields to report.
     """
     return "sunny"
+
+
+# The tiny models carry the full-size tokenizer of the model they stand for, and loading it is most of the time of a
+# test here. The tests of one tiny model run in a row on one worker (see `pytest_collection_modifyitems` in
+# conftest.py), so the last tokenizer or processor loaded is kept, and each test gets a shallow copy of it: the
+# attributes a test sets on its copy (chat template, response template) do not reach the next test.
+@functools.lru_cache(maxsize=1)
+def _from_pretrained(auto_class, model_name):
+    return auto_class.from_pretrained(model_name)
+
+
+def load_tokenizer(model_name):
+    return copy.copy(_from_pretrained(AutoTokenizer, model_name))
+
+
+def load_processor(model_name):
+    processor = copy.copy(_from_pretrained(AutoProcessor, model_name))
+    processor.tokenizer = copy.copy(processor.tokenizer)
+    return processor
 
 
 # GLM templates have no end-of-turn token: the training template closes the final assistant turn with the role marker
@@ -2682,10 +2702,10 @@ class TestGetTrainingChatTemplate:
         model_name, chat_template = model_name if isinstance(model_name, tuple) else (model_name, None)
         if "ForCausalLM" in model_name:
             self.is_vlm = False
-            processing_class = AutoTokenizer.from_pretrained(model_name)
+            processing_class = load_tokenizer(model_name)
         elif "ForConditionalGeneration" in model_name or "ForBlockDiffusion" in model_name:
             self.is_vlm = True
-            processing_class = AutoProcessor.from_pretrained(model_name)
+            processing_class = load_processor(model_name)
         if chat_template is not None:
             processing_class.chat_template = chat_template
 
@@ -3784,11 +3804,11 @@ class TestParseResponse:
         model_name, chat_template = model_name if isinstance(model_name, tuple) else (model_name, None)
         if "ForCausalLM" in model_name:
             self.is_vlm = False
-            processing_class = AutoTokenizer.from_pretrained(model_name)
+            processing_class = load_tokenizer(model_name)
             tokenizer = processing_class
         elif "ForConditionalGeneration" in model_name:
             self.is_vlm = True
-            processing_class = AutoProcessor.from_pretrained(model_name)
+            processing_class = load_processor(model_name)
             tokenizer = processing_class.tokenizer
 
         if chat_template is not None:

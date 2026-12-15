@@ -45,6 +45,21 @@ for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layer
     logging.getLogger(_logger_name).addFilter(_DropLoadReport())
 
 
+def pytest_collection_modifyitems(items):
+    # The chat template tests keep the last tokenizer they loaded (`_from_pretrained` in test_chat_template_utils.py).
+    # With `--dist loadgroup`, a group per tiny model sends the tests of one model to the same worker, in a row, so
+    # that the worker loads the tokenizer once for all of them.
+    for item in items:
+        if item.path.name != "test_chat_template_utils.py" or item.get_closest_marker("parametrize") is None:
+            continue
+        for value in item.callspec.params.values():
+            # A (model, chat template) pair stands for the same tiny model with another form of its chat template
+            model_name = value[0] if isinstance(value, tuple) else value
+            if isinstance(model_name, str) and model_name.startswith("trl-internal-testing/"):
+                item.add_marker(pytest.mark.xdist_group(model_name))
+                break
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     """Clear traceback frame locals after a failed test to release CUDA tensor references.
