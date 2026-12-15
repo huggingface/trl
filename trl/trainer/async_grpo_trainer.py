@@ -3289,8 +3289,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
                 "computes along each sample's path, so its selection would read across samples."
             )
+        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) < Version("5.27.1"):
+            raise ValueError(
+                f"Tree packing of {type(model).__name__}'s hybrid layers requires transformers>=5.27.1: before it, "
+                "Inkling 2's short convolutions and relative bias don't run through the module-level functions tree "
+                "packing patches, so they would read across samples."
+            )
         recurrent_types = layer_types - {"indexed_attention"}
-        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) >= Version("5.27.1"):
+        if layer_types == {"hybrid", "hybrid_sliding"}:
             if model.config.get_text_config().attention_dropout:
                 raise ValueError("Tree packing of Inkling 2 requires attention_dropout=0.")
             if not patch_tree_ops(model, "hybrid"):
@@ -3298,14 +3304,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "
                     "(Inkling 2's `causal_conv1d_fn`, `dynamic_causal_conv1d_fn` and `get_relative_distance`), so "
                     "they would read across samples."
-                )
-        elif layer_types == {"hybrid", "hybrid_sliding"}:
-            from ..kernels.tree_inkling2 import patch_tree_inkling2
-
-            if not patch_tree_inkling2(model):
-                raise ValueError(
-                    f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
-                    "hybrid layers tree packing routes along each sample's own path before transformers 5.27.1."
                 )
         elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
