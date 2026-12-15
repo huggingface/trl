@@ -380,7 +380,8 @@ def _csd_logps_chunk(hidden, weight, bias, logit_scale, softcap, target_ids, act
     logits = hidden.float() @ weight.float().t()
     if bias is not None:
         logits = logits + bias.float()
-    logits = logits * logit_scale
+    if logit_scale != 1.0:
+        logits = logits * logit_scale
     if softcap is not None:
         logits = softcap * torch.tanh(logits / softcap)
     logits = logits / temperature
@@ -451,20 +452,11 @@ def _chunked_csd_loss(
     divergence, teacher_entropy = csd_divergence(student_logps, teacher_logps, candidate_mask, beta)
     loss = (divergence * chunk_weights[anchor]).sum().float() * temperature**2
     with torch.no_grad():
-        stats = hidden.new_zeros(3 * num_teachers)
+        stats = divergence.new_zeros((num_teachers, 3))
         if teacher_id_idx is not None:
-            stats = torch.stack(
-                [
-                    value
-                    for idx in range(num_teachers)
-                    for value in (
-                        (teacher_id_idx[anchor] == idx).sum().float(),
-                        divergence[teacher_id_idx[anchor] == idx].sum(),
-                        teacher_entropy[teacher_id_idx[anchor] == idx].sum(),
-                    )
-                ]
-            )
-    return loss, divergence.detach().sum(), torch.cat(entropies)[anchor].sum(), teacher_entropy.sum(), stats
+            values = torch.stack((torch.ones_like(divergence), divergence, teacher_entropy), dim=1)
+            stats.index_add_(0, teacher_id_idx[anchor], values)
+    return loss, divergence.detach().sum(), torch.cat(entropies)[anchor].sum(), teacher_entropy.sum(), stats.flatten()
 
 
 class TokenBudgetBatcher(torch.utils.data.IterableDataset):

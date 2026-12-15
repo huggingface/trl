@@ -359,6 +359,8 @@ class CSDTargetBuilder:
             for ids, lps in zip(topk_ids, topk_logprobs, strict=True)
         ]
         for position, row in enumerate(rows):
+            if len(row) <= self.top_k:
+                continue
             # Match the reference's K-wide sparse rows: inserting a realized
             # label outside top-k replaces the lowest-ranked alternative
             # before mapping to common events, rather than widening support.

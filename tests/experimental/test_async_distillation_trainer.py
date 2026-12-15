@@ -2437,9 +2437,11 @@ def _csd_probability_reference(q, p, beta):
 
 
 class TestCSDLoss:
-    @pytest.mark.parametrize("beta", [0.0, 0.25, 0.5, 1.0])
+    @pytest.mark.parametrize(
+        "beta,logit_scale,softcap", [(0.0, 1.0, None), (0.25, 3.0, 0.1), (0.5, 1.0, None), (1.0, 0.5, None)]
+    )
     def test_mixed_tokenizers_packed_loss_and_gradients_match_dense_oracle(
-        self, csd_tiny_model, csd_mixed_teachers, beta
+        self, csd_tiny_model, csd_mixed_teachers, beta, logit_scale, softcap
     ):
         student, teachers, samples = csd_mixed_teachers
         model = copy.deepcopy(csd_tiny_model)
@@ -2452,7 +2454,10 @@ class TestCSDLoss:
         for sample in samples:
             tokens = torch.as_tensor(sample["input_ids"]).unsqueeze(0)
             hidden.append(model.base_model(input_ids=tokens).last_hidden_state[0, :-1])
-            dense_logps.append(model(tokens).logits[0, :-1].double().log_softmax(-1))
+            logits = model(tokens).logits[0, :-1].double() * logit_scale
+            if softcap is not None:
+                logits = softcap * torch.tanh(logits / softcap)
+            dense_logps.append(logits.log_softmax(-1))
         targets = torch.cat([torch.as_tensor(sample["teacher_topk_ids"][1:]) for sample in samples])
         teacher_events = torch.cat(
             [torch.as_tensor(sample["teacher_topk_logprobs"][1:]) for sample in samples]
@@ -2465,8 +2470,8 @@ class TestCSDLoss:
             torch.cat(hidden),
             model.get_output_embeddings().weight,
             None,
-            1.0,
-            None,
+            logit_scale,
+            softcap,
             targets,
             teacher_events,
             actual_ids,
@@ -2483,6 +2488,7 @@ class TestCSDLoss:
         actual_grads = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
         model.zero_grad()
         reference = dense_logps[0].new_zeros(())
+        expected_stats = reference.new_zeros((2, 3))
         count = 0
         for sample, student_logps in zip(samples, dense_logps, strict=True):
             teacher = teachers[sample["expert"]]
@@ -2514,7 +2520,12 @@ class TestCSDLoss:
                 q, p = torch.stack(q_events), torch.stack(p_events)
                 q = torch.cat([q, (1 - q.sum()).unsqueeze(0)])
                 p = torch.cat([p, (1 - p.sum()).unsqueeze(0)])
-                reference = reference + sample["csd_weights"][s1] * _csd_probability_reference(q, p, beta)
+                divergence = _csd_probability_reference(q, p, beta)
+                reference = reference + sample["csd_weights"][s1] * divergence
+                stats = expected_stats[sample["expert"]]
+                stats[0] += 1
+                stats[1] += divergence.detach()
+                stats[2] -= torch.special.xlogy(p, p).sum()
                 count += 1
         reference = reference / count
         reference.backward()
@@ -2524,7 +2535,7 @@ class TestCSDLoss:
             if name in actual_grads:
                 assert torch.isfinite(actual_grads[name]).all()
                 torch.testing.assert_close(actual_grads[name], param.grad, atol=2e-6, rtol=3e-4)
-        assert result[4][::3].tolist() == [2.0, 3.0]
+        torch.testing.assert_close(result[4].double(), expected_stats.flatten(), atol=2e-7, rtol=1e-4)
 
     @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
     def test_softmax_cancellation_at_and_near_matched_cross_tokenizer_events(self, beta):
