@@ -1634,12 +1634,27 @@ class TestAsyncDistillationTrainer(TrlTestCase):
 
         batch_a = {k: v.to(trainer.accelerator.device) for k, v in collator([[[prefix_a, target]]]).items()}
         batch_b = {k: v.to(trainer.accelerator.device) for k, v in collator([[[prefix_b, target]]]).items()}
+        batch_solo = {k: v.to(trainer.accelerator.device) for k, v in collator([[[target]]]).items()}
 
-        trainer.model.eval()
-        with torch.no_grad():
-            loss_a = trainer.compute_loss(trainer.model, batch_a)
-            loss_b = trainer.compute_loss(trainer.model, batch_b)
-        torch.testing.assert_close(loss_a, loss_b, rtol=0.0, atol=0.0)
+        # Run in train() mode with backward so fused training-only paths (e.g. Mamba2 `mamba2_split_conv1d_scan_combined`)
+        # and backward kernels are exercised as well as forward.
+        trainer.model.train()
+        losses, grads = [], []
+        for batch in (batch_a, batch_b, batch_solo):
+            trainer.model.zero_grad()
+            loss = trainer.compute_loss(trainer.model, batch)
+            loss.backward()
+            losses.append(loss.detach().clone())
+            grads.append(
+                {n: p.grad.detach().clone() for n, p in trainer.model.named_parameters() if p.grad is not None}
+            )
+
+        torch.testing.assert_close(losses[0], losses[1], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(losses[0], losses[2], rtol=1e-4, atol=1e-5)
+        assert grads[0].keys() == grads[1].keys() == grads[2].keys()
+        for name in grads[0]:
+            torch.testing.assert_close(grads[0][name], grads[1][name], rtol=1e-3, atol=1e-4)
+            torch.testing.assert_close(grads[0][name], grads[2][name], rtol=1e-3, atol=1e-4)
 
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):
