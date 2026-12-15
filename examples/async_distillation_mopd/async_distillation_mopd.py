@@ -74,7 +74,7 @@ def main() -> None:
     parser.add_argument("--teacher-model-prefix", default="BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B")
     parser.add_argument("--distillation-method", choices=("token", "csd"), default="token")
     parser.add_argument("--teacher-top-k", type=int)
-    parser.add_argument("--beta", type=float)
+    parser.add_argument("--beta", help="Shared coefficient or JSON object keyed by teacher ID.")
     parser.add_argument("--max-steps", type=int, default=90)
     parser.add_argument("--max-completion-length", type=int, default=16384)
     parser.add_argument("--output-dir", default="async_distillation_mopd")

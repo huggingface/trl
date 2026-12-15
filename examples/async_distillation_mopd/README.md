@@ -113,6 +113,8 @@ config = AsyncDistillationConfig(
 )
 ```
 
+To mix objectives in either mode, pass `--beta '{"math":1.0,"code":0.0,"if":0.5}'` to the launcher or training script. This example uses reverse KL for math, forward KL for code and symmetric JSD for instruction following. For token mode, also set `--teacher-top-k 64` to give forward KL more candidates.
+
 CSD uses NeMo's symmetric JSD by default in this example. Pass `--beta 1.0` to compare reverse KL on the common events plus REST. Unlike token mode, CSD retains its selected support at every beta; `teacher_top_k=1` reduces it to the observed event versus REST. Finite top-k is an approximation to dense CSD. The bidirectional sub-token tables are built once per teacher/student pair in the CPU rollout worker and require fast BPE tokenizers with ByteLevel decoders. Generated student token IDs are preserved, including noncanonical segmentations.
 
 The KD loss is normalized by the optimizer step's global valid chunk count, with mismatch chunks weighted by `csd_mismatch_weight` and the temperature-squared factor. No CE self-training term is added to student-generated answers. This adapts NeMo's KD term to the async on-policy setting; its off-policy controller and dynamic KD/CE scaling are not used. Near matched distributions, the event divergence uses paired log-ratios and `expm1` to mitigate [softmax cancellation](https://jonbarron.info/softmaxfix/#sec:bug2); precision already lost in teacher HTTP scores cannot be recovered.

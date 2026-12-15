@@ -159,7 +159,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--teacher-model-prefix", default=MODEL_PREFIX)
     p.add_argument("--distillation-method", choices=("token", "csd"), default="token")
     p.add_argument("--teacher-top-k", type=int)
-    p.add_argument("--beta", type=float)
+    p.add_argument("--beta", help="Shared coefficient or JSON object keyed by teacher ID.")
     p.add_argument("--run-name")
     p.add_argument("--trackio-space-id")
     p.add_argument("--max-steps", type=int, default=90)
@@ -241,7 +241,7 @@ def main() -> None:
     ]  # fmt: skip
     train_cmd.extend(["--teacher-top-k", str(args.teacher_top_k)])
     if args.beta is not None:
-        train_cmd.extend(["--beta", str(args.beta)])
+        train_cmd.extend(["--beta", args.beta])
     if args.max_concurrent_rollouts is not None:
         train_cmd.extend(["--max-concurrent-rollouts", str(args.max_concurrent_rollouts)])
     if args.run_name is not None:

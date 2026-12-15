@@ -26,6 +26,8 @@ MOPD is not part of the [2306.13649](https://huggingface.co/papers/2306.13649) p
 > [!WARNING]
 > With the default `distillation_method="token"`, every teacher must share the student's tokenizer. Completions travel to the teachers as raw token IDs, and teacher candidate IDs index the student's vocabulary directly. Use `distillation_method="csd"` and explicit `teacher_tokenizers` for teachers with different vocabularies.
 
+A scalar `beta` applies to every teacher. To choose a divergence per teacher, pass a mapping with exactly the keys in `teacher_server_urls`. For example, `beta={"math": 1.0, "code": 0.0}` uses reverse KL for math and forward KL for code. Both modes normalize the combined loss across the step, so each valid token (token mode) or aligned chunk (CSD) contributes to the same denominator. Changing `beta` does not change how often a teacher is sampled.
+
 ### Cross-tokenizer MOPD with CSD
 
 Common-Support Distillation ([NeMo reference implementation](https://github.com/NVIDIA-NeMo/RL/pull/4680)) retains domain routing while comparing events that both tokenizers express. TRL adapts NeMo’s [token mapping](https://github.com/NVIDIA-NeMo/RL/blob/83248b4789cc6361bc602abe9b13f509f5d7767f/tools/csd/build_subtoks_table.py) and [CSD loss](https://github.com/NVIDIA-NeMo/RL/blob/83248b4789cc6361bc602abe9b13f509f5d7767f/nemo_rl/algorithms/loss/csd.py) to asynchronous HTTP scoring. Each optimizer step normalizes the weighted loss by the number of aligned chunks across all ranks and micro-batches.

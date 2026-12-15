@@ -119,13 +119,14 @@ class AsyncDistillationConfig(_BaseConfig):
         csd_mismatch_weight (`float`, *optional*, defaults to `5.0`):
             Relative weight of a chunk spanning multiple tokens on either side, following NeMo CSD's
             `csd_mismatch_loss_beta`. Only used with `distillation_method="csd"`.
-        beta (`float`, *optional*, defaults to `0.0`):
-            Interpolation coefficient for the generalized Jensen-Shannon Divergence. `0.0` is forward KL
-            (mean-seeking), `1.0` is reverse KL (mode-seeking), and values in between interpolate, following the same
-            generalized-JSD formulation [`DistillationTrainer`] computes internally. In token mode, forward KL uses the
-            full reported support, reverse KL uses the realized token, and intermediate values use the teacher's top
-            token and the realized token. CSD uses the selected common events and the remaining probability mass (REST)
-            at every `beta`.
+        beta (`float` or `dict[str, float]`, *optional*, defaults to `0.0`):
+            Pass one value for all teachers or a mapping with the same keys as `teacher_server_urls`. Interpolation
+            coefficient for the generalized Jensen-Shannon Divergence. `0.0` is forward KL (mean-seeking), `1.0` is
+            reverse KL (mode-seeking), and values in between interpolate, following the same generalized-JSD
+            formulation [`DistillationTrainer`] computes internally. In token mode, forward KL uses the full reported
+            support, reverse KL uses the realized token, and intermediate values use the teacher's top token and the
+            realized token. CSD uses the selected common events and the remaining probability mass (REST) at every
+            `beta`.
         teacher_temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature of the divergence, applied to *both* sides: sent to the teacher so vLLM computes its
             logprobs at this temperature server-side (exact, not a client-side rescaling), and applied to the student's
@@ -193,6 +194,7 @@ class AsyncDistillationConfig(_BaseConfig):
         "model_init_kwargs",
         "teacher_server_urls",
         "teacher_tokenizers",
+        "beta",
         "chat_template_kwargs",
     ]
 
@@ -332,10 +334,10 @@ class AsyncDistillationConfig(_BaseConfig):
     )
 
     # Parameters that control the distillation loss
-    beta: float = field(
+    beta: float | str | dict[str, float] = field(
         default=0.0,
         metadata={
-            "help": "Interpolation coefficient for the generalized JSD. In token mode, forward KL (0.0) uses "
+            "help": "One generalized JSD coefficient or a mapping by teacher ID. In token mode, forward KL (0.0) uses "
             "the full reported support, reverse KL (1.0) uses the realized token, and intermediate values use "
             "the teacher's top token and the realized token. CSD uses the same common support at every beta."
         },
@@ -419,7 +421,10 @@ class AsyncDistillationConfig(_BaseConfig):
     def __post_init__(self):
         super().__post_init__()
 
-        if self.beta < 0.0 or self.beta > 1.0:
+        if isinstance(self.beta, str):
+            self.beta = float(self.beta)
+        betas = self.beta.values() if isinstance(self.beta, dict) else [self.beta]
+        if any(not 0.0 <= beta <= 1.0 for beta in betas):
             raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
 
         if self.parallelism_config is not None and (
@@ -437,6 +442,9 @@ class AsyncDistillationConfig(_BaseConfig):
             self.teacher_server_urls = {"default": "http://localhost:8001"}
         if not self.teacher_server_urls:
             raise ValueError("`teacher_server_urls` must have at least one entry.")
+
+        if isinstance(self.beta, dict) and self.beta.keys() != self.teacher_server_urls.keys():
+            raise ValueError("`beta` must have exactly the same keys as `teacher_server_urls`.")
 
         if self.distillation_method not in ("token", "csd"):
             raise ValueError("`distillation_method` must be `'token'` or `'csd'`.")
