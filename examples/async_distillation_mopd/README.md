@@ -51,7 +51,7 @@ The `vllm serve` commands to run it on your own GPUs are in the script's docstri
 
 ## 4. Watch the token imbalance
 
-The trainer logs two metrics per teacher: `teacher/<id>/token_frac`, the share of each step's tokens that went to it, and `teacher/<id>/jsd`, how far the student is from it. Keep an eye on `teacher/<id>/token_frac`. The loss is averaged over tokens, so each domain counts in proportion to the tokens it produces. Math and code answers run to thousands of tokens, instruction-following ones to a few hundred, so with 20% of the prompts instruction following got 1 to 3% of the tokens, and the student barely moved toward that teacher:
+Two useful metrics in token mode are `teacher/<id>/token_frac`, the share of each step's tokens that went to it, and `teacher/<id>/jsd`, how far the student is from it. Keep an eye on `teacher/<id>/token_frac`. The loss is averaged over tokens, so each domain counts in proportion to the tokens it produces. Math and code answers run to thousands of tokens, instruction-following ones to a few hundred, so with 20% of the prompts instruction following got 1 to 3% of the tokens, and the student barely moved toward that teacher:
 
 ![Per-teacher token share and divergence](https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/trl/mopd-per-teacher-metrics.png)
 
@@ -113,10 +113,22 @@ config = AsyncDistillationConfig(
 )
 ```
 
-To mix objectives in either mode, pass `--beta '{"math":1.0,"code":0.0,"if":0.5}'` to the launcher or training script. This example uses reverse KL for math, forward KL for code and symmetric JSD for instruction following. For token mode, also set `--teacher-top-k 64` to give forward KL more candidates.
-
 CSD uses NeMo's symmetric JSD by default in this example. Pass `--beta 1.0` to compare reverse KL on the common events plus REST. Unlike token mode, CSD retains its selected support at every beta; `teacher_top_k=1` reduces it to the observed event versus REST. Finite top-k is an approximation to dense CSD. The bidirectional sub-token tables are built once per teacher/student pair in the CPU rollout worker and require fast BPE tokenizers with ByteLevel decoders. Generated student token IDs are preserved, including noncanonical segmentations.
 
 The KD loss is normalized by the optimizer step's global valid chunk count, with mismatch chunks weighted by `csd_mismatch_weight` and the temperature-squared factor. No CE self-training term is added to student-generated answers. This adapts NeMo's KD term to the async on-policy setting; its off-policy controller and dynamic KD/CE scaling are not used. Near matched distributions, the event divergence uses paired log-ratios and `expm1` to mitigate [softmax cancellation](https://jonbarron.info/softmaxfix/#sec:bug2); precision already lost in teacher HTTP scores cannot be recovered.
 
 Watch `teacher/<id>/chunk_frac` alongside `teacher/<id>/token_frac`, `teacher/<id>/jsd`, and `csd/alignment_coverage`. Chunk share controls the loss weighting in CSD, so token share alone no longer explains each domain's contribution. This changes the objective and the student's starting checkpoint: evaluate the starting Qwen model and its distilled checkpoint with the same evaluation protocol before drawing comparisons with the SmolLM3 results above. The command is an experimental recipe, not a claim of reproduced benchmark gains.
+
+## 8. Choose a loss per teacher
+
+The example defaults to reverse KL in token mode (`--beta 1.0`) and symmetric JSD in CSD mode (`--beta 0.5`). A single value applies to all three experts. To try different losses, add this argument to the launcher or training script in either mode:
+
+```sh
+--beta '{"math":1.0,"code":0.0,"if":0.5}'
+```
+
+In Python, replace the scalar in the config above with `beta={"math": 1.0, "code": 0.0, "if": 0.5}`. Include every teacher ID exactly once. This example tests reverse KL for math, forward KL for code and symmetric JSD for instruction following. The prompt mix stays at 40/40/20.
+
+In token mode, the example requests only one top candidate by default. To give forward KL more candidates, set `--teacher-top-k 64` and make sure each teacher server allows that many logprobs. The launcher sets the server limit for you. CSD already requests 64 and uses the same common events plus REST for all three objectives.
+
+Track `teacher/math/jsd`, `teacher/code/jsd` and `teacher/if/jsd` separately. Each metric reports the selected divergence, so their absolute values are on different scales. Compare against a shared-`beta` run with the same prompt mix and generation budget using held-out scores for each domain.

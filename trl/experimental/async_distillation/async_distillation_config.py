@@ -120,9 +120,10 @@ class AsyncDistillationConfig(_BaseConfig):
             Relative weight of a chunk spanning multiple tokens on either side, following NeMo CSD's
             `csd_mismatch_loss_beta`. Only used with `distillation_method="csd"`.
         beta (`float` or `dict[str, float]`, *optional*, defaults to `0.0`):
-            Pass one value for all teachers or a mapping with the same keys as `teacher_server_urls`. Interpolation
-            coefficient for the generalized Jensen-Shannon Divergence. `0.0` is forward KL (mean-seeking), `1.0` is
-            reverse KL (mode-seeking), and values in between interpolate, following the same generalized-JSD
+            Pass one coefficient for all teachers or a mapping with exactly the keys in `teacher_server_urls`. For
+            example, `beta={"math": 1.0, "code": 0.0}` selects reverse KL for math and forward KL for code. The
+            coefficient controls the divergence, not the sampling frequency. `0.0` is forward KL (mean-seeking), `1.0`
+            is reverse KL (mode-seeking), and values in between interpolate, following the same generalized-JSD
             formulation [`DistillationTrainer`] computes internally. In token mode, forward KL uses the full reported
             support, reverse KL uses the realized token, and intermediate values use the teacher's top token and the
             realized token. CSD uses the selected common events and the remaining probability mass (REST) at every

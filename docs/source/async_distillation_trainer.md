@@ -26,7 +26,17 @@ MOPD is not part of the [2306.13649](https://huggingface.co/papers/2306.13649) p
 > [!WARNING]
 > With the default `distillation_method="token"`, every teacher must share the student's tokenizer. Completions travel to the teachers as raw token IDs, and teacher candidate IDs index the student's vocabulary directly. Use `distillation_method="csd"` and explicit `teacher_tokenizers` for teachers with different vocabularies.
 
-A scalar `beta` applies to every teacher. To choose a divergence per teacher, pass a mapping with exactly the keys in `teacher_server_urls`. For example, `beta={"math": 1.0, "code": 0.0}` uses reverse KL for math and forward KL for code. Both modes normalize the combined loss across the step, so each valid token (token mode) or aligned chunk (CSD) contributes to the same denominator. Changing `beta` does not change how often a teacher is sampled.
+### Choose a divergence per teacher
+
+A scalar `beta` applies to every teacher. To mix objectives in a packed batch, pass a dictionary with exactly the keys in `teacher_server_urls`. The row's `teacher_id` selects both the scoring server and the divergence. For example, `beta={"math": 1.0, "code": 0.0}` uses reverse KL for math and forward KL for code.
+
+| `beta` | Divergence | Candidates in token mode |
+| --- | --- | --- |
+| `0.0` (trainer default) | Forward KL, teacher to student | All reported candidates |
+| Between `0.0` and `1.0` | Generalized Jensen–Shannon divergence, symmetric at `0.5` | Teacher's top token and the sampled token, deduplicated |
+| `1.0` | Reverse KL, student to teacher | Sampled token only |
+
+In CSD, every divergence uses the same aligned events plus REST. In both modes, the trainer sums the losses across teachers before dividing by the step's total completion token count (token mode) or aligned chunk count (CSD). To change how often an expert scores a prompt, adjust the dataset mix. `beta` only selects the objective.
 
 ### Cross-tokenizer MOPD with CSD
 
@@ -42,7 +52,7 @@ args = AsyncDistillationConfig(
         "math": "BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Math",
         "code": "BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Code",
     },
-    beta=0.5,
+    beta={"math": 1.0, "code": 0.0},
     teacher_top_k=64,
     csd_mismatch_weight=5.0,
 )
@@ -305,16 +315,17 @@ One micro-batch is `world_size` rows (remember packing flattens into 1 sequence)
 
 ### The divergence
 
-What the objective itself measures, averaged over the trained tokens of the window. These are the numbers to watch for learning, as opposed to for throughput.
+The trainer keeps the metric name `jsd` for all divergences, including forward and reverse KL. With mixed objectives, compare each teacher's trend over time. KL and JSD have different scales, so the blended `jsd` can change just because the domain mix changed.
 
 | metric                          | meaning                                                                                                                                                              |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `jsd`                           | the generalized JSD the loss minimizes, at the configured `beta`. Falling means the student's distribution is converging on the teacher's                             |
+| `jsd` | Mean divergence across scored tokens or aligned CSD chunks, before CSD mismatch weighting and temperature scaling. |
 | `entropy`                       | the student's own predictive entropy. A collapse here with a falling `jsd` is the student narrowing rather than learning                                             |
 | `teacher_entropy`               | the teacher's entropy over the candidates it reported. Bounded below the true value, since only `teacher_top_k` candidates cross the wire                             |
-| `teacher/<id>/jsd`              | MOPD only: `jsd` restricted to the tokens that teacher scored. Teachers in different domains can diverge at very different rates, which the blended `jsd` conflates  |
+| `teacher/<id>/jsd` | Mean divergence for this teacher, using its own `beta`. In the example above, `teacher/math/jsd` reports reverse KL and `teacher/code/jsd` reports forward KL. |
 | `teacher/<id>/entropy`          | MOPD only: the same breakdown of `teacher_entropy`                                                                                                                  |
-| `teacher/<id>/token_frac`       | MOPD only: the share of scored tokens that teacher took. Routing skew is otherwise invisible: a teacher starved of rows still reports a healthy `teacher/<id>/jsd`   |
+| `teacher/<id>/token_frac` | Share of scored tokens in token mode or of completion tokens in CSD. |
+| `teacher/<id>/chunk_frac` | CSD only. Share of aligned chunks before mismatch weighting. |
 | `aux_loss` | the MoE router's load-balancing loss per micro-batch, averaged over ranks, logged when the model returns router logits and `router_aux_loss_coef` isn't 0. Unlike the rows above, it isn't a per-token average |
 
 There is no per-teacher `entropy`: the student's entropy is a property of its own policy, not of which teacher scored the sample, so the blended metric already covers it.
