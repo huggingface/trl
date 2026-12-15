@@ -367,7 +367,7 @@ class TestAddResponseSchema:
         ],
     )
     def test_add_response_schema(self, tokenizer_name):
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         tokenizer = add_response_schema(tokenizer)
         messages = [
             {"role": "user", "content": "What is 3*4?"},
@@ -450,7 +450,7 @@ class TestAddResponseSchema:
     )
     def test_add_response_schema_template_revision(self, tokenizer_name, chat_template):
         # Same tiny model, with the chat template of a later Hub revision
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
         tool_calls = [
@@ -483,7 +483,7 @@ class TestAddResponseSchema:
     )
     def test_add_response_schema_qwen3_xml_tool_calls(self, tokenizer_name, chat_template):
         # Without the tools' schema, XML argument values parse back as strings, so the arguments here are strings
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         if chat_template is not None:  # Qwen3 release without a tiny model of its own
             tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
@@ -668,7 +668,7 @@ class TestAddResponseSchema:
     def test_add_response_schema_glm_think_prefill(self, tokenizer_name, chat_template, completion, expected):
         # Later GLM generation prompts end with `<think>`, which rendered turns without reasoning lack, so the
         # completion can't be sliced off a rendered conversation.
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         if chat_template is not None:  # GLM release without a tiny model of its own
             tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
@@ -890,7 +890,7 @@ class TestAddResponseSchema:
     def test_add_response_schema_deepseekv3_without_think_prefill(self, tokenizer_name, completion, expected):
         # The prompt ends with `<｜Assistant｜>`, so the model opens the reasoning block itself
         tokenizer_name, chat_template = tokenizer_name if isinstance(tokenizer_name, tuple) else (tokenizer_name, None)
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         if chat_template is not None:  # DeepSeek-V3-0324 has no tiny model of its own
             tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
@@ -1085,7 +1085,7 @@ class TestAddResponseSchema:
         # For VLM processors, `add_response_schema` must set the template/schema on the inner tokenizer, since
         # `parse_response` is a tokenizer method that reads `self.response_template` / `self.response_schema` from the
         # tokenizer instance. Which attribute is set depends on the installed transformers version.
-        processor = AutoProcessor.from_pretrained(processor_name)
+        processor = load_processor(processor_name)
         processor = add_response_schema(processor)
         if _SUPPORTS_RESPONSE_TEMPLATE:
             assert processor.tokenizer.response_template is not None
@@ -1137,7 +1137,7 @@ class TestAddResponseSchema:
     @require_vision
     def test_add_response_schema_vlm_template_revision(self, processor_name, chat_template):
         # Same tiny model, with the chat template of another Hub revision
-        processor = AutoProcessor.from_pretrained(processor_name)
+        processor = load_processor(processor_name)
         processor.chat_template = chat_template
         processor = add_response_schema(processor)
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
@@ -1219,9 +1219,9 @@ class TestAddResponseSchemaTrainingTemplate:
     def test_add_response_schema_training_template(self, name):
         # The training variant renders a generated turn like the original, so it gets the same parser, or fails the
         # same way when the original isn't parsed
-        original = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
+        original = load_tokenizer("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
         original.chat_template = (_CHAT_TEMPLATES_DIR / f"{name}.jinja").read_text(encoding="utf-8")
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
+        tokenizer = load_tokenizer("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
         tokenizer.chat_template = (_CHAT_TEMPLATES_DIR / f"{name}_training.jinja").read_text(encoding="utf-8")
         try:
             original = add_response_schema(original)
@@ -1503,7 +1503,7 @@ class TestSupportsToolCalling:
         ],
     )
     def test_supports_tool_calling(self, model_id):
-        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        tokenizer = load_tokenizer(model_id)
         assert supports_tool_calling(tokenizer) is True
 
     @pytest.mark.parametrize(
@@ -1598,7 +1598,7 @@ class TestSupportsToolCalling:
     def test_does_not_support_tool_calling(self, model_id):
         # A (model, chat template) pair stands for the same tiny model with the chat template of another Hub revision
         model_id, chat_template = model_id if isinstance(model_id, tuple) else (model_id, None)
-        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        tokenizer = load_tokenizer(model_id)
         if chat_template is not None:
             tokenizer.chat_template = chat_template
         assert supports_tool_calling(tokenizer) is False
@@ -1895,7 +1895,7 @@ class TestGetChatTemplateEndOfTurnTokenId:
         ],
     )
     def test_end_of_turn_token(self, model_id, expected_token):
-        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        tokenizer = load_tokenizer(model_id)
         assert get_chat_template_end_of_turn_token_id(tokenizer) == tokenizer.convert_tokens_to_ids(expected_token)
 
     def test_final_turn_not_closed(self):
@@ -3240,7 +3240,7 @@ class TestDeepseekTrainingChatTemplates:
         # The prompt already ends with `<｜Assistant｜>`, or with `<｜tool▁outputs▁end｜>` after tool outputs, so the
         # model never generates them and they must stay out of the assistant mask
         tokenizer_name, chat_template = tokenizer_name if isinstance(tokenizer_name, tuple) else (tokenizer_name, None)
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         if chat_template is not None:
             tokenizer.chat_template = chat_template
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": '{"a": 3, "b": 4}'}}]
@@ -3434,7 +3434,7 @@ class TestGlm4MoeTrainingChatTemplate:
     def test_later_templates_assistant_masks_tool_call_without_content(self, tokenizer_name, chat_template):
         # Same as above for the later GLM templates, whose generation prompt pre-fills `<think>`: the trained turn
         # starts after it, and the tool-call turn is closed by `<|observation|>`
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         if chat_template is not None:
             tokenizer.chat_template = chat_template
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
@@ -3495,7 +3495,7 @@ class TestGlm4MoeTrainingChatTemplate:
     def test_assistant_masks_reasoning_with_thinking_disabled(self, tokenizer_name, chat_template):
         # With thinking off, the generation prompt already ends after `</think>`, so the model never generates the
         # thinking block: it stays out of the trained tokens even when the turn has reasoning
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        tokenizer = load_tokenizer(tokenizer_name)
         if chat_template is not None:
             tokenizer.chat_template = chat_template
         messages = [
