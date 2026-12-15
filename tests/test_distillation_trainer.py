@@ -2909,19 +2909,11 @@ class TestDistillationTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
                 id="minicpm-v4.7",
-                marks=[
-                    pytest.mark.skipif(
-                        Version(transformers.__version__) < Version("5.18.0"),
-                        reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
-                    ),
-                    pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.23.0"),
-                        raises=IndexError,
-                        reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`, fixed in "
-                        "huggingface/transformers#49089",
-                        strict=True,
-                    ),
-                ],
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`, fixed in "
+                    "huggingface/transformers#49089",
+                ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
