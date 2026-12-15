@@ -111,7 +111,19 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
+                id="minicpm5",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    raises=ValueError,
+                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
+                    "`generate` rejects for this model",
+                    strict=True,
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
@@ -862,6 +874,48 @@ class TestRLOOTrainer(TrlTestCase):
             )
 
     @require_peft
+    def test_peft_ref_adapter_is_skipped_for_a_fresh_adapter(self):
+        # A freshly initialized adapter computes `base + 0`, so the base model serves as the reference and no frozen
+        # copy of the adapter is built.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        model = get_peft_model(model, LoraConfig())
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
+        )
+
+        trainer = RLOOTrainer(model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset)
+
+        assert "ref" not in trainer.model.peft_config
+
+    @require_peft
+    def test_peft_ref_adapter_is_added_for_a_pissa_adapter(self):
+        # PiSSA moves the top singular directions of the base weights into the adapter, so the base model is no longer
+        # the initial model and a frozen copy of the adapter serves as the reference. Adding that copy must leave the
+        # trained model unchanged. `r=2`, below the rank of the tiny model's layers, so that PiSSA splits them.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        with torch.no_grad():
+            expected_logits = model(input_ids).logits
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
+        )
+
+        trainer = RLOOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(r=2, init_lora_weights="pissa"),
+        )
+
+        assert "ref" in trainer.model.peft_config
+        with torch.no_grad():
+            logits = trainer.model(input_ids.to(trainer.model.device)).logits
+        torch.testing.assert_close(logits.cpu(), expected_logits)
+
+    @require_peft
     def test_train_peft_model(self):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
@@ -909,7 +963,11 @@ class TestRLOOTrainer(TrlTestCase):
         # "ref" adapter could be created and the reference log probs were computed with adapters disabled instead.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM", dtype="float32")
         base_param_names = [f"base_model.model.{n}" for n, _ in model.named_parameters()]
-        lora_config = LoraConfig(target_parameters=["mlp.experts.down_proj", "mlp.experts.gate_up_proj"])
+        # `init_lora_weights=False` so the adapter is not zero-initialized: a fresh one makes the base model the
+        # reference (see is_adapter_zero_initialized), and this test is about creating a second adapter.
+        lora_config = LoraConfig(
+            target_parameters=["mlp.experts.down_proj", "mlp.experts.gate_up_proj"], init_lora_weights=False
+        )
         model = get_peft_model(model, lora_config)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
@@ -1523,6 +1581,21 @@ class TestRLOOTrainer(TrlTestCase):
                 peft_config=peft_config,
             )
 
+    @require_vllm
+    @require_torch_accelerator
+    def test_vllm_colocate_and_quantized_checkpoint_raises(self):
+        # The trainer loads the MXFP4 checkpoint dequantized, but vLLM would build a quantized engine from it, which the
+        # unquantized weights of the sync can't load
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="colocate")
+        with pytest.raises(ValueError, match="quantized engine"):
+            RLOOTrainer(
+                model="trl-internal-testing/tiny-GptOssForCausalLM",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+            )
+
     @require_peft
     @require_vllm
     @require_torch_accelerator
@@ -1926,7 +1999,7 @@ class TestRLOOTrainer(TrlTestCase):
         with caplog.at_level("WARNING", logger="trl.trainer.rloo_trainer"):
             trainer.train()
 
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in caplog.text
 
     def test_train_num_generations_larger_than_batch_size(self):
@@ -2396,7 +2469,10 @@ class TestRLOOTrainerVLM(TrlTestCase):
     @pytest.mark.parametrize(
         "model_id",
         [
-            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                id="gemma3",
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
                 id="gemma4",
@@ -2451,16 +2527,18 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
                 id="mistral3",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param(
                 "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
                 id="mistral-large4",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
@@ -2509,6 +2587,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
