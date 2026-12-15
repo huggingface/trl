@@ -1662,15 +1662,11 @@ dataset = dataset.map(add_margin)
 
 ## Online Direct Preference Optimization
 
-Papers relating to the [`experimental.online_dpo.OnlineDPOTrainer`]
-
 ### Direct Language Model Alignment from Online AI Feedback
 
 **📜 Paper**: https://huggingface.co/papers/2402.04792
 
-Online DPO improves direct alignment from preferences methods by providing real-time feedback from a model, outperforming both DPO and PPO methods.
-
-To use Online DPO, you can use the [`experimental.online_dpo.OnlineDPOTrainer`].
+Online DPO improves direct alignment from preferences methods by providing real-time feedback from a model, outperforming both DPO and PPO methods. TRL shipped an implementation as `OnlineDPOTrainer` up to v1.20; it is no longer part of the library and remains available in the git history.
 
 ### Exploratory Preference Optimization: Harnessing Implicit Q*-Approximation for Sample-Efficient RLHF
 

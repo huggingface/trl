@@ -55,7 +55,6 @@ Below is an overview of TRL trainers, organized by maturity and method type.
 #### Online methods
 
 - [`GMPOTrainer`](gmpo)
-- [`OnlineDPOTrainer`](online_dpo_trainer)
 
 </div>
 <div style="flex: 1; min-width: 0;">
