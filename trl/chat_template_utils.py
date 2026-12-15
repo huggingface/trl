@@ -619,6 +619,37 @@ nemotron_3_template = {
     },
 }
 
+# OLMo 3 Instruct renders the argument values with `tojson`, so a string runs up to the first unescaped `"`
+_OLMO3_STR = r'"(?:[^"\\]|\\.)*"'
+_OLMO3_ATOM = rf"[^\[\]{{}}\"]|{_OLMO3_STR}"
+_OLMO3_NESTED = _OLMO3_ATOM
+for _ in range(3):
+    _OLMO3_NESTED = rf"{_OLMO3_ATOM}|[\[{{](?:{_OLMO3_NESTED})*[\]}}]"
+_OLMO3_ARG_VALUE = rf"{_OLMO3_STR}|[\[{{](?:{_OLMO3_NESTED})*[\]}}]|[^,)]*"
+
+olmo3_template = {
+    # One Python-style call per line in `<function_calls>`: `multiply(a=3, b=4)\nget_weather(city="Paris")`
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "tool_calls": {
+            "open_pattern": r"(?:<function_calls>\s*|(?<=\))\s*\n\s*)(?P<name>[\w.-]+)\(",
+            "close_pattern": r"\)(?:\s*</function_calls>\s*|(?=\s*\n\s*[\w.-]+\())",
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": rf"(?P<key>\w+)=(?P<value>{_OLMO3_ARG_VALUE})",
+                "value_parser": {"name": "json"},
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"(?:<\|im_end\|>|<\|endoftext\|>)\s*|$",
+            "content": "text",
+        },
+    },
+}
+
 # Gemma 4 frames each field with its own sentinels (`<|channel>thought\n...<channel|>`, one
 # `<|tool_call>call:<name>{...}<tool_call|>` block per call, content up to `<turn|>`/`<|tool_response>`/`<eos>`). Tool
 # arguments are JSON with unquoted keys and `<|"|>`-delimited strings, hence the `json` parser config. Mirrors the
@@ -840,11 +871,15 @@ llama3_2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2.jinja").read_text(enco
 
 llava_next_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next.jinja").read_text(encoding="utf-8")
 
+minicpmv4_7_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7.jinja").read_text(encoding="utf-8")
+
 mistral_chat_template = (_CHAT_TEMPLATES_DIR / "mistral.jinja").read_text(encoding="utf-8")
 
 mistral_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v2.jinja").read_text(encoding="utf-8")
 
 mistral_v3_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3.jinja").read_text(encoding="utf-8")
+
+mistral_7b_v0_3_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_7b_v0_3.jinja").read_text(encoding="utf-8")
 
 mistral_large_4_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4.jinja").read_text(encoding="utf-8")
 
@@ -1135,6 +1170,17 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_v3_template
+    elif chat_template in [
+        olmo3_instruct_chat_template,
+        olmo3_instruct_training_chat_template,
+        olmo3_instruct_v2_chat_template,
+        olmo3_instruct_v2_training_chat_template,
+        olmo3_instruct_v3_chat_template,
+        olmo3_instruct_v3_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, olmo3_template
     elif chat_template in [
         gemma4_chat_template,
         gemma4_v2_chat_template,
@@ -1539,9 +1585,15 @@ llama3_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2_training.jinj
 
 llava_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next_training.jinja").read_text(encoding="utf-8")
 
+minicpmv4_7_training_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7_training.jinja").read_text(encoding="utf-8")
+
 mistral_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_training.jinja").read_text(encoding="utf-8")
 
 mistral_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3_training.jinja").read_text(encoding="utf-8")
+
+mistral_7b_v0_3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_7b_v0_3_training.jinja").read_text(
+    encoding="utf-8"
+)
 
 mistral_large_4_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4_training.jinja").read_text(
     encoding="utf-8"
@@ -1744,7 +1796,7 @@ def get_training_chat_template(
         )
         processing_class = tokenizer
     if processing_class is None:
-        raise TypeError("get_training_chat_template() missing required argument: 'processing_class'")
+        raise TypeError("`get_training_chat_template()` missing required argument: `processing_class`")
 
     # A chat template shipped as named variants loads as a dict, whose `default` variant is the one stored here
     chat_template = processing_class.chat_template
@@ -1902,11 +1954,17 @@ def get_training_chat_template(
     if chat_template == llava_next_chat_template:
         return llava_next_training_chat_template
 
+    if chat_template == minicpmv4_7_chat_template:
+        return minicpmv4_7_training_chat_template
+
     if chat_template == mistral_chat_template:
         return mistral_training_chat_template
 
     if chat_template == mistral_v3_chat_template:
         return mistral_v3_training_chat_template
+
+    if chat_template == mistral_7b_v0_3_chat_template:
+        return mistral_7b_v0_3_training_chat_template
 
     if chat_template == mistral_large_4_chat_template:
         return mistral_large_4_training_chat_template
@@ -2076,26 +2134,26 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
     if tool_calls is None:
         return None
     if not isinstance(tool_calls, list):
-        raise ValueError("tool_calls must be a list or None.")
+        raise ValueError("`tool_calls` must be a list or `None`.")
 
     for idx, tool_call in enumerate(tool_calls):
         if not isinstance(tool_call, dict):
-            raise ValueError(f"tool_calls[{idx}] must be a dict.")
+            raise ValueError(f"`tool_calls[{idx}]` must be a dict.")
 
         # Handle nested function structure: {"type": "function", "function": {"name": ..., "arguments": ...}}
         if "function" in tool_call:
             func = tool_call["function"]
             if not isinstance(func, dict):
-                raise ValueError(f"tool_calls[{idx}]['function'] must be a dict.")
+                raise ValueError(f"`tool_calls[{idx}]['function']` must be a dict.")
             if not isinstance(func.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['function']['name'] must be a string.")
+                raise ValueError(f"`tool_calls[{idx}]['function']['name']` must be a string.")
             # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in func or func["arguments"] is None:
                 func["arguments"] = {}
         else:
             # Handle flat structure: {"name": ..., "arguments": ...}
             if not isinstance(tool_call.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['name'] must be a string.")
+                raise ValueError(f"`tool_calls[{idx}]['name']` must be a string.")
             # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in tool_call or tool_call["arguments"] is None:
                 tool_call["arguments"] = {}
@@ -2164,7 +2222,7 @@ def parse_response(
         else:
             parsed = tokenizer.parse_response(ids)
         if parsed is None:  # this can happen if the response is heavily truncated and even the content is lost
-            raise ValueError("parse_response returned None")
+            raise ValueError("`parse_response` returned `None`")
         # Hotfix: remove incorrectly appended EOS token from tool calls
         # See https://github.com/huggingface/transformers/issues/42249
         if isinstance(parsed.get("content"), str):
