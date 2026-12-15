@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Weight sync over NIXL, for vLLM servers that have no weight-transfer engine, such as vllm-neuron.
+"""
+Weight sync over NIXL, for vllm-neuron.
 
-The trainer stages its weights in host memory registered with NIXL, laid out as the data section of a safetensors file.
-Each vLLM worker reads them with one RDMA READ into a safetensors file in `/dev/shm`, then loads that file with the
-model's own `load_weights`, which fuses and shards each tensor for its rank, and copies the result into the live
-parameters. The transfer goes over LIBFABRIC, the NIXL backend vllm-neuron uses for disaggregated inference: on EFA
-across instances, and on any libfabric provider on a single one.
+  - The trainer stages its weights in host memory registered with NIXL, laid out as the data section of a safetensors
+    file.
+  - Each vLLM worker reads them with one RDMA READ into a safetensors file in `/dev/shm`, then loads that file with the
+    model's own `load_weights`, which fuses and shards each tensor for its rank, and copies the result into the live
+    parameters.
+
+The transfer goes over LIBFABRIC, the NIXL backend vllm-neuron: on EFA across instances, and on any libfabric provider
+on a single one.
 """
 
 import base64
@@ -87,9 +91,10 @@ class NeuronNixlWorkerExtension:
     """
     vLLM worker extension that receives the trainer's weights over NIXL, for vllm-neuron.
 
-    vLLM's weight-update HTTP endpoints (`/init_weight_transfer_engine`, `/start_weight_update`, `/update_weights`,
-    `/finish_weight_update`) call the methods of the same name on every worker. vllm-neuron's workers have none, and
-    this extension provides them. Start the server with `VLLM_SERVER_DEV_MODE=1` and
+    vLLM's weight-update HTTP endpoints call the methods of the same name on every worker.
+    vllm-neuron's workers have none, and this extension provides them.
+
+    Start the server with `VLLM_SERVER_DEV_MODE=1` and
     `--worker-extension-cls trl.generation.nixl_weight_transfer.NeuronNixlWorkerExtension`, without
     `--weight-transfer-config`.
     """
@@ -99,8 +104,9 @@ class NeuronNixlWorkerExtension:
         header += b" " * (-len(header) % 8)  # safetensors aligns the data section to 8 bytes
         data_size = max(entry["data_offsets"][1] for entry in init_info["header"].values())
         file_size = 8 + len(header) + data_size
-        self._weights_dir = tempfile.mkdtemp(prefix="trl-weights-", dir="/dev/shm")
-        path = os.path.join(self._weights_dir, "model.safetensors")
+        # Deleted when a new trainer connects, which replaces it, or when the worker exits
+        self._weights_dir = tempfile.TemporaryDirectory(prefix="trl-weights-", dir="/dev/shm")
+        path = os.path.join(self._weights_dir.name, "model.safetensors")
         with open(path, "wb") as f:
             f.write(struct.pack("<Q", len(header)) + header)
             f.truncate(file_size)
@@ -141,7 +147,7 @@ class NeuronNixlWorkerExtension:
         with set_current_vllm_config(self.vllm_config):
             with torch.device("meta"):
                 staged = type(model).from_configs(hf_config, self.model_runner.neuron_config)
-            staged.load_weights(self._weights_dir, torch.device("cpu"), None)
+            staged.load_weights(self._weights_dir.name, torch.device("cpu"), None)
         params = dict(model.named_parameters())
         with torch.no_grad():
             for name, tensor in staged.named_parameters():
