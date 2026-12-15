@@ -21,6 +21,7 @@ accelerate launch --config_file ../../trl/accelerate_configs/fsdp2.yaml async_gr
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -73,6 +74,19 @@ class TeamScriptArguments:
     sandbox_compose: list[str] = field(
         default_factory=list,
         metadata={"help": "Docker Compose files merged into every task sandbox's (Harbor's `extra_docker_compose`)."},
+    )
+    task_image: str | None = field(
+        default=None,
+        metadata={
+            "help": "Image the task sandboxes run instead of their own (hf-sandbox runs unprivileged and needs "
+            "one with a writable /app and /tests)."
+        },
+    )
+    sandbox_kwargs: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Options of the sandboxes' Harbor environment, as `key=value` (`job_timeout=1h` for hf-sandbox)."
+        },
     )
 
 
@@ -136,7 +150,13 @@ def task_dirs(script_args, output_dir):
     root = snapshot_download(
         local_dir=os.path.join(output_dir, "tasks"), allow_patterns=[f"tasks/{name}/*" for name in names], **kwargs
     )
-    return [Path(root) / "tasks" / name for name in names]
+    tasks = [Path(root) / "tasks" / name for name in names]
+    if script_args.task_image:
+        for task in tasks:
+            config = task / "task.toml"
+            image = f'docker_image = "{script_args.task_image}"'
+            config.write_text(re.sub(r"(?m)^docker_image = .*$", image, config.read_text()))
+    return tasks
 
 
 def main(script_args, training_args):
@@ -149,15 +169,16 @@ def main(script_args, training_args):
     if training_args.log_completions:
         members_dir = os.path.join(training_args.output_dir, "completions", "members")
         os.makedirs(members_dir, exist_ok=True)
+    environment_kwargs = dict(option.split("=", 1) for option in script_args.sandbox_kwargs)
+    if script_args.sandbox_compose:
+        environment_kwargs["extra_docker_compose"] = [str(Path(f).resolve()) for f in script_args.sandbox_compose]
     factory = partial(
         LoggingTeamSessionFactory,
         members_dir=members_dir,
         tasks=tasks,
         team=script_args.team,
         overrides=script_args.team_overrides,
-        environment_kwargs={"extra_docker_compose": [str(Path(f).resolve()) for f in script_args.sandbox_compose]}
-        if script_args.sandbox_compose
-        else None,
+        environment_kwargs=environment_kwargs or None,
         llm_url=f"{training_args.vllm_server_base_url}/v1",
         model=script_args.model_name_or_path,
         sandbox=script_args.sandbox,
