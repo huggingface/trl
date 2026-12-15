@@ -20,7 +20,7 @@ import textwrap
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -70,6 +70,7 @@ from .utils import (
     get_config_model_id,
     global_then_local_main_first,
     hash_module,
+    is_adapter_zero_initialized,
     model_accepts_images,
     pad,
     use_adapter,
@@ -164,7 +165,7 @@ class DataCollatorForPreference(DataCollatorMixin):
                 sl = slice(-self.max_length, None)
             else:
                 raise ValueError(
-                    f"Unsupported truncation mode: {self.truncation_mode}, expected 'keep_start' or 'keep_end'"
+                    f"Unsupported truncation mode: {self.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
                 )
             prompt_chosen_ids = [ids[sl] for ids in prompt_chosen_ids]
             prompt_rejected_ids = [ids[sl] for ids in prompt_rejected_ids]
@@ -504,7 +505,7 @@ class DPOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function that will be used to compute metrics at evaluation. Must take a
             [`~transformers.EvalPrediction`] and return a dictionary string to metric values. When passing
-            [`SFTConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
+            [`DPOConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
             `compute_result` argument. This will be triggered after the last eval batch to signal that the function
             needs to calculate and return the global summary statistics rather than accumulating the batch-level
             statistics. The logits it receives are recomputed with an extra forward pass. This is deprecated and will
@@ -520,7 +521,7 @@ class DPOTrainer(_BaseTrainer):
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
     """
@@ -742,13 +743,26 @@ class DPOTrainer(_BaseTrainer):
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        elif is_peft_model(model) and ref_model is None:
-            # If the model is a PEFT model with a pretrained adapter, we need to create a "ref" adapter that is a copy
-            # of the "default" adapter, so that we can use it as the reference model during DPO training. Before PEFT
-            # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
-            # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-            # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
+        # adapter, a frozen copy of the "default" one, used as the reference model during DPO training. Disabling falls
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g. pretrained), and for an
+        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
+        # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
+        # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
+        # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
+        # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        if (
+            is_peft_model(model)
+            and ref_model is None
+            and (
+                (peft_config is None and not is_adapter_zero_initialized(model))
+                or (
+                    isinstance(peft_config, LoraConfig)
+                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                )
+            )
+        ):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
@@ -757,14 +771,16 @@ class DPOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "PEFT<0.20.0 can't add a frozen reference adapter alongside one that uses `target_parameters` "
-                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled). "
-                    "Upgrade to `peft>=0.20.0` to train against a copy of your adapter instead. If you wrapped the "
-                    "model only to apply LoRA, pass a `peft_config` to the trainer instead; if you wrapped it "
-                    "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
-                    "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
+                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled), "
+                    "which doesn't match your adapter at the start of training. Upgrade to `peft>=0.20.0` to train "
+                    "against a copy of your adapter instead."
                 )
             else:
-                model.add_adapter("ref", default_config)
+                ref_config = default_config
+                if isinstance(default_config, LoraConfig):
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
+                    ref_config = replace(default_config, init_lora_weights=True)
+                model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
                         ref_name = name.replace(".default.", ".ref.")
@@ -837,7 +853,7 @@ class DPOTrainer(_BaseTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
@@ -879,7 +895,7 @@ class DPOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
         if data_collator is None:
             # Get the pad token: if not provided, use the one from the processing class or the eos token
@@ -887,7 +903,7 @@ class DPOTrainer(_BaseTrainer):
             pad_token = args.pad_token or self._tokenizer.pad_token or self._tokenizer.eos_token
             if pad_token not in self._tokenizer.get_vocab():
                 raise ValueError(
-                    f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                    f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                     "in the vocabulary before using it as a padding token."
                 )
@@ -941,24 +957,24 @@ class DPOTrainer(_BaseTrainer):
         self.use_weighting = args.use_weighting
         if self.use_weighting and any(loss_type in {"aot", "aot_unpaired"} for loss_type in self.loss_types):
             raise NotImplementedError(
-                "WPO-style weighting is not implemented for 'aot' or 'aot_unpaired' because those losses sort "
+                "WPO-style weighting is not implemented for `'aot'` or `'aot_unpaired'` because those losses sort "
                 "samples, which would misalign per-pair weights."
             )
         if "robust" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
             logger.warning(
-                "The `label_smoothing` parameter should lie in [0.0, 0.5) for the 'robust' loss. You provided "
+                "The `label_smoothing` parameter should lie in [0.0, 0.5) for the `'robust'` loss. You provided "
                 f"{self.label_smoothing}."
             )
         if "udpo" in self.loss_types and not (0.0 <= self.label_smoothing < 0.5):
             # With ε >= 0.5, a = ε / (1 - ε) >= 1 and the UDPO loss no longer prefers the chosen completions
             raise ValueError(
-                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the 'udpo' loss, as it is the probability "
-                f"ε that a preference label is flipped. You provided {self.label_smoothing}. To use the parameter a "
-                "of the UDPO paper, set `label_smoothing=a / (1 + a)`."
+                "The `label_smoothing` parameter must lie in [0.0, 0.5) for the `'udpo'` loss, as it is the "
+                f"probability ε that a preference label is flipped. You provided {self.label_smoothing}. To use the "
+                "parameter a of the UDPO paper, set `label_smoothing=a / (1 + a)`."
             )
         if "exo_pair" in self.loss_types and self.label_smoothing == 0.0:
             raise ValueError(
-                "Label smoothing must be greater than 0.0 when using 'exo_pair' loss. The EXO paper recommends a "
+                "Label smoothing must be greater than 0.0 when using `'exo_pair'` loss. The EXO paper recommends a "
                 "value of 1e-3."
             )
 
@@ -1123,7 +1139,7 @@ class DPOTrainer(_BaseTrainer):
             if is_peft_model(self.model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, DPOTrainer does not keep a separate reference model in memory; instead, it recovers "
+                    "With PEFT, `DPOTrainer` does not keep a separate reference model in memory; instead, it recovers "
                     "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
                     "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
                     "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
@@ -1299,7 +1315,7 @@ class DPOTrainer(_BaseTrainer):
     def _precompute_ref_logps(self, dataset: Dataset, name: str, batch_size: int) -> Dataset:
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "`precompute_ref_log_probs=True` is not supported with IterableDataset. Please use a map-style "
+                "`precompute_ref_log_probs=True` is not supported with `IterableDataset`. Please use a map-style "
                 "Dataset or set `precompute_ref_log_probs=False`."
             )
         model_hash = self._precompute_model_hash
@@ -1458,8 +1474,8 @@ class DPOTrainer(_BaseTrainer):
             with torch.no_grad(), disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs):
                 if is_peft_model(self.model) and self.ref_model is None:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
-                    # - New adapter: disabling adapters yields the base model.
-                    # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
+                    # - Adapter that starts as the base model: disabling adapters yields it.
+                    # - Otherwise (pretrained adapter, PiSSA, ...): an initial copy is loaded under the name "ref".
                     ref_model_unwrapped = self.accelerator.unwrap_model(self.model)
                     with use_adapter(
                         ref_model_unwrapped, adapter_name="ref" if "ref" in ref_model_unwrapped.peft_config else None
@@ -1509,7 +1525,7 @@ class DPOTrainer(_BaseTrainer):
                 chosen_scores = (torch.exp(t_chosen_float) - 1.0).to(dtype) * coef
                 rejected_scores = (torch.exp(t_rejected_float) - 1.0).to(dtype) * coef
         else:
-            raise ValueError(f"Unknown f_divergence_type: {self.f_divergence_type}")
+            raise ValueError(f"Unknown `f_divergence_type`: {self.f_divergence_type}")
 
         delta_score = chosen_scores - rejected_scores
 
@@ -1653,9 +1669,9 @@ class DPOTrainer(_BaseTrainer):
 
             else:
                 raise ValueError(
-                    f"Unknown loss type: {loss_type}. Should be one of ['sigmoid', 'hinge', 'ipo', 'exo_pair', "
+                    f"Unknown loss type: {loss_type}. Should be one of `['sigmoid', 'hinge', 'ipo', 'exo_pair', "
                     "'nca_pair', 'robust', 'bco_pair', 'sppo_hard', 'aot', 'aot_unpaired', 'apo_zero', 'apo_down', "
-                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']"
+                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']`"
                 )
 
             if self.use_weighting:

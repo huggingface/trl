@@ -74,6 +74,7 @@ logger = get_logger(__name__)
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -393,8 +394,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             n = len(sample["input_ids"])
             if n > self.token_budget:
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
@@ -1006,7 +1007,15 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
     tmp_dir = os.path.join(os.path.dirname(dest_dir), f".{os.path.basename(dest_dir)}.tmp")
     shutil.rmtree(tmp_dir, ignore_errors=True)
     os.makedirs(tmp_dir, exist_ok=True)
-    model.save_pretrained(tmp_dir, selected_adapters=[adapter_name], state_dict=materialized, safe_serialization=True)
+    # `materialized` holds only adapter weights, so `save_embedding_layers="auto"` has nothing to add, but it resolves
+    # itself by asking the Hub whether the base model's vocabulary was resized, on every sync.
+    model.save_pretrained(
+        tmp_dir,
+        selected_adapters=[adapter_name],
+        state_dict=materialized,
+        safe_serialization=True,
+        save_embedding_layers=False,
+    )
     # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
     # of the path it is handed.
     saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
@@ -1157,11 +1166,12 @@ class AsyncDistillationTrainer(_BaseTrainer):
         "id": "2306.13649",
         # docstyle-ignore
         "citation": textwrap.dedent("""\
-            @inproceedings{agarwal2024onpolicy,
-                title        = {On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes},
+            @inproceedings{agarwal2024on-policy,
+                title        = {{On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes}},
                 author       = {Rishabh Agarwal and Nino Vieillard and Yongchao Zhou and Piotr Stanczyk and Sabela Ramos Garea and Matthieu Geist and Olivier Bachem},
-                booktitle    = {The Twelfth International Conference on Learning Representations},
                 year         = 2024,
+                booktitle    = {The Twelfth International Conference on Learning Representations, {ICLR} 2024, Vienna, Austria, May 7-11, 2024},
+                publisher    = {OpenReview.net},
                 url          = {https://openreview.net/forum?id=3zKtaqxLhW},
             }"""),
     }
@@ -1303,20 +1313,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
             # dtype mismatch, and AsyncDistillation is FSDP2-only) and no "ref" adapter (there is no reference model).
             model = get_peft_model(model, peft_config)
 
-        # `compute_loss` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the base
-        # layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist while
-        # the server serves the real one, and the divergence is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration for `loss_type="chunked_nll"`.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
-
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncDistillationTrainer` does not support a PEFT adapter on `lm_head`: its chunked divergence "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
         # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
         # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
@@ -1469,7 +1473,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self.train_dataset is None:
-                raise ValueError("train_dataset is required for AsyncDistillationTrainer")
+                raise ValueError("`train_dataset` is required for `AsyncDistillationTrainer`")
 
             if self._lora_sync:
                 # The adapter reaches the server as a directory path over HTTP, so there is no NCCL transfer group to
@@ -1717,8 +1721,16 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if logit_scale is None and getattr(config, "logits_scaling", None) is not None:
             logits_scaling = config.logits_scaling
             logit_scale = logits_scaling if config.model_type == "hyperclovax" else 1 / logits_scaling
+        # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+        if logit_scale is None and getattr(config, "logits_mup_width_multiplier", None) is not None:
+            logit_scale = 1 / config.logits_mup_width_multiplier
         logit_scale = 1.0 if logit_scale is None else logit_scale
         final_logit_softcapping = getattr(config, "final_logit_softcapping", None)
+        # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+        vocab_size = getattr(config, "unpadded_vocab_size", None)
+        lm_head_weight = lm_head_weight[:vocab_size]
+        if lm_head_bias is not None:
+            lm_head_bias = lm_head_bias[:vocab_size]
 
         target_ids = target_ids[0][token_mask_1d]
         teacher_target_logps = teacher_target_logps[0][token_mask_1d]
@@ -2151,11 +2163,13 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # IterableDataset is skipped deliberately: streaming datasets have no len() and can't be repositioned.
                 if not os.path.isfile(rollout_state_file):
                     logger.warning(
-                        "rollout_state.json not found in the checkpoint; "
+                        "`rollout_state.json` not found in the checkpoint; "
                         "the rollout worker will restart from prompt 0."
                     )
                 elif not isinstance(self.train_dataset, Dataset):
-                    logger.warning("Resuming with an IterableDataset; the rollout worker will restart from prompt 0.")
+                    logger.warning(
+                        "Resuming with an `IterableDataset`; the rollout worker will restart from prompt 0."
+                    )
                 else:
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)

@@ -58,6 +58,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from .tree_paths import tree_path_sources
+from .utils import device_ctx
 
 
 def tree_plan(tree):
@@ -119,10 +120,11 @@ class TreeConv1d(torch.autograd.Function):
         out = x.new_empty(1, tokens, channels)
         grid = (triton.cdiv(tokens, 64), triton.cdiv(channels, 64))
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        tree_conv_fwd_kernel[grid](
-            x, weight, bias, sources, out, tokens, x.stride(1), C=channels, W=weight.shape[-1], BT=64, BC=64,
-            HAS_BIAS=bias is not None, SILU=silu, enable_fp_fusion=False,
-        )  # fmt: skip
+        with device_ctx(x.device):
+            tree_conv_fwd_kernel[grid](
+                x, weight, bias, sources, out, tokens, x.stride(1), C=channels, W=weight.shape[-1], BT=64, BC=64,
+                HAS_BIAS=bias is not None, SILU=silu, enable_fp_fusion=False,
+            )  # fmt: skip
         ctx.save_for_backward(x, weight, bias, sources, cu_seqlens)
         ctx.silu, ctx.dilation = silu, dilation
         return out.transpose(1, 2)
@@ -343,31 +345,32 @@ class TreeGatedDeltaRule(torch.autograd.Function):
     def forward(ctx, q, k, v, g, beta, tree, scale, normalize):
         q, k, v, g, beta = [x.contiguous() for x in (q, k, v, g, beta)]
         q_rstd, k_rstd = None, None
-        if normalize:
-            q, q_rstd = l2norm_fwd(q)
-            k, k_rstd = l2norm_fwd(k)
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
-        g = chunk_local_cumsum_scalar(g, scale=1.4426950408889634, **layout)
-        # Retain upstream's fused 64-token KKT + triangular solve, and low-precision WY representation.
-        a = k.new_zeros(1, k.shape[1], v.shape[2], 64)
-        # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        chunk_gated_delta_rule_fwd_kkt_solve_kernel[(len(tree["tree_chunk_indices"]), v.shape[2])](
-            k=k,
-            g=g,
-            beta=beta,
-            A=a,
-            T=k.shape[1],
-            H=k.shape[2],
-            HV=v.shape[2],
-            K=k.shape[3],
-            BT=64,
-            BC=16,
-            **layout,
-            enable_fp_fusion=False,
-        )
-        w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
-        h, v_new = forward_states(k, w, u, g, tree)
-        out = chunk_fwd_o(q, k, v_new, h, g=g, scale=scale, **layout)
+        with device_ctx(q.device):
+            if normalize:
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
+            g = chunk_local_cumsum_scalar(g, scale=1.4426950408889634, **layout)
+            # Retain upstream's fused 64-token KKT + triangular solve, and low-precision WY representation.
+            a = k.new_zeros(1, k.shape[1], v.shape[2], 64)
+            # Disable FP fusion, as Triton 3.10 does by default (see #8136)
+            chunk_gated_delta_rule_fwd_kkt_solve_kernel[(len(tree["tree_chunk_indices"]), v.shape[2])](
+                k=k,
+                g=g,
+                beta=beta,
+                A=a,
+                T=k.shape[1],
+                H=k.shape[2],
+                HV=v.shape[2],
+                K=k.shape[3],
+                BT=64,
+                BC=16,
+                **layout,
+                enable_fp_fusion=False,
+            )
+            w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
+            h, v_new = forward_states(k, w, u, g, tree)
+            out = chunk_fwd_o(q, k, v_new, h, g=g, scale=scale, **layout)
         ctx.save_for_backward(q, q_rstd, k, k_rstd, v, g, beta, a)
         ctx.tree, ctx.scale, ctx.normalize = tree, scale, normalize
         return out
@@ -407,6 +410,12 @@ GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 4096 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
@@ -590,6 +599,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT", "BV"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 2048 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
@@ -1092,7 +1107,8 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 # --- Chunk-local WY representation and its gradients ---
 
 
-PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
+# 2 warps can spill registers (#8832) and are slower, but are the only ones fla validated on Blackwell (fla issue 913)
+PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [4]
 PREPARE_WY_REPR_BWD_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else [2, 3, 4]
 
 
@@ -1481,6 +1497,12 @@ def chunk_fwd_kernel_o(
         for num_stages in [2, 3, 4]
     ],
     key=["H", "HV", "K", "V", "BT", "BK", "BV"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["BK"] < 64 or c.num_warps >= 4
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_bwd_kernel_dqkwg(
@@ -1786,7 +1808,7 @@ def chunk_bwd_dqkwg(
     if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_4_0 and not TRITON_ABOVE_3_7_1:
         raise RuntimeError(
             "Triton >= 3.4.0 and < 3.7.1 on Hopper GPUs produces incorrect results for "
-            "gated chunk_bwd_dqkwg (see #640). Please upgrade Triton to >= 3.7.1 or "
+            "gated `chunk_bwd_dqkwg` (see #640). Please upgrade Triton to >= 3.7.1 or "
             "use a supported Triton version (this vendored path has no TileLang backend)."
         )
 
@@ -1931,6 +1953,12 @@ BT_LIST = [32, 64, 128]
 @triton.autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
     key=["D", "NB"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if c.kwargs["BT"] * kwargs["BD"] <= 8192 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def l2norm_fwd_kernel(
@@ -1964,6 +1992,12 @@ def l2norm_fwd_kernel(
 @triton.autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
     key=["D", "NB"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if c.kwargs["BT"] * kwargs["BD"] <= 8192 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def l2norm_bwd_kernel(
