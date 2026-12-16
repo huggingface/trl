@@ -131,8 +131,8 @@ class Qwen4ExpTree:
 def patch_tree_qwen4_exp(model) -> bool:
     """
     Make Qwen4-Exp's and Qwen4-MoE's n-gram shift, PLE short convolution and indexer token selection follow the tree of
-    a tree-packed forward. Given the tree of [`~packing.TreeRow.pack`], they read each token's own path; otherwise they
-    run unchanged.
+    a tree-packed forward. Given the tree of [`~trl.trainer.async_grpo_trainer.TreeRow.pack`], they read each token's
+    own path; otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
