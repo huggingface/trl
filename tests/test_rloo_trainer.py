@@ -857,7 +857,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=compute_dtype == torch.float16,
-            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -1155,7 +1154,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
-            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
