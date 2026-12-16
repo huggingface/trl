@@ -126,6 +126,8 @@ dev = [
     "num2words==0.5.14",
     # for response parsing (required for training with tools)
     "jmespath",
+    # for the tests that log to wandb
+    "wandb",
 ]
 
 [tool.setuptools]
