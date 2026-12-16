@@ -3,7 +3,8 @@
     - Added {% generation %} / {% endgeneration %} around assistant message output to support
       assistant-only loss masking in SFT training.
     - Emitted the part of the thinking block that the generation prompt pre-fills before {% generation %},
-      so that assistant-only loss doesn't train it.
+      so that assistant-only loss doesn't train it. With empty reasoning, the next '\n' goes with it too, since the
+      tokenizer merges '\n\n' into one token.
 -#}
 {{- bos_token }}{%- if tools %}
     {%- set tool_definitions %}
