@@ -1102,7 +1102,7 @@ def test_encode_with_byte_offsets_drops_batch_padding(gemma4_tokenizer):
 
 def test_merge_probabilities_multiplies_split_tokens_observed():
     config = build_config(uld_token_merge_strategy="observed")
-    # Use simple 3-token vocabulary to validate merging behaviour
+    # Use simple 3-token vocabulary to validate merging behavior
     # probs[0] = marginal P(token | context) at position 0 for all vocab tokens
     # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
@@ -1124,7 +1124,7 @@ def test_merge_probabilities_multiplies_split_tokens_observed():
 
 def test_merge_probabilities_multiplies_split_tokens_bayesian():
     config = build_config(uld_token_merge_strategy="bayesian")
-    # Use simple 3-token vocabulary to validate merging behaviour
+    # Use simple 3-token vocabulary to validate merging behavior
     # probs[0] = P(token | context) at position 0 for all vocab tokens
     # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
@@ -3195,7 +3195,7 @@ class TestXTokenLoss(TrlTestCase):
         projection_path = Path(self.tmp_dir) / "empty.pt"
         torch.save({}, projection_path)
 
-        with pytest.raises(ValueError, match="Unrecognised projection matrix format"):
+        with pytest.raises(ValueError, match="Unrecognized projection matrix format"):
             _load_sparse_projection_matrix(
                 projection_path,
                 torch.device("cpu"),

@@ -150,7 +150,7 @@ class AsyncVLLMClient:
             raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
     def init_weight_transfer_engine(self, init_info: dict) -> None:
-        """Initialise the server side of the NCCL weight-transfer group."""
+        """Initialize the server side of the NCCL weight-transfer group."""
         response = requests.post(
             f"{self.server_url}/init_weight_transfer_engine", json={"init_info": init_info}, timeout=self.timeout
         )

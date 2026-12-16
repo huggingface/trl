@@ -490,7 +490,7 @@ class _EpochStopCallback(TrainerCallback):
 def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[str], max_traces: int = 16) -> None:
     """Log rollout samples to trackio as inspectable traces (prompt + completion + teacher/student metrics per sample).
 
-    Call from rank 0 during training, where the HF trackio callback has already initialised the run; the traces then
+    Call from rank 0 during training, where the HF trackio callback has already initialized the run; the traces then
     show up under the run's Traces tab so rollouts can be read directly instead of grepping logs. No-op unless trackio
     is the active logging backend (installed and listed in `report_to`). Best-effort: a trackio hiccup must never break
     training. Ported from [`~trainer.async_grpo_trainer.log_rollout_traces`]; unlike GRPO's version, there is no

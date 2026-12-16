@@ -3370,7 +3370,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_train_normalize_then_sum_constant_rewards(self, num_generations):
         """A reward that is constant within its group must not leak a residue into the advantages.
 
-        The groups' constants (0.3 and 0.9) have different float32 `nanstd` residues, and the two normalisations of
+        The groups' constants (0.3 and 0.9) have different float32 `nanstd` residues, and the two normalizations of
         `normalize_then_sum` turn them into advantages of order 0.6 to 0.8, which look like real signal and pass the
         zero-variance filter.
         """

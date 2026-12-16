@@ -836,7 +836,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     - Dense top-k: ``dict["indices"]`` / ``dict["likelihoods"]`` tensors.
     - Sparse multi-token: ``dict[(s_id, t_id)] -> count``.
 
-    Both are normalised to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
+    Both are normalized to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
     https://huggingface.co/papers/2605.21699.
     """
     key = (str(path), str(device), int(student_vocab_size), int(teacher_vocab_size))
@@ -867,7 +867,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         normalize_rows = True
     else:
         raise ValueError(
-            f"Unrecognised projection matrix format at {path}. Expected dict with "
+            f"Unrecognized projection matrix format at {path}. Expected dict with "
             "`'indices'`/`'likelihoods'` tensors or `dict[(s_id, t_id)] -> count`."
         )
 
@@ -1451,7 +1451,7 @@ class GOLDTrainer(SFTTrainer):
             if self.teacher_tokenizer.pad_token is None:
                 self.teacher_tokenizer.pad_token = self.teacher_tokenizer.eos_token
 
-        # Initialise to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
+        # Initialize to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
         self.xtoken_loss_fn = None
 
         super().__init__(

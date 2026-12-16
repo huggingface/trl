@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 
 def _tool_specs_from_session_list_tools(out: Any) -> list[Any]:
-    """Normalise ``session.list_tools()`` / ``environment.list_tools()`` to a flat list.
+    """Normalize ``session.list_tools()`` / ``environment.list_tools()`` to a flat list.
 
     The client SDK (``openreward.api``) returns ``list[ToolSpec]`` directly.
     """
@@ -60,7 +60,7 @@ def _tool_specs_from_session_list_tools(out: Any) -> list[Any]:
 
 
 def _to_spec(task) -> dict[str, Any]:
-    """Normalise an SDK ``Task`` (or already-a-dict) to its task_spec dict."""
+    """Normalize an SDK ``Task`` (or already-a-dict) to its task_spec dict."""
     if isinstance(task, dict):
         return task
     return task.task_spec
