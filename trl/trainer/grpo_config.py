@@ -815,7 +815,7 @@ class GRPOConfig(_BaseConfig):
         default="group",
         metadata={
             "help": "Specifies the scaling strategy for rewards. Supported values are: "
-            "`True` or `group'` (default): rewards are scaled by the standard deviation within each group, ensuring "
+            "`True` or `'group'` (default): rewards are scaled by the standard deviation within each group, ensuring "
             "unit variance within a group. "
             "`'batch'`: rewards are scaled by the standard deviation across the entire batch, as recommended in the "
             "PPO Lite paper. "

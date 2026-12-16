@@ -2186,6 +2186,7 @@ class GOLDTrainer(SFTTrainer):
             images=None,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         self._process_completions_to_buffer(
             slices,
@@ -2293,10 +2294,10 @@ class GOLDTrainer(SFTTrainer):
                 continue
 
             # TODO: add self.tools support
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
@@ -2363,6 +2364,7 @@ class GOLDTrainer(SFTTrainer):
             images=generate_images,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         all_completion_texts = []
         for comp_ids in completion_ids:
