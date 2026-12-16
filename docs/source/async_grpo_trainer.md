@@ -865,9 +865,9 @@ if __name__ == "__main__":
 An environment class has two reserved methods: `reset` and `get_reward`. Unlike any other public methods, these are not exposed to the model as tools.
 
 - `reset` (required) is called when the rollout starts. It can return either `None` or a string. When it returns a string, that string is the user prompt.
-- `get_reward` (optional, sync or async) takes no argument and returns a `float`: the environment scores the episode it just ran from its own internal state (did the game end in a win? was the word guessed?). It is called once per completed rollout and acts as a reward source.
+- `get_reward` (optional, sync or async) takes no argument and returns a `float`: the environment scores the episode it just ran from its own internal state (did the game end in a win? was the word guessed?). It is called once per completed rollout and acts as a reward source. Rewards are graded concurrently across rollouts.
 
-Both run on the worker's tool thread pool, so a slow environment delays its own rollout but not the others in flight. Their durations are logged as `env/reset_s` and `env/reward_s`.
+Synchronous environment calls run on the worker's tool thread pool, so a slow environment delays its own rollout but not the others in flight. Their durations are logged as `env/reset_s` and `env/reward_s`.
 
 > [!NOTE]
 > Because the environment self-samples on each `reset()`, the `G` members of a GRPO group may not share the same initial state, making the group baseline slightly noisier. For identical states within a group, have `reset()` derive the state deterministically from a shared key.
