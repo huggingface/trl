@@ -330,7 +330,7 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
 class _ForwardRedirection:
     """Implements the `forward-redirection`.
 
-    Taken from Pytorch-lightning:
+    Taken from PyTorch Lightning:
     https://github.com/Lightning-AI/pytorch-lightning/blob/02311d03fb982560246eead7c08104481fac9579/src/lightning/pytorch/strategies/strategy.py#L602
 
     A method call to a wrapped module gets rerouted through the wrapper's `forward` method instead.

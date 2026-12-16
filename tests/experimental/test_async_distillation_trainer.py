@@ -1029,7 +1029,7 @@ class TestPerTeacherStats:
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncDistillationTrainer(TrlTestCase):
     def test_init_minimal(self):
@@ -1055,7 +1055,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_init_vlm_refusing_flash_attention_over_images(self):
-        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        # FlashAttention can't represent its image mask, which text-only training never builds (#8763)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
@@ -1069,7 +1069,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_init_raises_when_the_model_does_not_support_flash_attention(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
+        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support FlashAttention"):
             AsyncDistillationTrainer(
                 model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 train_dataset=dataset,
@@ -1157,7 +1157,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 id="granite-moe",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GraniteMoe passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    reason="GraniteMoe passes a 4D attention mask to FlashAttention kernels from the Hub before "
                     "transformers-5.0.0 (see transformers#40132)",
                 ),
             ),
@@ -1690,7 +1690,7 @@ def _checkpoint_trainer(output_dir, dataset_start_index=0):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestEpochStop(TrlTestCase):
     """`num_train_epochs` stops after N full passes over the PROMPTS, counted as distinct prompt ids.
@@ -1732,7 +1732,7 @@ class TestRolloutStartIndex(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestRolloutStateCheckpoint(TrlTestCase):
     """Prompt-index checkpoint/resume logic, on a real trainer whose rollout worker is stood in (it needs vLLM)."""
@@ -1880,7 +1880,7 @@ SERVER_LORA_CONFIG = {"max_lora_rank": 32, "max_loras": 3}
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @require_peft
 class TestAsyncDistillationTrainerPeft(TrlTestCase):

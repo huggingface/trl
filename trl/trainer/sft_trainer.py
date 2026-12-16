@@ -219,7 +219,7 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
             for row, ids in zip(output["position_ids"], position_ids, strict=True):
                 row[len(ids) :] = torch.arange(row.numel() - len(ids))
             output["labels"][output["position_ids"] == 0] = -100
-            # Sequence boundaries for the varlen kernels (flash attention, linear attention), indexing the flattened
+            # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened
             # rows. Computed here, on CPU, since the model would otherwise derive them from `position_ids` with
             # device-to-host syncs in every layer.
             seq_starts = (output["position_ids"].flatten() == 0).nonzero().flatten()
@@ -848,7 +848,7 @@ class SFTTrainer(_BaseTrainer):
                 "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
                 "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
             )
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -861,7 +861,7 @@ class SFTTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
                 "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )

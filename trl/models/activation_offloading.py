@@ -703,7 +703,7 @@ def get_act_offloading_ctx_manager(
             unwrapped_model.output.linear.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
             output_head_detected = True
 
-    # Check for HuggingFace model output heads
+    # Check for Hugging Face model output heads
     elif hasattr(unwrapped_model, "lm_head"):
         unwrapped_model.lm_head.register_forward_pre_hook(lambda *args: noop_ctx.__enter__())
         unwrapped_model.lm_head.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
