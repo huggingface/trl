@@ -299,6 +299,7 @@ def make_harness_trainer(tmp_path, vllm_server_url, factory, session_processes):
             output_dir=str(tmp_path / "out"),
             num_generations=2,
             max_steps=1,
+            max_concurrent_rollouts=4,
             temperature=0.8,
             vllm_server_base_url=vllm_server_url,
             report_to="none",
@@ -327,6 +328,7 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, make
     finally:
         trainer.rollout_worker.stop()
     for sample in samples:
+        assert not isinstance(sample, int), "every rollout of a group failed"
         trained = sample.completion_mask.astype(bool)
         assert trained.any()
         assert sample.input_ids[: len(prompt_ids)].tolist() == prompt_ids
@@ -584,6 +586,55 @@ def test_harness_worker_produces_scored_training_samples(make_loop):
     assert all(row.input_ids.tolist() == [1, 2, 3] and row.completion_mask.tolist() == [0, 1, 0] for row in rows)
     assert all(row.old_log_probs.tolist() == pytest.approx([0.0, -0.1, -0.2]) for row in rows)
     assert min(row.advantage for row in rows) < 0 < max(row.advantage for row in rows)
+
+
+class TraceSession(Session):
+    def fetch_training_trace(self):
+        return TrainingTrace.from_entries(self.row)
+
+
+class TraceSessionFactory:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def create(self, prompt, **kwargs):
+        return TraceSession(self.rows)
+
+
+@pytest.mark.parametrize("session_processes", [pytest.param(0, id="threads"), pytest.param(2, id="processes")])
+def test_harness_worker_keeps_a_fork_that_regrows_the_previous_row_apart(make_loop, session_processes):
+    rows = []
+    for node_id, prompt, completion, logprobs, mask in [
+        ("0", [1], [2], [-0.1], [0, 1]),
+        ("1", [1], [2], [-0.2], [0, 0]),
+        ("2", [1, 2, 5], [6], [-0.3], [0, 0, 0, 1]),
+    ]:
+        row = {**captured_entry(), **entry(prompt, completion, logprobs, mask)}
+        row["metadata"] = {**row["metadata"], "node_id": node_id}
+        rows.append(row)
+    loop = make_loop(TraceSessionFactory(rows), rollout_reward_fn=random_reward, session_processes=session_processes)
+
+    async def run():
+        runner = asyncio.create_task(loop._run_loops(loop._stop_event))
+
+        async def wait_for_group():
+            while loop.rollout_buffer.qsize() < 16:
+                if runner.done():
+                    await runner
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(wait_for_group(), timeout=60)
+        finally:
+            loop._stop_event.set()
+            await asyncio.wait_for(runner, timeout=30)
+
+    loop._loop.run_until_complete(run())
+    samples = [loop.rollout_buffer.get_nowait() for _ in range(16)]
+    assert {(tuple(s.input_ids.tolist()), tuple(s.completion_mask.tolist())) for s in samples} == {
+        ((1, 2), (0, 1)),
+        ((1, 2, 5, 6), (0, 0, 0, 1)),
+    }
 
 
 def test_harbor_producer_defaults_and_partial_masks_round_trip():
