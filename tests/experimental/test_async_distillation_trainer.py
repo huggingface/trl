@@ -1607,6 +1607,14 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+                id="qwen3.5-think",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
+                ),
+            ),
         ],
     )
     def test_packed_loss_and_grads_match_each_sample_alone(self, model_id):
