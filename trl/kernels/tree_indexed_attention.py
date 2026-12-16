@@ -15,8 +15,12 @@
 from functools import cached_property
 
 import torch
+from torch.nn.attention.flex_attention import and_masks, create_block_mask
 
 from .tree_paths import tree_path_sources, tree_reach
+
+
+_compiled_create_block_mask = torch.compile(create_block_mask)
 
 
 class TreePaths:
@@ -25,13 +29,33 @@ class TreePaths:
     def __init__(self, cu_q, parents, depths, cu_k):
         self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
         self.n_tokens = int(self.cu_q[-1])
-        self._sources, self._groups = {}, {}
+        self._sources, self._groups, self._block_masks = {}, {}, {}
 
     def sources(self, width):
         """`(n_tokens, width)`: column `k` is the token `k` steps back on each token's own path, or `-1` past its root."""
         if width not in self._sources:
             self._sources[width] = tree_path_sources(self.cu_q, self.parents, self.n_tokens, width)
         return self._sources[width]
+
+    def block_mask(self, sliding_window):
+        """
+        FlexAttention's block mask of the tree, built once per window and shared by every layer with it: the queries
+        that see a key run from it to its reach.
+        """
+        if sliding_window not in self._block_masks:
+            position, reach = self.depth, self.reach
+
+            def tree(b, h, q_idx, kv_idx):
+                return (kv_idx <= q_idx) & (q_idx < reach[kv_idx])
+
+            def window(b, h, q_idx, kv_idx):
+                return position[q_idx] - position[kv_idx] < sliding_window
+
+            mask_mod = tree if sliding_window is None else and_masks(tree, window)
+            self._block_masks[sliding_window] = _compiled_create_block_mask(
+                mask_mod, None, None, self.n_tokens, self.n_tokens, device=self.cu_q.device
+            )
+        return self._block_masks[sliding_window]
 
     @cached_property
     def reach(self):

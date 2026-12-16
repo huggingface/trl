@@ -4589,9 +4589,9 @@ _QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
 )
 
 
-_INKLING2_BEFORE_5_24 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.24.0.dev0"),
-    reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
+_INKLING2_BEFORE_5_27_1 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.1"),
+    reason="Tree packing of Inkling 2 requires transformers>=5.27.1",
 )
 
 
@@ -4849,14 +4849,14 @@ class TestTreeIndexedAttention(TrlTestCase):
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="inkling2",
-            marks=_INKLING2_BEFORE_5_24,
+            marks=_INKLING2_BEFORE_5_27_1,
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="inkling2-loop",
-            marks=_INKLING2_BEFORE_5_24,
+            marks=_INKLING2_BEFORE_5_27_1,
         ),
         pytest.param(
             "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
