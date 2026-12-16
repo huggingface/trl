@@ -715,6 +715,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -800,6 +801,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -853,6 +855,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=32,  # reduce the completion length to reduce memory usage
             gradient_accumulation_steps=2,  # set to 2 to test than DAPO can operate with accumulated batch
             loss_type=loss_type,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1258,6 +1261,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1348,6 +1352,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1391,6 +1396,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=compute_dtype == torch.float16,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -1437,6 +1443,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -1539,6 +1546,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1574,6 +1582,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1696,6 +1705,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             beta=0.1,  # set beta to a non-zero value so that the trainer needs a reference model
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1738,6 +1748,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         assert training_args.gradient_checkpointing
@@ -1774,6 +1785,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1812,6 +1824,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1851,6 +1864,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1899,6 +1913,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1937,6 +1952,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
 
@@ -1981,6 +1997,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             reward_weights=[0.7, 0.3],  # weight of reward_func1 and reward_func2 respectively
         )
@@ -2056,6 +2073,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2097,6 +2115,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2129,6 +2148,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2162,6 +2182,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2192,6 +2213,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2431,6 +2453,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
 
@@ -2463,6 +2486,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2523,6 +2547,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             cast_lm_head_to_fp32=True,
         )
@@ -2552,6 +2577,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             entropy_coef=0.1,
         )
@@ -2583,6 +2609,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             entropy_coef=0.01,
             use_adaptive_entropy=True,
@@ -2765,6 +2792,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             gradient_accumulation_steps=2,  # exercise the accumulation window
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             entropy_coef=0.01,
             use_adaptive_entropy=True,
@@ -2824,6 +2852,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             top_entropy_quantile=0.2,
         )
@@ -3209,6 +3238,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             top_p=0.9,
             top_k=10,
@@ -3332,6 +3362,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             multi_objective_aggregation="normalize_then_sum",
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3405,6 +3436,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             scale_rewards=scale_rewards,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3456,6 +3488,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
             loss_type="dapo",  # we test specifically dapo because it normalizes by num_items_in_batch
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3583,6 +3616,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_generations=6,  # the number of generations is larger than the batch size, but
             gradient_accumulation_steps=2,  # gradient accumulation should allow that
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3613,6 +3647,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             delta=2.0,  # set delta to a non-None value
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3654,6 +3689,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3685,6 +3721,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             # Pass gen kwargs
             generation_kwargs={"do_sample": True, "top_k": 50, "num_beams": 2, "length_penalty": -0.1},
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4007,6 +4044,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,  # the importance sampling weights won't be 0 in this case
             importance_sampling_level="sequence",
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4099,6 +4137,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
@@ -4140,6 +4179,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4246,6 +4286,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4312,6 +4353,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4381,6 +4423,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5222,6 +5265,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5737,6 +5781,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=7,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5820,6 +5865,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5859,6 +5905,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5904,6 +5951,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5945,6 +5993,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -5998,6 +6047,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -6055,6 +6105,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             steps_per_generation=2,  # increase the steps per generation to trigger IS
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6296,6 +6347,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6351,6 +6403,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,
             num_generations=2,
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6403,6 +6456,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,
             num_generations=2,
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6458,6 +6512,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
@@ -6518,6 +6573,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6567,6 +6623,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6631,6 +6688,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
