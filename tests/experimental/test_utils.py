@@ -205,7 +205,7 @@ class TestPreparePeftModel(TrlTestCase):
         model = prepare_peft_model(model, peft_config, args)
 
         fp32 = [name for name, param in model.named_parameters() if param.dtype == torch.float32]
-        assert fp32 == [], f"expected no float32 params after prepare_peft_model, got e.g. {fp32[:5]}"
+        assert fp32 == [], f"expected no float32 params after prepare_peft_model, got e.g., {fp32[:5]}"
 
     @require_peft
     @require_bitsandbytes

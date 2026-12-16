@@ -90,7 +90,8 @@ def build_teacher_request_inputs(
     """Trim padded batch tensors into per-sample (prompt+completion) sequences for teacher-server requests."""
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -130,7 +131,7 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
     if last_message.get("role") != "user":
         raise ValueError(
             f"Self-distillation teacher prompt construction expects the conversation to end with a user turn, "
-            f"but the last message has role '{last_message.get('role')}'. "
+            f"but the last message has role `'{last_message.get('role')}'`. "
             f"Prompts ending with assistant prefills or tool turns are not supported."
         )
     content = last_message.get("content", "")
@@ -361,7 +362,7 @@ class SDPOTrainer(_BaseTrainer):
         peft_config=None,
     ):
         if reward_funcs is None or (isinstance(reward_funcs, list) and len(reward_funcs) == 0):
-            raise ValueError("`reward_funcs` is required for SDPOTrainer because SDPO must score rollouts.")
+            raise ValueError("`reward_funcs` is required for `SDPOTrainer` because SDPO must score rollouts.")
         if train_dataset is None:
             raise ValueError("`train_dataset` is required")
         if not isinstance(train_dataset, (Dataset, IterableDataset)):
@@ -408,7 +409,7 @@ class SDPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -453,7 +454,7 @@ class SDPOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -524,7 +525,8 @@ class SDPOTrainer(_BaseTrainer):
                 )
             if args.distillation_mode not in ("sampled_token", "topk_logits"):
                 raise ValueError(
-                    "`use_teacher_server=True` only supports `distillation_mode` in {'sampled_token', 'topk_logits'}, "
+                    "`use_teacher_server=True` only supports `distillation_mode` in "
+                    "`{'sampled_token', 'topk_logits'}`, "
                     f"got {args.distillation_mode!r}. The server returns the teacher's top-k logprobs, not the full "
                     "vocabulary, so `full_logits` is unavailable. Note `topk_logits` distills over the teacher's own "
                     "top-k support (the server cannot score the student's top-k indices)."
@@ -734,7 +736,7 @@ class SDPOTrainer(_BaseTrainer):
             raise ValueError(
                 "`teacher_model_kind='ema'` with a non-pure-LoRA PEFT model is not supported: the separate EMA "
                 "teacher cannot be parameter-matched to the PEFT student. Use pure-LoRA training, a non-PEFT model, "
-                "or `teacher_model_kind` in {'live', 'base'}."
+                "or `teacher_model_kind` in `{'live', 'base'}`."
             )
 
         # Build the teacher from the model path (like the GRPO/DPO reference model) rather than deep-copying the
@@ -958,6 +960,8 @@ class SDPOTrainer(_BaseTrainer):
             is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
 
+        num_items_in_batch = self.accelerator.gather(completion_mask.sum()).sum()
+
         old_per_token_logps = self._compute_rollout_logps(
             prompt_ids=prompt_ids,
             prompt_mask=prompt_mask,
@@ -969,6 +973,7 @@ class SDPOTrainer(_BaseTrainer):
             "prompt_mask": prompt_mask,
             "completion_ids": completion_ids,
             "completion_mask": completion_mask,
+            "num_items_in_batch": num_items_in_batch,
             "raw_completion_lengths": torch.tensor(
                 [len(ids) for ids in completion_ids_list], device=device, dtype=torch.long
             ),
@@ -1023,6 +1028,7 @@ class SDPOTrainer(_BaseTrainer):
             images=None,
             num_generations=num_generations,
         )
+        self.vllm_generation.sleep()
         return prompt_ids_out, completion_ids_list
 
     def _generate_transformers(self, prompt_ids: list[list[int]]) -> tuple[list[list[int]], list[list[int]]]:
@@ -1121,20 +1127,20 @@ class SDPOTrainer(_BaseTrainer):
                 with torch.inference_mode():
                     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]
             else:
-                output_reward_func = reward_func(
+                rewards = reward_func(
                     prompts=prompts,
                     completions=completions,
                     completion_ids=completion_ids_list,
                     **reward_kwargs,
                 )
-                output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         return self.accelerator.gather(rewards_per_func)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The SDPOTrainer does not support returning outputs")
+            raise ValueError("The `SDPOTrainer` does not support returning outputs")
 
         if self.args.distillation_weight == 1.0:
             if self.use_teacher_server:
@@ -1185,6 +1191,7 @@ class SDPOTrainer(_BaseTrainer):
         coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
         per_token_loss = -torch.min(coef_1 * advantages, coef_2 * advantages)
 
+        mode = "train" if self.model.training else "eval"
         if self.loss_type == "grpo":
             loss = (per_token_loss * completion_mask).sum(-1) / completion_mask.sum(-1).clamp(min=1.0)
             loss = loss.mean()
@@ -1193,11 +1200,14 @@ class SDPOTrainer(_BaseTrainer):
         elif self.loss_type == "dr_grpo":
             loss = (per_token_loss * completion_mask).sum() / (per_token_loss.size(0) * self.max_completion_length)
         elif self.loss_type == "dapo":
-            loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
+            # `num_items_in_batch` spans the generation batch, so rescale it to one micro-batch (#8967)
+            normalizer = inputs["num_items_in_batch"].clamp(min=1.0) / self.accelerator.num_processes
+            if mode == "train":  # in eval, the batch is not split across steps
+                normalizer = normalizer / self.args.steps_per_generation
+            loss = (per_token_loss * completion_mask).sum() / normalizer
         else:
-            raise ValueError(f"Unsupported loss_type: {self.loss_type}")
+            raise ValueError(f"Unsupported `loss_type`: {self.loss_type}")
 
-        mode = "train" if self.model.training else "eval"
         self._metrics[mode]["self_distillation/policy_loss"].append(
             self.accelerator.gather(loss.detach()).mean().item()
         )
@@ -1247,7 +1257,7 @@ class SDPOTrainer(_BaseTrainer):
             )
         else:
             raise ValueError(
-                "distillation_mode must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
+                "`distillation_mode` must be one of: `'sampled_token'`, `'full_logits'`, `'topk_logits'`, "
                 f"got {self.args.distillation_mode!r}"
             )
 
@@ -1550,7 +1560,7 @@ class SDPOTrainer(_BaseTrainer):
             # Filter out NaN values before averaging. A reward function that returns None for all samples
             # in a batch produces NaN for that batch's metric. With logging_steps > 1, a naive sum()/len()
             # would let a single NaN contaminate valid data from other batches. Only return None when no
-            # valid values remain (e.g. JSON loggers crash on float NaN).
+            # valid values remain (e.g., JSON loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 

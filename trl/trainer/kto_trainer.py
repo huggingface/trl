@@ -19,7 +19,7 @@ import textwrap
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -70,6 +70,7 @@ from .utils import (
     get_config_model_id,
     global_then_local_main_first,
     hash_module,
+    is_adapter_zero_initialized,
     model_accepts_images,
     pad,
     use_adapter,
@@ -529,8 +530,8 @@ class KTOTrainer(_BaseTrainer):
             Reference model used to compute the reference log probabilities.
 
             - If provided, this model is used directly as the reference policy. It cannot be a [`~peft.PeftModel`].
-            - If `None`, the trainer will automatically use the initial policy corresponding to `model`, i.e. the model
-              state before KTO training starts.
+            - If `None`, the trainer will automatically use the initial policy corresponding to `model`, i.e., the
+              model state before KTO training starts.
         args ([`KTOConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         data_collator ([`~transformers.DataCollator`], *optional*):
@@ -547,7 +548,7 @@ class KTOTrainer(_BaseTrainer):
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -560,7 +561,7 @@ class KTOTrainer(_BaseTrainer):
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function that will be used to compute metrics at evaluation. Must take a
             [`~transformers.EvalPrediction`] and return a dictionary string to metric values. When passing
-            [`SFTConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
+            [`KTOConfig`] with `batch_eval_metrics` set to `True`, your `compute_metrics` function must take a boolean
             `compute_result` argument. This will be triggered after the last eval batch to signal that the function
             needs to calculate and return the global summary statistics rather than accumulating the batch-level
             statistics. The logits it receives are recomputed with an extra forward pass. This is deprecated and will
@@ -576,7 +577,7 @@ class KTOTrainer(_BaseTrainer):
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
     """
@@ -717,7 +718,7 @@ class KTOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -761,7 +762,7 @@ class KTOTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -793,13 +794,26 @@ class KTOTrainer(_BaseTrainer):
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        elif is_peft_model(model) and ref_model is None:
-            # If the model is a PEFT model with a pretrained adapter, we need to create a "ref" adapter that is a copy
-            # of the "default" adapter, so that we can use it as the reference model during KTO training. Before PEFT
-            # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
-            # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-            # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
+        # adapter, a frozen copy of the "default" one, used as the reference model during KTO training. Disabling falls
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
+        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
+        # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
+        # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
+        # probs with adapters disabled, i.e., with the base model. The fix only allows adapters targeting the same
+        # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        if (
+            is_peft_model(model)
+            and ref_model is None
+            and (
+                (peft_config is None and not is_adapter_zero_initialized(model))
+                or (
+                    isinstance(peft_config, LoraConfig)
+                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                )
+            )
+        ):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
@@ -808,14 +822,16 @@ class KTOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "PEFT<0.20.0 can't add a frozen reference adapter alongside one that uses `target_parameters` "
-                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled). "
-                    "Upgrade to `peft>=0.20.0` to train against a copy of your adapter instead. If you wrapped the "
-                    "model only to apply LoRA, pass a `peft_config` to the trainer instead; if you wrapped it "
-                    "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
-                    "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
+                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled), "
+                    "which doesn't match your adapter at the start of training. Upgrade to `peft>=0.20.0` to train "
+                    "against a copy of your adapter instead."
                 )
             else:
-                model.add_adapter("ref", default_config)
+                ref_config = default_config
+                if isinstance(default_config, LoraConfig):
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
+                    ref_config = replace(default_config, init_lora_weights=True)
+                model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
                         ref_name = name.replace(".default.", ".ref.")
@@ -876,7 +892,7 @@ class KTOTrainer(_BaseTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
@@ -917,7 +933,7 @@ class KTOTrainer(_BaseTrainer):
             raise ValueError(
                 "Flash Attention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         # cuDNN SDPA (H100, B200) caches a graph per input shape: padding bounds them (#8439)
@@ -1114,7 +1130,7 @@ class KTOTrainer(_BaseTrainer):
             if is_peft_model(self.model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, KTOTrainer does not keep a separate reference model in memory; instead, it recovers "
+                    "With PEFT, `KTOTrainer` does not keep a separate reference model in memory; instead, it recovers "
                     "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
                     "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
                     "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
@@ -1297,9 +1313,9 @@ class KTOTrainer(_BaseTrainer):
                             "You have different amounts of desirable/positive and undesirable/negative examples but the "
                             "weights on the desirable and undesirable losses don't seem to be in an ideal range. Based "
                             f"on your data, we recommend EITHER "
-                            f"desirable_weight in [{des_weight_lower_bound}, {des_weight_upper_bound}] or "
-                            f"undesirable_weight in [{und_weight_lower_bound}, {und_weight_upper_bound}] (but NOT BOTH). "
-                            "See the documentation on how to optimally set these weights.",
+                            f"`desirable_weight` in [{des_weight_lower_bound}, {des_weight_upper_bound}] or "
+                            f"`undesirable_weight` in [{und_weight_lower_bound}, {und_weight_upper_bound}] (but NOT "
+                            "BOTH). See the documentation on how to optimally set these weights.",
                         )
         return dataset
 
@@ -1340,7 +1356,7 @@ class KTOTrainer(_BaseTrainer):
     def _precompute_ref_logps(self, dataset: Dataset, name: str, batch_size: int) -> Dataset:
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "`precompute_ref_log_probs=True` is not supported with IterableDataset. Please use a map-style "
+                "`precompute_ref_log_probs=True` is not supported with `IterableDataset`. Please use a map-style "
                 "Dataset or set `precompute_ref_log_probs=False`."
             )
         model_hash = self._precompute_model_hash
@@ -1693,7 +1709,7 @@ class KTOTrainer(_BaseTrainer):
         ignore_keys: list[str] | None = None,
         metric_key_prefix: str = "eval",
     ) -> dict[str, float]:
-        # When a dataset is passed directly to `evaluate` (e.g. a held-out test set), preprocess it the same way
+        # When a dataset is passed directly to `evaluate` (e.g., a held-out test set), preprocess it the same way
         # `__init__` does, so that `evaluate` accepts the same dataset types as the trainer. `_prepare_dataset` is
         # idempotent: it skips datasets that are already tokenized. A `str` selects a dataset that was already prepared
         # at init time, so it's left untouched.
