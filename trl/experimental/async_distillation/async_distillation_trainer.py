@@ -45,6 +45,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
     TrainerCallback,
+    is_trackio_available,
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
@@ -60,7 +61,6 @@ from ...trainer.utils import (
     create_model_from_path,
     get_config_model_id,
     get_peak_flops_per_device,
-    is_trackio_available,
     pad,
 )
 from .async_distillation_config import AsyncDistillationConfig

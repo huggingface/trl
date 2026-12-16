@@ -18,7 +18,7 @@ import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
-from accelerate.utils import gather_object, is_wandb_available
+from accelerate.utils import gather_object
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -28,6 +28,7 @@ from transformers import (
     TrainerControl,
     TrainerState,
     TrainingArguments,
+    is_wandb_available,
 )
 from transformers.trainer_utils import has_length
 from transformers.utils import is_rich_available
