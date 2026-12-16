@@ -163,6 +163,8 @@ _TORCH_TO_SAFETENSORS_DTYPE = {
     torch.uint8: "U8",
     torch.bool: "BOOL",
 }
+if Version(torch.__version__) >= Version("2.7.0"):
+    _TORCH_TO_SAFETENSORS_DTYPE[torch.float8_e8m0fnu] = "F8_E8M0"
 
 
 def check_dtype_pattern(reference_id, model):

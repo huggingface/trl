@@ -490,6 +490,21 @@ $$
 
 TRL exposes the Importance Sampling granularity level through the `vllm_importance_sampling_mode` configuration parameter where `"sequence_*"` modes implement a sequence-level importance sampling ratio and `"token_*"` a per-token ratio.
 
+### MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention
+
+**📜 Paper**: https://huggingface.co/papers/2506.13585
+
+Introduces CISPO (Clipped IS-weight Policy Optimization), which clips the importance sampling weights instead of the token updates. Unlike the PPO-style clipping of GRPO, no token is dropped from the gradient, including the low-probability tokens that tend to drive reasoning. The clipped weight is detached and multiplies the advantage and the token log-probability, and the token losses are normalized over the active tokens of the global accumulated batch. Used in TRL via [`GRPOTrainer`] with `loss_type="cispo"`:
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    loss_type="cispo",
+    epsilon_high=5.0,  # upper bound of the importance sampling weight, the default with "cispo"
+)
+```
+
 ### The Art of Scaling Reinforcement Learning
 
 **📜 Paper**: https://huggingface.co/papers/2510.13786
@@ -1278,7 +1293,7 @@ training_args = DPOConfig(
     num_train_epochs=3,  # Appendix B.1 of the paper
     per_device_train_batch_size=16,  # total batch size of 128 on 8 GPUs (Appendix B.1 of the paper)
     max_grad_norm=10.0,  # Appendix B.1 of the paper
-    warmup_ratio=0.1,  # Appendix B.1 of the paper
+    warmup_steps=0.1,  # Appendix B.1 of the paper
 )
 ```
 
@@ -1550,7 +1565,7 @@ training_args = CPOConfig(
     learning_rate=1e-4,  # learning rate (official code)
     lr_scheduler_type="inverse_sqrt",  # scheduler (official code)
     num_train_epochs=1,  # Section 4.2 of the paper
-    warmup_ratio=0.01,  # warm-up ratio (Section 4.2 of the paper)
+    warmup_steps=0.01,  # warm-up ratio (Section 4.2 of the paper)
     max_length=512,  # max sequence length (Section 4.2 of the paper)
 )
 ```
@@ -1734,7 +1749,7 @@ training_args = IWOPDConfig(
     top_p=1.0,  # Table 6 training decoding top-p
     max_prompt_length=2048,  # Table 6
     max_completion_length=16384,  # Table 6
-    warmup_ratio=0.0,  # Table 6
+    warmup_steps=0.0,  # Table 6
     use_vllm=True,  # Table 6 uses vLLM rollouts
     vllm_sync_frequency=1,  # refresh rollout policy after each update
     save_steps=10,  # Table 6 checkpoint frequency
