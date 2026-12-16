@@ -185,8 +185,10 @@ class GRPOConfig(_BaseConfig):
             Epsilon value for clipping.
         delta (`float`, *optional*):
             Enables the upper clipping bound in two-sided GRPO loss when set to a float. If `None` (default), standard
-            GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. This method is introduced in
-            the [INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291).
+            GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. This negative-advantage upper
+            clip was originally introduced as Dual-Clip PPO in [Ye et al. (AAAI
+            2020)](https://arxiv.org/abs/1912.09729) (Eq. 5) and adopted for GRPO in the [INTELLECT-2 tech
+            report](https://huggingface.co/papers/2505.07291).
         epsilon_high (`float`, *optional*):
             Upper-bound epsilon value for clipping. If not specified, it defaults to the same value as the lower-bound
             specified in argument `epsilon`. Paper [DAPO](https://huggingface.co/papers/2503.14476) recommends `0.28`.
@@ -724,7 +726,9 @@ class GRPOConfig(_BaseConfig):
         metadata={
             "help": "Enables the upper clipping bound in two-sided GRPO loss when set to a float. If `None` "
             "(default), standard GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. This "
-            "method is introduced in the [INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291)."
+            "negative-advantage upper clip was originally introduced as Dual-Clip PPO in "
+            "[Ye et al. (AAAI 2020)](https://arxiv.org/abs/1912.09729) (Eq. 5) and adopted for GRPO in the "
+            "[INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291)."
         },
     )
     epsilon_high: float | None = field(

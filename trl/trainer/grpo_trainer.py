@@ -3412,7 +3412,7 @@ class GRPOTrainer(_BaseTrainer):
             per_token_loss = -clamped_ratios * advantages * per_token_logps
         elif self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
             coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
-            # Two-sided clipping
+            # Two-sided / dual-clip PPO clipping (Ye et al., AAAI 2020; adopted for GRPO in INTELLECT-2)
             if self.args.delta is not None:
                 coef_1 = torch.clamp(coef_1, max=self.args.delta)
 
