@@ -1075,6 +1075,17 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 train_dataset=dataset,
             )
 
+    def test_init_rejects_device_map_in_model_init_kwargs(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="device_map"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=AsyncDistillationConfig(
+                    output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}, report_to="none"
+                ),
+                train_dataset=dataset,
+            )
+
     def _train_one_step_and_save(self, fsdp=False):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
