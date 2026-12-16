@@ -133,7 +133,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -514,7 +514,7 @@ class VLLMGeneration:
             if is_peft_model(module) and module.prefix in name:
                 continue
             # When module to save, remove its prefix and discard the original module
-            # and the other adapters' copies (e.g. a "ref" adapter)
+            # and the other adapters' copies (e.g., a "ref" adapter)
             if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
                 continue
             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
@@ -565,7 +565,7 @@ class VLLMGeneration:
                         if model.prefix in name:
                             continue
                         # When module to save, remove its prefix and discard the original module
-                        # and the other adapters' copies (e.g. a "ref" adapter)
+                        # and the other adapters' copies (e.g., a "ref" adapter)
                         if "original_module" in name or (
                             "modules_to_save." in name and "modules_to_save.default." not in name
                         ):
@@ -839,7 +839,7 @@ class VLLMGeneration:
                 vllm_prompts = [{"prompt_token_ids": ids} for ids in all_prompts]
 
             # When PEFT is used, DDP gradient all-reduce only covers the small LoRA parameters, so
-            # NCCL operations complete very quickly. On non-NVLink hardware (e.g. A40/A100), vLLM's
+            # NCCL operations complete very quickly. On non-NVLink hardware (e.g., A40/A100), vLLM's
             # TP NCCL collective can race with NCCL's internal P2P/SHM channel cleanup from that
             # all-reduce, causing llm.generate() to hang. A barrier on the default process group
             # forces NCCL to fully drain before vLLM's TP communication starts. We pass device_ids

@@ -359,7 +359,7 @@ class _ForwardRedirection:
             # Unpatch ourselves immediately before calling the method `method_name`
             # because itself may want to call the real `forward`
             original_module.forward = original_forward  # type: ignore[method-assign]
-            # Call the actual method e.g. `.training_step(...)`
+            # Call the actual method e.g., `.training_step(...)`
             out = method(*_args, **_kwargs)
             self.on_after_inner_forward(wrapper_module, original_module)
             return out

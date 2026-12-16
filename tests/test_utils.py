@@ -1203,7 +1203,7 @@ class TestPrintPromptCompletionsSample(TrlTestCase):
 
     @patch("sys.stdout", new_callable=StringIO)
     def test_no_advantages(self, mock_stdout):
-        # When `advantages` is None, the Advantage column is omitted (e.g. distillation, which has no advantages).
+        # When `advantages` is None, the Advantage column is omitted (e.g., distillation, which has no advantages).
         prompts = ["The sky is", "The sun is"]
         completions = [" blue.", " in the sky."]
         rewards = {"Correctness": [0.123, 0.456]}
@@ -1948,7 +1948,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
 
 @require_torch_accelerator
 class TestAddFusedLMHead:
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_masked_labels(self, device):
         """Positions labelled `-100` are zero and the others match an unmasked run."""
@@ -1966,7 +1966,7 @@ class TestAddFusedLMHead:
         assert (out["log_probs"][~mask] == 0).all()
         assert (out["entropy"][~mask] == 0).all()
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_support_ids_masked_labels(self, device):
         """With `support_ids`, valid positions are normalized over their support, and masked ones stay zero."""
@@ -2019,7 +2019,7 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out_shifted["entropy"][:, :-1], out["entropy"])
         assert (out_shifted["log_probs"][:, -1] == 0).all()
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_all_masked_labels_backward(self, device):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
@@ -2234,7 +2234,7 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out["aux_loss"], expected)
 
     def test_aux_loss_without_experts(self):
-        """Hybrid checkpoints without experts (e.g. granite-4.0-h-350m) return no router logits: the aux loss is 0."""
+        """Hybrid checkpoints without experts (e.g., granite-4.0-h-350m) return no router logits: the aux loss is 0."""
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", dtype=torch.float32, device_map=torch_device
         )

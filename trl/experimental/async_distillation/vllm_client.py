@@ -36,7 +36,7 @@ class VLLMClient:
 
     Args:
         server_url (`str`):
-            Base URL of the vLLM server, e.g. `"http://localhost:8000"`.
+            Base URL of the vLLM server, e.g., `"http://localhost:8000"`.
         timeout (`float`, *optional*, defaults to `1800.0`):
             Seconds allowed for every call: waiting for the server in [`wait_for_server_ready`] and each request after.
     """

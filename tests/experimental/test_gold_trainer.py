@@ -2017,7 +2017,7 @@ def test_vlm_collator_original_text_is_untemplated(smolvlm_processor, vlm_exampl
     """`original_*_text` must be free of the student's chat-template markers.
 
     Cross-tokenizer ULD distillation re-renders the prompt through the teacher's chat template and concatenates the
-    stored completion. If the stored completion still carries the student's special tokens (e.g. ``<|im_end|>``, role
+    stored completion. If the stored completion still carries the student's special tokens (e.g., ``<|im_end|>``, role
     headers), the teacher tokenizer will tokenize them as regular text, producing spurious teacher tokens and incorrect
     teacher logits.
     """
@@ -2466,7 +2466,7 @@ def test_on_policy_vlm_without_vllm_collates_only_consumed_slice(tmp_path, vlm_d
     assert 1 <= len(completion_ids) <= 2
     assert "spatial_shapes" in consumed_slice
     assert consumed_slice["original_prompt_text"] == [vlm_dataset[1]["prompt"][0]["content"]]
-    # Special tokens (e.g. EOS) are kept so the text matches the supervised tokens that `byte_offsets`/ULD align on.
+    # Special tokens (e.g., EOS) are kept so the text matches the supervised tokens that `byte_offsets`/ULD align on.
     assert consumed_slice["original_completion_text"] == [
         trainer.processing_class.decode(completion_ids, skip_special_tokens=False)
     ]

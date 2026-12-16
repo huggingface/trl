@@ -385,7 +385,7 @@ class TestGetHighEntropyMask(TrlTestCase):
 
     def test_compute_entropy_mask_0(self):
         # We have a total of 12 tokens out of which 10 are non-pad.
-        # for a top_entropy_quantile of 0.8, we expect the top 20% i.e 2 non-pad tokens corresponding to
+        # for a top_entropy_quantile of 0.8, we expect the top 20% i.e., 2 non-pad tokens corresponding to
         # the highest entropy to be unmasked.
         # In our example these will be the tokens corresponding to the entropies 0.9 and 1.0 since 1.1 and 1.2 are pad
         # tokens they are excluded from the entropy threshold calculation.
@@ -6500,7 +6500,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             report_to="none",
         )
         processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
-        # Gemma 4's eos is `<eos>`, but fine-tuned copies may set it to `<turn|>`, e.g. `SFTConfig(eos_token="<turn|>")`
+        # Gemma 4's eos is `<eos>`, but fine-tuned copies may set it to `<turn|>`, e.g., `SFTConfig(eos_token="<turn|>")`
         processor.tokenizer.eos_token = eos_token
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",

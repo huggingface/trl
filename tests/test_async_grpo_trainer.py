@@ -6026,7 +6026,7 @@ class TestEpochStop(TrlTestCase):
         no_fork, num_prompts = self._train(fork_k=1)
         forked, _ = self._train(fork_k=3)
 
-        # Both stop after num_train_epochs=2 full passes over the prompts, i.e. ~2 x num_prompts distinct
+        # Both stop after num_train_epochs=2 full passes over the prompts, i.e., ~2 x num_prompts distinct
         # groups, plus at most one micro-batch of overshoot — regardless of the fork rate. (HF's own
         # state.epoch is meaningless here: it's global_step/max_steps over an infinite IterableDataset,
         # so we judge epochs by distinct prompt-groups trained, which is what the callback targets.)
@@ -6609,7 +6609,7 @@ def _start_stop_watcher_and_exit(stop_event):
 
 class TestStopWatcher:
     def test_stop_event_can_be_set_after_the_worker_exited(self):
-        # A worker that dies (e.g. on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
+        # A worker that dies (e.g., on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
         # sets the stop event
         ctx = mp.get_context("spawn")
         stop_event = ctx.Event()
