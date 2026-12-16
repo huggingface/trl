@@ -241,6 +241,10 @@ Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedb
 
 Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b-hf`). Renders multimodal `content` blocks in the LLaVA / Mistral `[INST] ... [/INST]` format. Does not support tool calling.
 
+### `minicpm5.jinja`
+
+Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving.
+
 ### `minicpmv4_7.jinja`
 
 Original MiniCPM-V 4.7 chat template (as shipped by `openbmb/MiniCPM-V-4.7-35B-A3B` and `openbmb/MiniCPM-V-4.7-1B`). Same format as `qwen3_5_nothink.jinja`, except that images and videos render as a bare `<|image_pad|>` / `<|video_pad|>` (without `<|vision_start|>` / `<|vision_end|>` or vision ids), the content parts are joined with `\n`, and assistant turns before the last user query (or with no reasoning) keep an empty `<think>\n\n</think>\n\n` block.
@@ -667,6 +671,10 @@ Patched Llama 3.2 template. Same diff as `llama3_1_training.jinja`, applied to `
 Patched Llava-Next template. Diff vs `llava_next.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `minicpm5_training.jinja`
+
+Patched MiniCPM5 template. Diff vs `minicpm5.jinja`: wraps the assistant turn (thinking block, content, tool calls and `<|im_end|>\n`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss, and emits the part of the thinking block that the generation prompt pre-fills before `{% generation %}`: the whole block with `enable_thinking=False`, `<think>\n` with `enable_thinking=True` (`<think>\n\n` when the block is empty, since `\n\n` is a single token).
 
 ### `minicpmv4_7_training.jinja`
 

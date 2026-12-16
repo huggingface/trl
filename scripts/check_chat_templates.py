@@ -144,6 +144,7 @@ REPOS = [
     "openai/gpt-oss-20b",
     "openbmb/MiniCPM-V-4.7-35B-A3B",
     "openbmb/MiniCPM-V-4.7-1B",
+    "openbmb/MiniCPM5-2B",
     "poolside/Laguna-M.1",
     "poolside/Laguna-S-2.1",
     "poolside/Laguna-XS-2.1",
