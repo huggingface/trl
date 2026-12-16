@@ -55,7 +55,7 @@ def get_repetition_penalty_reward(ngram_size: int = 3, max_penalty: float = -1.0
     ```
     """
     if max_penalty > 0:
-        raise ValueError(f"max_penalty {max_penalty} should not be positive")
+        raise ValueError(f"`max_penalty` {max_penalty} should not be positive")
     return _RepetitionPenalty(ngram_size, max_penalty)
 
 

@@ -13,10 +13,19 @@
 # limitations under the License.
 
 
+import torch
+import transformers
 from datasets import Dataset, load_dataset
-from transformers import AutoTokenizer
+from packaging.version import Version
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from trl.experimental.utils import DataCollatorForChatML, prepare_peft_model, truncate_dataset
+from trl.experimental.utils import (
+    DataCollatorForChatML,
+    create_reference_model,
+    prepare_peft_model,
+    truncate_dataset,
+    truncate_right,
+)
 
 from ..testing_utils import TrlTestCase, require_bitsandbytes, require_peft, require_torch_accelerator
 
@@ -160,6 +169,21 @@ class TestTruncateExamples(TrlTestCase):
         assert dataset.to_dict() == expected_output
 
 
+class TestTruncateRight(TrlTestCase):
+    def test_truncates_after_the_first_of_any_stop_token(self):
+        # The second row stops on 3, a stop token the first row does not use
+        input_ids = torch.tensor([[5, 2, 7, 8], [5, 3, 7, 8]])
+        output_ids, mask = truncate_right(input_ids, [2, 3], pad_token_id=0)
+        assert output_ids.tolist() == [[5, 2, 0, 0], [5, 3, 0, 0]]
+        assert mask.tolist() == [[1, 1, 0, 0], [1, 1, 0, 0]]
+
+    def test_keeps_sequences_without_a_stop_token(self):
+        input_ids = torch.tensor([[5, 7, 8, 9]])
+        output_ids, mask = truncate_right(input_ids, [2, 3], pad_token_id=0)
+        assert output_ids.tolist() == [[5, 7, 8, 9]]
+        assert mask.tolist() == [[1, 1, 1, 1]]
+
+
 class TestPreparePeftModel(TrlTestCase):
     @require_peft
     @require_bitsandbytes
@@ -182,3 +206,124 @@ class TestPreparePeftModel(TrlTestCase):
 
         fp32 = [name for name, param in model.named_parameters() if param.dtype == torch.float32]
         assert fp32 == [], f"expected no float32 params after prepare_peft_model, got e.g. {fp32[:5]}"
+
+    @require_peft
+    @require_bitsandbytes
+    @require_torch_accelerator
+    def test_qlora_gradient_checkpointing_passes_use_reentrant(self):
+        import warnings
+
+        from peft import LoraConfig
+        from transformers import AutoModelForCausalLM, BitsAndBytesConfig, TrainingArguments
+
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+        )
+        # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8134)
+        if Version(transformers.__version__) >= Version("5.23.0"):
+            checkpointing_args = {"activation_checkpointing": True}
+        else:
+            checkpointing_args = {"gradient_checkpointing": True}
+        args = TrainingArguments(output_dir=self.tmp_dir, **checkpointing_args, report_to=[])
+        peft_config = LoraConfig(r=8, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
+        model = prepare_peft_model(model, peft_config, args)
+        model.train()
+
+        input_ids = torch.tensor([[1, 2, 3, 4]], device=model.device)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model(input_ids=input_ids, labels=input_ids).loss.backward()
+        # Without explicit kwargs, transformers sets `use_reentrant`; an empty dict reaches torch without it
+        assert not [w for w in caught if "use_reentrant" in str(w.message)]
+
+
+class TestReferenceModel(TrlTestCase):
+    def setup_method(self):
+        self.model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-GPT2LMHeadModel")
+        self.test_input = torch.tensor([[0, 1, 2, 3]])
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=1)
+        self.layer_format = "transformer.h.{layer}.attn.c_attn.weight"
+
+    def test_independent_reference_models_are_equal(self):
+        layer_0 = self.layer_format.format(layer=0)
+        layer_1 = self.layer_format.format(layer=1)
+
+        ref_model = create_reference_model(self.model)
+
+        first_layer_before = self.model.get_parameter(layer_0).data.clone()
+        last_layer_before = self.model.get_parameter(layer_1).data.clone()  # the model only has 2 layers
+
+        first_ref_layer_before = ref_model.get_parameter(layer_0).data.clone()
+        last_ref_layer_before = ref_model.get_parameter(layer_1).data.clone()
+
+        output = self.model(input_ids=self.test_input, labels=self.test_input)
+        output.loss.backward()
+        self.optimizer.step()
+
+        first_layer_after = self.model.get_parameter(layer_0).data.clone()
+        last_layer_after = self.model.get_parameter(layer_1).data.clone()
+
+        first_ref_layer_after = ref_model.get_parameter(layer_0).data.clone()
+        last_ref_layer_after = ref_model.get_parameter(layer_1).data.clone()
+
+        # before optimization ref and model are identical
+        assert (first_layer_before == first_ref_layer_before).all()
+        assert (last_layer_before == last_ref_layer_before).all()
+
+        # ref model stays identical after optimization
+        assert (first_ref_layer_before == first_ref_layer_after).all()
+        assert (last_ref_layer_before == last_ref_layer_after).all()
+
+        # optimized model changes
+        assert not (first_layer_before == first_layer_after).all()
+        assert not (last_layer_before == last_layer_after).all()
+
+    def test_shared_layers(self):
+        layer_0 = self.layer_format.format(layer=0)
+        layer_1 = self.layer_format.format(layer=1)
+
+        ref_model = create_reference_model(self.model, num_shared_layers=1)
+
+        first_layer_before = self.model.get_parameter(layer_0).data.clone()
+        second_layer_before = self.model.get_parameter(layer_1).data.clone()
+
+        first_ref_layer_before = ref_model.get_parameter(layer_0).data.clone()
+        second_ref_layer_before = ref_model.get_parameter(layer_1).data.clone()
+
+        output = self.model(input_ids=self.test_input, labels=self.test_input)
+        output.loss.backward()
+        self.optimizer.step()
+
+        first_layer_after = self.model.get_parameter(layer_0).data.clone()
+        second_layer_after = self.model.get_parameter(layer_1).data.clone()
+
+        first_ref_layer_after = ref_model.get_parameter(layer_0).data.clone()
+        second_ref_layer_after = ref_model.get_parameter(layer_1).data.clone()
+
+        # before optimization ref and model are identical
+        assert (first_layer_before == first_ref_layer_before).all()
+        assert (second_layer_before == second_ref_layer_before).all()
+
+        # ref model stays identical after optimization
+        assert (first_ref_layer_before == first_ref_layer_after).all()
+        assert (second_ref_layer_before == second_ref_layer_after).all()
+
+        # first layer of optimized model stays the same
+        assert (first_layer_before == first_layer_after).all()
+
+        # other layers in optimized model change
+        assert not (second_layer_before == second_layer_after).all()
+
+    def test_shared_layers_share_memory(self):
+        # Shared layers must reference the same storage as the source model, not a `deepcopy` duplicate,
+        # so they are held in memory only once (see issue #2904).
+        layer_0 = self.layer_format.format(layer=0)
+        layer_1 = self.layer_format.format(layer=1)
+
+        ref_model = create_reference_model(self.model, num_shared_layers=1)
+
+        # the shared layer points at the same storage as the source model
+        assert ref_model.get_parameter(layer_0).data_ptr() == self.model.get_parameter(layer_0).data_ptr()
+        # an unshared layer is an independent copy
+        assert ref_model.get_parameter(layer_1).data_ptr() != self.model.get_parameter(layer_1).data_ptr()

@@ -173,7 +173,7 @@ class HfArgumentParser(ArgumentParser):
         if "_" in field.name:
             long_options.append(f"--{field.name.replace('_', '-')}")
 
-        kwargs = field.metadata.copy()
+        kwargs = dict(field.metadata)
         # field.metadata is not used at all by Data Classes,
         # it is provided as a third-party extension mechanism.
         if isinstance(field.type, str):
@@ -195,7 +195,7 @@ class HfArgumentParser(ArgumentParser):
                 raise ValueError(
                     "Only `Union[X, NoneType]` (i.e., `Optional[X]`) is allowed for `Union` because"
                     " the argument parser only supports one type per argument."
-                    f" Problem encountered in field '{field.name}'."
+                    f" Problem encountered in field `{field.name}`."
                 )
             if type(None) not in field.type.__args__:
                 # filter `str` in Union
@@ -356,7 +356,7 @@ class HfArgumentParser(ArgumentParser):
             file_args = []
             for args_file in args_files:
                 if args_file.exists():
-                    file_args += args_file.read_text().split()
+                    file_args += args_file.read_text(encoding="utf-8").split()
 
             # in case of duplicate arguments the last one has precedence
             # args specified via the command line should overwrite args from files, so we add them last
@@ -377,7 +377,7 @@ class HfArgumentParser(ArgumentParser):
             return (*outputs, remaining_args)
         else:
             if remaining_args:
-                raise ValueError(f"Some specified arguments are not used by the HfArgumentParser: {remaining_args}")
+                raise ValueError(f"Some specified arguments are not used by the `HfArgumentParser`: {remaining_args}")
 
             return (*outputs,)
 
@@ -406,7 +406,7 @@ class HfArgumentParser(ArgumentParser):
             obj = dtype(**inputs)
             outputs.append(obj)
         if not allow_extra_keys and unused_keys:
-            raise ValueError(f"Some keys are not used by the HfArgumentParser: {sorted(unused_keys)}")
+            raise ValueError(f"Some keys are not used by the `HfArgumentParser`: {sorted(unused_keys)}")
         return tuple(outputs)
 
     def parse_json_file(self, json_file: str | os.PathLike, allow_extra_keys: bool = False) -> tuple[DataClass, ...]:
@@ -450,5 +450,7 @@ class HfArgumentParser(ArgumentParser):
         """
         import yaml
 
-        outputs = self.parse_dict(yaml.safe_load(Path(yaml_file).read_text()), allow_extra_keys=allow_extra_keys)
+        outputs = self.parse_dict(
+            yaml.safe_load(Path(yaml_file).read_text(encoding="utf-8")), allow_extra_keys=allow_extra_keys
+        )
         return tuple(outputs)

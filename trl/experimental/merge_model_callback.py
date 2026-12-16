@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import os
 
 import torch
@@ -26,10 +25,6 @@ from ..trainer.utils import get_config_model_id
 if is_mergekit_available():
     from mergekit.config import MergeConfiguration
     from mergekit.merge import MergeOptions, run_merge
-
-
-# Logger for module-level logging
-logger = logging.getLogger(__name__)
 
 
 def upload_model_to_hf(folder_path: str, repo_id: str):
@@ -67,21 +62,31 @@ class MergeConfig:
         repository](https://github.com/arcee-ai/mergekit?tab=readme-ov-file#merge-methods).
 
     Attributes:
-        method (`str`): The merge method to use.
-        policy_model_path (`str` or `None`): Path to the policy model.
-        target_model_path (`str` or `None`): Path to the target model.
-        policy_model_weight (`float`): Weight for the policy model (for `linear` and `ties` methods).
-        target_model_weight (`float`): Weight for the target model (for `linear` and `ties` methods).
-        policy_model_density (`list[float]`): Density parameters for the policy model (for `ties` and `dare_ties`).
-        target_model_density (`list[float]`): Density parameters for the target model (for `ties` and `dare_ties`).
-        normalize (`float` or `None`): Normalization factor for the TIES method.
-        t_values (`float` or `None`): Interpolation factor for the SLERP method.
-        dtype (`str`): Data type to use for merging, e.g., `"float16"`.
+        method (`str`):
+            The merge method to use.
+        policy_model_path (`str` or `None`):
+            Path to the policy model.
+        target_model_path (`str` or `None`):
+            Path to the target model.
+        policy_model_weight (`float`):
+            Weight for the policy model (for `linear` and `ties` methods).
+        target_model_weight (`float`):
+            Weight for the target model (for `linear` and `ties` methods).
+        policy_model_density (`list[float]`):
+            Density parameters for the policy model (for `ties` and `dare_ties`).
+        target_model_density (`list[float]`):
+            Density parameters for the target model (for `ties` and `dare_ties`).
+        normalize (`float` or `None`):
+            Normalization factor for the TIES method.
+        t_values (`float` or `None`):
+            Interpolation factor for the SLERP method.
+        dtype (`str`):
+            Data type to use for merging, e.g., `"float16"`.
     """
 
     def __init__(self, method: str = "linear"):
         if not is_mergekit_available():
-            raise ImportError("MergeConfig requires the `mergekit` extra. To install, run `pip install mergekit`.")
+            raise ImportError("`MergeConfig` requires the `mergekit` extra. To install, run `pip install mergekit`.")
         self.method = method
         self.policy_model_path = None
         self.target_model_path = None
@@ -273,11 +278,13 @@ def merge_models(config: "MergeConfiguration", out_path: str):
     Merge two models using mergekit
 
     Args:
-        config (`MergeConfiguration`): The merge configuration.
-        out_path (`str`): The output path for the merged model.
+        config (`MergeConfiguration`):
+            The merge configuration.
+        out_path (`str`):
+            The output path for the merged model.
     """
     if not is_mergekit_available():
-        raise ImportError("merge_models requires the `mergekit` extra. To install, run `pip install mergekit`.")
+        raise ImportError("`merge_models` requires the `mergekit` extra. To install, run `pip install mergekit`.")
     run_merge(
         config,
         out_path=out_path,
@@ -324,7 +331,7 @@ class MergeModelCallback(TrainerCallback):
     ):
         if not is_mergekit_available():
             raise ImportError(
-                "MergeModelCallback requires the `mergekit` extra. To install, run `pip install mergekit`."
+                "`MergeModelCallback` requires the `mergekit` extra. To install, run `pip install mergekit`."
             )
         self.merge_config = merge_config or MergeConfig()
         self.merge_at_every_checkpoint = merge_at_every_checkpoint
