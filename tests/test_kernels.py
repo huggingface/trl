@@ -985,8 +985,9 @@ class TestTreeGatedDeltaRule:
         for kernel in vars(tree_gated_delta_rule).values():
             if isinstance(kernel, triton.runtime.autotuner.Autotuner):
                 monkeypatch.setattr(kernel, "cache", {})  # autotune again, launching every config
-                # and not reading the results stored on disk, which Triton does from 3.4
-                monkeypatch.setattr(kernel, "cache_results", False, raising=False)
+                # Triton stores the autotuning results on disk from 3.4: ignore them
+                if tree_gated_delta_rule.TRITON_ABOVE_3_4_0:
+                    monkeypatch.setattr(kernel, "cache_results", False)
         cuda = ctypes.CDLL("libcuda.so.1")
         torch.cuda.synchronize()
         assert cuda.cuCtxSetLimit(0, ctypes.c_size_t(1024)) == 0  # CU_LIMIT_STACK_SIZE
