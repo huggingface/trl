@@ -38,6 +38,7 @@ env:
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   PYTORCH_ALLOC_CONF: "expandable_segments:True"
+  TRITON_CACHE_AUTOTUNING: 1  # Store the autotuning results next to the compiled kernels, in the cache restored below
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -86,6 +87,13 @@ jobs:
           source .venv/bin/activate
           uv pip install ".[dev]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -95,6 +103,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -149,6 +164,13 @@ jobs:
             "transformers @ git+https://github.com/huggingface/transformers.git" \
             "peft @ git+https://github.com/huggingface/peft.git"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -158,6 +180,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -207,6 +236,13 @@ jobs:
           source .venv/bin/activate
           uv pip install ".[test]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -216,6 +252,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -283,6 +326,13 @@ jobs:
             "torch==2.6.0" \
             "transformers==4.56.2"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -292,6 +342,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -343,6 +400,13 @@ jobs:
           source .venv/bin/activate
           uv pip install ".[dev]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Run distributed tests
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -352,6 +416,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -407,6 +478,13 @@ jobs:
           uv pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.2
           uv pip install ".[dev]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Check the ROCm build of torch
         run: |
           source .venv/bin/activate
@@ -431,6 +509,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -483,6 +568,13 @@ jobs:
           uv pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.2
           uv pip install ".[dev]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Check the ROCm build of torch
         run: |
           source .venv/bin/activate
@@ -507,6 +599,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
