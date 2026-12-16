@@ -959,6 +959,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             eval_strategy="steps",
             eval_steps=2,
+            max_steps=2,  # stops right after the evaluation at step 2
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -983,6 +984,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations_eval=1,
             eval_strategy="steps",
             eval_steps=2,
+            max_steps=2,  # stops right after the evaluation at step 2
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1241,6 +1243,7 @@ class TestGRPOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             eval_on_start=True,
+            max_steps=2,  # stops right after the evaluation at step 2
             report_to="none",
         )
         trainer = GRPOTrainer(
