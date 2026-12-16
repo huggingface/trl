@@ -1069,7 +1069,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_init_raises_when_the_model_does_not_support_flash_attention(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support FlashAttention"):
+        with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
             AsyncDistillationTrainer(
                 model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 train_dataset=dataset,

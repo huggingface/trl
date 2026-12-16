@@ -1236,7 +1236,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 and not attn_model._supports_flash_attn
             ):
                 raise ValueError(
-                    f"{attn_model.__class__.__name__} does not support FlashAttention yet, so it cannot use the "
+                    f"{attn_model.__class__.__name__} does not support Flash Attention yet, so it cannot use the "
                     f"`{attn_implementation}` kernel."
                 )
             attn_model.set_attn_implementation(attn_implementation)
