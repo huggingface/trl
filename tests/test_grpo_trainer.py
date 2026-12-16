@@ -2674,6 +2674,7 @@ class TestGRPOTrainer(TrlTestCase):
                 loss_type=loss_type,
                 top_entropy_quantile=top_entropy_quantile,
                 logging_steps=1,
+                max_steps=8,  # the ratio is the same at every step
                 report_to="none",
                 entropy_coef=entropy_coef,
             )
