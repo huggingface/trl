@@ -1241,12 +1241,54 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
             attn_model.set_attn_implementation(attn_implementation)
 
+        text_attn = model.get_decoder().config._attn_implementation
+        if not isinstance(text_attn, str) or "flash" not in text_attn:
+            raise ValueError(
+                "`AsyncDistillationTrainer` requires a FlashAttention implementation for padding-free packed rows, "
+                f"got `{text_attn}`. Non-FlashAttention backends would attend across packed sample boundaries."
+            )
+
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
 
+        text_config = model.config.get_text_config()
+        layer_types = set(getattr(text_config, "layer_types", None) or []) - {
+            "full_attention",
+            "sliding_attention",
+            "moe",
+            "mlp",
+        }
+        if layer_types not in (set(), {"linear_attention"}, {"conv"}):
+            raise ValueError(
+                f"{type(model).__name__} has {sorted(layer_types)} layers. Padding-free packing only isolates "
+                "attention, transformers' gated DeltaNet and Mamba2 layers, and LFM2's short convolutions; any other "
+                "recurrent, convolutional, or hybrid layer would scan across packed samples."
+            )
+        if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
+            raise ValueError(
+                f"Padding-free packing of {type(model).__name__}'s linear attention layers requires "
+                "transformers>=5.15.0: before it, these layers do not call the module-level functions TRL patches, "
+                "so they would scan across samples."
+            )
+        if layer_types == {"conv"} and Version(transformers.__version__) < Version("5.22.0"):
+            raise ValueError(
+                f"Padding-free packing of {type(model).__name__}'s short convolution layers requires "
+                "transformers>=5.22.0: before it, these layers do not pass the forward's keyword arguments down to "
+                "the module-level function TRL patches, so they would scan across samples."
+            )
+        self._uses_tree_ops = bool(layer_types)
+        if self._uses_tree_ops:
+            from ...trainer.async_grpo_trainer import patch_tree_ops
+
+            if not patch_tree_ops(model, *layer_types):
+                raise ValueError(
+                    f"{type(model).__name__}'s {sorted(layer_types)} layers don't run through the functions TRL "
+                    "patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan across "
+                    "samples."
+                )
+
         # MoE load-balancing auxiliary loss. `output_router_logits` in the config means the model returns its router
         # logits; `router_aux_loss_coef` is the architecture's own coefficient, 0.0 when the config declares none.
-        text_config = model.config.get_text_config()
         coef = args.router_aux_loss_coef
         self.router_aux_loss_coef = getattr(text_config, "router_aux_loss_coef", 0.0) if coef is None else coef
         if coef and not hasattr(text_config, "output_router_logits"):
@@ -1686,11 +1728,35 @@ class AsyncDistillationTrainer(_BaseTrainer):
         else:
             backbone = causal_lm.base_model
         forward_start = time.time()
+        # Sequence boundaries of this packed row (each sample starts at position 0). Passing them explicitly avoids
+        # per-layer D2H syncs in FlashAttention and prevents cross-sample leaks in models that don't forward
+        # `position_ids` to attention (e.g. GraniteMoeHybrid) or in patched recurrent/conv layers.
+        seq_starts = (position_ids[0] == 0).nonzero().flatten()
+        cu_seq_lens = torch.cat([seq_starts, torch.tensor([position_ids.shape[1]], device=position_ids.device)]).to(
+            torch.int32
+        )
+        seq_lengths = cu_seq_lens.diff()
+        max_length = int(seq_lengths.max())
+        pack_kwargs: dict[str, Any] = {
+            "cu_seq_lens_q": cu_seq_lens,
+            "cu_seq_lens_k": cu_seq_lens,
+            "max_length_q": max_length,
+            "max_length_k": max_length,
+        }
+        if self._uses_tree_ops:
+            n_segments = seq_lengths.numel()
+            pack_kwargs.update(
+                tree_cu_seqlens_q=cu_seq_lens,
+                tree_segment_parents=torch.full((n_segments,), -1, dtype=torch.int32, device=position_ids.device),
+                tree_segment_depths=torch.zeros(n_segments, dtype=torch.int32, device=position_ids.device),
+                tree_level_sizes=[n_segments],
+                tree_n_chunks=int(((seq_lengths + 63) // 64).sum()),
+            )
         # MoE models: request router logits so the load-balancing loss can be computed below
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
         with self.accelerator.autocast():
             backbone_outputs = backbone(
-                input_ids=input_ids, position_ids=position_ids, use_cache=False, **router_kwargs
+                input_ids=input_ids, position_ids=position_ids, use_cache=False, **pack_kwargs, **router_kwargs
             )
         hidden_states = backbone_outputs.last_hidden_state
         self._last_forward_time_s = time.time() - forward_start
