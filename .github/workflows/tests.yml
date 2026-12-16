@@ -376,8 +376,8 @@ jobs:
         shell: bash
     if: github.event.pull_request.draft == false
     env:
-      # The pod sees 160 CPUs but its quota is 19 (`cpu.max`): one worker per CPU of the quota, one thread per worker
-      PYTEST_XDIST_AUTO_NUM_WORKERS: 19
+      # The pod sees 160 CPUs but its quota is 19 (`cpu.max`), and 19 workers exceed its 190 GiB of memory (#8581)
+      PYTEST_XDIST_AUTO_NUM_WORKERS: 15
       OMP_NUM_THREADS: 1
       UV_CACHE_DIR: .uv-cache  # Same filesystem as .venv, so uv hardlinks ROCm torch instead of copying it (#8581)
     steps:
