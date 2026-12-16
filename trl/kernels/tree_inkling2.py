@@ -155,8 +155,9 @@ def _patch_convolution(cls):
 def patch_tree_inkling2(model) -> bool:
     """
     Make Inkling 2's attention and short convolutions follow the tree of a tree-packed forward: its `"hybrid"` and
-    `"hybrid_sliding"` layers. Given the tree of [`~packing.TreeRow.pack`], the attention runs over the whole tree in
-    one FlexAttention call and the convolutions read each token's own path; otherwise they run unchanged.
+    `"hybrid_sliding"` layers. Given the tree of [`~trl.trainer.async_grpo_trainer.TreeRow.pack`], the attention runs
+    over the whole tree in one FlexAttention call and the convolutions read each token's own path; otherwise they run
+    unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
