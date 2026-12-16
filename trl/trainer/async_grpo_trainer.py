@@ -689,14 +689,31 @@ class _SampleBuilder:
         self.sampler_logprobs: list[np.ndarray] = []
 
     def append_turn(self, turn: TurnRecord) -> None:
+        sampler_ids, sampler_logprobs = turn.output_sampler_ids, turn.output_sampler_logprobs
+        if isinstance(sampler_logprobs, list):
+            warnings.warn(
+                "Passing `output_sampler_logprobs` as a list of dicts is deprecated and will be removed in v2.0.0. "
+                "Pass the token ids in `output_sampler_ids` and their log-probs in `output_sampler_logprobs`, both as "
+                "`(len(output_ids), K)` arrays.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            width = max(map(len, sampler_logprobs), default=0)
+            shape = (len(sampler_logprobs), width)
+            sampler_ids = np.array(
+                [[*top, *[-1] * (width - len(top))] for top in sampler_logprobs], dtype=np.int64
+            ).reshape(shape)
+            sampler_logprobs = np.array(
+                [[*top.values(), *[-math.inf] * (width - len(top))] for top in sampler_logprobs], dtype=np.float32
+            ).reshape(shape)
         self._append(turn.prompt_ids[len(self.tokens) :], mask=0)
         self._append(
             turn.output_ids,
             mask=turn.output_mask if turn.output_mask is not None else 1,
             logprobs=turn.output_log_probs,
             sampling_mask=turn.output_sampling_mask,
-            sampler_ids=turn.output_sampler_ids,
-            sampler_logprobs=turn.output_sampler_logprobs,
+            sampler_ids=sampler_ids,
+            sampler_logprobs=sampler_logprobs,
         )
 
     def _append(
