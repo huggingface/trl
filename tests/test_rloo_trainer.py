@@ -244,7 +244,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            max_steps=8,  # a few steps are enough for every parameter to change
+            num_train_epochs=1,  # one pass over the dataset is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
