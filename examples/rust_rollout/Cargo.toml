@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/py", "crates/agent"]
+
+[profile.release]
+debug = 1          # symbols for perf
+lto = "thin"
+codegen-units = 4
