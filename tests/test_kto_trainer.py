@@ -379,6 +379,14 @@ class TestKTOTrainer(TrlTestCase):
                     reason="LFM2-MoE requires transformers>=5.0.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
         ],
     )
     def test_train(self, model_id):
