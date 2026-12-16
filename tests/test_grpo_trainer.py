@@ -742,8 +742,10 @@ class TestGRPOTrainer(TrlTestCase):
         sequences = []
 
         def record_sequences(_module, _args, kwargs):
-            input_ids, attention_mask = kwargs["input_ids"], kwargs["attention_mask"]
-            if input_ids.shape == attention_mask.shape:  # skip the decoding steps, which only get the last token
+            input_ids, attention_mask = kwargs["input_ids"], kwargs.get("attention_mask")
+            # Skip the decoding steps, which only get the last token, and the generation prefill without padding, for
+            # which generate drops the attention mask (the training forward still gets the same prompt)
+            if attention_mask is not None and input_ids.shape == attention_mask.shape:
                 sequences.extend(ids[mask.bool()] for ids, mask in zip(input_ids, attention_mask, strict=True))
 
         with trainer.model.register_forward_pre_hook(record_sequences, with_kwargs=True):
