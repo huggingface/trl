@@ -22,6 +22,8 @@ import torch
 from packaging.version import Version
 from transformers.utils import is_triton_available
 
+from .utils import device_ctx
+
 
 if is_triton_available():
     import triton
@@ -566,33 +568,34 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     chunk.copy_(torch.where(in_tile, z, chunk))
                 # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                 fold = partial(_forward_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _forward_tile
-                fold(
-                    tile,
-                    tile.stride(0),
-                    targets[token_start:token_end],
-                    running_max[token_start:token_end],
-                    sum_exp[token_start:token_end],
-                    other_sum_exp[token_start:token_end],
-                    support_other_sum_exp[token_start:token_end],
-                    x_sum_exp[token_start:token_end],
-                    sq_sum_exp[token_start:token_end],
-                    z_sum[token_start:token_end],
-                    max_before_target[token_start:token_end],
-                    target_logit[token_start:token_end],
-                    support_mask,
-                    support_mask.stride(0),
-                    support_sum_exp[token_start:token_end],
-                    support_max[token_start:token_end],
-                    score_max[token_start:token_end],
-                    score_sum[token_start:token_end],
-                    score_argmax[token_start:token_end],
-                    start,
-                    end - start,
-                    BLOCK_SIZE=_BLOCK_SIZE,
-                    HAS_SCORE=score_ids is not None,
-                    **output_flags,
-                    **kernel_args,
-                )
+                with device_ctx(device):
+                    fold(
+                        tile,
+                        tile.stride(0),
+                        targets[token_start:token_end],
+                        running_max[token_start:token_end],
+                        sum_exp[token_start:token_end],
+                        other_sum_exp[token_start:token_end],
+                        support_other_sum_exp[token_start:token_end],
+                        x_sum_exp[token_start:token_end],
+                        sq_sum_exp[token_start:token_end],
+                        z_sum[token_start:token_end],
+                        max_before_target[token_start:token_end],
+                        target_logit[token_start:token_end],
+                        support_mask,
+                        support_mask.stride(0),
+                        support_sum_exp[token_start:token_end],
+                        support_max[token_start:token_end],
+                        score_max[token_start:token_end],
+                        score_sum[token_start:token_end],
+                        score_argmax[token_start:token_end],
+                        start,
+                        end - start,
+                        BLOCK_SIZE=_BLOCK_SIZE,
+                        HAS_SCORE=score_ids is not None,
+                        **output_flags,
+                        **kernel_args,
+                    )
 
         log_z = running_max + torch.log(sum_exp)
         support_log_z = log_z if support_ids is None else support_max + torch.log(support_sum_exp)
