@@ -65,6 +65,7 @@ from ...trainer.utils import (
 )
 from .async_distillation_config import AsyncDistillationConfig
 from .async_rollout_worker import AsyncRolloutWorker, RolloutSample
+from .csd import csd_divergence
 from .vllm_client import VLLMClient
 from .weight_transfer import WeightTransferClient
 
@@ -374,6 +375,90 @@ def _chunked_jsd_loss(
     return loss, jsd_sum, entropy_sum, teacher_entropy_sum, per_teacher_stats
 
 
+def _csd_logps_chunk(hidden, weight, bias, logit_scale, softcap, target_ids, actual_ids, temperature):
+    """Project a student tile and retain only sparse support and realized-token log-probabilities."""
+    logits = hidden.float() @ weight.float().t()
+    if bias is not None:
+        logits = logits + bias.float()
+    if logit_scale != 1.0:
+        logits = logits * logit_scale
+    if softcap is not None:
+        logits = softcap * torch.tanh(logits / softcap)
+    logits = logits / temperature
+    max_index = logits.argmax(-1, keepdim=True)
+    shifted = (logits - logits.gather(-1, max_index)).scatter(-1, max_index, 0.0)
+    other_exp = shifted.exp().scatter(-1, max_index, 0.0)
+    logps = shifted - torch.log1p(other_exp.sum(-1, keepdim=True))
+    support = logps.gather(-1, target_ids.clamp_min(0))
+    actual = logps.gather(-1, actual_ids.unsqueeze(-1)).squeeze(-1)
+    with torch.no_grad():
+        entropy = -(logps.exp() * logps).sum(-1)
+    return support, actual, entropy
+
+
+def _chunked_csd_loss(
+    hidden,
+    weight,
+    bias,
+    logit_scale,
+    softcap,
+    target_ids,
+    teacher_logps,
+    actual_ids,
+    prefix_lengths,
+    chunk_weights,
+    beta,
+    temperature,
+    teacher_id_idx,
+    num_teachers,
+    chunk_size,
+):
+    """Compute CSD over observed chains while bounding student projection memory.
+
+    Prefix lengths and weights live at each chunk's final student label. Other completion tokens still need
+    realized-token log-probabilities for the chain products. Prefix sums retain gradients through every predictor in a
+    chain. Samples must be packed without allowing a chunk to cross a sample boundary.
+    """
+    supports, actuals, entropies = [], [], []
+    for start in range(0, hidden.size(0), chunk_size):
+        end = start + chunk_size
+        support, actual, entropy = torch.utils.checkpoint.checkpoint(
+            _csd_logps_chunk,
+            hidden[start:end],
+            weight,
+            bias,
+            logit_scale,
+            softcap,
+            target_ids[start:end],
+            actual_ids[start:end],
+            temperature,
+            use_reentrant=False,
+        )
+        supports.append(support)
+        actuals.append(actual)
+        entropies.append(entropy)
+    student_logps = torch.cat(supports)
+    actual_logps = torch.cat(actuals)
+    # Long packed rows can accumulate large log-probability sums. Subtract
+    # prefix sums in fp64 so a short chain late in a row keeps its precision.
+    prefix_sum = F.pad(actual_logps.double().cumsum(0), (1, 0))
+    anchor = chunk_weights > 0
+    positions = torch.arange(hidden.size(0), device=hidden.device)[anchor]
+    prefix_logps = prefix_sum[positions] - prefix_sum[positions - prefix_lengths[anchor]]
+    candidate_mask = target_ids[anchor] >= 0
+    student_logps = student_logps[anchor] + prefix_logps.unsqueeze(-1)
+    student_logps = student_logps.masked_fill(~candidate_mask, -torch.inf)
+    teacher_logps = teacher_logps[anchor].masked_fill(~candidate_mask, -torch.inf)
+    divergence, teacher_entropy = csd_divergence(student_logps, teacher_logps, candidate_mask, beta)
+    loss = (divergence * chunk_weights[anchor]).sum().float() * temperature**2
+    with torch.no_grad():
+        stats = divergence.new_zeros((num_teachers, 3))
+        if teacher_id_idx is not None:
+            values = torch.stack((torch.ones_like(divergence), divergence, teacher_entropy), dim=1)
+            stats.index_add_(0, teacher_id_idx[anchor], values)
+    return loss, divergence.detach().sum(), torch.cat(entropies)[anchor].sum(), teacher_entropy.sum(), stats.flatten()
+
+
 class TokenBudgetBatcher(torch.utils.data.IterableDataset):
     """Token-budgeted dynamic batcher (the planner) wrapping [`RolloutQueueDataset`].
 
@@ -635,15 +720,19 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                     self._trace_buf = []
                     self._last_traced_version = version
 
-            yield {
+            example = {
                 "input_ids": sample.input_ids,
                 "completion_mask": sample.completion_mask,
                 "teacher_topk_ids": sample.teacher_topk_ids,
                 "teacher_topk_logprobs": sample.teacher_topk_logprobs,
                 "teacher_id": sample.teacher_id,
                 "prompt_id": sample.prompt_id,  # counted by the collator, never sent to the model
-                "metrics": sample.metrics,  # per-sample scalars, none for distillation; aggregated by the collator
+                "metrics": sample.metrics,  # per-sample scalars, including CSD alignment coverage
             }
+            if sample.csd_prefix_lengths is not None:
+                example["csd_prefix_lengths"] = sample.csd_prefix_lengths
+                example["csd_weights"] = sample.csd_weights
+            yield example
 
 
 class _EmptyIterableDataset(torch.utils.data.IterableDataset):
@@ -766,6 +855,12 @@ class DataCollatorForRollout(DataCollatorMixin):
         }
         if teacher_id_idx is not None:
             batch["teacher_id_idx"] = teacher_id_idx
+        if "csd_prefix_lengths" in all_examples[0]:
+            for key in ("csd_prefix_lengths", "csd_weights"):
+                values = [torch.as_tensor(np.concatenate([example[key] for example in group])) for group in groups]
+                batch[key] = pad(values, padding_value=0)
+            n_chunks = sum(int((example["csd_weights"] > 0).sum()) for example in all_examples)
+            batch["global_n_chunks"] = torch.full((self.num_processes,), float(n_chunks))
         return batch
 
     def _log_metrics(
@@ -788,7 +883,7 @@ class DataCollatorForRollout(DataCollatorMixin):
         self.metrics["batch/masked_token_frac"].append((sum(forwarded) - sum(trained), sum(forwarded)))
 
         # Per-sample scalars, nan-aware: each key averages over the samples that carry it rather than over the whole
-        # micro-batch. Always empty for now, since distillation has no reward function and measures nothing per sample.
+        # micro-batch. CSD measures alignment coverage here.
         keys = dict.fromkeys(key for example in all_examples for key in example["metrics"])
         for key in keys:
             values = [example["metrics"][key] for example in all_examples if key in example["metrics"]]
@@ -1549,6 +1644,10 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 teacher_server_urls=self.args.teacher_server_urls,
                 teacher_top_k=self.args.teacher_top_k,
                 teacher_temperature=self.args.teacher_temperature,
+                distillation_method=self.args.distillation_method,
+                teacher_tokenizers=self.args.teacher_tokenizers,
+                csd_mismatch_weight=self.args.csd_mismatch_weight,
+                trust_remote_code=self.args.trust_remote_code,
                 max_tokens=self.args.max_completion_length,
                 temperature=self.args.temperature,
                 top_p=self.args.top_p,
@@ -1638,10 +1737,9 @@ class AsyncDistillationTrainer(_BaseTrainer):
 
     def get_batch_samples(self, epoch_iterator, num_batches, device):
         batch_samples, _ = super().get_batch_samples(epoch_iterator, num_batches, device)
-        # The trained tokens of the whole accumulation window, across processes: the loss is normalized by it, so every
-        # token of an optimizer step weighs the same. Each micro-batch carries its own count, repeated per rank, so
-        # every rank sums the same total without communicating.
-        num_items_in_batch = sum((batch["global_n_tokens"][0] for batch in batch_samples), torch.tensor(0.0))
+        # Each rank sees the global count for each micro-batch. Normalize over the whole accumulation window.
+        count_key = "global_n_chunks" if self.args.distillation_method == "csd" else "global_n_tokens"
+        num_items_in_batch = sum((batch[count_key][0] for batch in batch_samples), torch.tensor(0.0))
         return batch_samples, num_items_in_batch.to(device)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -1678,35 +1776,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
         teacher_topk_logprobs = teacher_topk_logprobs[:, 1:, :]
         if teacher_id_idx is not None:
             teacher_id_idx = teacher_id_idx[:, 1:]
-
-        # Which candidate ids the student needs a log-prob at, and the teacher's log-prob at those same ids — pure
-        # teacher-side/input_ids bookkeeping, no student logits needed yet, so this happens before the forward pass.
-        valid_candidate_mask_wide = teacher_topk_ids != -1
-        if self.args.beta == 0.0:
-            # Forward KL: the teacher's own top-k support (its weighting is exactly what this sum needs).
-            valid_candidate_mask = valid_candidate_mask_wide
-            target_ids = teacher_topk_ids
-            teacher_target_logps = teacher_topk_logprobs
-        else:
-            # beta != 0.0: narrow the support to just the candidates a mixture/reverse-KL divergence needs,
-            # mirroring `ServerDistillationTrainer`'s beta>0 path (including its beta==1.0 special case). A wider
-            # support would only probabilistically (not guaranteed) cover what the student itself considers likely.
-            actual_token_ids = input_ids[:, 1:]
-            target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
-                teacher_topk_ids, teacher_topk_logprobs, actual_token_ids, valid_candidate_mask_wide, self.args.beta
-            )
-
-        # A completion position can carry no usable teacher signal at all (the teacher returned no `prompt_logprobs`
-        # entry for it, or every candidate was NaN) while still being marked as a completion token. Without this, such a
-        # position would degenerate through `_add_tail_bucket` into a fabricated "100% tail mass" distribution on
-        # both sides, i.e. a synthetic near-zero divergence trained on, instead of being excluded like padding.
-        has_teacher_signal = valid_candidate_mask.any(dim=-1)
-        # The loss is normalized as in AsyncGRPOTrainer.compute_loss (see below): this is infra-level (padding-free
-        # packing, DDP averaging, gradient accumulation), not policy-gradient-specific, so it needs no adaptation here.
-        # The collator counts the trained tokens from `completion_mask` alone, so the count does not shrink when
-        # `has_teacher_signal` excludes a position above; a run with such gaps is very slightly under-scaled rather than
-        # exactly renormalized, which is an acceptable trade-off for what should be a rare, teacher-side data gap.
-        token_mask_1d = (completion_mask.bool() & has_teacher_signal)[0]  # (seq_len - 1,), batch dim always 1
 
         # Memory-efficient path: get the student's backbone hidden states (skip `lm_head`, so this alone never
         # materializes a vocab-sized tensor), then project only the *valid* positions' hidden states through
@@ -1798,28 +1867,66 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if lm_head_bias is not None:
             lm_head_bias = lm_head_bias[:vocab_size]
 
-        target_ids = target_ids[0][token_mask_1d]
-        teacher_target_logps = teacher_target_logps[0][token_mask_1d]
-        valid_candidate_mask = valid_candidate_mask[0][token_mask_1d]
-        teacher_id_idx_valid = teacher_id_idx[0][token_mask_1d] if teacher_id_idx is not None else None
-        hidden_valid = hidden_states[token_mask_1d]
-        n_valid = hidden_valid.size(0)
         num_teachers = len(self._teacher_ids)
-
-        if n_valid == 0:
-            # Whole micro-batch has no usable teacher signal. Keep the loss connected to the autograd graph through
-            # every trainable parameter (backbone via `hidden_states`, `lm_head` via `lm_head_weight`) so
-            # `.backward()` succeeds and DDP/FSDP gradient sync doesn't hang on a "missing" parameter's grad.
-            loss = (hidden_states.sum() + lm_head_weight.sum()) * 0.0
-            if lm_head_bias is not None:
-                loss = loss + lm_head_bias.sum() * 0.0
-            local_jsd_sum = hidden_valid.new_zeros(())
-            local_entropy_sum = hidden_valid.new_zeros(())
-            local_teacher_entropy_sum = hidden_valid.new_zeros(())
-            local_per_teacher_stats = hidden_valid.new_zeros(3 * num_teachers)
+        if isinstance(self.args.beta, dict):
+            betas = [self.args.beta[tid] for tid in self._teacher_ids]
         else:
-            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
-                _chunked_jsd_loss(
+            betas = [self.args.beta]
+        if self.args.distillation_method == "csd":
+            csd_prefix_lengths = inputs["csd_prefix_lengths"][mask_bool][1:]
+            csd_weights = inputs["csd_weights"][mask_bool][1:]
+
+        # Each completion belongs to one teacher, so selecting its positions preserves whole CSD prefix chains.
+        # A shared beta keeps the packed batch together. Normalize once across all teachers below.
+        results = []
+        local_count = hidden_states.new_zeros((), dtype=torch.float32)
+        for idx, beta in enumerate(betas):
+            positions = completion_mask[0].bool()
+            if len(betas) > 1:
+                positions = positions & (teacher_id_idx[0] == idx)
+            positions = positions.nonzero(as_tuple=True)[0]
+            target_ids = teacher_topk_ids[0][positions]
+            teacher_target_logps = teacher_topk_logprobs[0][positions]
+            actual_ids = input_ids[0, 1:][positions]
+            if self.args.distillation_method == "csd":
+                local_count += (csd_weights[positions] > 0).sum()
+            else:
+                valid_candidate_mask = target_ids != -1
+                if beta != 0.0:
+                    target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
+                        target_ids, teacher_target_logps, actual_ids, valid_candidate_mask, beta
+                    )
+                # Missing teacher scores would produce a synthetic all-tail distribution.
+                valid = valid_candidate_mask.any(dim=-1)
+                positions = positions[valid]
+                target_ids = target_ids[valid]
+                teacher_target_logps = teacher_target_logps[valid]
+                valid_candidate_mask = valid_candidate_mask[valid]
+                local_count += valid.sum()
+            hidden_valid = hidden_states[positions]
+            if hidden_valid.size(0) == 0:
+                continue
+            teacher_id_idx_valid = teacher_id_idx[0][positions] if teacher_id_idx is not None else None
+            if self.args.distillation_method == "csd":
+                result = _chunked_csd_loss(
+                    hidden_valid,
+                    lm_head_weight,
+                    lm_head_bias,
+                    logit_scale,
+                    final_logit_softcapping,
+                    target_ids,
+                    teacher_target_logps,
+                    actual_ids,
+                    csd_prefix_lengths[positions],
+                    csd_weights[positions],
+                    beta,
+                    self.args.teacher_temperature,
+                    teacher_id_idx_valid,
+                    num_teachers,
+                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
+                )
+            else:
+                result = _chunked_jsd_loss(
                     hidden_valid,
                     lm_head_weight,
                     lm_head_bias,
@@ -1828,20 +1935,35 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     target_ids,
                     teacher_target_logps,
                     valid_candidate_mask,
-                    self.args.beta,
+                    beta,
                     self.args.teacher_temperature,
                     self.args.add_tail_bucket,
                     teacher_id_idx_valid,
                     num_teachers,
                     _CHUNKED_LM_HEAD_CHUNK_SIZE,
                 )
-            )
 
-        # `num_items_in_batch` counts the trained tokens of the whole accumulation window across processes (a direct
-        # call on one micro-batch is its own window), and DDP/FSDP averages gradients across processes, so every token
-        # of the step weighs 1/num_items_in_batch
+            results.append(result)
+
+        if results:
+            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
+                sum(values) for values in zip(*results, strict=True)
+            )
+        else:
+            # Whole micro-batch has no usable teacher signal. Keep the loss connected to the autograd graph through
+            # every trainable parameter (backbone via `hidden_states`, `lm_head` via `lm_head_weight`) so
+            # `.backward()` succeeds and DDP/FSDP gradient sync doesn't hang on a "missing" parameter's grad.
+            loss = (hidden_states.sum() + lm_head_weight.sum()) * 0.0
+            if lm_head_bias is not None:
+                loss = loss + lm_head_bias.sum() * 0.0
+            local_jsd_sum = local_count.new_zeros(())
+            local_entropy_sum = local_count.new_zeros(())
+            local_teacher_entropy_sum = local_count.new_zeros(())
+            local_per_teacher_stats = local_count.new_zeros(3 * num_teachers)
+        # DDP/FSDP averages gradients across processes. A direct call on one micro-batch is its own window.
         if num_items_in_batch is None:
-            num_items_in_batch = inputs["global_n_tokens"][0]
+            count_key = "global_n_chunks" if self.args.distillation_method == "csd" else "global_n_tokens"
+            num_items_in_batch = inputs[count_key][0]
         normalizer = num_items_in_batch.clamp(min=1.0) / self.accelerator.num_processes
         loss = loss / normalizer
 
@@ -1867,12 +1989,11 @@ class AsyncDistillationTrainer(_BaseTrainer):
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
-            local_count = token_mask_1d.sum().float()
             stats = torch.stack([local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_count])
             stats = self.accelerator.reduce(stats, reduction="sum")
             global_jsd_sum, global_entropy_sum, global_teacher_entropy_sum, global_count = stats.unbind(0)
             # A micro-batch can have completion tokens but zero usable teacher signal across every rank (see
-            # `has_teacher_signal` above), making `global_count` 0; NaN then marks the window as having no measurement
+            # the token mask above), making `global_count` 0; NaN then marks the window as having no measurement
             # rather than reporting a divergence of zero, and `log` drops it before reducing.
             if global_count > 0:
                 self._metrics["train"]["jsd"].append((global_jsd_sum / global_count).item())
@@ -1895,15 +2016,28 @@ class AsyncDistillationTrainer(_BaseTrainer):
             # together or skips it together — required for `accelerator.reduce` below to stay in sync across ranks.
             if teacher_id_idx is not None:
                 per_teacher_stats = self.accelerator.reduce(local_per_teacher_stats, reduction="sum")
+                if self.args.distillation_method == "csd":
+                    token_counts = torch.stack(
+                        [((teacher_id_idx == i) & completion_mask.bool()).sum() for i in range(num_teachers)]
+                    )
+                    token_counts = self.accelerator.reduce(token_counts, reduction="sum")
                 for i, teacher_id in enumerate(self._teacher_ids):
                     t_count, t_jsd_sum, t_teacher_entropy_sum = per_teacher_stats[3 * i : 3 * i + 3]
                     # Logged as a `(numerator, denominator)` rate so the window reduces to the true share of tokens
                     # each teacher scored, rather than a mean of per-step shares that micro-batches of unequal size
                     # would skew. A teacher that scored nothing this step gets a real 0 share, not the NaN the
                     # averages below use, since zero tokens is itself the answer here.
-                    self._metrics["train"][f"teacher/{teacher_id}/token_frac"].append(
-                        (t_count.item(), global_count.item())
-                    )
+                    if self.args.distillation_method == "csd":
+                        self._metrics["train"][f"teacher/{teacher_id}/chunk_frac"].append(
+                            (t_count.item(), global_count.item())
+                        )
+                        self._metrics["train"][f"teacher/{teacher_id}/token_frac"].append(
+                            (token_counts[i].item(), inputs["global_n_tokens"][0].item())
+                        )
+                    else:
+                        self._metrics["train"][f"teacher/{teacher_id}/token_frac"].append(
+                            (t_count.item(), global_count.item())
+                        )
                     if t_count > 0:
                         self._metrics["train"][f"teacher/{teacher_id}/jsd"].append((t_jsd_sum / t_count).item())
                         self._metrics["train"][f"teacher/{teacher_id}/entropy"].append(
