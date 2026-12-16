@@ -39,6 +39,7 @@ from transformers import (
     AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
+    Gemma3Processor,
     GenerationConfig,
     PreTrainedModel,
     PreTrainedTokenizerBase,
@@ -2042,17 +2043,21 @@ class DistillationTrainer(_BaseTrainer):
         elif images is not None and "target_sizes" in forward_kwargs:
             num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-        # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
+        # Recover counts for crop- or tile-indexed pixels (Gemma pan-and-scan and InternVL).
+        # Models with `image_grid_thw` (e.g. Inkling 2) are split by their grid instead.
         elif (
             images is not None
             and "image_grid_thw" not in forward_kwargs
             and forward_kwargs["pixel_values"].ndim == 4
             and forward_kwargs["pixel_values"].size(0) != sum(num_images)
         ):
-            num_patches = self.processing_class.image_processor(
-                images=images, crop_to_patches=True, return_tensors="pt"
-            )["num_patches"]
+            if isinstance(self.processing_class, Gemma3Processor):
+                image_info = self.processing_class.image_processor(images=images, return_tensors="pt")
+                num_patches = torch.as_tensor(image_info["num_crops"]) + 1
+            else:
+                num_patches = self.processing_class.image_processor(
+                    images=images, crop_to_patches=True, return_tensors="pt"
+                )["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
         elif (
