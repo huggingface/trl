@@ -363,7 +363,6 @@ def generate_model_card(
         base_model=base_model,
         datasets=dataset_name,
         library_name="transformers",
-        licence="license",
         model_name=model_name,
         tags=["generated_from_trainer", *tags],
     )
@@ -1541,6 +1540,39 @@ def global_then_local_main_first():
     state = PartialState()
     with state.main_process_first(), state.local_main_process_first():
         yield
+
+
+def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default") -> bool:
+    """
+    Whether an adapter still carries its initialization, i.e. every `lora_B`-style matrix is zero, so that the adapter
+    computes `base + 0` and the model's output equals the base model's.
+
+    This is what lets an adapter-based trainer use the base model as its reference instead of keeping a frozen copy of
+    an untrained adapter.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model to inspect.
+        adapter_name (`str`, *optional*, defaults to `"default"`):
+            Name of the adapter to inspect.
+
+    Returns:
+        `bool`: whether the adapter is zero-initialized.
+    """
+    for name, param in model.named_parameters():
+        # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or last
+        # (`lora_embedding_B.default`)
+        if adapter_name not in name.split("."):
+            continue
+        # One matrix of each pair starts at zero, so their product is zero: `lora_B` for linear layers,
+        # `lora_embedding_A` for embeddings. Anything else in the adapter (DoRA magnitudes, trainable tokens,
+        # `modules_to_save`) changes the output, so it counts as initialized.
+        if "lora_B" in name or "lora_embedding_A" in name:
+            if param.abs().max() != 0:
+                return False
+        elif "lora_A" not in name and "lora_embedding_B" not in name:
+            return False
+    return True
 
 
 @contextmanager

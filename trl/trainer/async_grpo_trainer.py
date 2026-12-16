@@ -1161,10 +1161,10 @@ class AsyncRolloutLoop:
         async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
             r.raise_for_status()
             model_config = (await r.json())["vllm_config"]["model_config"]
-        async with self.session.get(f"{self.vllm_server_url}/openapi.json") as r:
-            r.raise_for_status()
-            paths = (await r.json())["paths"]
-        if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
+        # The route is POST-only, so a GET answers 405 when it exists (404 when not, 401 either way behind --api-key)
+        async with self.session.get(f"{self.vllm_server_url}/inference/v1/generate") as r:
+            has_generate_route = r.status == 405
+        if not model_config.get("return_sampling_mask") or not has_generate_route:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
                 "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
