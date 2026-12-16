@@ -1581,10 +1581,11 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_packed_recurrent_layers_require_min_transformers(self, model_id, fake_version, match):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none")
         with patch("transformers.__version__", fake_version), pytest.raises(ValueError, match=match):
             AsyncDistillationTrainer(
                 model=model_id,
-                args=AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=training_args,
                 train_dataset=dataset,
             )
 
