@@ -1211,6 +1211,10 @@ class AsyncRolloutLoop:
         Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a group has
         been scored there is no mean, so groups start one at a time.
         """
+        # If the rollout pipeline is fully drained, allow one group through to avoid deadlocking when
+        # dropped/filtered samples consumed the allowance before the trainer could advance it.
+        if self._rollouts_unqueued == 0 and self.rollout_buffer.qsize() == 0:
+            return True
         if self._rollouts_unqueued and not self._tokens_per_rollout:
             return False
         expected_tokens = self._produced_tokens + self._rollouts_unqueued * self._tokens_per_rollout

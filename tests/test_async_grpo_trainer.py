@@ -6631,3 +6631,22 @@ class TestStopWatcher:
         stop_event.set()
         watcher.join(timeout=5)
         assert not watcher.is_alive()
+
+
+class TestFitsTokenAllowance:
+    def test_drained_pipeline_allows_progress_when_allowance_exhausted(self):
+        # Regression for https://github.com/huggingface/trl/issues/9070:
+        # dropped/filtered samples can consume the allowance while the pipeline is fully drained,
+        # which deadlocks the worker unless we let one group through.
+        from queue import Queue
+
+        from trl.trainer.async_grpo_trainer import AsyncGRPOTrainer
+
+        trainer = object.__new__(AsyncGRPOTrainer)
+        trainer._rollouts_unqueued = 0
+        trainer._tokens_per_rollout = 128
+        trainer._produced_tokens = 1000
+        trainer._token_allowance = type("V", (), {"value": 1000})()
+        trainer.rollout_buffer = Queue()
+
+        assert trainer._fits_token_allowance() is True
