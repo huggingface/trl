@@ -1860,7 +1860,7 @@ class TestSFTTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_padding_free(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
@@ -3188,7 +3188,7 @@ class TestSFTTrainer(TrlTestCase):
                         Version("5.24.0") <= Version(transformers.__version__) < Version("5.26.0")
                         and not Version(transformers.__version__).is_devrelease,
                         raises=ValueError,
-                        reason="transformers 5.24 and 5.25 refuse Flash Attention for Gemma 4 (huggingface/transformers#51558)",
+                        reason="transformers 5.24 and 5.25 refuse FlashAttention for Gemma 4 (huggingface/transformers#51558)",
                         strict=True,
                     ),
                 ],
@@ -3259,7 +3259,7 @@ class TestSFTTrainer(TrlTestCase):
                     pytest.mark.xfail(
                         Version("5.24.0") <= Version(transformers.__version__) < Version("5.25.0")
                         and not Version(transformers.__version__).is_devrelease,
-                        reason="transformers 5.24 refuses Flash Attention kernels for the SigLIP2 vision tower (see #8504)",
+                        reason="transformers 5.24 refuses FlashAttention kernels for the SigLIP2 vision tower (see #8504)",
                         strict=True,
                     ),
                 ],
@@ -3357,7 +3357,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                     pytest.mark.xfail(
                         raises=ValueError,
-                        reason="Qwen4-Exp doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        reason="Qwen4-Exp doesn't support FlashAttention yet (huggingface/transformers#51369)",
                         strict=True,
                     ),
                 ],
@@ -3390,7 +3390,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                     pytest.mark.xfail(
                         raises=ValueError,
-                        reason="Qwen4 doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        reason="Qwen4 doesn't support FlashAttention yet (huggingface/transformers#51369)",
                         strict=True,
                     ),
                 ],
@@ -3412,10 +3412,10 @@ class TestSFTTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention(self, model_id):
-        # Flash Attention 3 runs on the vision tower too, and needs a head size that is a multiple of 8
+        # FlashAttention-3 runs on the vision tower too, and needs a head size that is a multiple of 8
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
@@ -3429,7 +3429,7 @@ class TestSFTTrainer(TrlTestCase):
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             model_init_kwargs={"attn_implementation": attn_implementation},
-            bf16=True,  # Flash Attention only supports bf16 and fp16
+            bf16=True,  # FlashAttention only supports bf16 and fp16
             report_to="none",
         )
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
@@ -3495,7 +3495,7 @@ class TestSFTTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self, model_id):
         if torch.version.hip:
@@ -3511,7 +3511,7 @@ class TestSFTTrainer(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
     @require_vision

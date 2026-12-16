@@ -3286,14 +3286,14 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    # Flash Attention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
+    # FlashAttention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.8.0"),
         reason="transformers continuous batching requires transformers>=5.8.0",
     )
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="transformers continuous batching switches attention to Flash Attention, which requires an Ampere or "
+        reason="transformers continuous batching switches attention to FlashAttention, which requires an Ampere or "
         "newer GPU, XPU, or ROCm (see https://github.com/huggingface/transformers/issues/47926)",
     )
     def test_train_with_transformers_continuous_batching(self):
@@ -5685,7 +5685,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self):
         if torch.version.hip:
@@ -5701,7 +5701,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 reward_funcs=str_length_reward,

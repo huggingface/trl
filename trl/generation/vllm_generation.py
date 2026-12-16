@@ -220,7 +220,7 @@ class VLLMGeneration:
             - "transformers" will use the Transformers model implementation.
             - "terratorch" will use the TerraTorch model implementation.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
-            Trust remote code (e.g., from HuggingFace) when downloading the model and tokenizer.
+            Trust remote code (e.g., from Hugging Face) when downloading the model and tokenizer.
 
         > Parameters for generation:
 

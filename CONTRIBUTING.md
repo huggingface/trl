@@ -123,7 +123,7 @@ Follow these steps to start contributing:
 2. Clone your fork to your local disk, and add the base repository as a remote. The following command assumes you have your public SSH key uploaded to GitHub. See the following guide for more [information](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository).
 
    ```bash
-   git clone git@github.com:<your Github handle>/trl.git
+   git clone git@github.com:<your GitHub handle>/trl.git
    cd trl
    git remote add upstream https://github.com/huggingface/trl.git
    ```

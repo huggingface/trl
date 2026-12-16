@@ -1482,7 +1482,7 @@ class GOLDTrainer(SFTTrainer):
             else None
         )
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in teacher_model.config.get_text_config()._attn_implementation
@@ -1495,7 +1495,7 @@ class GOLDTrainer(SFTTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
                 f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
                 "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                 "`teacher_model_init_kwargs` instead."

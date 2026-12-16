@@ -883,7 +883,7 @@ def stub_weight_transfer(monkeypatch):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncGRPOTrainer(TrlTestCase):
     @pytest.mark.usefixtures("stub_weight_transfer")
@@ -3205,7 +3205,7 @@ def _vision_parameter_names(model) -> set[str]:
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncGRPOTrainerVLM(TrlTestCase):
     """Text-only training on vision-language checkpoints. The vision tower is loaded (so parameter names match the
@@ -3836,7 +3836,7 @@ class TestRolloutStartIndex(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @pytest.mark.usefixtures("stub_rollout_worker", "stub_weight_transfer")
 class TestRolloutStateCheckpoint(TrlTestCase):
@@ -4868,7 +4868,7 @@ class TestTreeIndexedAttention(TrlTestCase):
                     Version("5.27.0") <= Version(transformers.__version__) < Version("5.28.0")
                     and not Version(transformers.__version__).is_devrelease,
                     raises=ValueError,
-                    reason="transformers 5.27 refuses Flash Attention on the language model of Gemma 4 Unified even "
+                    reason="transformers 5.27 refuses FlashAttention on the language model of Gemma 4 Unified even "
                     "without images, fixed in huggingface/transformers#51880",
                     strict=True,
                 ),
@@ -4996,7 +4996,7 @@ class TestTreePackingParity(TrlTestCase):
         if "indexed_attention" in (getattr(model.config.get_text_config(), "layer_types", None) or []):
             reference = "sdpa"
         packed_loss, packed_grads = run([packed])
-        # Text-only inputs: Flash Attention goes on the language model, even if the full model refuses it (#8763)
+        # Text-only inputs: FlashAttention goes on the language model, even if the full model refuses it (#8763)
         model.get_decoder().set_attn_implementation(reference)
         with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
             alone_loss, alone_grads = run(alone)
@@ -5778,7 +5778,7 @@ class TestCustomRolloutLoop(TrlTestCase):
 
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_trainer_loop_cls_runs_in_the_rollout_process(self):
@@ -6016,7 +6016,7 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @pytest.mark.usefixtures("stub_weight_transfer")
 class TestEpochStop(TrlTestCase):
@@ -6351,7 +6351,7 @@ class TestSelectAdapterSync(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @require_peft
 class TestAsyncGRPOTrainerPeft(TrlTestCase):
