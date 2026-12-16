@@ -22,6 +22,7 @@ from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from huggingface_hub import hf_hub_download
 from packaging.version import Version
 from safetensors.torch import load_file
+from torch.distributed.fsdp import FSDPModule
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -289,8 +290,8 @@ class TestDPOTrainer(TrlTestCase):
 
     @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
     def test_fsdp_ref_model_body(self):
-        # With `cpu_ram_efficient_loading`, only rank 0 reads the checkpoint, so sharding the reference model has to
-        # send its weights to the other ranks
+        # The reference model is sharded like the policy: layer by layer, with the weights rank 0 read under
+        # `cpu_ram_efficient_loading` sent to the other ranks
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = DPOConfig(
@@ -301,6 +302,7 @@ class TestDPOTrainer(TrlTestCase):
         )
         trainer = DPOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
+        assert all(isinstance(layer, FSDPModule) for layer in trainer.ref_model.model.layers)
         checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
         for name, param in trainer.ref_model.named_parameters():
             if name in checkpoint:
