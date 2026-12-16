@@ -843,10 +843,10 @@ class SFTTrainer(_BaseTrainer):
             )
         if self._is_vision_dataset and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision datasets. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision datasets. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `'keep_end'` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
         # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
