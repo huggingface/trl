@@ -99,7 +99,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=2e-6)
     parser.add_argument("--seed", type=int, default=42, help="Sampling seed. The tasks and their order stay the same.")
     parser.add_argument("--output-dir", type=str, default=None, help="Where to store outputs.")
-    parser.add_argument("--report-to", type=str, default="trackio", help="Where to log metrics, e.g. `none`.")
+    parser.add_argument("--report-to", type=str, default="trackio", help="Where to log metrics, e.g., `none`.")
     parser.add_argument("--push-to-hub", action="store_true", help="Push the trained model to the Hub.")
     return parser.parse_args()
 

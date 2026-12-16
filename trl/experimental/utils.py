@@ -83,7 +83,7 @@ class DPODataCollatorWithPadding:
                         if self.pad_token_id is None:
                             raise ValueError(
                                 "Padding is enabled, but the tokenizer is not configured with a padding token."
-                                " Explicitly set `tokenizer.pad_token` (e.g. `tokenizer.pad_token = tokenizer.eos_token`)"
+                                " Explicitly set `tokenizer.pad_token` (e.g., `tokenizer.pad_token = tokenizer.eos_token`)"
                                 " before calling the trainer."
                             )
                         padding_value = self.pad_token_id
@@ -100,7 +100,7 @@ class DPODataCollatorWithPadding:
                         if self.pad_token_id is None:
                             raise ValueError(
                                 "Padding is enabled, but the tokenizer is not configured with a padding token."
-                                " Explicitly set `tokenizer.pad_token` (e.g. `tokenizer.pad_token = tokenizer.eos_token`)"
+                                " Explicitly set `tokenizer.pad_token` (e.g., `tokenizer.pad_token = tokenizer.eos_token`)"
                                 " before calling the trainer."
                             )
                         padding_value = self.pad_token_id
@@ -275,7 +275,7 @@ def encode_with_byte_offsets(backend, texts: list[str], add_special_tokens: bool
     encs = backend.encode_batch(texts, add_special_tokens=add_special_tokens)
     out = []
     for text, enc in zip(texts, encs, strict=True):
-        # Some tokenizer.json files enable batch padding (e.g. Gemma), so drop the pad positions.
+        # Some tokenizer.json files enable batch padding (e.g., Gemma), so drop the pad positions.
         keep = [idx for idx, mask in enumerate(enc.attention_mask) if mask]
         tokens = [enc.tokens[idx] for idx in keep]
         char_to_byte = [0]
@@ -998,7 +998,7 @@ def create_reference_model(
             The number of initial layers that are shared between both models and kept frozen. Shared layers reference
             the same storage as the source model, so they are not duplicated in memory.
         pattern (`str`, *optional*):
-            The shared layers are selected with a string pattern (e.g. "transformer.h.{layer}" for GPT2) and if a
+            The shared layers are selected with a string pattern (e.g., "transformer.h.{layer}" for GPT2) and if a
             custom pattern is necessary it can be passed here.
 
     Returns:

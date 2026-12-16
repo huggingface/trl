@@ -199,7 +199,7 @@ Later revision of the LFM2 chat template (as shipped by `LiquidAI/LFM2-1.2B` sin
 
 ### `lfm2_v3.jinja`
 
-LFM2 chat template shipped by `LiquidAI/LFM2-24B-A2B` from [6a74feb](https://huggingface.co/LiquidAI/LFM2-24B-A2B/commit/6a74febc3a311b88d84b3b58162ba7c7bb09c38f) until [a3bbacd](https://huggingface.co/LiquidAI/LFM2-24B-A2B/commit/a3bbacd91a678b97712f0e323e52f8c24ba29542), and still by its re-uploads (e.g. `lmstudio-community/LFM2-24B-A2B-MLX-4bit`). Like `lfm2.jinja`, it never reads `message['tool_calls']`. Unlike it, the tool list is not wrapped in `<|tool_list_start|>` / `<|tool_list_end|>`, tool message content is not wrapped in `<|tool_response_start|>` / `<|tool_response_end|>`, list content is flattened (`text` items concatenated, `image` items rendered as `<image>`), and assistant turns before the last one drop their reasoning (everything up to `</think>`) unless `keep_past_thinking` is set.
+LFM2 chat template shipped by `LiquidAI/LFM2-24B-A2B` from [6a74feb](https://huggingface.co/LiquidAI/LFM2-24B-A2B/commit/6a74febc3a311b88d84b3b58162ba7c7bb09c38f) until [a3bbacd](https://huggingface.co/LiquidAI/LFM2-24B-A2B/commit/a3bbacd91a678b97712f0e323e52f8c24ba29542), and still by its re-uploads (e.g., `lmstudio-community/LFM2-24B-A2B-MLX-4bit`). Like `lfm2.jinja`, it never reads `message['tool_calls']`. Unlike it, the tool list is not wrapped in `<|tool_list_start|>` / `<|tool_list_end|>`, tool message content is not wrapped in `<|tool_response_start|>` / `<|tool_response_end|>`, list content is flattened (`text` items concatenated, `image` items rendered as `<image>`), and assistant turns before the last one drop their reasoning (everything up to `</think>`) unless `keep_past_thinking` is set.
 
 ### `lfm2_2_5.jinja`
 
@@ -211,7 +211,7 @@ Later revision of the LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-230M`
 
 ### `lfm2_2_5_v3.jinja`
 
-Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` and `LiquidAI/LFM2.5-2.6B`). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Already carries `{% generation %}` markers, so no training patch is needed. Response parsing uses `lfm2_2_5_v3_template`.
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` and `LiquidAI/LFM2.5-2.6B`). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_v4.jinja`
 
@@ -235,11 +235,19 @@ Llama 3.1 / 3.2 chat templates (as shipped by `meta-llama/Llama-3.1-8B-Instruct`
 
 ### `llama3_1_v2.jinja`
 
-Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedbcc3](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/bedbcc3b91b656331bf7569fa6661dad0cec360f) until [b2a4d0f](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/b2a4d0f33b41fcd59a6d31662cc63b8d53367e1e) (`meta-llama/Llama-3.1-70B-Instruct` and `meta-llama/Llama-3.1-405B-Instruct` went through the same revisions), and still by its re-uploads (e.g. `NousResearch/Meta-Llama-3.1-8B-Instruct`). Same as `llama3.jinja`, except that it always appends the generation prompt, whatever `add_generation_prompt` is. It renders no tools.
+Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedbcc3](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/bedbcc3b91b656331bf7569fa6661dad0cec360f) until [b2a4d0f](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/b2a4d0f33b41fcd59a6d31662cc63b8d53367e1e) (`meta-llama/Llama-3.1-70B-Instruct` and `meta-llama/Llama-3.1-405B-Instruct` went through the same revisions), and still by its re-uploads (e.g., `NousResearch/Meta-Llama-3.1-8B-Instruct`). Same as `llama3.jinja`, except that it always appends the generation prompt, whatever `add_generation_prompt` is. It renders no tools.
 
 ### `llava_next.jinja`
 
 Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b-hf`). Renders multimodal `content` blocks in the LLaVA / Mistral `[INST] ... [/INST]` format. Does not support tool calling.
+
+### `minicpm5.jinja`
+
+Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving.
+
+### `minicpmv4_7.jinja`
+
+Original MiniCPM-V 4.7 chat template (as shipped by `openbmb/MiniCPM-V-4.7-35B-A3B` and `openbmb/MiniCPM-V-4.7-1B`). Same format as `qwen3_5_nothink.jinja`, except that images and videos render as a bare `<|image_pad|>` / `<|video_pad|>` (without `<|vision_start|>` / `<|vision_end|>` or vision ids), the content parts are joined with `\n`, and assistant turns before the last user query (or with no reasoning) keep an empty `<think>\n\n</think>\n\n` block.
 
 ### `mistral.jinja`
 
@@ -251,7 +259,7 @@ Mistral chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.1`, `mist
 
 ### `mistral_v3.jinja`
 
-Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6e4b](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/dca6e4b60aca009ed25ffa70c9bb65e46960a573) until [1296dc8](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/1296dc8fd9b21e6424c9c305c06db9ae60c03ace) and by `mistralai/Mixtral-8x7B-Instruct-v0.1` from [e177272](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/e1772729e81114d6916dc5bb709738b07dae76e1) until [cdb3642](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/cdb3642376309383d09fcd55b4cc462f9dccefa9), and still by its re-uploads (e.g. `TheBloke/Mistral-7B-Instruct-v0.2-AWQ`). Same `[INST] ... [/INST]` format as `mistral.jinja`, without the system message, and without the space before the assistant content. Does not support tool calling.
+Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6e4b](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/dca6e4b60aca009ed25ffa70c9bb65e46960a573) until [1296dc8](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/commit/1296dc8fd9b21e6424c9c305c06db9ae60c03ace) and by `mistralai/Mixtral-8x7B-Instruct-v0.1` from [e177272](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/e1772729e81114d6916dc5bb709738b07dae76e1) until [cdb3642](https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/commit/cdb3642376309383d09fcd55b4cc462f9dccefa9), and still by its re-uploads (e.g., `TheBloke/Mistral-7B-Instruct-v0.2-AWQ`). Same `[INST] ... [/INST]` format as `mistral.jinja`, without the system message, and without the space before the assistant content. Does not support tool calling.
 
 ### `mistral_7b_v0_3.jinja`
 
@@ -414,7 +422,7 @@ Original Qwen3.6 chat template (shared across `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, 
 
 ### `qwen3_6_v2.jinja`
 
-Qwen3.6 chat template as shipped by `Qwen3.6-27B`, `Qwen3.6-35B-A3B` and their FP8 variants since 2026-11-07 (e.g. [345d467](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/commit/345d467b117d1fd5eda9b879a5988de9ae5f47a7)). Same rendered text as `qwen3_6.jinja`, with the assistant output wrapped in `{% generation %}` / `{% endgeneration %}`. Response parsing reuses `qwen3_5_schema`.
+Qwen3.6 chat template as shipped by `Qwen3.6-27B`, `Qwen3.6-35B-A3B` and their FP8 variants since 2026-11-07 (e.g., [345d467](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/commit/345d467b117d1fd5eda9b879a5988de9ae5f47a7)). Same rendered text as `qwen3_6.jinja`, with the assistant output wrapped in `{% generation %}` / `{% endgeneration %}`. Response parsing reuses `qwen3_5_schema`.
 
 ### `qwen3_8.jinja`
 
@@ -422,7 +430,7 @@ Original Qwen3.8 chat template (as shipped by `Qwen/Qwen3.8-27B` and its FP8 var
 
 ### `qwen3_8_v2.jinja`
 
-Qwen3.8 chat template as shipped by `Qwen/Qwen3.8-27B` and its FP8 variant since 2026-11-07 (e.g. [3756181](https://huggingface.co/Qwen/Qwen3.8-27B/commit/37561816e66b5b9153b1b64c10968c18c1e6f4a0)). Same rendered text as `qwen3_8.jinja`, with the assistant output wrapped in `{% generation %}` / `{% endgeneration %}`. Response parsing reuses `qwen3_5_schema`.
+Qwen3.8 chat template as shipped by `Qwen/Qwen3.8-27B` and its FP8 variant since 2026-11-07 (e.g., [3756181](https://huggingface.co/Qwen/Qwen3.8-27B/commit/37561816e66b5b9153b1b64c10968c18c1e6f4a0)). Same rendered text as `qwen3_8.jinja`, with the assistant output wrapped in `{% generation %}` / `{% endgeneration %}`. Response parsing reuses `qwen3_5_schema`.
 
 ### `qwen3_coder.jinja`
 
@@ -574,7 +582,7 @@ Close each assistant turn inside the generation block with the role marker that 
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss. With `enable_thinking=False`, the thinking block stays outside the markers, since the generation prompt already ends with the empty `\n<think></think>`.
 
-Render `None` content (e.g. an assistant tool-call turn with `content: None`) as empty text, as transformers >= 5.23 does, instead of the text `None`.
+Render `None` content (e.g., an assistant tool-call turn with `content: None`) as empty text, as transformers >= 5.23 does, instead of the text `None`.
 
 ### `glm4_7_training.jinja` / `glm5_training.jinja` / `glm5_1_training.jinja` / `glm5_2_training.jinja` / `glm5_3_training.jinja` / `glm5_3_flash_training.jinja`
 
@@ -640,6 +648,10 @@ Wrap the assistant output with `{% generation %}` / `{% endgeneration %}`, in bo
 
 Patched LFM2-24B-A2B template, earlier revision. Same diff as `lfm2_training.jinja`, applied to `lfm2_v3.jinja`.
 
+### `lfm2_2_5_v3_training.jinja`
+
+Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged.
+
 ### `llama3_training.jinja`
 
 Patched Llama 3 template. Diff vs `llama3.jinja`:
@@ -663,6 +675,14 @@ Patched Llama 3.2 template. Same diff as `llama3_1_training.jinja`, applied to `
 Patched Llava-Next template. Diff vs `llava_next.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `minicpm5_training.jinja`
+
+Patched MiniCPM5 template. Diff vs `minicpm5.jinja`: wraps the assistant turn (thinking block, content, tool calls and `<|im_end|>\n`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss, and emits the part of the thinking block that the generation prompt pre-fills before `{% generation %}`: the whole block with `enable_thinking=False`, `<think>\n` with `enable_thinking=True` (`<think>\n\n` when the block is empty, since `\n\n` is a single token).
+
+### `minicpmv4_7_training.jinja`
+
+Patched MiniCPM-V 4.7 template. Diff vs `minicpmv4_7.jinja`: same as `qwen3_5_nothink_training.jinja` (always emit the thinking block, emit the part the generation prompt pre-fills before `{% generation %}`, and wrap the rest of the assistant turn, up to `<|im_end|>`, with `{% generation %}` / `{% endgeneration %}`) so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_training.jinja`
 

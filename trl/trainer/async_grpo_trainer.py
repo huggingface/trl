@@ -75,6 +75,7 @@ from transformers import (
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
 from transformers.utils import is_peft_available
@@ -262,7 +263,7 @@ class TreeRow:
                 - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
                   per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
                 - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
-                  sample that shares it, so there are more loss terms than labelled positions.
+                  sample that shares it, so there are more loss terms than labeled positions.
                 - `old_log_probs` (`M`), `advantages` (`M`): generator log-probability and advantage of each target.
                 - `segment_id` (`M`): index of the sample each target came from.
         """
@@ -402,21 +403,25 @@ def tree_attention(
     key,
     value,
     attention_mask,
-    tree_kv_index,
-    tree_cu_seqlens_q,
-    tree_cu_seqlens_k,
-    tree_max_seqlen_q,
-    tree_max_seqlen_k,
+    tree_kv_index=None,
+    tree_cu_seqlens_q=None,
+    tree_cu_seqlens_k=None,
+    tree_max_seqlen_q=None,
+    tree_max_seqlen_k=None,
     scaling=None,
     sliding_window=None,
     softcap=None,
     indices=None,
+    position_bias=None,
     **kwargs,
 ):
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
     with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
-    the keys each query selected along its path as `indices`, and attend to them alone.
+    the keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias and
+    sinks (Inkling 2) pass the bias as `position_bias`, and run through FlexAttention. Attention that doesn't run over
+    the tokens, like Inkling 2's block attention residuals across each token's own layer outputs, gets no tree and runs
+    through SDPA.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -429,6 +434,22 @@ def tree_attention(
         a2   ■   ■   ■   ■   ■
     ```
     """
+    if tree_kv_index is None:
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if position_bias is not None:
+        from ..kernels.tree_flex_attention import tree_flex_attention
+
+        return tree_flex_attention(
+            module,
+            query,
+            key,
+            value,
+            scaling,
+            position_bias,
+            kwargs["sinks"],
+            sliding_window,
+            kwargs["tree_paths"],
+        )
     dtype = get_target_dtype(query, module) or query.dtype
     if indices is not None:
         from ..kernels.sparse_attention import sparse_attention
@@ -471,20 +492,27 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
-    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
-    version, otherwise they run unchanged.
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method.
+    `"hybrid"` layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and
+    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The functions
+    of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version,
+    otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
         layer_type (`str`):
-            The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
+            The layer type to patch: `"linear_attention"`, `"conv"`, `"indexed_attention"` or `"hybrid"`.
 
     Returns:
         `bool`: whether the modeling module of the model's decoder has all the functions of a family of its layer type.
     """
-    from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
+    from ..kernels.tree_flex_attention import tree_relative_distance
+    from ..kernels.tree_gated_delta_rule import (
+        tree_causal_conv1d,
+        tree_chunk_gated_delta_rule,
+        tree_dynamic_causal_conv1d,
+    )
     from ..kernels.tree_indexed_attention import (
         tree_prepare_compression_groups,
         tree_select_compression_indices,
@@ -506,6 +534,11 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
     }
+    hybrid = {
+        "causal_conv1d_fn": tree_causal_conv1d,
+        "dynamic_causal_conv1d_fn": tree_dynamic_causal_conv1d,
+        "get_relative_distance": tree_relative_distance,
+    }
     modeling = sys.modules[type(model.get_decoder()).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
@@ -520,6 +553,12 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
         if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
             return False
+    elif layer_type == "hybrid" and all(name in names for name in hybrid):
+        text_config = model.config.get_text_config()
+        relative_distance = functools.partial(
+            tree_relative_distance, rel_extent=text_config.rel_extent, sliding_window=text_config.sliding_window_size
+        )
+        tree_ops = {**hybrid, "get_relative_distance": relative_distance}
     else:
         return False
     if (modeling, layer_type) in _PATCHED:
@@ -613,11 +652,11 @@ class TurnRecord:
 class TrainingSequence:
     """One training row. Maps 1:1 onto the array fields of `RolloutSample`."""
 
-    input_ids: list[int]  # full tokens (prompt included)
-    completion_mask: list[int]  # 1 = train this token, 0 = context
-    old_log_probs: list[float]  # sampled logprobs; prompt-only context is zero-filled
-    sampling_mask: list[list[int]]  # per token, the sampler's candidate set; empty for context and without truncation
-    sampler_logprobs: list[dict[int, float]]  # per token, the sampler's top log-probs by id; empty when not asked
+    input_ids: np.ndarray  # full tokens (prompt included)
+    completion_mask: np.ndarray  # 1 = train this token, 0 = context
+    old_log_probs: np.ndarray  # sampled logprobs; prompt-only context is zero-filled
+    sampling_mask: list[list[int]] | None  # per token, the sampler's candidate set ([] for context); None if all empty
+    sampler_logprobs: list[dict[int, float]] | None  # per token, the sampler's top log-probs by id; None if all empty
     rollout_id: RolloutId  # which conversation this row came from
 
 
@@ -684,11 +723,11 @@ class _SampleBuilder:
 
     def to_training_sequence(self) -> TrainingSequence:
         return TrainingSequence(
-            list(self.tokens),
-            list(self.loss_mask),
-            list(self.logprobs),
-            list(self.sampling_mask),
-            list(self.sampler_logprobs),
+            np.asarray(self.tokens, dtype=np.int64),
+            np.asarray(self.loss_mask, dtype=np.int64),
+            np.asarray(self.logprobs, dtype=np.float32),
+            self.sampling_mask if any(self.sampling_mask) else None,
+            self.sampler_logprobs if any(self.sampler_logprobs) else None,
             self.rollout_id,
         )
 
@@ -818,7 +857,7 @@ class RolloutSample:
     enqueued_at: float | None = None
 
 
-# Env vars the child must drop so accelerate's `PartialState()` initialises in
+# Env vars the child must drop so accelerate's `PartialState()` initializes in
 # single-process mode instead of trying to join the parent's process group.
 _CHILD_ENV_TO_STRIP = (
     "RANK",
@@ -1162,10 +1201,10 @@ class AsyncRolloutLoop:
         async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
             r.raise_for_status()
             model_config = (await r.json())["vllm_config"]["model_config"]
-        async with self.session.get(f"{self.vllm_server_url}/openapi.json") as r:
-            r.raise_for_status()
-            paths = (await r.json())["paths"]
-        if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
+        # The route is POST-only, so a GET answers 405 when it exists (404 when not, 401 either way behind --api-key)
+        async with self.session.get(f"{self.vllm_server_url}/inference/v1/generate") as r:
+            has_generate_route = r.status == 405
+        if not model_config.get("return_sampling_mask") or not has_generate_route:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
                 "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
@@ -1243,7 +1282,7 @@ class AsyncRolloutLoop:
         """Size the KV cap from the vLLM server's load, polled from `/metrics`.
 
         Cut the cap by 30% when the server's KV cache usage passes 0.8, once the pool has drained below the previous
-        cut. Nothing is cancelled; admissions stop until enough rollouts finish. Grow it by 25% while usage stays under
+        cut. Nothing is canceled; admissions stop until enough rollouts finish. Grow it by 25% while usage stays under
         0.6 with nothing queued, once per turnover of the pool. Preemptions are reported, not acted on: a weight sync
         resets the server's caches, which preempts every running request.
         """
@@ -1329,7 +1368,7 @@ class AsyncRolloutLoop:
                         )
                     # Draw a reusable environment instance for this rollout (creating one only if the pool is
                     # exhausted); it is returned to the pool when the task completes. Reset it BEFORE building the
-                    # prompt and capture its initial observation (e.g. a task instruction), since an environment can
+                    # prompt and capture its initial observation (e.g., a task instruction), since an environment can
                     # hold the task in the observation rather than in the dataset prompt. Mirror GRPOTrainer: fold the
                     # observation into the last prompt message. reset() may be stochastic, so this is done per generation (each
                     # generation gets its own observation -> its own prompt and prompt_ids). `environment` is a control
@@ -1432,7 +1471,7 @@ class AsyncRolloutLoop:
                     self._total_rollouts += 1
 
                     rollout = task.result()
-                    sequences, drifts = _chain_to_sequences(rollout)
+                    sequences, drifts = await asyncio.to_thread(_chain_to_sequences, rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
                             turns=len(rollout.turns),
@@ -2011,7 +2050,7 @@ class AsyncRolloutLoop:
         self._rates["reward"][0] += float(scored.sum())
         self._rates["reward"][1] += len(scored)
         # Each reward function's mean over the rollouts it scored, dropped groups included, like `reward`. A function
-        # that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no reward) adds nothing.
+        # that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no reward) adds nothing.
         for name, func_rewards in zip(self.reward_func_names, per_func_rewards, strict=True):
             func_scored = func_rewards[~np.isnan(func_rewards)]
             if len(func_scored):
@@ -2033,7 +2072,7 @@ class AsyncRolloutLoop:
                 self._rates["reward_zero_std_groups"][1] += 1
             return []
 
-        # A reward source that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no
+        # A reward source that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no
         # reward) is not logged, rather than logged as NaN.
         used_columns = ~np.all(np.isnan(per_func_rewards), axis=1)
 
@@ -2055,9 +2094,10 @@ class AsyncRolloutLoop:
                 },
             }
             for seq in sequences:
-                width = max(map(len, seq.sampler_logprobs))
+                tops = seq.sampler_logprobs if seq.sampler_logprobs is not None else []
+                masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
+                width = max(map(len, tops), default=0)
                 shape = (len(seq.input_ids), width)
-                tops = seq.sampler_logprobs
                 sampler_ids = np.fromiter(
                     chain.from_iterable(chain(top, repeat(-1, width - len(top))) for top in tops),
                     dtype=np.int64,
@@ -2075,10 +2115,8 @@ class AsyncRolloutLoop:
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=np.fromiter(chain.from_iterable(seq.sampling_mask), dtype=np.int64),
-                        sampling_mask_counts=np.fromiter(
-                            map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
-                        ),
+                        sampling_mask=np.fromiter(chain.from_iterable(masks), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(map(len, masks), dtype=np.int64, count=len(masks)),
                         sampler_ids=sampler_ids,
                         sampler_log_probs=sampler_log_probs,
                         advantage=float(advantage),
@@ -2240,7 +2278,7 @@ class AsyncRolloutWorker:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert — skip cleanly.
         if self._process._popen is not None:
             self._process.join(timeout=15)
@@ -2379,7 +2417,7 @@ class _EpochStopCallback(TrainerCallback):
 def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[str], max_traces: int = 16) -> None:
     """Log rollout samples to trackio as inspectable traces (prompt + completion + reward/advantage per sample).
 
-    Call from rank 0 during training, where the HF trackio callback has already initialised the run; the traces then
+    Call from rank 0 during training, where the HF trackio callback has already initialized the run; the traces then
     show up under the run's Traces tab so rollouts can be read directly instead of grepping logs. No-op unless trackio
     is the active logging backend (installed and listed in `report_to`). Best-effort: a trackio hiccup must never break
     training.
@@ -2388,7 +2426,7 @@ def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[
         samples (`list[RolloutSample]`):
             Consumed rollout samples to log; the first `max_traces` are recorded.
         step (`int`):
-            Step value the traces are logged under (e.g. the policy version, so the UI groups by policy).
+            Step value the traces are logged under (e.g., the policy version, so the UI groups by policy).
         report_to (`list[str]`):
             The training args' `report_to`; logging happens only when it contains `"trackio"`.
         max_traces (`int`, *optional*, defaults to `16`):
@@ -2762,7 +2800,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -2794,7 +2832,7 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
         if is_peft and model.prefix in name:
             continue
         # When module to save, remove its prefix and discard the original module
-        # and the other adapters' copies (e.g. a "ref" adapter)
+        # and the other adapters' copies (e.g., a "ref" adapter)
         if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
             continue
         name = name.replace("modules_to_save.default.", "")
@@ -2939,7 +2977,15 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
     tmp_dir = os.path.join(os.path.dirname(dest_dir), f".{os.path.basename(dest_dir)}.tmp")
     shutil.rmtree(tmp_dir, ignore_errors=True)
     os.makedirs(tmp_dir, exist_ok=True)
-    model.save_pretrained(tmp_dir, selected_adapters=[adapter_name], state_dict=materialized, safe_serialization=True)
+    # `materialized` holds only adapter weights, so `save_embedding_layers="auto"` has nothing to add, but it resolves
+    # itself by asking the Hub whether the base model's vocabulary was resized, on every sync.
+    model.save_pretrained(
+        tmp_dir,
+        selected_adapters=[adapter_name],
+        state_dict=materialized,
+        safe_serialization=True,
+        save_embedding_layers=False,
+    )
     # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
     # of the path it is handed.
     saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
@@ -3084,8 +3130,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            ignored. The samples must be in [conversational](dataset_formats#conversational) format: each sample
-            contains structured messages (e.g., role and content).
+            passed to the reward functions as keyword arguments. The samples must be in
+            [conversational](dataset_formats#conversational) format: each sample contains structured messages (e.g.,
+            role and content).
 
             May be omitted only when an `environment_factory` is provided and the environment owns (or procedurally
             generates) the data, returning the prompt from its `reset()` method. In that case, `max_steps` must be set
@@ -3130,7 +3177,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
 
     To customize which prompts are sampled, how a rollout is generated or how advantages are computed, subclass
@@ -3254,14 +3301,21 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
                 "computes along each sample's path, so its selection would read across samples."
             )
+        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) < Version("5.27.1"):
+            raise ValueError(
+                f"Tree packing of {type(model).__name__}'s hybrid layers requires transformers>=5.27.1: before it, "
+                "Inkling 2's short convolutions and relative bias don't run through the module-level functions tree "
+                "packing patches, so they would read across samples."
+            )
         recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:
-            from ..kernels.tree_inkling2 import patch_tree_inkling2
-
-            if not patch_tree_inkling2(model):
+            if model.config.get_text_config().attention_dropout:
+                raise ValueError("Tree packing of Inkling 2 requires `attention_dropout=0`.")
+            if not patch_tree_ops(model, "hybrid"):
                 raise ValueError(
-                    f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
-                    "hybrid layers tree packing routes along each sample's own path."
+                    f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "
+                    "(Inkling 2's `causal_conv1d_fn`, `dynamic_causal_conv1d_fn` and `get_relative_distance`), so "
+                    "they would read across samples."
                 )
         elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
@@ -3351,7 +3405,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -3495,7 +3549,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -3795,6 +3849,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             support_ids=sampling_mask,
             score_ids=sampler_ids,
             fused_lm_head=True,
+            # A cache would prepend its states to the tree's convolutions
+            use_cache=False,
             **router_kwargs,
             **unpad_tree(inputs),
         )
@@ -3950,7 +4006,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def _log_step_metrics(self) -> None:
         """Flush one optimizer step's worth of accounting: the time budget, what the batch held, and throughput.
 
-        Called from `on_step_end`, i.e. after `optimizer.step()`, so `perf/optimizer_s` covers this step.
+        Called from `on_step_end`, i.e., after `optimizer.step()`, so `perf/optimizer_s` covers this step.
         """
         time_after = time.perf_counter()
         metrics = self._metrics["train"]
