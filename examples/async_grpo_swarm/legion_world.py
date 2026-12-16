@@ -56,6 +56,7 @@ from functools import cache
 from pathlib import Path
 from shlex import quote
 
+import harbor.environments.hf_sandbox
 import legion.harbor
 import yaml
 from legion.harbor.instructions import build_agent_instructions
@@ -71,6 +72,18 @@ BUILTIN = Path(legion.harbor.__file__).parent / "builtin"
 BOARDS = Path(f"/tmp/legion-boards-{os.environ.get('USER', 'legion')}")
 BOARDS_TARGET = "/run/legion-boards"
 WAIT_NOTE = "All your teammates have finished this round, so nobody will post until the next one. Finish your round."
+
+
+def unpack_command(archive_path, target_dir):
+    """
+    Harbor's upload to an HF Sandbox, extracted into a new folder and then copied: the sandbox runs unprivileged, and tar
+    fails setting the mode of a target it does not own (the image's `/tests`), as copying does not.
+    """
+    archive, target = quote(archive_path), quote(target_dir)
+    return f'd=$(mktemp -d) && tar -xzf {archive} -C "$d" && mkdir -p {target} && cp -R "$d"/. {target} && chmod -R u+w "$d" && rm -rf "$d"'
+
+
+harbor.environments.hf_sandbox.remote_unpack_command = unpack_command
 
 
 @cache
@@ -194,7 +207,7 @@ class LegionWorld(SandboxWorld):
                 for provider in resources.providers.values():
                     binding = provider.bind(display)
                     environment.update(binding["env"])
-                    for mount in binding["mounts"]:  # the socket, at its path under the shared mount
+                    for mount in binding.get("mounts", []):  # the socket, at its path under the shared mount
                         target = Path(BOARDS_TARGET) / Path(mount["source"]).relative_to(self.boards)
                         environment.update(
                             {key: str(target) for key, value in binding["env"].items() if value == mount["target"]}

@@ -151,11 +151,15 @@ def task_dirs(script_args, output_dir):
         local_dir=os.path.join(output_dir, "tasks"), allow_patterns=[f"tasks/{name}/*" for name in names], **kwargs
     )
     tasks = [Path(root) / "tasks" / name for name in names]
-    if script_args.task_image:
-        for task in tasks:
-            config = task / "task.toml"
-            image = f'docker_image = "{script_args.task_image}"'
-            config.write_text(re.sub(r"(?m)^docker_image = .*$", image, config.read_text()))
+    for task in tasks:
+        config = task / "task.toml"
+        text = config.read_text()
+        if script_args.task_image:
+            text = re.sub(r"(?m)^docker_image = .*$", f'docker_image = "{script_args.task_image}"', text)
+        if script_args.sandbox == "hf-sandbox":
+            # An HF Sandbox cannot change its network policy after it starts, so every phase gets setup's (public)
+            text = re.sub(r'(?m)^network_mode = "allowlist"$', 'network_mode = "public"', text)
+        config.write_text(text)
     return tasks
 
 
