@@ -31,6 +31,7 @@ from transformers.utils import is_peft_available
 
 from trl import DPOConfig, DPOTrainer
 from trl.trainer.dpo_trainer import DataCollatorForPreference, DataCollatorForVisionPreference
+from trl.trainer.utils import use_adapter
 
 from .testing_utils import (
     TrlTestCase,
@@ -1048,6 +1049,31 @@ class TestDPOTrainer(TrlTestCase):
         with torch.no_grad():
             logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_embedding_lora_weights(self):
+        # Embedding LoRA parameters end with `.default` (ParameterDict), not `.default.weight`; verify the frozen
+        # `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(r=4, target_modules=["embed_tokens", "q_proj"], task_type=TaskType.CAUSAL_LM)
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_embedding_A.default" in name or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
+
+        assert "ref" in trainer.model.peft_config
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
 
     @require_peft
     def test_train_peft_model(self):

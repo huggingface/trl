@@ -36,6 +36,7 @@ from trl.trainer.utils import (
     add_fused_lm_head,
     compute_flops_per_token,
     compute_mfu,
+    copy_adapter_weights,
     create_model_from_path,
     entropy_from_logits,
     flush_left,
@@ -67,6 +68,7 @@ from .testing_utils import TrlTestCase, require_kernels, require_peft, require_r
 if is_peft_available():
     from peft import (
         AutoPeftModelForCausalLM,
+        IA3Config,
         LoraConfig,
         PrefixTuningConfig,
         PromptEncoderConfig,
@@ -181,6 +183,91 @@ class TestIsAdapterZeroInitialized(TrlTestCase):
         )
         model = get_peft_model(model, lora_config)
         assert not is_adapter_zero_initialized(model)
+
+    def test_empty_tensor_param_is_zero_initialized(self):
+        # Empty parameter shards (e.g. under ZeRO-3) must not raise on max() reduction.
+        class EmptyLoRAModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lora_B = torch.nn.ParameterDict({"default": torch.nn.Parameter(torch.empty(0))})
+
+        assert is_adapter_zero_initialized(EmptyLoRAModel())
+
+
+@require_peft
+class TestCopyAdapterWeights(TrlTestCase):
+    def test_copies_embedding_and_linear_lora_weights(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(r=4, target_modules=["embed_tokens", "q_proj"], task_type=TaskType.CAUSAL_LM)
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_embedding_A.default" in name or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        model.add_adapter("ref", lora_config)
+        copy_adapter_weights(model, "default", "ref")
+
+        params = dict(model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_A.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_A.ref"],
+        )
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_B.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_B.ref"],
+        )
+
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        with torch.no_grad():
+            with use_adapter(model, "default"):
+                default_logits = model(input_ids=input_ids).logits
+            with use_adapter(model, "ref"):
+                ref_logits = model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    def test_copies_ia3_parameter_dict_weights(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        ia3_config = IA3Config(
+            target_modules=["q_proj", "v_proj"], feedforward_modules=[], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, ia3_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith(".default"):
+                    param.fill_(2.5)
+
+        model.add_adapter("ref", ia3_config)
+        copy_adapter_weights(model, "default", "ref")
+
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        with torch.no_grad():
+            with use_adapter(model, "default"):
+                default_logits = model(input_ids=input_ids).logits
+            with use_adapter(model, "ref"):
+                ref_logits = model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    def test_copies_when_ancestor_module_matches_adapter_name(self):
+        class Nested(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.base = torch.nn.Parameter(torch.ones(2))
+                self.lora_B = torch.nn.ParameterDict(
+                    {
+                        "default": torch.nn.Parameter(torch.tensor([3.0, 4.0])),
+                        "ref": torch.nn.Parameter(torch.zeros(2)),
+                    }
+                )
+
+        class Wrapper(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.default = Nested()
+
+        model = Wrapper()
+        copy_adapter_weights(model, "default", "ref")
+        assert torch.equal(model.default.lora_B["ref"], model.default.lora_B["default"])
 
 
 class TestPad(TrlTestCase):

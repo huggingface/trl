@@ -64,6 +64,7 @@ from .callbacks import SyncRefModelCallback
 from .kto_config import KTOConfig
 from .utils import (
     add_fused_lm_head,
+    copy_adapter_weights,
     create_model_from_path,
     disable_dropout_in_model,
     flush_left,
@@ -832,11 +833,7 @@ class KTOTrainer(_BaseTrainer):
                     # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
                     ref_config = replace(default_config, init_lora_weights=True)
                 model.add_adapter("ref", ref_config)
-                for name, param in model.named_parameters():
-                    if ".default." in name:
-                        ref_name = name.replace(".default.", ".ref.")
-                        ref_param = model.get_parameter(ref_name)
-                        ref_param.data.copy_(param.data)
+                copy_adapter_weights(model, "default", "ref")
 
         # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing before DeepSpeed 0.19.3. For more details, see
         # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703 and

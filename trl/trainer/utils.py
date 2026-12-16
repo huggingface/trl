@@ -1568,11 +1568,39 @@ def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default
         # `lora_embedding_A` for embeddings. Anything else in the adapter (DoRA magnitudes, trainable tokens,
         # `modules_to_save`) changes the output, so it counts as initialized.
         if "lora_B" in name or "lora_embedding_A" in name:
-            if param.abs().max() != 0:
+            if torch.any(param != 0):
                 return False
         elif "lora_A" not in name and "lora_embedding_B" not in name:
             return False
     return True
+
+
+def copy_adapter_weights(model: "PeftModel", source_adapter: str = "default", target_adapter: str = "ref") -> None:
+    """
+    Copy all parameter weights belonging to `source_adapter` into `target_adapter`.
+
+    Handles both module-based adapter parameters (where the adapter name appears in the middle, e.g.
+    `lora_B.default.weight` or `modules_to_save.default.weight`) and `ParameterDict`-based adapter parameters (where
+    the adapter name is the final path component, e.g. `lora_embedding_A.default` or `ia3_l.default`).
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model containing both adapters.
+        source_adapter (`str`, *optional*, defaults to `"default"`):
+            Name of the source adapter whose weights will be copied.
+        target_adapter (`str`, *optional*, defaults to `"ref"`):
+            Name of the target adapter to copy weights into.
+    """
+    params = dict(model.named_parameters())
+    for name, param in params.items():
+        parts = name.split(".")
+        if source_adapter not in parts:
+            continue
+        idx = len(parts) - 1 - parts[::-1].index(source_adapter)
+        parts[idx] = target_adapter
+        target_name = ".".join(parts)
+        if target_name in params:
+            params[target_name].data.copy_(param.data)
 
 
 @contextmanager
