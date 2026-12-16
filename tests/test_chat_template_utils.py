@@ -2283,6 +2283,14 @@ _GEMMA4_EMPTY_THOUGHT = (
             ),
         ),
         pytest.param(
+            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+            id="lfm2.5-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
             id="lfm2.5-vl",
             marks=[
