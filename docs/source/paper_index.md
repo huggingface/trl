@@ -1278,7 +1278,7 @@ training_args = DPOConfig(
     num_train_epochs=3,  # Appendix B.1 of the paper
     per_device_train_batch_size=16,  # total batch size of 128 on 8 GPUs (Appendix B.1 of the paper)
     max_grad_norm=10.0,  # Appendix B.1 of the paper
-    warmup_ratio=0.1,  # Appendix B.1 of the paper
+    warmup_steps=0.1,  # Appendix B.1 of the paper
 )
 ```
 
@@ -1550,7 +1550,7 @@ training_args = CPOConfig(
     learning_rate=1e-4,  # learning rate (official code)
     lr_scheduler_type="inverse_sqrt",  # scheduler (official code)
     num_train_epochs=1,  # Section 4.2 of the paper
-    warmup_ratio=0.01,  # warm-up ratio (Section 4.2 of the paper)
+    warmup_steps=0.01,  # warm-up ratio (Section 4.2 of the paper)
     max_length=512,  # max sequence length (Section 4.2 of the paper)
 )
 ```
@@ -1734,7 +1734,7 @@ training_args = IWOPDConfig(
     top_p=1.0,  # Table 6 training decoding top-p
     max_prompt_length=2048,  # Table 6
     max_completion_length=16384,  # Table 6
-    warmup_ratio=0.0,  # Table 6
+    warmup_steps=0.0,  # Table 6
     use_vllm=True,  # Table 6 uses vLLM rollouts
     vllm_sync_frequency=1,  # refresh rollout policy after each update
     save_steps=10,  # Table 6 checkpoint frequency
