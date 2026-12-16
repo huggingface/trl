@@ -284,7 +284,7 @@ class RewardTrainer(_BaseTrainer):
             The trainer also supports processed datasets (tokenized) as long as they contain `chosen_ids` and
             `rejected_ids` fields.
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -434,7 +434,7 @@ class RewardTrainer(_BaseTrainer):
         if args.eos_token is not None:
             if args.eos_token not in processing_class.get_vocab():
                 raise ValueError(
-                    f"The specified `eos_token` ('{args.eos_token}') is not found in the vocabulary of the given "
+                    f"The specified `eos_token` (`'{args.eos_token}'`) is not found in the vocabulary of the given "
                     f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `eos_token` exists "
                     "in the vocabulary before using it as an EOS token."
                 )
@@ -464,7 +464,7 @@ class RewardTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -516,7 +516,7 @@ class RewardTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -607,7 +607,7 @@ class RewardTrainer(_BaseTrainer):
         pad_token = args.pad_token or processing_class.pad_token or processing_class.eos_token
         if pad_token not in processing_class.get_vocab():
             raise ValueError(
-                f"The specified `pad_token` ('{pad_token}') is not found in the vocabulary of the given "
+                f"The specified `pad_token` (`'{pad_token}'`) is not found in the vocabulary of the given "
                 f"`processing_class` ({processing_class.__class__.__name__}). Ensure that the `pad_token` exists "
                 "in the vocabulary before using it as a padding token."
             )
@@ -808,7 +808,7 @@ class RewardTrainer(_BaseTrainer):
         ignore_keys: list[str] | None = None,
         metric_key_prefix: str = "eval",
     ) -> dict[str, float]:
-        # When a dataset is passed directly to `evaluate` (e.g. a held-out test set), preprocess it the same way
+        # When a dataset is passed directly to `evaluate` (e.g., a held-out test set), preprocess it the same way
         # `__init__` does, so that `evaluate` accepts the same dataset types as the trainer. `_prepare_dataset` is
         # idempotent: it skips datasets that are already tokenized. A `str` selects a dataset that was already prepared
         # at init time, so it's left untouched.
@@ -820,6 +820,19 @@ class RewardTrainer(_BaseTrainer):
                 }
             else:
                 eval_dataset = self._prepare_dataset(eval_dataset, self.processing_class, self.args, "eval")
+            # Call `super().evaluate()` once per split ourselves instead of handing the whole dict to it: `Trainer.evaluate`
+            # would otherwise recurse into `self.evaluate` per split, re-entering this override on an already-prepared dataset.
+            if isinstance(eval_dataset, dict):
+                metrics = {}
+                for name, dataset in eval_dataset.items():
+                    metrics.update(
+                        super().evaluate(
+                            eval_dataset=dataset,
+                            ignore_keys=ignore_keys,
+                            metric_key_prefix=f"{metric_key_prefix}_{name}",
+                        )
+                    )
+                return metrics
         return super().evaluate(
             eval_dataset=eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix
         )
