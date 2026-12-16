@@ -490,6 +490,21 @@ $$
 
 TRL exposes the Importance Sampling granularity level through the `vllm_importance_sampling_mode` configuration parameter where `"sequence_*"` modes implement a sequence-level importance sampling ratio and `"token_*"` a per-token ratio.
 
+### MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention
+
+**📜 Paper**: https://huggingface.co/papers/2506.13585
+
+Introduces CISPO (Clipped IS-weight Policy Optimization), which clips the importance sampling weights instead of the token updates. Unlike the PPO-style clipping of GRPO, no token is dropped from the gradient, including the low-probability tokens that tend to drive reasoning. The clipped weight is detached and multiplies the advantage and the token log-probability, and the token losses are normalized over the active tokens of the global accumulated batch. Used in TRL via [`GRPOTrainer`] with `loss_type="cispo"`:
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    loss_type="cispo",
+    epsilon_high=5.0,  # upper bound of the importance sampling weight, the default with "cispo"
+)
+```
+
 ### The Art of Scaling Reinforcement Learning
 
 **📜 Paper**: https://huggingface.co/papers/2510.13786
@@ -763,31 +778,11 @@ python examples/async_grpo_s3_aggregation/async_grpo_s3_aggregation.py --vllm-ur
 
 ## Optimal Advantage Regression
 
-Papers relating to the [`experimental.a2po.A2POTrainer`].
-
 ### Accelerating RL for LLM Reasoning with Optimal Advantage Regression
 
 **📜 Paper**: https://huggingface.co/papers/2505.20686
 
-A\*-PO (Optimal Advantage Regression) is a two-stage RL method for LLM reasoning that avoids both an online critic and multi-sample group rollouts. Stage 1 estimates the optimal value `V*(x) = β·log E_{y∼π_ref}[exp(r(x, y)/β)]` offline from reference-policy samples; Stage 2 performs on-policy updates with a single generation per prompt using a squared-error regression loss `(β·log(π(y|x)/π_ref(y|x)) − (r(x, y) − V*(x)))²`. This yields faster training and lower peak memory than PPO/GRPO/REBEL. The method assumes a binary verifiable reward and cannot exceed the reference policy's Pass@K. See [A2PO](a2po_trainer). The official code can be found in [ZhaolinGao/A-PO](https://github.com/ZhaolinGao/A-PO).
-
-```python
-from trl.experimental.a2po import A2POConfig, A2POTrainer
-
-# Hyperparameters from the paper (Qwen2.5, GSM8K/MATH)
-training_args = A2POConfig(
-    beta1=0.5,  # KL temperature for offline V* estimation
-    beta2=1e-3,  # KL temperature for the on-policy regression target
-    num_value_samples=8,  # N samples per prompt from the reference policy
-)
-trainer = A2POTrainer(
-    model=...,
-    reward_funcs=...,  # should return a binary reward in {0, 1}
-    args=training_args,
-    train_dataset=...,
-)
-trainer.train()
-```
+A\*-PO (Optimal Advantage Regression) is a two-stage RL method for LLM reasoning that avoids both an online critic and multi-sample group rollouts. Stage 1 estimates the optimal value `V*(x) = β·log E_{y∼π_ref}[exp(r(x, y)/β)]` offline from reference-policy samples; Stage 2 performs on-policy updates with a single generation per prompt using a squared-error regression loss `(β·log(π(y|x)/π_ref(y|x)) − (r(x, y) − V*(x)))²`. This yields faster training and lower peak memory than PPO/GRPO/REBEL. The method assumes a binary verifiable reward and cannot exceed the reference policy's Pass@K. The official code can be found in [ZhaolinGao/A-PO](https://github.com/ZhaolinGao/A-PO). TRL shipped an implementation as `A2POTrainer` up to v1.19; it is no longer part of the library and remains available in the git history.
 
 ## Direct Preference Optimization
 
@@ -1298,7 +1293,7 @@ training_args = DPOConfig(
     num_train_epochs=3,  # Appendix B.1 of the paper
     per_device_train_batch_size=16,  # total batch size of 128 on 8 GPUs (Appendix B.1 of the paper)
     max_grad_norm=10.0,  # Appendix B.1 of the paper
-    warmup_ratio=0.1,  # Appendix B.1 of the paper
+    warmup_steps=0.1,  # Appendix B.1 of the paper
 )
 ```
 
@@ -1570,7 +1565,7 @@ training_args = CPOConfig(
     learning_rate=1e-4,  # learning rate (official code)
     lr_scheduler_type="inverse_sqrt",  # scheduler (official code)
     num_train_epochs=1,  # Section 4.2 of the paper
-    warmup_ratio=0.01,  # warm-up ratio (Section 4.2 of the paper)
+    warmup_steps=0.01,  # warm-up ratio (Section 4.2 of the paper)
     max_length=512,  # max sequence length (Section 4.2 of the paper)
 )
 ```
@@ -1754,7 +1749,7 @@ training_args = IWOPDConfig(
     top_p=1.0,  # Table 6 training decoding top-p
     max_prompt_length=2048,  # Table 6
     max_completion_length=16384,  # Table 6
-    warmup_ratio=0.0,  # Table 6
+    warmup_steps=0.0,  # Table 6
     use_vllm=True,  # Table 6 uses vLLM rollouts
     vllm_sync_frequency=1,  # refresh rollout policy after each update
     save_steps=10,  # Table 6 checkpoint frequency

@@ -92,7 +92,7 @@ class DPODataCollatorWithPadding:
                     elif k.startswith(("chosen", "rejected", "completion")) or ("decoder" in k):
                         padding_value = -100
                     else:
-                        raise ValueError(f"Unexpected key in batch '{k}'")
+                        raise ValueError(f"Unexpected key in batch `'{k}'`")
                     padded_batch[k] = pad_sequence(to_pad, batch_first=True, padding_value=padding_value)
                 else:
                     # Set padding value based on the key
@@ -111,7 +111,7 @@ class DPODataCollatorWithPadding:
                     elif k.endswith("_pixel_values"):
                         padding_value = 0  # TODO: check if this is correct
                     else:
-                        raise ValueError(f"Unexpected key in batch '{k}'")
+                        raise ValueError(f"Unexpected key in batch `'{k}'`")
 
                     # Set padding side based on the key
                     if k in ["prompt_input_ids", "prompt_attention_mask"]:
@@ -399,7 +399,7 @@ class DataCollatorForChatML:
 
             if len(current_prompt_ids) == 0:
                 raise ValueError(
-                    f"An example has no prompt tokens left after truncation to max_length={self.max_length}. This "
+                    f"An example has no prompt tokens left after truncation to `max_length={self.max_length}`. This "
                     "happens when the completion alone fills the whole window, so the prompt is entirely dropped, "
                     "leaving nothing to generate from. Increase `max_length`."
                 )
@@ -492,7 +492,7 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         if "prompt" not in examples[0] or "completion" not in examples[0]:
             raise KeyError(
-                "DataCollatorForVisionLanguageChatML requires 'prompt' and 'completion' keys in examples. "
+                "`DataCollatorForVisionLanguageChatML` requires `'prompt'` and `'completion'` keys in examples. "
                 f"Got keys: {list(examples[0].keys())}."
             )
 

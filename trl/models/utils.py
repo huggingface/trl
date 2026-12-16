@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import itertools
-import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -28,12 +27,6 @@ from packaging.version import Version
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
 from transformers import GenerationConfig, PreTrainedModel
-
-from ..import_utils import suppress_experimental_warning
-
-
-with suppress_experimental_warning():
-    from ..experimental.utils import create_reference_model as _create_reference_model
 
 
 if TYPE_CHECKING:
@@ -51,7 +44,7 @@ def remove_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     for param in iter_params(optimizer_offload.module, recurse=True):
         param.ds_active_sub_modules.clear()
@@ -82,7 +75,7 @@ def add_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     # Invalidate parameter coordinator trace to prevent stale state
     # after generation forward passes (fixes ZeRO-3 + GKD compatibility)
@@ -412,16 +405,3 @@ def disable_gradient_checkpointing(model: PreTrainedModel, gradient_checkpointin
     finally:
         if was_enabled:
             enable_checkpointing(gradient_checkpointing_kwargs)
-
-
-def create_reference_model(
-    model: nn.Module, num_shared_layers: int | None = None, pattern: str | None = None
-) -> nn.Module:
-    warnings.warn(
-        "The `create_reference_model` function is now located in `trl.experimental.utils`. Please update your "
-        "imports to `from trl.experimental.utils import create_reference_model`. This import path will be removed in "
-        "TRL 1.0.0.",
-        FutureWarning,
-        stacklevel=2,
-    )
-    return _create_reference_model(model, num_shared_layers=num_shared_layers, pattern=pattern)
