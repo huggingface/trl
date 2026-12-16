@@ -290,8 +290,7 @@ class TestDPOTrainer(TrlTestCase):
 
     @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
     def test_fsdp_ref_model_body(self):
-        # The reference model is sharded like the policy: layer by layer, with the weights rank 0 read under
-        # `cpu_ram_efficient_loading` sent to the other ranks
+        # Regression test for how FSDP2 shards the reference model (#7993, #8684)
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = DPOConfig(
@@ -302,7 +301,10 @@ class TestDPOTrainer(TrlTestCase):
         )
         trainer = DPOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
+        # Sharded layer by layer, like the policy: sharded as one unit, each forward gathers the whole model
         assert all(isinstance(layer, FSDPModule) for layer in trainer.ref_model.model.layers)
+        # With `cpu_ram_efficient_loading`, only rank 0 reads the checkpoint: its weights must reach the other ranks,
+        # which kept zeros before transformers 5.23
         checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
         for name, param in trainer.ref_model.named_parameters():
             if name in checkpoint:
