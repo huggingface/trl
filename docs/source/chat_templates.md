@@ -486,4 +486,4 @@ Patched SmolVLM2 template. Same diff as `smolvlm_training.jinja`, applied to `sm
 
 ## Related utilities
 
-See [Chat Template Utilities](chat_template_utils) for the helper functions ([`clone_chat_template`], [`is_chat_template_prefix_preserving`], [`get_training_chat_template`]) that operate on these templates.
+See [Chat Template Utilities](chat_template_utils) for the helper functions ([`clone_chat_template`], [`chat_template_utils.is_chat_template_prefix_preserving`], [`get_training_chat_template`]) that operate on these templates.
