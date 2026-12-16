@@ -383,7 +383,7 @@ def _tokenize(
         input (`str` or `list`):
             A string for non-conversational input, or a list of message dicts for conversational input.
         **apply_chat_template_kwargs:
-            Forwarded to `apply_chat_template` (e.g. `chat_template`, `tools`, `add_generation_prompt`,
+            Forwarded to `apply_chat_template` (e.g., `chat_template`, `tools`, `add_generation_prompt`,
             `return_assistant_tokens_mask`,...).
 
     Returns:
@@ -409,7 +409,7 @@ def common_prefix_length(ids: list[int], other_ids: list[int]) -> int:
     Number of leading tokens `ids` and `other_ids` have in common.
 
     Some chat templates render the prompt differently alone (with the generation prompt) than followed by a completion,
-    e.g. Gemma 4 12B ends the generation prompt with an empty thought block that the full conversation drops. The
+    e.g., Gemma 4 12B ends the generation prompt with an empty thought block that the full conversation drops. The
     completion then starts after this common prefix rather than after the tokenized prompt.
 
     Args:

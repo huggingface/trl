@@ -69,7 +69,7 @@ def _to_spec(task) -> dict[str, Any]:
 def _outcome_only_reward_func(environments, **_) -> list[float | None]:
     """Default reward function: last non-null reward in each rollout's trajectory.
 
-    Suitable for sparse-outcome envs (e.g. SETA, where only `submit_solution` returns a non-null reward). Override by
+    Suitable for sparse-outcome envs (e.g., SETA, where only `submit_solution` returns a non-null reward). Override by
     passing a different callable to ``reward_funcs=``. Returns `None` when no non-null reward was observed, so an
     unscored rollout is not treated as a scored zero.
     """
@@ -102,9 +102,9 @@ class OpenRewardSpec:
             read them via TRL's ``inputs`` argument.
         discover_task_tools (`bool`, *optional*, defaults to `True`):
             If ``True``, opens a short-lived ORS session and uses ``session.list_tools()`` so task-specific tools
-            (``GET …/task_tools`` per ORS — e.g. ``@tool(shared=False)`` and ``list_task_tools()``) are bound for GRPO.
-            If probe fails, falls back to ``environment.list_tools()`` only. Set ``False`` to skip the extra session
-            (shared tools only / offline quirks).
+            (``GET …/task_tools`` per ORS — e.g., ``@tool(shared=False)`` and ``list_task_tools()``) are bound for
+            GRPO. If probe fails, falls back to ``environment.list_tools()`` only. Set ``False`` to skip the extra
+            session (shared tools only / offline quirks).
         task_tools_discovery_index (`int`, *optional*):
             Task index used only for the discovery session when set; **overrides** multi-index probing below. When
             omitted and ``indices=`` is set, discovery opens one probe session per **distinct** entry in ``indices``
@@ -190,7 +190,7 @@ class OpenRewardSpec:
                 if isinstance(spec, dict):
                     metadata_keys.update(spec.keys())
             # Never let a task-spec key overwrite our reserved row columns
-            # (e.g. an env that exposes a `prompt` task-spec field would
+            # (e.g., an env that exposes a `prompt` task-spec field would
             # otherwise replace our chat-format prompt with a raw string).
             metadata_keys -= rows.keys()
             for key in sorted(metadata_keys):

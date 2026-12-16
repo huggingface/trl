@@ -2706,7 +2706,7 @@ class TestGetTrainingChatTemplate:
         if new_chat_template is not None:
             tokenizer.chat_template = new_chat_template
         # Prefix-preservation is only meaningful for templates that actually support tool messages — the check
-        # itself renders one. Skip the assertion for tool-less templates (e.g. Gemma).
+        # itself renders one. Skip the assertion for tool-less templates (e.g., Gemma).
         if not supports_tool_calling(tokenizer):
             pytest.skip("Template does not support tool calling; prefix-preservation check is not applicable.")
         assert is_chat_template_prefix_preserving(tokenizer) is True
@@ -2923,7 +2923,7 @@ class TestGetTrainingChatTemplate:
             ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv3_v5_chat_template),
             ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv3_v6_chat_template),
         ):
-            # Best-effort fallback for templates that reject dict args (e.g. DeepSeek-V3). This is a chat template
+            # Best-effort fallback for templates that reject dict args (e.g., DeepSeek-V3). This is a chat template
             # bug (see transformers#45419), and the training chat template fixes it to avoid blocking users.
             messages_before[1]["tool_calls"][0]["function"]["arguments"] = '{"a": 3, "b": 4}'
 
@@ -3540,7 +3540,7 @@ class TestDiffusionGemmaTrainingChatTemplate:
 
 
 class TestNamedChatTemplateVariants:
-    # A chat template shipped as named variants loads as a dict, e.g. {"default": ..., "tool_use": ..., "rag": ...}
+    # A chat template shipped as named variants loads as a dict, e.g., {"default": ..., "tool_use": ..., "rag": ...}
     def test_has_generation_markers(self):
         assert has_generation_markers({"default": cohere_training_chat_template}) is True
         assert has_generation_markers({"default": cohere_chat_template}) is False

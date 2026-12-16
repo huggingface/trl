@@ -1328,7 +1328,7 @@ class AsyncRolloutLoop:
                         )
                     # Draw a reusable environment instance for this rollout (creating one only if the pool is
                     # exhausted); it is returned to the pool when the task completes. Reset it BEFORE building the
-                    # prompt and capture its initial observation (e.g. a task instruction), since an environment can
+                    # prompt and capture its initial observation (e.g., a task instruction), since an environment can
                     # hold the task in the observation rather than in the dataset prompt. Mirror GRPOTrainer: fold the
                     # observation into the last prompt message. reset() may be stochastic, so this is done per generation (each
                     # generation gets its own observation -> its own prompt and prompt_ids). `environment` is a control
@@ -2010,7 +2010,7 @@ class AsyncRolloutLoop:
         self._rates["reward"][0] += float(scored.sum())
         self._rates["reward"][1] += len(scored)
         # Each reward function's mean over the rollouts it scored, dropped groups included, like `reward`. A function
-        # that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no reward) adds nothing.
+        # that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no reward) adds nothing.
         for name, func_rewards in zip(self.reward_func_names, per_func_rewards, strict=True):
             func_scored = func_rewards[~np.isnan(func_rewards)]
             if len(func_scored):
@@ -2032,7 +2032,7 @@ class AsyncRolloutLoop:
                 self._rates["reward_zero_std_groups"][1] += 1
             return []
 
-        # A reward source that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no
+        # A reward source that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no
         # reward) is not logged, rather than logged as NaN.
         used_columns = ~np.all(np.isnan(per_func_rewards), axis=1)
 
@@ -2238,7 +2238,7 @@ class AsyncRolloutWorker:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert — skip cleanly.
         if self._process._popen is not None:
             self._process.join(timeout=15)
@@ -2386,7 +2386,7 @@ def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[
         samples (`list[RolloutSample]`):
             Consumed rollout samples to log; the first `max_traces` are recorded.
         step (`int`):
-            Step value the traces are logged under (e.g. the policy version, so the UI groups by policy).
+            Step value the traces are logged under (e.g., the policy version, so the UI groups by policy).
         report_to (`list[str]`):
             The training args' `report_to`; logging happens only when it contains `"trackio"`.
         max_traces (`int`, *optional*, defaults to `16`):
@@ -2760,7 +2760,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -2792,7 +2792,7 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
         if is_peft and model.prefix in name:
             continue
         # When module to save, remove its prefix and discard the original module
-        # and the other adapters' copies (e.g. a "ref" adapter)
+        # and the other adapters' copies (e.g., a "ref" adapter)
         if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
             continue
         name = name.replace("modules_to_save.default.", "")
@@ -3137,7 +3137,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
 
     To customize which prompts are sampled, how a rollout is generated or how advantages are computed, subclass
@@ -3358,7 +3358,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -3502,7 +3502,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -3957,7 +3957,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def _log_step_metrics(self) -> None:
         """Flush one optimizer step's worth of accounting: the time budget, what the batch held, and throughput.
 
-        Called from `on_step_end`, i.e. after `optimizer.step()`, so `perf/optimizer_s` covers this step.
+        Called from `on_step_end`, i.e., after `optimizer.step()`, so `perf/optimizer_s` covers this step.
         """
         time_after = time.perf_counter()
         metrics = self._metrics["train"]

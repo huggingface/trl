@@ -177,7 +177,7 @@ def _parse_teacher_logprobs_at_position(position_logprobs: dict[str, dict] | Non
     [`~trl.generation.vllm_client.VLLMClient.get_sequence_logprobs`] does for the sync trainers) is what guarantees the
     realized token is always present, at any rank. A NaN logprob is dropped rather than coerced to a sentinel, since it
     reflects a genuinely invalid score, not a padding slot; a position vLLM scored no candidate for at all (`None`,
-    e.g. the sequence's very first token) yields empty lists, masked out in `compute_loss`.
+    e.g., the sequence's very first token) yields empty lists, masked out in `compute_loss`.
     """
     if not position_logprobs:
         return [], []
@@ -838,7 +838,7 @@ class AsyncRolloutWorker:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert, skip cleanly.
         if self._process._popen is not None:
             self._process.join(timeout=15)

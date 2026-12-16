@@ -3458,7 +3458,7 @@ class TestSFTTrainer(TrlTestCase):
         "trainer_cls, topic",
         [
             (SFTTrainer, "trl/SFTTrainer"),
-            # A subclass, like a copy of the trainer's code (e.g. Unsloth's `UnslothSFTTrainer`), keeps its `_name`
+            # A subclass, like a copy of the trainer's code (e.g., Unsloth's `UnslothSFTTrainer`), keeps its `_name`
             (type("MySFTTrainer", (SFTTrainer,), {}), "trl/SFTTrainer"),
             (type("MySFTTrainer", (SFTTrainer,), {"_name": "My SFT"}), "trl/other"),
         ],

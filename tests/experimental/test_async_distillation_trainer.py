@@ -203,7 +203,7 @@ class FakeVLLMServer:
             Every path this server was asked, in order.
         on_load (`callable`, *optional*):
             Called as `on_load(name, path)` the moment a load is accepted, before the response is returned — the one
-            place a test can observe the trainer's state *at* load time (e.g. that `model_version` has not moved yet).
+            place a test can observe the trainer's state *at* load time (e.g., that `model_version` has not moved yet).
     """
 
     url = "http://fake-vllm"  # a scheme and a host, never bound to anything
@@ -784,7 +784,7 @@ class TestNarrowTop1ActualSupport:
         assert mask.tolist() == [[[True, False]]]
 
     def test_actual_token_missing_from_reported_candidates(self):
-        # The realized token never appears among the teacher's reported candidates at all (e.g. a low-probability
+        # The realized token never appears among the teacher's reported candidates at all (e.g., a low-probability
         # token the server didn't report); the actual slot must be masked out, not silently given a wrong logprob.
         teacher_topk_ids = torch.tensor([[[5, 3, -1, -1]]])
         teacher_topk_logprobs = torch.tensor([[[-0.1, -1.0, float("-inf"), float("-inf")]]])
@@ -798,7 +798,7 @@ class TestNarrowTop1ActualSupport:
         assert mask.tolist() == [[[True, False]]]
 
     def test_top1_missing_but_actual_present(self):
-        # No usable teacher signal at all for the top-1 slot (e.g. every candidate was NaN server-side), but the
+        # No usable teacher signal at all for the top-1 slot (e.g., every candidate was NaN server-side), but the
         # actual token still happens to be present among the (otherwise-invalid) reported candidates.
         teacher_topk_ids = torch.tensor([[[-1, 9, -1, -1]]])
         teacher_topk_logprobs = torch.tensor([[[float("-inf"), -2.0, float("-inf"), float("-inf")]]])
@@ -863,7 +863,7 @@ class TestNarrowTop1ActualSupport:
         teacher_full, _ = _add_tail_bucket(teacher_logps, mask)
         jsd = _jsd_divergence(student_full, teacher_full, beta=0.5, support_mask=support_mask)
         assert torch.isfinite(jsd).all()
-        # Individual per-slot terms can be negative (e.g. student_prob(x) * (log student(x) - log teacher(x)) when
+        # Individual per-slot terms can be negative (e.g., student_prob(x) * (log student(x) - log teacher(x)) when
         # student(x) < teacher(x)); only the per-token sum across the support dimension (the actual KL/JSD) is
         # guaranteed non-negative (Gibbs' inequality).
         assert (jsd.sum(dim=-1) >= -1e-5).all()
@@ -890,7 +890,7 @@ class TestNarrowTop1ActualSupport:
         teacher_full, _ = _add_tail_bucket(teacher_logps, mask)
         jsd = _jsd_divergence(student_full, teacher_full, beta=1.0, support_mask=support_mask)
         assert torch.isfinite(jsd).all()
-        # Individual per-slot terms can be negative (e.g. student_prob(x) * (log student(x) - log teacher(x)) when
+        # Individual per-slot terms can be negative (e.g., student_prob(x) * (log student(x) - log teacher(x)) when
         # student(x) < teacher(x)); only the per-token sum across the support dimension (the actual KL/JSD) is
         # guaranteed non-negative (Gibbs' inequality).
         assert (jsd.sum(dim=-1) >= -1e-5).all()
@@ -2213,7 +2213,7 @@ def _start_stop_watcher_and_exit(stop_event):
 
 class TestStopWatcher:
     def test_stop_event_can_be_set_after_the_worker_exited(self):
-        # A worker that dies (e.g. on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
+        # A worker that dies (e.g., on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
         # sets the stop event
         ctx = mp.get_context("spawn")
         stop_event = ctx.Event()

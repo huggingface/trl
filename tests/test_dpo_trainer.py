@@ -151,7 +151,7 @@ class TestDataCollatorForVisionPreference(TrlTestCase):
     )
     @require_vision
     def test_mm_token_type_ids_shape(self):
-        # Regression test: when the processor returns mm_token_type_ids (e.g. Qwen2.5-VL after
+        # Regression test: when the processor returns mm_token_type_ids (e.g., Qwen2.5-VL after
         # transformers#43972), the collator must concatenate it with zeros for the completion part
         # so that its shape matches input_ids. Without the fix this raises an IndexError in the model.
         from PIL import Image

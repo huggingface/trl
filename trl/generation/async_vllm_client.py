@@ -37,7 +37,7 @@ class AsyncVLLMClient:
 
     Args:
         server_url (`str`):
-            Base URL of the vLLM server, e.g. `"http://localhost:8000"`.
+            Base URL of the vLLM server, e.g., `"http://localhost:8000"`.
         timeout (`float`, *optional*, defaults to `1800.0`):
             Seconds allowed for every call: waiting for the server in [`wait_for_server_ready`] and each request after.
     """
@@ -79,7 +79,7 @@ class AsyncVLLMClient:
         return response.json()["data"][0]["max_model_len"]
 
     def get_dtype(self) -> str:
-        """Return the dtype the server holds its weights in, e.g. `"torch.bfloat16"`.
+        """Return the dtype the server holds its weights in, e.g., `"torch.bfloat16"`.
 
         Read from vLLM's `/server_info`, which dumps the resolved `VllmConfig` (`config_format=json` keeps it a JSON
         tree instead of a repr string; `torch.dtype` values are stringified, hence the `torch.` prefix). The endpoint

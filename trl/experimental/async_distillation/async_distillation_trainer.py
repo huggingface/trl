@@ -500,7 +500,7 @@ def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[
         samples (`list[RolloutSample]`):
             Consumed rollout samples to log; the first `max_traces` are recorded.
         step (`int`):
-            Step value the traces are logged under (e.g. the policy version, so the UI groups by policy).
+            Step value the traces are logged under (e.g., the policy version, so the UI groups by policy).
         report_to (`list[str]`):
             The training args' `report_to`; logging happens only when it contains `"trackio"`.
         max_traces (`int`, *optional*, defaults to `16`):
@@ -830,7 +830,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -862,7 +862,7 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
         if is_peft and model.prefix in name:
             continue
         # When module to save, remove its prefix and discard the original module
-        # and the other adapters' copies (e.g. a "ref" adapter)
+        # and the other adapters' copies (e.g., a "ref" adapter)
         if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
             continue
         name = name.replace("modules_to_save.default.", "")
@@ -1323,7 +1323,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -1342,7 +1342,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -1699,7 +1699,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # A completion position can carry no usable teacher signal at all (the teacher returned no `prompt_logprobs`
         # entry for it, or every candidate was NaN) while still being marked as a completion token. Without this, such a
         # position would degenerate through `_add_tail_bucket` into a fabricated "100% tail mass" distribution on
-        # both sides, i.e. a synthetic near-zero divergence trained on, instead of being excluded like padding.
+        # both sides, i.e., a synthetic near-zero divergence trained on, instead of being excluded like padding.
         has_teacher_signal = valid_candidate_mask.any(dim=-1)
         # The loss is normalized as in AsyncGRPOTrainer.compute_loss (see below): this is infra-level (padding-free
         # packing, DDP averaging, gradient accumulation), not policy-gradient-specific, so it needs no adaptation here.
@@ -1730,7 +1730,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         forward_start = time.time()
         # Sequence boundaries of this packed row (each sample starts at position 0). Passing them explicitly avoids
         # per-layer D2H syncs in FlashAttention and prevents cross-sample leaks in models that don't forward
-        # `position_ids` to attention (e.g. GraniteMoeHybrid) or in patched recurrent/conv layers.
+        # `position_ids` to attention (e.g., GraniteMoeHybrid) or in patched recurrent/conv layers.
         seq_starts = (position_ids[0] == 0).nonzero().flatten()
         cu_seq_lens = torch.cat([seq_starts, torch.tensor([position_ids.shape[1]], device=position_ids.device)]).to(
             torch.int32
@@ -1774,7 +1774,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # Supports Cohere2 models (mirrors `add_fused_lm_head`'s own handling).
         # On VLMs the logit post-processing lives on `text_config`, so read it through `get_text_config()`.
         config = unwrapped_model.config.get_text_config()
-        # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real 0.0 is kept
+        # `logit_scale` is None on models that don't scale (e.g., MPT); read that as unscaled (1.0). A real 0.0 is kept
         # as-is and applied faithfully. Muse Glimmer applies the same pre-softcap multiplier under the name
         # `output_multiplier`.
         logit_scale = getattr(config, "logit_scale", None)
@@ -1862,7 +1862,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # counts.
                 aux_loss = load_balancing_loss_func(router_logits, num_experts, num_experts_per_tok, None)
             else:
-                # Some models return no router logits, e.g. granite-4.0-h-350m, which has no experts
+                # Some models return no router logits, e.g., granite-4.0-h-350m, which has no experts
                 aux_loss = loss.new_zeros(())
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
@@ -1884,11 +1884,11 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 self._metrics["train"]["teacher_entropy"].append(float("nan"))
 
             # MOPD (multi-teacher on-policy distillation): break jsd/teacher_entropy down per teacher, since the
-            # blended versions above conflate teachers that can behave very differently (e.g. a "math" and a "code"
+            # blended versions above conflate teachers that can behave very differently (e.g., a "math" and a "code"
             # teacher). Student entropy isn't broken down here: it's a property of the student's own policy, not of
             # which teacher scored the sample, so the blended `entropy` metric already covers it. Named
             # `teacher/{teacher_id}/jsd` (not `jsd/{teacher_id}`) so it doesn't collide with the flat `jsd` metric
-            # above in dashboards that treat `/` as a grouping separator (e.g. wandb/trackio), and so the teacher id,
+            # above in dashboards that treat `/` as a grouping separator (e.g., wandb/trackio), and so the teacher id,
             # which the user chooses, isn't the last segment that `_reduce_metric` reads.
             # `teacher_id_idx` is either present on every rank or absent on every rank (it depends only on
             # `self.args.teacher_server_urls`, identical config on all ranks), so every rank takes this branch
@@ -1942,7 +1942,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
     def _log_step_metrics(self) -> None:
         """Flush one optimizer step's worth of accounting: the time budget, what the batch held, and throughput.
 
-        Called from `on_step_end`, i.e. after `optimizer.step()`, so `perf/optimizer_s` covers this step.
+        Called from `on_step_end`, i.e., after `optimizer.step()`, so `perf/optimizer_s` covers this step.
         """
         time_after = time.perf_counter()
         metrics = self._metrics["train"]
