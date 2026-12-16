@@ -199,6 +199,8 @@ Units:
 - `rollout/score_wait_s`: The time a completed group waited before being scored.
 - `rollout/score_block_s`: The time generation was blocked because the scoring queue was full.
 - `rollout/backpressure_s`: The time generation waited to start a rollout because it was `max_staleness` steps ahead of training, averaged over the waits in the logging window. See [Concurrency](#concurrency).
+- `rollout/blocked_by_staleness_frac`, `rollout/blocked_by_kv_cap_frac`, `rollout/blocked_by_max_concurrent_frac`: The fraction of time each limit kept generation from starting more rollouts. `staleness` is the `max_staleness` limit, `kv_cap` is the cap that follows the server's load, `max_concurrent` is `max_concurrent_rollouts`. See [Concurrency](#concurrency). If the trainer waits for data while the staleness limit rarely binds, generation capacity is the bottleneck.
+- `rollout/staleness_min_feasible`: The smallest `max_staleness` that keeps the slowest groups' samples from being dropped: the 90th percentile of the time a group takes from its first rollout's start to the queue over the last 64 groups, divided by the median step time without the rollout wait over the last 10 steps, rounded up. A warning is logged once when it is above `max_staleness`.
 - `rollout/vllm_retry_count`: The number of retried vLLM requests. A degraded server otherwise looks like unexplained slowness.
 - `rollout/vllm_kv_cache_usage_frac`: The vLLM KV cache usage (maximum over engines), averaged over the polls in the logging window.
 - `rollout/vllm_running_requests`: The number of requests the server's engines are decoding (vLLM's `num_requests_running`, summed over engines). The gap to `rollout/concurrency` is what sits in the API server process, building responses.
@@ -324,7 +326,7 @@ The last two are mirror images. Read together with the queue size, they tell you
 
 - queue near empty, `perf/rollout_wait_s` high: **generation-bound**. The trainer is starving; look at `rollout/generated_tokens_per_s`, `rollout/concurrency` and `rollout/score_queue_size`.
 - queue holding about `max_staleness` steps of tokens, `rollout/backpressure_s` high: **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
-- both high: the `max_staleness` limit itself is too tight. The rollouts in flight fill it before their samples reach the queue, so the trainer waits while generation is held back. Raise `max_staleness`.
+- both high: the `max_staleness` limit itself is too tight. The rollouts in flight fill it before their samples reach the queue, so the trainer waits while generation is held back. Raise `max_staleness`, and check `rollout/staleness_min_feasible`.
 - both near zero: balanced.
 
 ### Saturation and duplicates
