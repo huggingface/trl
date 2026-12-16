@@ -36,7 +36,7 @@ from datasets import Dataset
 from transformers import PreTrainedTokenizerBase
 
 from ...import_utils import is_aiohttp_available
-from ...trainer.utils import print_prompt_completions_sample
+from ...trainer.utils import print_prompt_completions_sample, redact_secrets
 
 
 if is_aiohttp_available():
@@ -75,7 +75,7 @@ class RolloutSample:
     enqueued_at: float | None = None
 
 
-# Env vars the child must drop so accelerate's `PartialState()` initialises in
+# Env vars the child must drop so accelerate's `PartialState()` initializes in
 # single-process mode instead of trying to join the parent's process group.
 _CHILD_ENV_TO_STRIP = (
     "RANK",
@@ -177,7 +177,7 @@ def _parse_teacher_logprobs_at_position(position_logprobs: dict[str, dict] | Non
     [`~trl.generation.vllm_client.VLLMClient.get_sequence_logprobs`] does for the sync trainers) is what guarantees the
     realized token is always present, at any rank. A NaN logprob is dropped rather than coerced to a sentinel, since it
     reflects a genuinely invalid score, not a padding slot; a position vLLM scored no candidate for at all (`None`,
-    e.g. the sequence's very first token) yields empty lists, masked out in `compute_loss`.
+    e.g., the sequence's very first token) yields empty lists, masked out in `compute_loss`.
     """
     if not position_logprobs:
         return [], []
@@ -240,6 +240,7 @@ class _AsyncRolloutLoop:
         log_completions_steps: int = 100,
         num_completions_to_print: int | None = None,
         dataset_start_index: int = 0,
+        trained_prompts: list[int] | None = None,
     ):
         self.model_name = model_name
         self.lora_name = lora_name
@@ -249,6 +250,7 @@ class _AsyncRolloutLoop:
             self._dataset_iter = iter(dataset.select(range(start, len(dataset))))
         else:
             self._dataset_iter = iter(dataset)
+        self._trained_prompts = set(trained_prompts or [])
         self.tokenizer = processing_class
         self.eos_token_ids = eos_token_ids
         self.rollout_buffer = rollout_buffer  # shared mp.Queue
@@ -431,8 +433,8 @@ class _AsyncRolloutLoop:
                     # subsample here without this gate — printing on every sample would flood logs over a long run.
                     if self.log_completions and self._total_samples_scored % self.log_completions_steps == 0:
                         print_prompt_completions_sample(
-                            prompts=[sample.prompt],
-                            completions=[sample.completion],
+                            prompts=redact_secrets([sample.prompt]),
+                            completions=redact_secrets([sample.completion]),
                             rewards={},
                             advantages=None,  # no group-relative advantage in distillation
                             step=self._total_samples_scored,
@@ -544,7 +546,8 @@ class _AsyncRolloutLoop:
                 self._dataset_iter = iter(self.dataset)
                 row = next(self._dataset_iter)
             # One sample per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
-            yield prompt_id, row
+            if prompt_id not in self._trained_prompts:
+                yield prompt_id, row
             prompt_id += 1
 
     def _resolve_teacher_server_url(self, row: dict[str, Any]) -> tuple[str, str]:
@@ -585,7 +588,7 @@ class _AsyncRolloutLoop:
         max_model_len = self.teacher_max_model_lens[teacher_id]
         if max_model_len is not None and sequence_length >= max_model_len:
             raise ValueError(
-                f"Teacher {teacher_id!r} at {teacher_server_url} has max_model_len={max_model_len}, too short to "
+                f"Teacher {teacher_id!r} at {teacher_server_url} has `max_model_len={max_model_len}`, too short to "
                 f"score a {sequence_length}-token sequence (scoring needs one position past it). Serve every teacher "
                 "with a `--max-model-len` larger than the student's."
             )
@@ -664,7 +667,7 @@ class _AsyncRolloutLoop:
         loss here wants one rank-sorted list per position (see `_parse_teacher_logprobs_at_position`).
 
         `temperature` reaches the reported logprobs only on a server started with `--logprobs-mode processed_logprobs`,
-        and a `teacher_top_k` above vLLM's default cap of 20 additionally needs `--max-logprobs -1`; see
+        and a `teacher_top_k` above vLLM's default cap of 20 additionally needs `--max-logprobs teacher_top_k`; see
         `AsyncDistillationConfig.teacher_server_urls` for the full `vllm serve` command.
         """
         payload = {
@@ -766,7 +769,7 @@ class AsyncRolloutWorker:
 
     def start(self) -> None:
         if self._process is not None:
-            logger.warning("AsyncRolloutWorker.start() called but child process is already running; ignoring.")
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
         self._heartbeat_value.value = time.time()
@@ -774,8 +777,8 @@ class AsyncRolloutWorker:
             pickle.dumps(self._loop_kwargs)
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             raise TypeError(
-                "AsyncRolloutWorker forwards its constructor kwargs to a spawned child process, so they must be "
-                "picklable. Lambdas and closures are not: use a module-level function, functools.partial, or a "
+                "`AsyncRolloutWorker` forwards its constructor kwargs to a spawned child process, so they must be "
+                "picklable. Lambdas and closures are not: use a module-level function, `functools.partial`, or a "
                 "callable class instance instead."
             ) from e
         self._process = self._mp_ctx.Process(
@@ -808,12 +811,12 @@ class AsyncRolloutWorker:
                 exit_code = self._process.exitcode
                 self._process = None
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child exited during init (exitcode={exit_code}). "
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
                     "Check the child's stderr for the traceback."
                 )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child did not signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
         logger.info("AsyncRolloutWorker child is ready")
 
@@ -835,7 +838,7 @@ class AsyncRolloutWorker:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert, skip cleanly.
         if self._process._popen is not None:
             self._process.join(timeout=15)

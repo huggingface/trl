@@ -18,6 +18,8 @@ from .._lazy_module import _LazyModule
 
 
 _import_structure = {
+    "async_grpo_config": ["AsyncGRPOConfig"],
+    "async_grpo_trainer": ["AsyncGRPOTrainer"],
     "callbacks": [
         "BEMACallback",
         "LogCompletionsCallback",
@@ -25,8 +27,6 @@ _import_structure = {
         "SyncRefModelCallback",
         "WeaveCallback",
     ],
-    "async_grpo_config": ["AsyncGRPOConfig"],
-    "async_grpo_trainer": ["AsyncGRPOTrainer"],
     "distillation_config": ["DistillationConfig"],
     "distillation_trainer": ["DistillationTrainer"],
     "dpo_config": ["DPOConfig"],

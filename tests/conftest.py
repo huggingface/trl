@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import gc
 import logging
 import os
@@ -254,6 +255,9 @@ def cleanup_gpu():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        if torch.version.cuda:
+            # Kernels that spill registers raise the CUDA stack limit (0), and the driver keeps that memory until reset (#8789)
+            ctypes.CDLL("libcuda.so.1").cuCtxSetLimit(0, ctypes.c_size_t(1024))
     if is_torch_xpu_available():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
@@ -266,7 +270,7 @@ def cleanup_vllm_dist_env():
 
     vLLM colocate mode initializes `torch.distributed` internally (`distributed_executor_backend="external_launcher"`)
     but the offline `LLM` class never tears it down: neither `LLM` nor `LLMEngine` calls vLLM's own
-    `cleanup_dist_env_and_memory()` on exit. Left undestroyed, PyTorch warns at interpreter shutdown (e.g.
+    `cleanup_dist_env_and_memory()` on exit. Left undestroyed, PyTorch warns at interpreter shutdown (e.g.,
     `TestGRPOTrainerSlow::test_vlm_processor_vllm_colocate_mode`). We call vLLM's own cleanup helper rather than a bare
     `torch.distributed.destroy_process_group()` so that vLLM's internal parallel-state globals (`_TP`, `_WORLD`, ...)
     are reset too, letting the next colocate test reinitialize cleanly.

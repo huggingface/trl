@@ -85,7 +85,8 @@ def build_teacher_request_inputs(
     """Trim padded batch tensors into per-sample (prompt+completion) sequences for teacher-server requests."""
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -124,7 +125,7 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
     if last_message.get("role") != "user":
         raise ValueError(
             f"Self-distillation teacher prompt construction expects the conversation to end with a user turn, "
-            f"but the last message has role '{last_message.get('role')}'. "
+            f"but the last message has role `'{last_message.get('role')}'`. "
             f"Prompts ending with assistant prefills or tool turns are not supported."
         )
     content = last_message.get("content", "")
@@ -142,7 +143,7 @@ class DemonstrationTeacherContextBuilder:
     def _stringify_privileged_context(self, privileged_context: Any) -> str:
         if privileged_context is None:
             raise ValueError(
-                "`privileged_context` must not be None for self-distillation teacher prompt construction."
+                "`privileged_context` must not be `None` for self-distillation teacher prompt construction."
             )
         if isinstance(privileged_context, str):
             return privileged_context
@@ -236,11 +237,11 @@ class SDFTTrainer(_BaseTrainer):
         peft_config: "PeftConfig | None" = None,
     ):
         if isinstance(train_dataset, IterableDataset):
-            raise NotImplementedError("Iterable datasets are not yet supported in SDFTTrainer.")
+            raise NotImplementedError("Iterable datasets are not yet supported in `SDFTTrainer`.")
         if isinstance(eval_dataset, IterableDataset) or (
             isinstance(eval_dataset, dict) and any(isinstance(ds, IterableDataset) for ds in eval_dataset.values())
         ):
-            raise NotImplementedError("Iterable eval datasets are not yet supported in SDFTTrainer.")
+            raise NotImplementedError("Iterable eval datasets are not yet supported in `SDFTTrainer`.")
 
         self.num_loss_tokens_to_skip = args.num_loss_tokens_to_skip
         self.teacher_context_builder = DemonstrationTeacherContextBuilder(self)
@@ -289,7 +290,7 @@ class SDFTTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -334,7 +335,7 @@ class SDFTTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -394,7 +395,8 @@ class SDFTTrainer(_BaseTrainer):
                 )
             if args.distillation_mode not in ("sampled_token", "topk_logits"):
                 raise ValueError(
-                    "`use_teacher_server=True` only supports `distillation_mode` in {'sampled_token', 'topk_logits'}, "
+                    "`use_teacher_server=True` only supports `distillation_mode` in "
+                    "`{'sampled_token', 'topk_logits'}`, "
                     f"got {args.distillation_mode!r}. The server returns the teacher's top-k logprobs, not the full "
                     "vocabulary, so `full_logits` is unavailable. Note `topk_logits` distills over the teacher's own "
                     "top-k support (the server cannot score the student's top-k indices)."
@@ -528,7 +530,7 @@ class SDFTTrainer(_BaseTrainer):
             raise ValueError(
                 "`teacher_model_kind='ema'` with a non-pure-LoRA PEFT model is not supported: the separate EMA "
                 "teacher cannot be parameter-matched to the PEFT student. Use pure-LoRA training, a non-PEFT model, "
-                "or `teacher_model_kind` in {'live', 'base'}."
+                "or `teacher_model_kind` in `{'live', 'base'}`."
             )
 
         # Build the teacher from the model path (like the GRPO/DPO reference model) rather than deep-copying the
@@ -624,6 +626,9 @@ class SDFTTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         if mode == "train":
             generate_every = self.args.steps_per_generation * self.num_iterations
+            # On resume, the Trainer skips the batches already trained on, so start at the same point of the block
+            if self._buffered_inputs is None and not self.args.ignore_data_skip:
+                self._step = self.state.global_step * self.args.gradient_accumulation_steps
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 buffered_batch = self._prepare_training_batch(generation_batch)
                 self._buffered_inputs = split_tensor_dict(buffered_batch, self.args.steps_per_generation)
@@ -733,11 +738,13 @@ class SDFTTrainer(_BaseTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **self.chat_template_kwargs,
             )
             prompt_ids = tokenized["input_ids"]
         else:
-            prompt_ids = self.processing_class(text=prompts)["input_ids"]
+            # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
         if self.max_prompt_length is not None:
             prompt_ids = [ids[-self.max_prompt_length :] for ids in prompt_ids]
         return prompt_ids
@@ -759,6 +766,7 @@ class SDFTTrainer(_BaseTrainer):
             images=None,
             num_generations=num_generations,
         )
+        self.vllm_generation.sleep()
         return prompt_ids_out, completion_ids_list
 
     def _generate_transformers(self, prompt_ids: list[list[int]]) -> tuple[list[list[int]], list[list[int]]]:
@@ -826,7 +834,7 @@ class SDFTTrainer(_BaseTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The SDFTTrainer does not support returning outputs")
+            raise ValueError("The `SDFTTrainer` does not support returning outputs")
 
         if self.use_teacher_server:
             loss = self._compute_server_distillation_loss(model, inputs)
@@ -879,7 +887,7 @@ class SDFTTrainer(_BaseTrainer):
             )
         else:
             raise ValueError(
-                "distillation_mode must be one of: 'sampled_token', 'full_logits', 'topk_logits', "
+                "`distillation_mode` must be one of: `'sampled_token'`, `'full_logits'`, `'topk_logits'`, "
                 f"got {self.args.distillation_mode!r}"
             )
 

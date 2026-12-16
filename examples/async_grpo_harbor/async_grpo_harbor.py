@@ -45,7 +45,7 @@ select a component when the verifier returns a reward dictionary.
 Requirements:
   - A running OpenEnv Harbor server, which owns the dataset and the sandbox templates:
         MAX_CONCURRENT_ENVS=9 openenv harbor serve --dataset <hf-dataset> --port 8200 --capture-port 8300 --expose gradio
-  - A sandbox backend credential for the server's environment, e.g. `E2B_API_KEY`.
+  - A sandbox backend credential for the server's environment, e.g., `E2B_API_KEY`.
   - An OpenAI-compatible vLLM server (below) reachable at `--vllm-url`.
   - The pinned OpenEnv checkout and `PYTHONPATH` setup in this example's README.md.
 
@@ -213,7 +213,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-target-modules", default="all-linear", help="`all-linear`, or comma-separated names")
     p.add_argument("--output-dir", default=None)
     p.add_argument("--project", default="async-grpo-harbor")
-    p.add_argument("--trackio-space-id", default=None, help="host the trackio dashboard on a HF Space")
+    p.add_argument("--trackio-space-id", default=None, help="host the trackio dashboard on an HF Space")
     p.add_argument("--run-name", default=None)
     return p.parse_args()
 

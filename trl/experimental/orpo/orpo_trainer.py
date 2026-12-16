@@ -100,26 +100,26 @@ class ORPOTrainer(_BaseTrainer):
             The model to train, preferably an [`~transformers.AutoModelForSequenceClassification`].
         args ([`experimental.orpo.ORPOConfig`]):
             The ORPO config arguments to use for training.
-        data_collator ([`~transformers.DataCollator`]):
+        data_collator ([`~transformers.DataCollator`], *optional*):
             The data collator to use for training. If None is specified, the default data collator
             ([`experimental.utils.DPODataCollatorWithPadding`]) will be used which will pad the sequences to the
             maximum length of the sequences in the batch, given a dataset of paired sequences.
         train_dataset ([`~datasets.Dataset`]):
             The dataset to use for training.
-        eval_dataset ([`~datasets.Dataset`]):
+        eval_dataset ([`~datasets.Dataset`], *optional*):
             The dataset to use for evaluation.
         processing_class ([`~transformers.PreTrainedTokenizerBase`], [`~transformers.BaseImageProcessor`], [`~transformers.FeatureExtractionMixin`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. If provided, will be used to automatically process the inputs
             for the model, and it will be saved along the model to make it easier to rerun an interrupted training or
             reuse the fine-tuned model.
-        model_init (`Callable[[], transformers.PreTrainedModel]`):
+        model_init (`Callable[[], transformers.PreTrainedModel]`, *optional*):
             The model initializer to use for training. If None is specified, the default model initializer will be
             used.
-        callbacks (`list[transformers.TrainerCallback]`):
+        callbacks (`list[transformers.TrainerCallback]`, *optional*):
             The callbacks to use for training.
-        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`):
+        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`, *optional*, defaults to `(None, None)`):
             The optimizer and scheduler to use for training.
-        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`):
+        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`, *optional*):
             The function to use to preprocess the logits before computing the metrics.
         peft_config ([`~peft.PeftConfig`], *optional*):
             The PEFT configuration to use for training. If you pass a PEFT configuration, the model will be wrapped in
@@ -171,7 +171,7 @@ class ORPOTrainer(_BaseTrainer):
         if args.model_init_kwargs is None:
             model_init_kwargs = {}
         elif not isinstance(model, str):
-            raise ValueError("You passed model_kwargs to the ORPOTrainer. But your model is already instantiated.")
+            raise ValueError("You passed `model_kwargs` to the `ORPOTrainer`. But your model is already instantiated.")
         else:
             model_init_kwargs = args.model_init_kwargs
             dtype = model_init_kwargs.get("dtype", "auto")
@@ -181,7 +181,8 @@ class ORPOTrainer(_BaseTrainer):
                     dtype = getattr(torch, dtype)
                 if dtype != "auto" and not isinstance(dtype, torch.dtype):
                     raise ValueError(
-                        f"Invalid `dtype` passed to the ORPOConfig. Expected a string with either `torch.dtype` or 'auto', but got {dtype}."
+                        f"Invalid `dtype` passed to the `ORPOConfig`. Expected a string with either `torch.dtype` or "
+                        f"`'auto'`, but got {dtype}."
                     )
                 model_init_kwargs["dtype"] = dtype
             model_init_kwargs["device_map"] = model_init_kwargs.get("device_map", "auto")
@@ -207,7 +208,7 @@ class ORPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -276,7 +277,7 @@ class ORPOTrainer(_BaseTrainer):
         if model is not None:
             self.is_encoder_decoder = model.config.is_encoder_decoder
         elif args.is_encoder_decoder is None:
-            raise ValueError("When no model is provided, you need to pass the parameter is_encoder_decoder.")
+            raise ValueError("When no model is provided, you need to pass the parameter `is_encoder_decoder`.")
         else:
             self.is_encoder_decoder = args.is_encoder_decoder
 
@@ -290,7 +291,7 @@ class ORPOTrainer(_BaseTrainer):
             )
         if args.max_length is None:
             logger.warning(
-                "`max_length` is not set in the ORPOConfig's init"
+                "`max_length` is not set in the `ORPOConfig`'s init"
                 " it will default to `512` by default, but you should do it yourself in the future.",
             )
             max_length = 512
@@ -299,8 +300,9 @@ class ORPOTrainer(_BaseTrainer):
 
         if args.max_completion_length is None and self.is_encoder_decoder:
             logger.warning(
-                "When using an encoder decoder architecture, you should set `max_completion_length` in the ORPOConfig's init"
-                " it will default to `128` by default, but you should do it yourself in the future.",
+                "When using an encoder decoder architecture, you should set `max_completion_length` in the "
+                "`ORPOConfig`'s init it will default to `128` by default, but you should do it yourself in the "
+                "future.",
             )
             self.max_completion_length = 128
         else:
@@ -316,8 +318,8 @@ class ORPOTrainer(_BaseTrainer):
                 args.remove_unused_columns = False
                 # warn users
                 logger.warning(
-                    "When using DPODataCollatorWithPadding, you should set `remove_unused_columns=False` in your TrainingArguments"
-                    " we have set it for you, but you should do it yourself in the future.",
+                    "When using `DPODataCollatorWithPadding`, you should set `remove_unused_columns=False` in your "
+                    "`TrainingArguments` we have set it for you, but you should do it yourself in the future.",
                 )
 
             self.use_dpo_data_collator = True
@@ -459,7 +461,7 @@ class ORPOTrainer(_BaseTrainer):
         )
 
     def tokenize_row(self, feature, model: PreTrainedModel | nn.Module | None = None) -> dict:
-        """Tokenize a single row from a ORPO specific dataset.
+        """Tokenize a single row from an ORPO-specific dataset.
 
         At this stage, we don't convert to PyTorch tensors yet; we just handle the truncation in case the prompt +
         chosen or prompt + rejected responses is/are too long. First we truncate the prompt; if we're still too long,
@@ -512,7 +514,7 @@ class ORPOTrainer(_BaseTrainer):
             num_diff_len = abs(chosen_prompt_len_input_ids - rejected_prompt_len_input_ids)
             if num_diff_tokens > 1 or num_diff_len > 1:
                 raise ValueError(
-                    "Chosen and rejected prompt_input_ids might only differ on the "
+                    "Chosen and rejected `prompt_input_ids` might only differ on the "
                     "last token due to tokenizer merge ops."
                 )
 
@@ -930,8 +932,10 @@ class ORPOTrainer(_BaseTrainer):
     ):
         if not self.use_dpo_data_collator:
             logger.warning(
-                "prediction_step is only implemented for DPODataCollatorWithPadding, and you passed a datacollator that is different than "
-                "DPODataCollatorWithPadding - you might see unexpected behavior. Alternatively, you can implement your own prediction_step method if you are using a custom data collator"
+                "`prediction_step` is only implemented for `DPODataCollatorWithPadding`, and you passed a "
+                "datacollator that is different than `DPODataCollatorWithPadding` - you might see unexpected "
+                "behavior. Alternatively, you can implement your own `prediction_step` method if you are using a "
+                "custom data collator"
             )
         if ignore_keys is None:
             if hasattr(model, "config"):
@@ -1039,7 +1043,7 @@ class ORPOTrainer(_BaseTrainer):
     def _shift_right(self, input_ids):
         if self.decoder_start_token_id is None:
             raise ValueError(
-                "model.config.decoder_start_token_id has to be defined. It is usually set to the pad_token_id."
+                "`model.config.decoder_start_token_id` has to be defined. It is usually set to the `pad_token_id`."
             )
 
         # shift inputs to the right
@@ -1053,7 +1057,7 @@ class ORPOTrainer(_BaseTrainer):
             shifted_input_ids[..., 0] = self.decoder_start_token_id
 
         if self.pad_token_id is None:
-            raise ValueError("model.config.pad_token_id has to be defined.")
+            raise ValueError("`model.config.pad_token_id` has to be defined.")
         # replace possible -100 values in labels by `pad_token_id`
         shifted_input_ids.masked_fill_(shifted_input_ids == -100, self.pad_token_id)
 

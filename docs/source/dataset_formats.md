@@ -120,7 +120,7 @@ preference_example = {
 }
 ```
 
-#### Tool Calling
+#### Tool calling
 
 Some chat templates support *tool calling*, which allows the model to interact with external functions—referred to as **tools**—during generation. This extends the conversational capabilities of the model by enabling it to output a `"tool_calls"` field instead of a standard `"content"` message whenever it decides to invoke a tool.
 
@@ -623,7 +623,7 @@ dataset = unpair_preference_dataset(dataset)
 > [!WARNING]
 > Keep in mind that the `"chosen"` and `"rejected"` completions in a preference dataset can be both good or bad.
 > Before applying [`unpair_preference_dataset`], please ensure that all `"chosen"` completions can be labeled as good and all `"rejected"` completions as bad.
-> This can be ensured by checking absolute rating of each completion, e.g. from a reward model.
+> This can be ensured by checking absolute rating of each completion, e.g., from a reward model.
 
 ### From preference to language modeling dataset
 
@@ -761,7 +761,7 @@ dataset = unpair_preference_dataset(dataset)
 > [!WARNING]
 > Keep in mind that the `"chosen"` and `"rejected"` completions in a preference dataset can be both good or bad.
 > Before applying [`unpair_preference_dataset`], please ensure that all `"chosen"` completions can be labeled as good and all `"rejected"` completions as bad.
-> This can be ensured by checking absolute rating of each completion, e.g. from a reward model.
+> This can be ensured by checking absolute rating of each completion, e.g., from a reward model.
 
 ### From unpaired preference to language modeling dataset
 
