@@ -105,6 +105,7 @@ from trl.chat_template_utils import (
     qwen3_thinking_2507_chat_template,
     qwen3_v2_chat_template,
     smollm2_chat_template,
+    smollm3_v2_chat_template,
     smolvlm_chat_template,
     supports_tool_calling,
 )
@@ -2637,6 +2638,7 @@ _GEMMA4_EMPTY_THOUGHT = (
         # SmolLM2 uses ChatML special tokens, which the tiny Qwen2.5 tokenizer has
         pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", smollm2_chat_template), id="smollm2"),
         pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        pytest.param(("trl-internal-testing/tiny-SmolLM3ForCausalLM", smollm3_v2_chat_template), id="smollm3-v2"),
         pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm", marks=require_vision),
         pytest.param(
             ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),

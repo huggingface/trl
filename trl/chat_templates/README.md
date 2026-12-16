@@ -450,7 +450,11 @@ Original SmolLM2 chat template (`HuggingFaceTB/SmolLM2-135M-Instruct`, `HuggingF
 
 ### `smollm3.jinja`
 
-Original SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B`). Reads the reasoning inline in the assistant `content`, and ships its own `{% generation %}` / `{% endgeneration %}` markers.
+Original SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B` before [fcdab60](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/commit/fcdab60028)). Reads the reasoning inline in the assistant `content`, and ships its own `{% generation %}` / `{% endgeneration %}` markers.
+
+### `smollm3_v2.jinja`
+
+SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B` since [fcdab60](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/commit/fcdab60028)). Same as `smollm3_training.jinja` without its header comment: the Hub repo adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `smollm3_training.jinja`.
 
 ### `smolvlm.jinja`
 
@@ -909,7 +913,7 @@ Split the assistant message into its own branch so the `{% generation %}` / `{% 
 
 ### `smollm3_training.jinja`
 
-Patched SmolLM3 template. Diff vs `smollm3.jinja`: the original's `{% generation %}` markers also cover the `<|im_start|>assistant\n` that opens the turn and, with thinking off, the empty thinking block after it, which the generation prompt already ends with. The training template emits them before the markers, so that `return_assistant_tokens_mask=True` doesn't train them. The rendered text is unchanged.
+Patched SmolLM3 template. Diff vs `smollm3.jinja`: the original's `{% generation %}` markers also cover the `<|im_start|>assistant\n` that opens the turn and, with thinking off, the empty thinking block after it, which the generation prompt already ends with. The training template emits them before the markers, so that `return_assistant_tokens_mask=True` doesn't train them. The rendered text is unchanged. Also used for `smollm3_v2.jinja`, which the Hub repo ships since it adopted this template.
 
 ### `smolvlm_training.jinja`
 

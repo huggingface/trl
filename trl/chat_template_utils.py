@@ -982,6 +982,8 @@ smollm2_chat_template = (_CHAT_TEMPLATES_DIR / "smollm2.jinja").read_text(encodi
 
 smollm3_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3.jinja").read_text(encoding="utf-8")
 
+smollm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3_v2.jinja").read_text(encoding="utf-8")
+
 # Also matches SmolVLM2-2.2B-Instruct before 2026-11-11 and SmolVLM2-500M-Video-Instruct before 2026-11-13.
 smolvlm_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm.jinja").read_text(encoding="utf-8")
 
@@ -2111,6 +2113,10 @@ def get_training_chat_template(
         return smollm2_training_chat_template
 
     if chat_template == smollm3_chat_template:
+        return smollm3_training_chat_template
+
+    # The Hub revision adopted `smollm3_training.jinja` as is (#9008)
+    if chat_template == smollm3_v2_chat_template:
         return smollm3_training_chat_template
 
     if chat_template == smolvlm_chat_template:
