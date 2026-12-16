@@ -77,6 +77,21 @@ Each example must provide:
 
 Both standard text prompts and conversational prompts are supported by the trainer prompt handling.
 
+## Logged metrics
+
+While training and evaluating, we record the following metrics:
+
+- `completions/mean_length`: The average length of generated completions.
+- `completions/min_length`: The minimum length of generated completions.
+- `completions/max_length`: The maximum length of generated completions.
+- `completions/mean_terminated_length`: The average length of generated completions that terminate with EOS.
+- `completions/min_terminated_length`: The minimum length of generated completions that terminate with EOS.
+- `completions/max_terminated_length`: The maximum length of generated completions that terminate with EOS.
+- `completions/clipped_ratio`: The ratio of truncated (clipped) completions.
+- `self_distillation/distillation_loss`: The average per-token distillation loss over the completion tokens, excluding the first `num_loss_tokens_to_skip` ones.
+- `sdft/distillation_loss`: The same value as `self_distillation/distillation_loss`.
+- `self_distillation/server_logprob_abs_diff`: The average absolute difference between the log-probabilities of the completion tokens under the local student and under the teacher server. A sudden jump can indicate stale server weights or numerical drift. Logged only when `use_teacher_server=True`.
+
 ## Callbacks
 
 The trainer emits a small set of callback hooks that are useful for debugging, observability, and tests. These hooks are intended as practical integration points for experimental self-distillation workflows.
