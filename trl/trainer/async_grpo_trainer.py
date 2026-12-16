@@ -3309,7 +3309,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:
             if model.config.get_text_config().attention_dropout:
-                raise ValueError("Tree packing of Inkling 2 requires attention_dropout=0.")
+                raise ValueError("Tree packing of Inkling 2 requires `attention_dropout=0`.")
             if not patch_tree_ops(model, "hybrid"):
                 raise ValueError(
                     f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "
