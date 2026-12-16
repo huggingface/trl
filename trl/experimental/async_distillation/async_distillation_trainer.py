@@ -74,6 +74,7 @@ logger = get_logger(__name__)
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -393,8 +394,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             n = len(sample["input_ids"])
             if n > self.token_budget:
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
@@ -464,9 +465,9 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompts actually trained (accumulated in the collator, which runs on the main
-    process just before the model forward). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here
-    yields exactly one training sample, so a prompt and a group are the same thing. Only the main process collates
+    An epoch is counted in distinct prompts actually trained (recorded on the main process once their micro-batch's
+    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here yields exactly
+    one training sample, so a prompt and a group are the same thing. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
     """
 
@@ -674,9 +675,6 @@ class DataCollatorForRollout(DataCollatorMixin):
             Maps each configured `teacher_server_urls` key to a stable integer index, packed per-position (like every
             other per-token field) as `teacher_id_idx` so `compute_loss` can break `jsd`/`entropy`/ `teacher_entropy`
             down per teacher (MOPD). `None` when there's only one teacher (no breakdown needed).
-        prompts_trained (`set[int]`, *optional*):
-            The trainer's set of distinct prompt ids trained so far, shared by reference and updated with this
-            micro-batch's prompts; read by [`_EpochStopCallback`] to decide when an epoch target is met.
         metrics (`dict[str, list]`, *optional*):
             The trainer's metric sink, appended to with this micro-batch's sample and packing metrics.
         token_budget (`int`, *optional*, defaults to `0`):
@@ -687,9 +685,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     num_processes: int = 1
     teacher_id_to_idx: dict[str, int] | None = None
     return_tensors: str = "pt"
-    # Distinct prompts trained so far, shared by reference with the trainer.
-    prompts_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `prompts_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -739,7 +735,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         teacher_topk_logprobs = pad(teacher_topk_logprobs, padding_value=float("-inf"))
 
         all_examples = [example for group in groups for example in group]
-        self.prompts_trained.update(example["prompt_id"] for example in all_examples)
 
         # Total valid completion tokens across the micro-batch. Repeated per rank so that DataLoaderDispatcher
         # (dispatch_batches=True) slices correctly on dim=0.
@@ -764,6 +759,10 @@ class DataCollatorForRollout(DataCollatorMixin):
             "global_n_tokens": global_n_tokens,
             "global_n_forward_tokens": global_n_forward_tokens,
             "mean_seq_len": mean_seq_len_t,
+            # The trainer records these prompts once this micro-batch is trained: the dataloader collates one ahead.
+            "global_prompt_ids": torch.tensor(sorted({example["prompt_id"] for example in all_examples})).repeat(
+                self.num_processes, 1
+            ),
         }
         if teacher_id_idx is not None:
             batch["teacher_id_idx"] = teacher_id_idx
@@ -1008,7 +1007,15 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
     tmp_dir = os.path.join(os.path.dirname(dest_dir), f".{os.path.basename(dest_dir)}.tmp")
     shutil.rmtree(tmp_dir, ignore_errors=True)
     os.makedirs(tmp_dir, exist_ok=True)
-    model.save_pretrained(tmp_dir, selected_adapters=[adapter_name], state_dict=materialized, safe_serialization=True)
+    # `materialized` holds only adapter weights, so `save_embedding_layers="auto"` has nothing to add, but it resolves
+    # itself by asking the Hub whether the base model's vocabulary was resized, on every sync.
+    model.save_pretrained(
+        tmp_dir,
+        selected_adapters=[adapter_name],
+        state_dict=materialized,
+        safe_serialization=True,
+        save_embedding_layers=False,
+    )
     # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
     # of the path it is handed.
     saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
@@ -1159,11 +1166,12 @@ class AsyncDistillationTrainer(_BaseTrainer):
         "id": "2306.13649",
         # docstyle-ignore
         "citation": textwrap.dedent("""\
-            @inproceedings{agarwal2024onpolicy,
-                title        = {On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes},
+            @inproceedings{agarwal2024on-policy,
+                title        = {{On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes}},
                 author       = {Rishabh Agarwal and Nino Vieillard and Yongchao Zhou and Piotr Stanczyk and Sabela Ramos Garea and Matthieu Geist and Olivier Bachem},
-                booktitle    = {The Twelfth International Conference on Learning Representations},
                 year         = 2024,
+                booktitle    = {The Twelfth International Conference on Learning Representations, {ICLR} 2024, Vienna, Austria, May 7-11, 2024},
+                publisher    = {OpenReview.net},
                 url          = {https://openreview.net/forum?id=3zKtaqxLhW},
             }"""),
     }
@@ -1219,8 +1227,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "instantiated. The `model_init_kwargs` will be ignored."
                 )
         if not isinstance(attn_implementation, dict):
-            # Models that refuse FlashAttention take it on their language model (#8400)
-            attn_model = model if model._supports_flash_attn else model.get_decoder()
+            # Text-only training: FlashAttention goes on the language model, even if the full model refuses it (#8763)
+            attn_model = model.get_decoder()
             # Before transformers 5.24.0, a FlashAttention kernel from the Hub skips the model's support check (#8324)
             if (
                 Version(transformers.__version__) < Version("5.24.0")
@@ -1233,12 +1241,54 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
             attn_model.set_attn_implementation(attn_implementation)
 
+        text_attn = model.get_decoder().config._attn_implementation
+        if not isinstance(text_attn, str) or "flash" not in text_attn:
+            raise ValueError(
+                "`AsyncDistillationTrainer` requires a FlashAttention implementation for padding-free packed rows, "
+                f"got `{text_attn}`. Non-FlashAttention backends would attend across packed sample boundaries."
+            )
+
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
 
+        text_config = model.config.get_text_config()
+        layer_types = set(getattr(text_config, "layer_types", None) or []) - {
+            "full_attention",
+            "sliding_attention",
+            "moe",
+            "mlp",
+        }
+        if layer_types not in (set(), {"linear_attention"}, {"conv"}):
+            raise ValueError(
+                f"{type(model).__name__} has {sorted(layer_types)} layers. Padding-free packing only isolates "
+                "attention, transformers' gated DeltaNet and Mamba2 layers, and LFM2's short convolutions; any other "
+                "recurrent, convolutional, or hybrid layer would scan across packed samples."
+            )
+        if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
+            raise ValueError(
+                f"Padding-free packing of {type(model).__name__}'s linear attention layers requires "
+                "transformers>=5.15.0: before it, these layers do not call the module-level functions TRL patches, "
+                "so they would scan across samples."
+            )
+        if layer_types == {"conv"} and Version(transformers.__version__) < Version("5.22.0"):
+            raise ValueError(
+                f"Padding-free packing of {type(model).__name__}'s short convolution layers requires "
+                "transformers>=5.22.0: before it, these layers do not pass the forward's keyword arguments down to "
+                "the module-level function TRL patches, so they would scan across samples."
+            )
+        self._uses_tree_ops = bool(layer_types)
+        if self._uses_tree_ops:
+            from ...trainer.async_grpo_trainer import patch_tree_ops
+
+            if not patch_tree_ops(model, *layer_types):
+                raise ValueError(
+                    f"{type(model).__name__}'s {sorted(layer_types)} layers don't run through the functions TRL "
+                    "patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan across "
+                    "samples."
+                )
+
         # MoE load-balancing auxiliary loss. `output_router_logits` in the config means the model returns its router
         # logits; `router_aux_loss_coef` is the architecture's own coefficient, 0.0 when the config declares none.
-        text_config = model.config.get_text_config()
         coef = args.router_aux_loss_coef
         self.router_aux_loss_coef = getattr(text_config, "router_aux_loss_coef", 0.0) if coef is None else coef
         if coef and not hasattr(text_config, "output_router_logits"):
@@ -1249,17 +1299,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
-        if self._is_vlm:
-            # Train the text model only. It is located through the text config, since module names differ across
-            # architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
-            text_model = next(
-                module
-                for module in model.modules()
-                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
-            )
-            model.requires_grad_(False)
-            text_model.requires_grad_(True)
-            model.get_output_embeddings().requires_grad_(True)
 
         # Processing class
         if processing_class is None:
@@ -1316,20 +1355,31 @@ class AsyncDistillationTrainer(_BaseTrainer):
             # dtype mismatch, and AsyncDistillation is FSDP2-only) and no "ref" adapter (there is no reference model).
             model = get_peft_model(model, peft_config)
 
-        # `compute_loss` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the base
-        # layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist while
-        # the server serves the real one, and the divergence is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration for `loss_type="chunked_nll"`.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncDistillationTrainer` does not support a PEFT adapter on `lm_head`: its chunked divergence "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
+        # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
+        # through the text config, since module names differ across architectures (`model.language_model` for Qwen-VL
+        # and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm:
+            text_model = next(
+                module
+                for module in model.modules()
+                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
+            )
+            trained = {
+                id(param) for module in (text_model, model.get_output_embeddings()) for param in module.parameters()
+            }
+            for param in model.parameters():
+                if id(param) not in trained:
+                    param.requires_grad_(False)
 
         # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
@@ -1465,7 +1515,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self.train_dataset is None:
-                raise ValueError("train_dataset is required for AsyncDistillationTrainer")
+                raise ValueError("`train_dataset` is required for `AsyncDistillationTrainer`")
 
             if self._lora_sync:
                 # The adapter reaches the server as a directory path over HTTP, so there is no NCCL transfer group to
@@ -1577,7 +1627,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     self.processing_class.pad_token_id,
                     num_processes,
                     self._teacher_id_to_idx if len(self._teacher_ids) > 1 else None,
-                    prompts_trained=self._trained_prompts,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -1679,11 +1728,35 @@ class AsyncDistillationTrainer(_BaseTrainer):
         else:
             backbone = causal_lm.base_model
         forward_start = time.time()
+        # Sequence boundaries of this packed row (each sample starts at position 0). Passing them explicitly avoids
+        # per-layer D2H syncs in FlashAttention and prevents cross-sample leaks in models that don't forward
+        # `position_ids` to attention (e.g. GraniteMoeHybrid) or in patched recurrent/conv layers.
+        seq_starts = (position_ids[0] == 0).nonzero().flatten()
+        cu_seq_lens = torch.cat([seq_starts, torch.tensor([position_ids.shape[1]], device=position_ids.device)]).to(
+            torch.int32
+        )
+        seq_lengths = cu_seq_lens.diff()
+        max_length = int(seq_lengths.max())
+        pack_kwargs: dict[str, Any] = {
+            "cu_seq_lens_q": cu_seq_lens,
+            "cu_seq_lens_k": cu_seq_lens,
+            "max_length_q": max_length,
+            "max_length_k": max_length,
+        }
+        if self._uses_tree_ops:
+            n_segments = seq_lengths.numel()
+            pack_kwargs.update(
+                tree_cu_seqlens_q=cu_seq_lens,
+                tree_segment_parents=torch.full((n_segments,), -1, dtype=torch.int32, device=position_ids.device),
+                tree_segment_depths=torch.zeros(n_segments, dtype=torch.int32, device=position_ids.device),
+                tree_level_sizes=[n_segments],
+                tree_n_chunks=int(((seq_lengths + 63) // 64).sum()),
+            )
         # MoE models: request router logits so the load-balancing loss can be computed below
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
         with self.accelerator.autocast():
             backbone_outputs = backbone(
-                input_ids=input_ids, position_ids=position_ids, use_cache=False, **router_kwargs
+                input_ids=input_ids, position_ids=position_ids, use_cache=False, **pack_kwargs, **router_kwargs
             )
         hidden_states = backbone_outputs.last_hidden_state
         self._last_forward_time_s = time.time() - forward_start
@@ -1714,8 +1787,16 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if logit_scale is None and getattr(config, "logits_scaling", None) is not None:
             logits_scaling = config.logits_scaling
             logit_scale = logits_scaling if config.model_type == "hyperclovax" else 1 / logits_scaling
+        # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+        if logit_scale is None and getattr(config, "logits_mup_width_multiplier", None) is not None:
+            logit_scale = 1 / config.logits_mup_width_multiplier
         logit_scale = 1.0 if logit_scale is None else logit_scale
         final_logit_softcapping = getattr(config, "final_logit_softcapping", None)
+        # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+        vocab_size = getattr(config, "unpadded_vocab_size", None)
+        lm_head_weight = lm_head_weight[:vocab_size]
+        if lm_head_bias is not None:
+            lm_head_bias = lm_head_bias[:vocab_size]
 
         target_ids = target_ids[0][token_mask_1d]
         teacher_target_logps = teacher_target_logps[0][token_mask_1d]
@@ -1852,6 +1933,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_prompts.update(inputs["global_prompt_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
@@ -2146,11 +2229,13 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # IterableDataset is skipped deliberately: streaming datasets have no len() and can't be repositioned.
                 if not os.path.isfile(rollout_state_file):
                     logger.warning(
-                        "rollout_state.json not found in the checkpoint; "
+                        "`rollout_state.json` not found in the checkpoint; "
                         "the rollout worker will restart from prompt 0."
                     )
                 elif not isinstance(self.train_dataset, Dataset):
-                    logger.warning("Resuming with an IterableDataset; the rollout worker will restart from prompt 0.")
+                    logger.warning(
+                        "Resuming with an `IterableDataset`; the rollout worker will restart from prompt 0."
+                    )
                 else:
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)

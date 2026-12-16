@@ -247,6 +247,32 @@ class TestDistributed(TrlTestCase):
         )
         # fmt: on
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.16.0"),
+        reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+    )
+    @pytest.mark.xfail(
+        Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease,
+        reason="Loading makes Laguna's frozen router bias trainable before transformers-5.28.0, so DDP fails "
+        "(huggingface/transformers#51287)",
+        strict=True,
+    )
+    def test_sft_ddp_frozen_router_bias(self):
+        # fmt: off
+        run_command(
+            [
+                "torchrun", "--nproc_per_node", "2", "trl/scripts/sft.py",
+                "--output_dir", self.tmp_dir,
+                "--model_name_or_path", "trl-internal-testing/tiny-LagunaForCausalLM",
+                "--model_revision", MODEL_REVISIONS["trl-internal-testing/tiny-LagunaForCausalLM"],
+                "--dataset_name", "trl-internal-testing/zen",
+                "--dataset_config", "conversational_language_modeling",
+                "--max_steps", "3",
+            ],
+            os.environ.copy(),
+        )
+        # fmt: on
+
     @require_peft
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
@@ -631,17 +657,17 @@ class TestDistributed(TrlTestCase):
 
 @require_torch_multi_accelerator
 class TestModelParallel:
-    def test_fused_lm_head(self):
+    @pytest.mark.parametrize("lm_head_device", [0, 1])
+    def test_fused_lm_head(self, lm_head_device):
         """With the model split across two devices, the fused LM head matches the model on a single device."""
         model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
-        # The layout documented for naive pipeline parallelism: layers split across devices, `lm_head` on device 0
         device_map = {
             "model.embed_tokens": 0,
             "model.layers.0": 0,
             "model.layers.1": 1,
             "model.norm": 1,
             "model.rotary_emb": 1,
-            "lm_head": 0,
+            "lm_head": lm_head_device,
         }
         model = AutoModelForCausalLM.from_pretrained(model_id, device_map={"": 0})
         model_split = AutoModelForCausalLM.from_pretrained(model_id, device_map=device_map)
@@ -653,10 +679,11 @@ class TestModelParallel:
         out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
         out_split = model_split(input_ids=input_ids, labels=labels, fused_lm_head=True)
 
-        torch.testing.assert_close(out_split["log_probs"], out["log_probs"])
-        torch.testing.assert_close(out_split["entropy"], out["entropy"])
+        assert out_split["log_probs"].device == model_split.lm_head.weight.device
+        torch.testing.assert_close(out_split["log_probs"].to(out["log_probs"].device), out["log_probs"])
+        torch.testing.assert_close(out_split["entropy"].to(out["entropy"].device), out["entropy"])
         out_split["loss"].backward()
-        assert all(param.grad is not None for param in model_split.parameters())
+        assert all(param.grad is not None and torch.isfinite(param.grad).all() for param in model_split.parameters())
 
     def test_train_sft(self, tmp_path):
         """A model split across two devices trains, since `Trainer` doesn't wrap it in `nn.DataParallel`."""

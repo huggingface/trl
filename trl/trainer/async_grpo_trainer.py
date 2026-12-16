@@ -55,12 +55,19 @@ from accelerate.logging import get_logger
 from accelerate.utils import broadcast_object_list, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
+
+
+if Version(transformers.__version__) < Version("5.2.0"):
+    raise ImportError(
+        "`AsyncGRPOTrainer` requires transformers version 5.2.0 or higher. Please upgrade transformers with "
+        "`pip install --upgrade transformers`."
+    )
+
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
 from transformers import (
     AttentionInterface,
-    AutoConfig,
     AutoTokenizer,
     PreTrainedModel,
     PreTrainedTokenizerBase,
@@ -85,6 +92,7 @@ from ..data_utils import is_conversational
 from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
+from ..kernels.tree_indexed_attention import TreePaths
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
@@ -113,6 +121,7 @@ if is_aiohttp_available():
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -248,7 +257,7 @@ class TreeRow:
                 - `tree_cu_seqlens_q` (`S + 1`), `tree_cu_seqlens_k` (`S + 1`): segment boundaries in the row, path
                   boundaries in `tree_kv_index`.
                 - `tree_segment_parents` (`S`), `tree_segment_depths` (`S`): the segment tree, for the recurrent layers
-                  patched by [`patch_tree_recurrent`].
+                  patched by [`patch_tree_ops`].
                 - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
                   per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
                 - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
@@ -304,8 +313,7 @@ class TreeRow:
             index = packed[self._nodes(end)[trained - 1]]
             shift_labels[index] = sample["input_ids"][trained]
             owner[index], owner_token[index] = i, trained
-            sizes = np.fromiter(map(len, sample["sampling_mask"]), dtype=np.int64, count=len(sample["sampling_mask"]))
-            counts[index] = sizes[trained]
+            counts[index] = sample["sampling_mask_counts"][trained]
             sampler_ids[index, : sample["sampler_ids"].shape[1]] = sample["sampler_ids"][trained]
             sampler_log_probs[index, : sample["sampler_ids"].shape[1]] = sample["sampler_log_probs"][trained]
             token_index.append(index)
@@ -314,15 +322,18 @@ class TreeRow:
             segment_id.append(np.full(len(trained), i))
         kv_index = np.concatenate(paths)
         sampled = np.flatnonzero(counts)
+        set_ends = [np.cumsum(sample["sampling_mask_counts"]) for sample in self.samples]
         candidates = (
-            self.samples[i]["sampling_mask"][p]
-            for i, p in zip(owner[sampled].tolist(), owner_token[sampled].tolist(), strict=True)
+            self.samples[i]["sampling_mask"][set_ends[i][p] - n : set_ends[i][p]]
+            for i, p, n in zip(
+                owner[sampled].tolist(), owner_token[sampled].tolist(), counts[sampled].tolist(), strict=True
+            )
         )
         return {
             "input_ids": torch.tensor(np.concatenate(input_ids)),
             "position_ids": torch.tensor(np.concatenate(position_ids)),
             "shift_labels": torch.tensor(shift_labels),
-            "sampling_mask": torch.tensor(list(chain.from_iterable(candidates)), dtype=torch.long),
+            "sampling_mask": torch.from_numpy(np.concatenate([np.zeros(0, dtype=np.int64), *candidates])),
             "sampling_mask_counts": torch.from_numpy(counts),
             "sampler_ids": torch.from_numpy(sampler_ids),
             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
@@ -360,16 +371,16 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
         "tree_segment_depths": row["tree_segment_depths"][:n_segments],
         "tree_level_sizes": level_sizes,
         "tree_n_chunks": n_chunks,
+        "tree_paths": TreePaths(
+            row["tree_cu_seqlens_q"][: n_segments + 1],
+            row["tree_segment_parents"][:n_segments],
+            row["tree_segment_depths"][:n_segments],
+            row["tree_cu_seqlens_k"][: n_segments + 1],
+        ),
     }
 
 
 TREE_ATTENTION = "tree_fa3"
-
-
-def tree_attn_implementation(config) -> str:
-    """`sdpa` for models whose attention selects its own keys (Qwen4-Exp, Qwen4-MoE), tree attention otherwise."""
-    layer_types = getattr(config.get_text_config(), "layer_types", None) or []
-    return "sdpa" if "indexed_attention" in layer_types else TREE_ATTENTION
 
 
 @cache
@@ -398,11 +409,13 @@ def tree_attention(
     scaling=None,
     sliding_window=None,
     softcap=None,
+    indices=None,
     **kwargs,
 ):
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
-    with `tree_kv_index`, in one varlen FlashAttention call.
+    with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
+    the keys each query selected along its path as `indices`, and attend to them alone.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -416,6 +429,11 @@ def tree_attention(
     ```
     """
     dtype = get_target_dtype(query, module) or query.dtype
+    if indices is not None:
+        from ..kernels.sparse_attention import sparse_attention
+
+        query, key, value = (x.to(dtype) for x in (query, key, value))
+        return sparse_attention(query, key, value, indices, scaling), None
     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
     out = _flash_attn().flash_attn_varlen_func(
         query,
@@ -442,28 +460,35 @@ def register_tree_attention() -> None:
 _PATCHED = set()
 
 
-def patch_tree_recurrent(model, layer_type: str) -> bool:
+def patch_tree_ops(model, layer_type: str) -> bool:
     """
-    Make the model's recurrent layers follow the tree of a tree-packed forward.
+    Make the model's recurrent and indexed attention layers follow the tree of a tree-packed forward.
 
     Transformers runs these layers through module-level functions shared by name across models, and passes the
     forward's keyword arguments down to them. `"linear_attention"` layers are gated DeltaNet (Qwen3.5, Qwen3-Next,
     OLMo-Hybrid, ...), through `causal_conv1d_fn` and `torch_chunk_gated_delta_rule`, or Mamba2 (Nemotron-H,
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
-    `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone. The functions of
-    the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise
-    they run unchanged.
+    `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
+    `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
+    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
+    version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
         layer_type (`str`):
-            The model's only non-attention layer type, `"linear_attention"` or `"conv"`.
+            The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
 
     Returns:
-        `bool`: whether the model's modeling module has all the functions of a family of its layer type.
+        `bool`: whether the modeling module of the model's decoder has all the functions of a family of its layer type.
     """
     from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
+    from ..kernels.tree_indexed_attention import (
+        tree_prepare_compression_groups,
+        tree_select_compression_indices,
+        tree_shift_right_ignore_eos,
+    )
     from ..kernels.tree_mamba2 import tree_mamba2_chunk_scan, tree_mamba2_split_conv1d_scan_combined
 
     short_conv = {"causal_conv1d_fn": tree_causal_conv1d}
@@ -476,7 +501,11 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
         "mamba2_chunk_scan": tree_mamba2_chunk_scan,
         "mamba2_split_conv1d_scan_combined": tree_mamba2_split_conv1d_scan_combined,
     }
-    modeling = sys.modules[type(model).forward.__module__]
+    indexed_attention = {
+        "prepare_compression_groups": tree_prepare_compression_groups,
+        "select_compression_indices": tree_select_compression_indices,
+    }
+    modeling = sys.modules[type(model.get_decoder()).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
         tree_ops = short_conv
@@ -484,9 +513,15 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
         tree_ops = gated_deltanet
     elif layer_type == "linear_attention" and all(name in names for name in mamba2):
         tree_ops = mamba2
+    elif layer_type == "indexed_attention" and all(name in names for name in indexed_attention):
+        tree_ops = indexed_attention
+        # The n-gram embedding of Qwen4-Exp and Qwen4-MoE
+        ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
+        if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
+            return False
     else:
         return False
-    if modeling in _PATCHED:
+    if (modeling, layer_type) in _PATCHED:
         return True
 
     def follow_tree(op, tree_op):
@@ -499,7 +534,15 @@ def patch_tree_recurrent(model, layer_type: str) -> bool:
 
     for name, tree_op in tree_ops.items():
         setattr(modeling, name, follow_tree(names[name], tree_op))
-    _PATCHED.add(modeling)
+    if layer_type == "indexed_attention":
+        for cls in ngrams:
+            cls._shift_right_ignore_eos = follow_tree(
+                cls._shift_right_ignore_eos,
+                lambda op, module, token_ids, shift, **tree: tree_shift_right_ignore_eos(
+                    op, token_ids, shift, module.eos_token_id, **tree
+                ),
+            )
+    _PATCHED.add((modeling, layer_type))
     return True
 
 
@@ -569,11 +612,11 @@ class TurnRecord:
 class TrainingSequence:
     """One training row. Maps 1:1 onto the array fields of `RolloutSample`."""
 
-    input_ids: list[int]  # full tokens (prompt included)
-    completion_mask: list[int]  # 1 = train this token, 0 = context
-    old_log_probs: list[float]  # sampled logprobs; prompt-only context is zero-filled
-    sampling_mask: list[list[int]]  # per token, the sampler's candidate set; empty for context and without truncation
-    sampler_logprobs: list[dict[int, float]]  # per token, the sampler's top log-probs by id; empty when not asked
+    input_ids: np.ndarray  # full tokens (prompt included)
+    completion_mask: np.ndarray  # 1 = train this token, 0 = context
+    old_log_probs: np.ndarray  # sampled logprobs; prompt-only context is zero-filled
+    sampling_mask: list[list[int]] | None  # per token, the sampler's candidate set ([] for context); None if all empty
+    sampler_logprobs: list[dict[int, float]] | None  # per token, the sampler's top log-probs by id; None if all empty
     rollout_id: RolloutId  # which conversation this row came from
 
 
@@ -632,19 +675,19 @@ class _SampleBuilder:
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
-        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[] for _ in ids])
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{} for _ in ids])
+        self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
+        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
 
     def to_training_sequence(self) -> TrainingSequence:
         return TrainingSequence(
-            list(self.tokens),
-            list(self.loss_mask),
-            list(self.logprobs),
-            list(self.sampling_mask),
-            list(self.sampler_logprobs),
+            np.asarray(self.tokens, dtype=np.int64),
+            np.asarray(self.loss_mask, dtype=np.int64),
+            np.asarray(self.logprobs, dtype=np.float32),
+            self.sampling_mask if any(self.sampling_mask) else None,
+            self.sampler_logprobs if any(self.sampler_logprobs) else None,
             self.rollout_id,
         )
 
@@ -763,7 +806,8 @@ class RolloutSample:
     input_ids: np.ndarray
     completion_mask: np.ndarray
     old_log_probs: np.ndarray
-    sampling_mask: list[list[int]]
+    sampling_mask: np.ndarray  # (sampling_mask_counts.sum(),), the sampler's candidate sets of the tokens, end to end
+    sampling_mask_counts: np.ndarray  # (len(input_ids),), the size of each token's candidate set
     sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's most likely next tokens by position, padded with -1
     sampler_log_probs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     advantage: float
@@ -906,6 +950,7 @@ class AsyncRolloutLoop:
         score_queue_maxsize: int = 16,
         lora_name: str | None = None,
         dataset_start_index: int = 0,
+        consumed_groups: list[int] | None = None,
         max_dropped_groups: int | None = None,
     ):
         self.config = config
@@ -919,6 +964,7 @@ class AsyncRolloutLoop:
         if dataset_start_index > 0:
             self._epoch, self._row_index = divmod(dataset_start_index, len(dataset))
             self._dataset_iter = iter(dataset.select(range(self._row_index, len(dataset))))
+        self._consumed_groups = set(consumed_groups or [])
         self.reward_funcs = reward_funcs
         self.reward_func_names = [get_callable_name(f) for f in reward_funcs]
         self.tokenizer = processing_class
@@ -1115,10 +1161,10 @@ class AsyncRolloutLoop:
         async with self.session.get(f"{self.vllm_server_url}/server_info", params={"config_format": "json"}) as r:
             r.raise_for_status()
             model_config = (await r.json())["vllm_config"]["model_config"]
-        async with self.session.get(f"{self.vllm_server_url}/openapi.json") as r:
-            r.raise_for_status()
-            paths = (await r.json())["paths"]
-        if not model_config.get("return_sampling_mask") or "/inference/v1/generate" not in paths:
+        # The route is POST-only, so a GET answers 405 when it exists (404 when not, 401 either way behind --api-key)
+        async with self.session.get(f"{self.vllm_server_url}/inference/v1/generate") as r:
+            has_generate_route = r.status == 405
+        if not model_config.get("return_sampling_mask") or not has_generate_route:
             raise RuntimeError(
                 "top_k/top_p sampling needs the candidate set of every sampled token, which the trainer renormalizes "
                 "its log-probabilities over. Start the vLLM server (>= 0.28) with `--return-sampling-mask` (plus "
@@ -1180,11 +1226,13 @@ class AsyncRolloutLoop:
                 response.raise_for_status()
                 models = await response.json()
         except Exception as e:
-            logger.warning(f"Could not read the vLLM server's KV capacity, starting at max_concurrent_rollouts: {e!r}")
+            logger.warning(
+                f"Could not read the vLLM server's KV capacity, starting at `max_concurrent_rollouts`: {e!r}"
+            )
             return
         kv_matches = re.findall(r'^vllm:cache_config_info\{.*kv_cache_size_tokens="(\d+)"', text, re.M)
         if not kv_matches:
-            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at max_concurrent_rollouts")
+            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`")
             return
         kv_tokens = sum(map(int, kv_matches))
         max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
@@ -1264,7 +1312,8 @@ class AsyncRolloutLoop:
                     if starts_group and not self._fits_token_allowance():
                         break
                     group_id, row_index, row = next(work_iter)
-                    if row is None:  # rejected by filter_prompt: the trainer counts it as consumed
+                    # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
+                    if row is None:
                         self._put_in_buffer(group_id)
                         await asyncio.sleep(0)
                         continue
@@ -1382,7 +1431,7 @@ class AsyncRolloutLoop:
                     self._total_rollouts += 1
 
                     rollout = task.result()
-                    sequences, drifts = _chain_to_sequences(rollout)
+                    sequences, drifts = await asyncio.to_thread(_chain_to_sequences, rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
                             turns=len(rollout.turns),
@@ -1637,7 +1686,7 @@ class AsyncRolloutLoop:
 
     def _repeat_iterator(self) -> Iterator[tuple[int, int, dict[str, Any] | None]]:
         """Yield `(group_id, row_index, row)` once per generation of each prompt, or `(group_id, row_index, None)` once
-        for a prompt that `filter_prompt` rejects."""
+        for a prompt that `filter_prompt` rejects or that was consumed before the resume."""
         group_id = 0
         accepted_in_epoch = self._row_index > 0
         while True:
@@ -1653,7 +1702,10 @@ class AsyncRolloutLoop:
                 self._row_index, self._epoch = 0, self._epoch + 1
                 accepted_in_epoch = False
                 row = next(self._dataset_iter)
-            if self.filter_prompt(self._row_index, row, self._epoch):
+            if group_id in self._consumed_groups:
+                accepted_in_epoch = True
+                yield group_id, self._row_index, None
+            elif self.filter_prompt(self._row_index, row, self._epoch):
                 accepted_in_epoch = True
                 for _ in range(self.config.num_generations):
                     yield group_id, self._row_index, row
@@ -1879,7 +1931,7 @@ class AsyncRolloutLoop:
         for reward_func_name, rewards in zip(self.reward_func_names, all_rewards, strict=False):
             if len(rewards) != len(group.completions):
                 raise ValueError(
-                    f"The reward function '{reward_func_name}' returned {len(rewards)} rewards, but "
+                    f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                     f"{len(group.completions)} were expected (one per prompt-completion pair). Make sure the reward "
                     f"function returns exactly one reward per completion."
                 )
@@ -1905,7 +1957,7 @@ class AsyncRolloutLoop:
             row_reward_kwargs["prompt"] = group.prompts[nan_row_idx]
             row_reward_kwargs["completion"] = group.completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
         return all_rewards
@@ -2002,9 +2054,10 @@ class AsyncRolloutLoop:
                 },
             }
             for seq in sequences:
-                width = max(map(len, seq.sampler_logprobs))
+                tops = seq.sampler_logprobs if seq.sampler_logprobs is not None else []
+                masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
+                width = max(map(len, tops), default=0)
                 shape = (len(seq.input_ids), width)
-                tops = seq.sampler_logprobs
                 sampler_ids = np.fromiter(
                     chain.from_iterable(chain(top, repeat(-1, width - len(top))) for top in tops),
                     dtype=np.int64,
@@ -2022,7 +2075,8 @@ class AsyncRolloutLoop:
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=seq.sampling_mask,
+                        sampling_mask=np.fromiter(chain.from_iterable(masks), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(map(len, masks), dtype=np.int64, count=len(masks)),
                         sampler_ids=sampler_ids,
                         sampler_log_probs=sampler_log_probs,
                         advantage=float(advantage),
@@ -2111,7 +2165,7 @@ class AsyncRolloutWorker:
 
     def start(self) -> None:
         if self._process is not None:
-            logger.warning("AsyncRolloutWorker.start() called but child process is already running; ignoring.")
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
         self._heartbeat_value.value = time.time()
@@ -2120,10 +2174,11 @@ class AsyncRolloutWorker:
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             # fails fast with an actionable message instead of an opaque traceback
             raise TypeError(
-                "AsyncRolloutWorker forwards the rollout loop's arguments (reward_funcs, tools, "
-                "environment_factory, harness callables) to a spawned child process, so they must be picklable. "
-                "Lambdas and closures are not: use a module-level function, functools.partial, or a callable class "
-                "instance instead (tools are registered under their __name__, so they must be module-level functions)."
+                "`AsyncRolloutWorker` forwards the rollout loop's arguments (`reward_funcs`, `tools`, "
+                "`environment_factory`, harness callables) to a spawned child process, so they must be picklable. "
+                "Lambdas and closures are not: use a module-level function, `functools.partial`, or a callable class "
+                "instance instead (tools are registered under their `__name__`, so they must be module-level "
+                "functions)."
             ) from e
         self._process = self._mp_ctx.Process(
             target=_child_main,
@@ -2156,12 +2211,12 @@ class AsyncRolloutWorker:
                 exit_code = self._process.exitcode
                 self._process = None
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child exited during init (exitcode={exit_code}). "
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
                     "Check the child's stderr for the traceback."
                 )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child did not signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
         logger.info("AsyncRolloutWorker child is ready")
 
@@ -2295,8 +2350,8 @@ class _TrainBeginCallback(TrainerCallback):
 class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
-    An epoch is counted in distinct prompt-groups consumed: trained (accumulated in the collator, which runs on the
-    main process just before the model forward), dropped because all its scored rewards were equal, or rejected by
+    An epoch is counted in distinct prompt-groups consumed: trained (recorded on the main process once their
+    micro-batch's training step returns), dropped because all its scored rewards were equal, or rejected by
     `filter_prompt`. This is fork-independent: all generations of a prompt and all forked rows of a conversation share
     one `group_id`, so a conversation forking into many rows still counts once. Only the main process collates
     (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
@@ -2475,6 +2530,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "completion_mask": sample.completion_mask,
                 "old_log_probs": sample.old_log_probs,
                 "sampling_mask": sample.sampling_mask,
+                "sampling_mask_counts": sample.sampling_mask_counts,
                 "sampler_ids": sample.sampler_ids,
                 "sampler_log_probs": sample.sampler_log_probs,
                 "advantage": sample.advantage,
@@ -2529,8 +2585,8 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
                 # Longer than the whole budget: fits in no row, so drop it (placing it would overshoot the budget
                 # or force an empty row that desyncs FSDP/EP collectives).
                 logger.warning(
-                    f"Dropping a rollout sample of {n} tokens that exceeds token_budget={self.token_budget}. "
-                    "Raise token_budget to avoid dropping samples."
+                    f"Dropping a rollout sample of {n} tokens that exceeds `token_budget={self.token_budget}`. "
+                    "Raise `token_budget` to avoid dropping samples."
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
@@ -2606,9 +2662,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     pad_token_id: int
     num_processes: int = 1
     return_tensors: str = "pt"
-    # Distinct prompt-group ids: exactly the prompt-groups that get trained
-    groups_trained: set[int] = field(default_factory=set)
-    # The trainer's metric sink, shared by reference (like `groups_trained`).
+    # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
 
@@ -2630,7 +2684,6 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["attention_mask"] = pad([torch.ones_like(p["input_ids"]) for p in packed], padding_value=0)
 
         all_examples = [example for row in rows for example in row.samples]
-        self.groups_trained.update(example["group_id"] for example in all_examples)
 
         # Repeated per rank so that DataLoaderDispatcher (dispatch_batches=True) slices correctly on dim=0
         n_trained_tokens = sum(p["token_index"].numel() for p in packed)
@@ -2638,6 +2691,9 @@ class DataCollatorForRollout(DataCollatorMixin):
         batch["global_n_tokens"] = torch.full((self.num_processes,), float(n_trained_tokens))
         batch["global_n_forward_tokens"] = torch.full((self.num_processes,), float(n_forward_tokens))
         batch["mean_seq_len"] = torch.full((self.num_processes,), n_forward_tokens / len(all_examples))
+        # The trainer records these groups once this micro-batch is trained: the dataloader collates one ahead.
+        group_ids = sorted({example["group_id"] for example in all_examples})
+        batch["global_group_ids"] = torch.tensor(group_ids).repeat(self.num_processes, 1)
 
         self._log_metrics(rows=rows, all_examples=all_examples, padded=batch["attention_mask"])
         return batch
@@ -2881,7 +2937,15 @@ def save_lora_adapter(model: "PeftModel", accelerator: Accelerator, adapter_name
     tmp_dir = os.path.join(os.path.dirname(dest_dir), f".{os.path.basename(dest_dir)}.tmp")
     shutil.rmtree(tmp_dir, ignore_errors=True)
     os.makedirs(tmp_dir, exist_ok=True)
-    model.save_pretrained(tmp_dir, selected_adapters=[adapter_name], state_dict=materialized, safe_serialization=True)
+    # `materialized` holds only adapter weights, so `save_embedding_layers="auto"` has nothing to add, but it resolves
+    # itself by asking the Hub whether the base model's vocabulary was resized, on every sync.
+    model.save_pretrained(
+        tmp_dir,
+        selected_adapters=[adapter_name],
+        state_dict=materialized,
+        safe_serialization=True,
+        save_embedding_layers=False,
+    )
     # PEFT nests every adapter but `"default"` in a subdirectory, while vLLM expects `adapter_config.json` at the root
     # of the path it is handed.
     saved_dir = tmp_dir if adapter_name == "default" else os.path.join(tmp_dir, adapter_name)
@@ -3026,8 +3090,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            ignored. The samples must be in [conversational](dataset_formats#conversational) format: each sample
-            contains structured messages (e.g., role and content).
+            passed to the reward functions as keyword arguments. The samples must be in
+            [conversational](dataset_formats#conversational) format: each sample contains structured messages (e.g.,
+            role and content).
 
             May be omitted only when an `environment_factory` is provided and the environment owns (or procedurally
             generates) the data, returning the prompt from its `reset()` method. In that case, `max_steps` must be set
@@ -3139,18 +3204,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
             model_revision = model_init_kwargs.get("revision")
-            config = AutoConfig.from_pretrained(
-                model, revision=model_revision, trust_remote_code=args.trust_remote_code
-            )
             model = create_model_from_path(
                 model,
                 device_map=None,
-                attn_implementation=tree_attn_implementation(config),
+                attn_implementation=TREE_ATTENTION,
                 **model_init_kwargs,
             )
         else:
             model_revision = None
-            model.set_attn_implementation(tree_attn_implementation(model.config))
+            model.set_attn_implementation(TREE_ATTENTION)
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
@@ -3208,26 +3270,36 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
                     "hybrid layers tree packing routes along each sample's own path."
                 )
-        elif recurrent_types and not patch_tree_recurrent(model, *recurrent_types):
+        elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
                 f"{type(model).__name__}'s {sorted(recurrent_types)} layers don't run through the functions tree "
                 "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
                 "across samples."
             )
-        if "indexed_attention" in layer_types:
+        if "indexed_attention" in layer_types and Version(transformers.__version__) >= Version("5.27.0"):
+            if not patch_tree_ops(model, "indexed_attention"):
+                raise ValueError(
+                    f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
+                    "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
+                    "selection would read across samples."
+                )
+        elif "indexed_attention" in layer_types:
             from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
 
             if not patch_tree_qwen4_exp(model):
                 raise ValueError(
                     f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
-                    "indexed attention layers tree packing routes along each sample's own path."
+                    "indexed attention layers tree packing routes along each sample's own path before "
+                    "transformers 5.27.0."
                 )
-        # Under `sdpa` the model infers a missing mask from the position ids, which are depths: it would cut each path
-        # off from its earlier segments. An all-ones mask keeps it plain causal, and the tree-aware selection decides.
-        self.explicit_attention_mask = tree_attn_implementation(model.config) == "sdpa"
-        if self.explicit_attention_mask:
-            # cuDNN's SDPA backward returns NaN gradients for head_dim 256 with a bool mask (pytorch/pytorch#206817)
-            torch.backends.cuda.enable_cudnn_sdp(False)
+        modeling = sys.modules[type(model.get_decoder()).forward.__module__]
+        if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
+            # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
+            build_mask = modeling.build_attention_mask_from_topk
+            modeling.build_attention_mask_from_topk = lambda config, **kwargs: (
+                None if config._attn_implementation == TREE_ATTENTION else build_mask(config, **kwargs)
+            )
+            _PATCHED.add((modeling, "topk_mask"))
         if any(name.endswith(".sinks") for name, _ in model.named_parameters()):
             raise ValueError(
                 f"{type(model).__name__} uses attention sinks, which the FA3 kernel used by tree packing does not "
@@ -3257,17 +3329,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
-        if self._is_vlm:
-            # Train the text model only. It is located through the text config, since module names differ across
-            # architectures (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
-            text_model = next(
-                module
-                for module in model.modules()
-                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
-            )
-            model.requires_grad_(False)
-            text_model.requires_grad_(True)
-            model.get_output_embeddings().requires_grad_(True)
 
         add_fused_lm_head(
             model.get_base_model() if is_peft_model(model) else model,
@@ -3319,20 +3380,31 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "generate without them. Use a weight-based adapter such as LoRA instead."
             )
 
-        # `add_fused_lm_head` computes logits from `lm_head.weight` directly. On a PEFT-wrapped head that is the
-        # base layer's weight, so the adapter delta is never applied: the trainer scores a policy that does not exist
-        # while the server serves the real one, and the importance ratio is wrong on every token with nothing raised. Checked on
-        # the module rather than on `target_modules`, so a regex that happens to match the head is caught too.
-        # `SFTTrainer` refuses the same configuration.
-        if is_peft_model(model):
-            from peft.tuners.tuners_utils import BaseTunerLayer
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
 
-            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
-                raise ValueError(
-                    "`AsyncGRPOTrainer` does not support a PEFT adapter on `lm_head`: its chunked log-probability "
-                    "computation reads the head's base weight and would silently ignore the adapter. Remove `lm_head` "
-                    "from `target_modules`."
-                )
+        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
+        # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
+        # through the text config, since module names differ across architectures (`model.language_model` for Qwen-VL
+        # and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm:
+            text_model = next(
+                module
+                for module in model.modules()
+                if isinstance(module, PreTrainedModel) and module is not model and module.config is text_config
+            )
+            trained = {
+                id(param) for module in (text_model, model.get_output_embeddings()) for param in module.parameters()
+            }
+            for param in model.parameters():
+                if id(param) not in trained:
+                    param.requires_grad_(False)
 
         # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
         if (
@@ -3350,14 +3422,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with AsyncGRPOTrainer on transformers below 5.13.0 requires the jmespath library for "
-                    "response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
+                    "Using tools with `AsyncGRPOTrainer` on transformers below 5.13.0 requires the jmespath library "
+                    "for response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
                     "5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # The rollout loop sets a response template when none is set, but keeps a legacy `response_schema`: warn here,
@@ -3444,8 +3516,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
         dataset_sample = next(iter(train_dataset))
         if "image" in dataset_sample or "images" in dataset_sample:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but `AsyncGRPOTrainer` "
-                "trains on text only, vision-language models included. Please remove the images from your dataset."
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but "
+                "`AsyncGRPOTrainer` trains on text only, vision-language models included. Please remove the images "
+                "from your dataset."
             )
 
         # Initialize the Trainer
@@ -3678,7 +3751,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 collate_fn=DataCollatorForRollout(
                     self.processing_class.pad_token_id,
                     num_processes,
-                    groups_trained=self._trained_groups,
                     metrics=self._metrics["train"],
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
@@ -3723,7 +3795,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
-        mask_kwargs = {"attention_mask": torch.ones_like(input_ids)} if self.explicit_attention_mask else {}
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3732,7 +3803,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
             score_ids=sampler_ids,
             fused_lm_head=True,
             **router_kwargs,
-            **mask_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
@@ -3878,6 +3948,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def training_step(self, model, inputs, num_items_in_batch):
         time_before = time.perf_counter()
         output = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.is_main_process:
+            self._trained_groups.update(inputs["global_group_ids"][0].tolist())
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
@@ -4149,9 +4221,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             consumed = self._trained_groups | self._dropped_groups
             first_unconsumed = next(g for g in itertools.count() if g not in consumed)
             prompt_index = self.rollout_worker._loop_kwargs["dataset_start_index"] + first_unconsumed
+            consumed_groups = sorted(g - first_unconsumed for g in consumed if g > first_unconsumed)
             # `model_version` rides along so adapter names keep counting across a resume: restarting at v1 would
             # republish a different adapter under a name a still-running server already holds.
-            rollout_state = {"prompt_index": prompt_index, "model_version": self.model_version}
+            rollout_state = {
+                "prompt_index": prompt_index,
+                "consumed_groups": consumed_groups,
+                "model_version": self.model_version,
+            }
             with open(os.path.join(checkpoint_dir, "rollout_state.json"), "w", encoding="utf-8") as f:
                 json.dump(rollout_state, f)
         super()._save_checkpoint(model, trial)
@@ -4162,6 +4239,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Always reset first so a stale value from a prior train() call is never carried over.
         if self.accelerator.is_main_process:
             self.rollout_worker._loop_kwargs["dataset_start_index"] = 0
+            self.rollout_worker._loop_kwargs["consumed_groups"] = []
             self._groups_before_resume = 0
             resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
             if resume_from_checkpoint is not None:
@@ -4169,15 +4247,19 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # IterableDataset is skipped deliberately: streaming datasets have no len() and can't be repositioned.
                 if not os.path.isfile(rollout_state_file):
                     logger.warning(
-                        "rollout_state.json not found in the checkpoint; "
+                        "`rollout_state.json` not found in the checkpoint; "
                         "the rollout worker will restart from prompt 0."
                     )
                 elif not isinstance(self.train_dataset, Dataset):
-                    logger.warning("Resuming with an IterableDataset; the rollout worker will restart from prompt 0.")
+                    logger.warning(
+                        "Resuming with an `IterableDataset`; the rollout worker will restart from prompt 0."
+                    )
                 else:
                     with open(rollout_state_file, encoding="utf-8") as f:
                         rollout_state = json.load(f)
                     self.rollout_worker._loop_kwargs["dataset_start_index"] = rollout_state["prompt_index"]
+                    self.rollout_worker._loop_kwargs["consumed_groups"] = rollout_state.get("consumed_groups", [])
+                    self._dropped_groups.update(rollout_state.get("consumed_groups", []))
                     self._groups_before_resume = rollout_state["prompt_index"]
                     # Older checkpoints predate this field; resuming from one restarts numbering at v1, which is
                     # only safe against a freshly started server.

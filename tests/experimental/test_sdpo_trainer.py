@@ -16,7 +16,9 @@ import logging
 
 import pytest
 import torch
+import transformers
 from datasets import Dataset, DatasetDict, load_dataset
+from packaging.version import Version
 from transformers import AutoModelForCausalLM, HfArgumentParser, TrainerCallback
 from transformers.utils import is_peft_available
 
@@ -27,6 +29,11 @@ from ..testing_utils import TrlTestCase, require_peft
 
 if is_peft_available():
     from peft import LoraConfig, get_peft_model_state_dict
+
+
+def str_length_reward(completions, **kwargs):
+    """Reward function that rewards longer completions, whatever their format."""
+    return [float(len(str(completion))) for completion in completions]
 
 
 class SelfDistillationCaptureCallback(TrainerCallback):
@@ -194,6 +201,88 @@ class TestSDPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             if param.sum() != 0:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_train_dapo_gradients_independent_of_micro_batch_split(self):
+        # DAPO weighs every token of an optimizer step the same, whatever micro-batch it trains in (#8967)
+        class GradientCapture(TrainerCallback):  # the gradients of the optimizer step, once accumulated
+            def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+                self.gradients = {name: param.grad.clone() for name, param in model.named_parameters()}
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        gradients = []
+        for per_device_train_batch_size, gradient_accumulation_steps in [(3, 2), (6, 1)]:
+            capture = GradientCapture()
+            training_args = SDPOConfig(
+                output_dir=self.tmp_dir,
+                per_device_train_batch_size=per_device_train_batch_size,
+                num_generations=3,  # reduce the number of generations to reduce memory usage
+                gradient_accumulation_steps=gradient_accumulation_steps,  # one generation batch of 6 rows either way
+                max_completion_length=16,
+                generation_kwargs={"eos_token_id": list(range(0, 151643, 6))},  # completions of different lengths
+                distillation_weight=0.0,  # the policy loss only
+                loss_type="dapo",
+                bf16=False,  # in bf16, batches of different shapes round differently
+                max_steps=1,
+                report_to="none",
+            )
+            trainer = SDPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                callbacks=[capture],
+            )
+            trainer.train()
+            gradients.append(capture.gradients)
+
+        for name, gradient in gradients[0].items():
+            torch.testing.assert_close(gradient, gradients[1][name])
+
+    @pytest.mark.parametrize(
+        "dataset_name, dataset_config",
+        [
+            pytest.param(
+                "trl-internal-testing/zen",
+                "conversational_prompt_only",
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/zen",
+                "standard_prompt_only",
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    def test_train_vlm_prompts_of_different_lengths(self, dataset_name, dataset_config):
+        dataset = load_dataset(dataset_name, dataset_config, split="train")
+        dataset = dataset.select([0, 6])  # two prompts of different token lengths
+
+        training_args = SDPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
+            num_generations=2,
+            max_completion_length=8,
+            report_to="none",
+        )
+        trainer = SDPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
 
     @require_peft
     def test_train_with_peft_model_and_ema_teacher_sync(self):

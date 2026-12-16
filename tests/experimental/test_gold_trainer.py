@@ -371,6 +371,9 @@ class RecordingVLLMGeneration:
     def sync_weights(self):
         self.sync_calls += 1
 
+    def sleep(self):
+        pass
+
     def generate(self, prompts, images, num_generations):
         self.prompts = prompts
         return None, [self.completion_ids] * len(prompts), None, None, None
@@ -921,8 +924,133 @@ def test_alignment_groups_cover_all_tokens(llama_tokenizer, qwen_tokenizer):
 @pytest.mark.parametrize(
     "model_id",
     [
+        # ByteLevel BPE
+        pytest.param(
+            "trl-internal-testing/tiny-BeamForCausalLM",
+            id="beam",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.20.1"),
+                reason="Beam was introduced in transformers-5.20.1",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
+        pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+            id="deepseek-v3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="FP8 dequantization requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+            id="deepseek-v3-0528",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="FP8 dequantization requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(
+            "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+            id="glm-moe-dsa",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
+        pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
+        pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.16.0"),
+                reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+            id="lfm2.5",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+            id="lfm2.5-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
+            id="nemotron3.5-lightning",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+            id="nemotron3-nano",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-super",
+            id="nemotron3-super",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
+            id="nemotron3-ultra",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Olmo3ForCausalLM",
+            id="olmo3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Olmo 3 requires transformers>=4.57.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
+            id="qwen3-coder-next",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Qwen3-Next was introduced in transformers-4.57.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        # Byte-fallback BPE
         pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+        pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
     ],
 )
 def test_on_policy_completion_byte_offsets_match_encode_offsets(tmp_path, model_id):
@@ -1944,7 +2072,7 @@ def test_gold_trainer_init_rejects_keep_end_truncation_for_vlm(tmp_path, vlm_dat
     """GOLDTrainer should raise ValueError when truncation_mode='keep_end' is used with a VLM."""
     with pytest.warns(FutureWarning, match="keep_end.*deprecated"):
         training_args = GOLDConfig(output_dir=str(tmp_path), report_to="none", truncation_mode="keep_end")
-    with pytest.raises(ValueError, match="truncation_mode='keep_end' is not supported for vision-language models"):
+    with pytest.raises(ValueError, match="`truncation_mode='keep_end'` is not supported for vision-language models"):
         GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=_TINY_SMOLVLM,
@@ -2135,6 +2263,9 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
         def sync_weights(self):
             pass
 
+        def sleep(self):
+            pass
+
         def generate(self, prompts, images, num_generations):
             received["prompts"] = prompts
             received["images"] = images
@@ -2189,6 +2320,50 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
     assert first_slice["input_ids"].shape[0] == num_generations
     assert first_slice["original_prompt_text"] == [unique_examples[0]["prompt"][0]["content"]] * num_generations
     assert all(completion.endswith(eos_token) for completion in first_slice["original_completion_text"])
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.23.0"),
+    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+)
+def test_on_policy_vlm_vllm_prompts_of_different_lengths(monkeypatch, tmp_path):
+    # Stand in for vLLM, which cannot run here
+    class RecordingVLLMGeneration:
+        def __init__(self, processing_class, **kwargs):
+            self.eos_token_id = processing_class.tokenizer.eos_token_id
+
+        def sync_weights(self):
+            pass
+
+        def sleep(self):
+            pass
+
+        def generate(self, prompts, images, num_generations):
+            return None, [[100, self.eos_token_id] for _ in prompts], None, None, None
+
+    monkeypatch.setattr(gold_trainer_module, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(gold_trainer_module, "VLLMGeneration", RecordingVLLMGeneration)
+    dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_completion", split="train")
+    dataset = dataset.select([0, 6])  # two prompts of different token lengths
+    trainer = GOLDTrainer(
+        model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+        teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            report_to="none",
+            use_vllm=True,
+            lmbda=1.0,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_length=None,
+            max_completion_length=4,
+            max_steps=1,
+        ),
+        train_dataset=dataset,
+    )
+
+    trainer.train()
+
+    assert trainer.state.log_history[-1]["train_loss"] is not None
 
 
 def test_vlm_uld_custom_collator_missing_raw_fields_raises_clear_error(tmp_path, vlm_dataset):
@@ -3367,10 +3542,6 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
         torch.testing.assert_close(updates[0][name], updates[1][name], atol=1e-7, rtol=1e-4)
 
 
-@pytest.mark.skipif(
-    Version(transformers.__version__) >= Version("5.24.0"),
-    reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-)
 @require_vision
 @require_kernels
 @pytest.mark.skipif(
@@ -3386,7 +3557,8 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         attn_implementation = "kernels-community/flash-attn3"
     training_args = GOLDConfig(
         output_dir=str(tmp_path),
-        model_init_kwargs={"attn_implementation": attn_implementation},
+        # On the language model only, which transformers does not check (#8862)
+        model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
     with pytest.raises(ValueError, match="Flash Attention"):
@@ -3398,10 +3570,6 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         )
 
 
-@pytest.mark.skipif(
-    Version(transformers.__version__) >= Version("5.24.0"),
-    reason="From transformers 5.24.0 on, transformers raises when loading these models with Flash Attention",
-)
 @require_vision
 @require_kernels
 @pytest.mark.skipif(
@@ -3417,7 +3585,8 @@ def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_datas
         attn_implementation = "kernels-community/flash-attn3"
     training_args = GOLDConfig(
         output_dir=str(tmp_path),
-        teacher_model_init_kwargs={"attn_implementation": attn_implementation},
+        # On the language model only, which transformers does not check (#8862)
+        teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
     with pytest.raises(ValueError, match="Flash Attention"):
