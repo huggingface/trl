@@ -75,7 +75,7 @@ class RolloutSample:
     enqueued_at: float | None = None
 
 
-# Env vars the child must drop so accelerate's `PartialState()` initialises in
+# Env vars the child must drop so accelerate's `PartialState()` initializes in
 # single-process mode instead of trying to join the parent's process group.
 _CHILD_ENV_TO_STRIP = (
     "RANK",

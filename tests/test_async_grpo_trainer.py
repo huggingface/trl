@@ -6291,7 +6291,7 @@ class TestSelectAdapterSync(TrlTestCase):
                 _server_info({"max_lora_rank": 32, "max_loras": 2}), self._peft_model(), self._args(max_staleness=1)
             )
 
-    # --- behaviour changes proposed after the DP=2 runs; strict xfail so flipping the code flips these ------------
+    # --- behavior changes proposed after the DP=2 runs; strict xfail so flipping the code flips these ------------
 
     @pytest.mark.xfail(
         strict=True,

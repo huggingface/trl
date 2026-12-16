@@ -367,7 +367,7 @@ def _bind_tool_method(cls: type, spec: dict[str, Any]) -> None:
 
 
 def _spec_to_dict(spec: Any) -> dict[str, Any]:
-    """Normalise SDK ``ToolSpec`` and dict shapes to the same dict form.
+    """Normalize SDK ``ToolSpec`` and dict shapes to the same dict form.
 
     ``openreward.api.environments.types.ToolSpec`` is a stable dataclass with ``name``, ``description``,
     ``input_schema`` fields, so direct attribute access is safe.
