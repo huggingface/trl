@@ -157,7 +157,7 @@ class OffloadActivations(saved_tensors_hooks):
             self.s1 = self.device_module.Stream()  # comms stream
             self.fwd_stash = {}  # tensor_id => (activation, ev1)
             if max_fwd_stash_size < 1:
-                raise ValueError(f"max_fwd_stash_size should be at least 1 but is {max_fwd_stash_size}")
+                raise ValueError(f"`max_fwd_stash_size` should be at least 1 but is {max_fwd_stash_size}")
             self.max_fwd_stash_size = max_fwd_stash_size
             self.bwd_tensor_stash = {}  # tensor_id => activation
             self.bwd_ev_stash = {}  # tensor_id => ev0
@@ -739,8 +739,8 @@ def get_act_offloading_ctx_manager(
         logger.warning(
             "During activation offloading, no output head was detected. If your model has an output head, it will be "
             "offloaded. This usually greatly slows training, given the large vocabulary size. To change this "
-            "behavior, set your output head as model.output and make it an nn.Module. You can disable this warning by "
-            "passing `warn_if_no_head=False`."
+            "behavior, set your output head as `model.output` and make it an `nn.Module`. You can disable this "
+            "warning by passing `warn_if_no_head=False`."
         )
 
     # Disable offloading for any Liger modules
