@@ -153,7 +153,8 @@ def get_weather(zip_code: str, days: int, threshold: float, metric: bool, fields
 # The tiny models carry the full-size tokenizer of the model they stand for, and loading it is most of the time of a
 # test here. The tests of one tiny model run in a row on one worker (see `pytest_collection_modifyitems` in
 # conftest.py), so the last tokenizer or processor loaded is kept, and each test gets a shallow copy of it: the
-# attributes a test sets on its copy (chat template, response template) do not reach the next test.
+# attributes a test sets on its copy (chat template, response template) do not reach the next test. The copies share
+# the vocabulary, so a test that adds tokens loads its own tokenizer with `AutoTokenizer.from_pretrained`.
 @functools.lru_cache(maxsize=1)
 def _from_pretrained(auto_class, model_name):
     return auto_class.from_pretrained(model_name)
