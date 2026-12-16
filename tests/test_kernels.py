@@ -151,22 +151,24 @@ class TestChunkedLogProbFunction:
     CHUNK_SIZE = 32
 
     def test_torch_compile(self):
-        # Inductor passes the float arguments (temperature, logit scale, softcapping) as fp64
+        # Several token chunks, and a last vocabulary tile narrower than the others (128 = 48 + 48 + 32)
         torch.manual_seed(42)
         hidden = torch.randn(self.N, self.H, device=torch_device, requires_grad=True)
         weight = torch.randn(self.V, self.H, device=torch_device)
         labels = torch.randint(0, self.V, (self.N,), device=torch_device)
 
         def loss(hidden):
-            logprobs, entropy, *_ = ChunkedLogProbFunction.apply(
-                hidden, weight, None, labels, 0.7, self.CHUNK_SIZE, 30.0, 0.5
-            )
+            logprobs, entropy, *_ = ChunkedLogProbFunction.apply(hidden, weight, None, labels, 0.7, 48, 30.0, 0.5)
             return logprobs.sum() + entropy.sum()
 
-        loss(hidden).backward()
-        expected_grad, hidden.grad = hidden.grad, None
-        torch.compile(loss)(hidden).backward()
+        with patch("trl.kernels.chunked_logprob.TOKEN_CHUNK_SIZE", 17):
+            expected = loss(hidden)
+            expected.backward()
+            expected_grad, hidden.grad = hidden.grad, None
+            actual = torch.compile(loss)(hidden)
+            actual.backward()
 
+        torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(hidden.grad, expected_grad)
 
     def _reference_logprobs_and_entropy(
@@ -748,6 +750,34 @@ class TestChunkedDivergenceFunction:
         torch.testing.assert_close(student_hidden.grad, grads[0])
         torch.testing.assert_close(student_weight.grad, grads[1])
 
+    def test_torch_compile_token_chunks(self):
+        # Compiled, the function only went wrong with both several token chunks and several vocabulary tiles
+        torch.manual_seed(42)
+        beta = 0.7
+        student_hidden = torch.randn(64, 32, device=torch_device, requires_grad=True)
+        student_weight = torch.randn(128, 32, device=torch_device)
+        teacher_hidden = torch.randn(64, 48, device=torch_device)
+        teacher_weight = torch.randn(128, 48, device=torch_device)
+
+        def loss(student_hidden):
+            divergence, _ = ChunkedDivergenceFunction.apply(
+                student_hidden, student_weight, None, teacher_hidden, teacher_weight, None, beta
+            )
+            return divergence.sum()
+
+        with (
+            patch("trl.kernels.chunked_divergence.TOKEN_CHUNK_SIZE", 17),
+            patch("trl.kernels.chunked_divergence.VOCAB_CHUNK_SIZE", 32),
+        ):
+            expected = loss(student_hidden)
+            expected.backward()
+            expected_grad, student_hidden.grad = student_hidden.grad, None
+            actual = torch.compile(loss)(student_hidden)
+            actual.backward()
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(student_hidden.grad, expected_grad)
+
 
 class TestHeadLossNumerics:
     @pytest.mark.parametrize("device", ["cpu", torch_device])
@@ -973,7 +1003,14 @@ class TestSparseAttention:
     reason="Tree packing of gated DeltaNet layers requires transformers>=5.15.0",
 )
 class TestTreeGatedDeltaRule:
-    def test_autotune_keeps_cuda_stack_limit(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "num_v_heads, head_k_dim, head_v_dim",
+        [
+            pytest.param(4, 128, 128, id="qwen3.5"),
+            pytest.param(4, 256, 256, id="head-dim-256"),
+        ],
+    )
+    def test_autotune_keeps_cuda_stack_limit(self, monkeypatch, num_v_heads, head_k_dim, head_v_dim):
         # A config that spills registers raises the CUDA stack limit, which the driver keeps for the whole process (#8832)
         for kernel in vars(tree_gated_delta_rule).values():
             if isinstance(kernel, triton.runtime.autotuner.Autotuner):
@@ -981,7 +1018,7 @@ class TestTreeGatedDeltaRule:
         cuda = ctypes.CDLL("libcuda.so.1")
         torch.cuda.synchronize()
         assert cuda.cuCtxSetLimit(0, ctypes.c_size_t(1024)) == 0  # CU_LIMIT_STACK_SIZE
-        # A root segment of 100 tokens with two children, in Qwen3.5's Gated DeltaNet dimensions
+        # A root segment of 100 tokens with two children
         tree = {
             "tree_cu_seqlens_q": torch.tensor([0, 100, 160, 200], dtype=torch.int32, device="cuda"),
             "tree_segment_parents": torch.tensor([-1, 0, 0], dtype=torch.int32, device="cuda"),
@@ -990,11 +1027,12 @@ class TestTreeGatedDeltaRule:
             "tree_n_chunks": 4,
         }
         query, key = (
-            torch.randn(1, 200, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2)
+            torch.randn(1, 200, 2, head_k_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            for _ in range(2)
         )
-        value = torch.randn(1, 200, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        g = -torch.rand(1, 200, 4, device="cuda", requires_grad=True)
-        beta = torch.rand(1, 200, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        value = torch.randn(1, 200, num_v_heads, head_v_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        g = -torch.rand(1, 200, num_v_heads, device="cuda", requires_grad=True)
+        beta = torch.rand(1, 200, num_v_heads, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         output, _ = tree_gated_delta_rule.tree_chunk_gated_delta_rule(
             None, query, key, value, g, beta, use_qk_l2norm_in_kernel=True, **tree
         )

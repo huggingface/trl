@@ -17,7 +17,7 @@ from functools import cached_property
 import torch
 from torch.nn.attention.flex_attention import and_masks, create_block_mask
 
-from .tree_paths import tree_path_sources
+from .tree_paths import tree_path_sources, tree_reach
 
 
 _compiled_create_block_mask = torch.compile(create_block_mask)
@@ -26,8 +26,8 @@ _compiled_create_block_mask = torch.compile(create_block_mask)
 class TreePaths:
     """A tree-packed row's paths, built once per forward when a layer first needs them, and shared by every layer."""
 
-    def __init__(self, cu_q, parents, kv_index, cu_k):
-        self.cu_q, self.parents, self.kv_index, self.cu_k = cu_q.long(), parents, kv_index, cu_k
+    def __init__(self, cu_q, parents, depths, cu_k):
+        self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
         self.n_tokens = int(self.cu_q[-1])
         self._sources, self._groups, self._block_masks = {}, {}, {}
 
@@ -39,13 +39,11 @@ class TreePaths:
 
     def block_mask(self, sliding_window):
         """
-        FlexAttention's block mask of the tree, built once per window and shared by every layer with it. In depth-first
-        order, the queries that see a key run from it to the end of the last segment whose path holds it.
+        FlexAttention's block mask of the tree, built once per window and shared by every layer with it: the queries
+        that see a key run from it to its reach.
         """
         if sliding_window not in self._block_masks:
-            position = self.depth
-            segment_end = self.cu_q[1:].repeat_interleave(self.cu_k.diff(), output_size=self.kv_index.numel())
-            reach = segment_end.new_zeros(self.n_tokens).scatter_reduce(0, self.kv_index.long(), segment_end, "amax")
+            position, reach = self.depth, self.reach
 
             def tree(b, h, q_idx, kv_idx):
                 return (kv_idx <= q_idx) & (q_idx < reach[kv_idx])
@@ -60,24 +58,23 @@ class TreePaths:
         return self._block_masks[sliding_window]
 
     @cached_property
-    def visible(self):
-        """`visible[i, j]`: whether `j` is on the path of `i`, at or before `i`."""
-        visible = torch.zeros(self.n_tokens, self.n_tokens, dtype=torch.bool, device=self.cu_q.device)
-        paths = self.kv_index.long().split(self.cu_k.diff().tolist())
-        for start, end, path in zip(self.cu_q[:-1].tolist(), self.cu_q[1:].tolist(), paths, strict=True):
-            positions = torch.arange(start, end, device=visible.device)
-            visible[start:end, path] = path <= positions[:, None]
-        return visible
+    def reach(self):
+        """Each token's reach: the queries `i` that see the key `j` are `j <= i < reach[j]` (see [`tree_reach`])."""
+        return tree_reach(self.cu_q, self.depths, self.n_tokens)
+
+    def sees(self, queries, keys):
+        """`(len(queries), len(keys))`: whether each key is on each query's path, at or before it."""
+        queries, keys = queries.unsqueeze(1), keys.unsqueeze(0)
+        return (keys <= queries) & (queries < self.reach[keys])
 
     @cached_property
     def depth(self):
-        """Each token's position in its own sample: its segment's ancestor tokens, then its place in the segment."""
-        lengths = self.cu_q.diff()
-        segment = torch.arange(len(lengths), device=lengths.device).repeat_interleave(
-            lengths, output_size=self.n_tokens
+        """Each token's position in its own sample."""
+        tokens = torch.arange(self.n_tokens, device=self.cu_q.device)
+        segment = torch.arange(len(self.parents), device=tokens.device).repeat_interleave(
+            self.cu_q.diff(), output_size=self.n_tokens
         )
-        start = self.cu_k.diff() - lengths - self.cu_q[:-1]
-        return start[segment] + torch.arange(self.n_tokens, device=lengths.device)
+        return self.cu_k.long().diff()[segment] - (self.cu_q[segment + 1] - tokens)
 
     def groups(self, group_size):
         """
@@ -127,7 +124,8 @@ def tree_select_compression_indices(op, scores, attention_mask, budget, group_si
     """
     paths = tree["tree_paths"]
     last, members = paths.groups(group_size)
-    scores = scores.masked_fill(~paths.visible[:, last], float("-inf"))  # only complete groups on its path
+    queries = torch.arange(paths.n_tokens, device=scores.device)
+    scores = scores.masked_fill(~paths.sees(queries, last), float("-inf"))  # only complete groups on its path
     top = scores.topk(min(budget // group_size, len(last)), dim=-1)
     # A query that sees fewer groups gets -inf picks: they select nothing
     indices = members[top.indices].masked_fill(top.values.unsqueeze(-1) == float("-inf"), -1).flatten(-2)

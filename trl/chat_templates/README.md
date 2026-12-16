@@ -231,7 +231,7 @@ Original Llama 3 chat template.
 
 ### `llama3_1.jinja` / `llama3_2.jinja`
 
-Original Llama 3.1 / 3.2 chat templates. Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
+Llama 3.1 / 3.2 chat templates (as shipped by `meta-llama/Llama-3.1-8B-Instruct` since [8c22764](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/commit/8c22764a7e3675c50d4c7c9a4edb474456022b16) and `meta-llama/Llama-3.2-1B-Instruct` since [0907763](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/commit/0907763fe3a4b2e195d576cbc0144e38cdabdce5)). Both render tool calls as a single bare JSON object using the key `parameters` (instead of `arguments`) and support at most one tool call per assistant turn.
 
 ### `llama3_1_v2.jinja`
 
@@ -240,6 +240,14 @@ Llama 3.1 chat template shipped by `meta-llama/Llama-3.1-8B-Instruct` from [bedb
 ### `llava_next.jinja`
 
 Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b-hf`). Renders multimodal `content` blocks in the LLaVA / Mistral `[INST] ... [/INST]` format. Does not support tool calling.
+
+### `minicpm5.jinja`
+
+Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving.
+
+### `minicpmv4_7.jinja`
+
+Original MiniCPM-V 4.7 chat template (as shipped by `openbmb/MiniCPM-V-4.7-35B-A3B` and `openbmb/MiniCPM-V-4.7-1B`). Same format as `qwen3_5_nothink.jinja`, except that images and videos render as a bare `<|image_pad|>` / `<|video_pad|>` (without `<|vision_start|>` / `<|vision_end|>` or vision ids), the content parts are joined with `\n`, and assistant turns before the last user query (or with no reasoning) keep an empty `<think>\n\n</think>\n\n` block.
 
 ### `mistral.jinja`
 
@@ -311,15 +319,15 @@ Original Nemotron 3.5 Lightning chat template (as shipped by `nvidia/NVIDIA-Nemo
 
 ### `olmo3_instruct.jinja`
 
-OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct`). Supports tool calling: tool calls render as Python-style calls in `<function_calls>`, tool results as the `environment` role. Closes the last assistant turn with the EOS token instead of `<|im_end|>`.
+OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct`). Supports tool calling: tool calls render as Python-style calls in `<function_calls>`, tool results as the `environment` role. Closes the last assistant turn with the EOS token instead of `<|im_end|>`. Response parsing uses `olmo3_template`.
 
 ### `olmo3_instruct_v2.jinja`
 
-OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct-SFT`, `allenai/Olmo-3-7B-Instruct-DPO`, `allenai/Olmo-3.1-32B-Instruct-SFT` and `allenai/Olmo-3.1-32B-Instruct-DPO`). Same as `olmo3_instruct.jinja`, except that an empty `tools` list renders like no tools.
+OLMo 3 Instruct chat template (as shipped by `allenai/Olmo-3-7B-Instruct-SFT`, `allenai/Olmo-3-7B-Instruct-DPO`, `allenai/Olmo-3.1-32B-Instruct-SFT` and `allenai/Olmo-3.1-32B-Instruct-DPO`). Same as `olmo3_instruct.jinja`, except that an empty `tools` list renders like no tools. Response parsing uses `olmo3_template`.
 
 ### `olmo3_instruct_v3.jinja`
 
-OLMo 3.1 Instruct chat template (as shipped by `allenai/Olmo-3.1-32B-Instruct`). Same as `olmo3_instruct_v2.jinja`, with a different default system prompt.
+OLMo 3.1 Instruct chat template (as shipped by `allenai/Olmo-3.1-32B-Instruct`). Same as `olmo3_instruct_v2.jinja`, with a different default system prompt. Response parsing uses `olmo3_template`.
 
 ### `olmo3_think.jinja`
 
@@ -363,7 +371,7 @@ Qwen2 chat template shipped by the base checkpoints (`Qwen/Qwen2-7B`, `Qwen/Qwen
 
 ### `qwen2_5.jinja`
 
-Original Qwen2.5 chat template.
+Qwen2.5 chat template (as shipped by `Qwen/Qwen2.5-7B-Instruct` and the other Qwen2.5 instruct checkpoints since [acbd965](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/commit/acbd96531cda22292a3ceaa67e984955d3965282)).
 
 ### `qwen2_5_v2.jinja`
 
@@ -663,6 +671,14 @@ Patched Llama 3.2 template. Same diff as `llama3_1_training.jinja`, applied to `
 Patched Llava-Next template. Diff vs `llava_next.jinja`:
 
 Wrap assistant message output with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `minicpm5_training.jinja`
+
+Patched MiniCPM5 template. Diff vs `minicpm5.jinja`: wraps the assistant turn (thinking block, content, tool calls and `<|im_end|>\n`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss, and emits the part of the thinking block that the generation prompt pre-fills before `{% generation %}`: the whole block with `enable_thinking=False`, `<think>\n` with `enable_thinking=True` (`<think>\n\n` when the block is empty, since `\n\n` is a single token).
+
+### `minicpmv4_7_training.jinja`
+
+Patched MiniCPM-V 4.7 template. Diff vs `minicpmv4_7.jinja`: same as `qwen3_5_nothink_training.jinja` (always emit the thinking block, emit the part the generation prompt pre-fills before `{% generation %}`, and wrap the rest of the assistant turn, up to `<|im_end|>`, with `{% generation %}` / `{% endgeneration %}`) so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_training.jinja`
 

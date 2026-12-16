@@ -18,14 +18,14 @@ from functools import cache, cached_property, wraps
 import torch
 import torch.nn.functional as F
 
-from .tree_paths import tree_path_sources
+from .tree_paths import tree_path_sources, tree_reach
 
 
 class Qwen4ExpTree:
     """A tree-packed row's paths, built once per forward and shared by every layer."""
 
-    def __init__(self, cu_q, parents, kv_index, cu_k):
-        self.cu_q, self.parents, self.kv_index, self.cu_k = cu_q.long(), parents, kv_index, cu_k
+    def __init__(self, cu_q, parents, depths, cu_k):
+        self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
         self.n_tokens = int(self.cu_q[-1])
         self._sources = {}
 
@@ -36,19 +36,23 @@ class Qwen4ExpTree:
         return self._sources[width]
 
     @cached_property
-    def visible(self):
-        """`visible[i, j]`: whether `j` is on the path of `i`, at or before `i`."""
-        visible = torch.zeros(self.n_tokens, self.n_tokens, dtype=torch.bool, device=self.cu_q.device)
-        paths = self.kv_index.long().split(self.cu_k.diff().tolist())
-        for start, end, path in zip(self.cu_q[:-1].tolist(), self.cu_q[1:].tolist(), paths, strict=True):
-            positions = torch.arange(start, end, device=visible.device)
-            visible[start:end, path] = path <= positions[:, None]
-        return visible
+    def reach(self):
+        """Each token's reach: the queries `i` that see the key `j` are `j <= i < reach[j]` (see [`tree_reach`])."""
+        return tree_reach(self.cu_q, self.depths, self.n_tokens)
+
+    def sees(self, queries, keys):
+        """`(len(queries), len(keys))`: whether each key is on each query's path, at or before it."""
+        queries, keys = queries.unsqueeze(1), keys.unsqueeze(0)
+        return (keys <= queries) & (queries < self.reach[keys])
 
     @cached_property
     def depth(self):
         """Each token's position in its own sample."""
-        return self.visible.sum(dim=1) - 1
+        tokens = torch.arange(self.n_tokens, device=self.cu_q.device)
+        segment = torch.arange(len(self.parents), device=tokens.device).repeat_interleave(
+            self.cu_q.diff(), output_size=self.n_tokens
+        )
+        return self.cu_k.long().diff()[segment] - (self.cu_q[segment + 1] - tokens)
 
     def ngram_shift_right(self, token_ids, shift, eos_token_id):
         """
@@ -91,7 +95,7 @@ class Qwen4ExpTree:
         """
         from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
-        n, visible, depth = self.n_tokens, self.visible, self.depth
+        n, depth = self.n_tokens, self.depth
         # The blocks, as (num_blocks, compress_ratio) tokens by increasing depth
         block_last = torch.nonzero(depth % compress_ratio == compress_ratio - 1).flatten()
         members = self.sources(compress_ratio)[block_last].flip(1)
@@ -110,7 +114,8 @@ class Qwen4ExpTree:
             stop = min(start + chunk, n)
             scores = torch.einsum("qhd,bd->qbh", queries[start:stop], block_keys.float())
             scores = scores.relu().sum(dim=-1) / math.sqrt(q.shape[-1])
-            scores = scores.masked_fill(~visible[start:stop, block_last], float("-inf"))  # only blocks on its path
+            on_path = self.sees(torch.arange(start, stop, device=q.device), block_last)
+            scores = scores.masked_fill(~on_path, float("-inf"))  # only blocks on its path
 
             top = scores.topk(num_picked, dim=-1)
             # A query that sees fewer than `num_picked` blocks gets -inf picks: they select nothing
@@ -173,7 +178,7 @@ def _patch_modeling(text_model, ngram, ple, indexer):
             kwargs["tree_qwen4_exp"] = Qwen4ExpTree(
                 kwargs["tree_cu_seqlens_q"],
                 kwargs["tree_segment_parents"],
-                kwargs["tree_kv_index"],
+                kwargs["tree_segment_depths"],
                 kwargs["tree_cu_seqlens_k"],
             )
         return model_forward(self, *args, **kwargs)

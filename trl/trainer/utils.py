@@ -184,7 +184,7 @@ def pad(
         elif padding_side == "right":
             seq_start = 0
         else:
-            raise ValueError("padding_side must be 'left' or 'right'")
+            raise ValueError("`padding_side` must be `'left'` or `'right'`")
 
         # Define the slices
         seq_slice = slice(seq_start, seq_start + t.shape[0])
@@ -363,7 +363,6 @@ def generate_model_card(
         base_model=base_model,
         datasets=dataset_name,
         library_name="transformers",
-        licence="license",
         model_name=model_name,
         tags=["generated_from_trainer", *tags],
     )
@@ -437,7 +436,7 @@ def log_table_to_comet_experiment(name: str, table: pd.DataFrame) -> None:
             The Pandas DataFrame containing the table to log.
     """
     if not is_comet_available():
-        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: pip install comet-ml")
+        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: `pip install comet-ml`")
 
     experiment = comet_ml.get_running_experiment()
     if experiment is not None:
@@ -570,7 +569,7 @@ def selective_log_softmax(
             Gathered log probabilities with the same shape as `index`.
     """
     if temperature <= 0:
-        raise ValueError("temperature must be positive")
+        raise ValueError("`temperature` must be positive")
     if is_triton_available() and _supports_trl_loss_kernel(logits, index, row_mask):
         logprobs, _ = _fused_logprob_entropy(logits, index, temperature=temperature, row_mask=row_mask)
         return logprobs
@@ -697,7 +696,7 @@ def selective_log_softmax_and_entropy(
             The selected log-probabilities and per-row entropies.
     """
     if temperature <= 0:
-        raise ValueError("temperature must be positive")
+        raise ValueError("`temperature` must be positive")
     if is_triton_available() and _supports_trl_loss_kernel(logits, index, row_mask):
         logprobs, entropy = _fused_logprob_entropy(logits, index, temperature=temperature, row_mask=row_mask)
         return logprobs, entropy if entropy_requires_grad else entropy.detach()
@@ -1248,10 +1247,11 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
 
     For models with `image_grid_thw` (e.g. Qwen), the grid dimensions determine how many rows of `pixel_values` belong
     to each image. For models with `image_position_ids` instead (e.g. Gemma), `pixel_values` is indexed directly by
-    image count. For models with `spatial_shapes` (e.g. LFM2-VL) or with `num_tiles` alone (e.g. InternVL),
-    tile-indexed tensors are split using `num_tiles`. Models with none of these store `pixel_values` either flat, one
-    row per image (e.g. LLaVA), in which case it is split by image count, or already padded to one row per sample (e.g.
-    Idefics), in which case it is left as is.
+    image count. For models with `spatial_shapes` (e.g. LFM2-VL) or with `num_tiles` alone (e.g. InternVL, Inkling),
+    tile-indexed tensors are split using `num_tiles`. For models with `target_sizes` (e.g. MiniCPM-V), `pixel_values`
+    packs every slice along its last dim and is split there, using `num_tiles` slices per sample. Models with none of
+    these store `pixel_values` either flat, one row per image (e.g. LLaVA), in which case it is split by image count,
+    or already padded to one row per sample (e.g. Idefics), in which case it is left as is.
     """
     if "pixel_values" not in batch or "num_images" not in batch:
         return batch
@@ -1263,7 +1263,7 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
         lengths = batch["image_grid_thw"].prod(-1).tolist()  # [num_images]
         if sum(lengths) != pixel_values.size(0):
             raise ValueError(
-                f"Mismatch: sum(lengths) = {sum(lengths)} != pixel_values.size(0) = {pixel_values.size(0)}"
+                f"Mismatch: `sum(lengths)` = {sum(lengths)} != `pixel_values.size(0)` = {pixel_values.size(0)}"
             )
 
         boundaries = [0, *accumulate(num_images)]
@@ -1293,6 +1293,15 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
             "spatial_shapes": split_spatial_shapes,
         }
 
+    if "target_sizes" in batch:
+        num_tiles = batch["num_tiles"]
+        target_sizes = batch["target_sizes"]
+        # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
+        sections = [s.prod(-1).sum().item() * pixel_values.size(2) for s in torch.split(target_sizes, num_tiles)]
+        split_pixel_values = list(torch.split(pixel_values, sections, dim=-1))
+        split_target_sizes = list(torch.split(target_sizes, num_tiles, dim=0))
+        return {**batch, "pixel_values": split_pixel_values, "target_sizes": split_target_sizes}
+
     if "num_tiles" in batch:
         num_tiles = batch["num_tiles"]
         return {**batch, "pixel_values": list(torch.split(pixel_values, num_tiles, dim=0))}
@@ -1315,7 +1324,8 @@ def unsplit_pixel_values_by_grid(batch: dict[str, torch.Tensor | list[torch.Tens
     """
     pixel_values = batch.get("pixel_values")
     if isinstance(pixel_values, list):
-        merged = torch.cat(pixel_values, dim=0)
+        # MiniCPM-V (with `target_sizes`) packs pixel_values along the last dim (#8900)
+        merged = torch.cat(pixel_values, dim=-1 if "target_sizes" in batch else 0)
         batch = {**batch, "pixel_values": merged}
 
     image_grid_thw = batch.get("image_grid_thw")
@@ -1337,6 +1347,11 @@ def unsplit_pixel_values_by_grid(batch: dict[str, torch.Tensor | list[torch.Tens
     if isinstance(spatial_shapes, list):
         merged = torch.cat(spatial_shapes, dim=0)
         batch = {**batch, "spatial_shapes": merged}
+
+    target_sizes = batch.get("target_sizes")
+    if isinstance(target_sizes, list):
+        merged = torch.cat(target_sizes, dim=0)
+        batch = {**batch, "target_sizes": merged}
 
     image_sizes = batch.get("image_sizes")
     if isinstance(image_sizes, list):
@@ -1431,8 +1446,8 @@ def create_model_from_path(
         kwargs["dtype"] = getattr(torch, dtype)
     else:
         raise ValueError(
-            "Invalid `dtype` passed to the config. Expected either 'auto' or a string representing "
-            f"a valid `torch.dtype` (e.g., 'float32'), but got {dtype}."
+            "Invalid `dtype` passed to the config. Expected either `'auto'` or a string representing "
+            f"a valid `torch.dtype` (e.g., `'float32'`), but got {dtype}."
         )
     # transformers 5.2/5.3 pin a kernels<0.11 that fails to load the Hub kernels (fixed in 5.4.0, transformers#44887)
     if kwargs.get("use_kernels") and Version("5.2.0") <= Version(transformers.__version__) < Version("5.4.0"):
@@ -1525,6 +1540,39 @@ def global_then_local_main_first():
     state = PartialState()
     with state.main_process_first(), state.local_main_process_first():
         yield
+
+
+def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default") -> bool:
+    """
+    Whether an adapter still carries its initialization, i.e. every `lora_B`-style matrix is zero, so that the adapter
+    computes `base + 0` and the model's output equals the base model's.
+
+    This is what lets an adapter-based trainer use the base model as its reference instead of keeping a frozen copy of
+    an untrained adapter.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model to inspect.
+        adapter_name (`str`, *optional*, defaults to `"default"`):
+            Name of the adapter to inspect.
+
+    Returns:
+        `bool`: whether the adapter is zero-initialized.
+    """
+    for name, param in model.named_parameters():
+        # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or last
+        # (`lora_embedding_B.default`)
+        if adapter_name not in name.split("."):
+            continue
+        # One matrix of each pair starts at zero, so their product is zero: `lora_B` for linear layers,
+        # `lora_embedding_A` for embeddings. Anything else in the adapter (DoRA magnitudes, trainable tokens,
+        # `modules_to_save`) changes the output, so it counts as initialized.
+        if "lora_B" in name or "lora_embedding_A" in name:
+            if param.abs().max() != 0:
+                return False
+        elif "lora_A" not in name and "lora_embedding_B" not in name:
+            return False
+    return True
 
 
 @contextmanager
@@ -1875,8 +1923,9 @@ def add_fused_lm_head(
     model.forward = types.MethodType(_fused_forward, model)
 
 
-# Model types whose attention `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention
-# in every layer. The weights are counted from the model itself, so any MLP or experts layout works.
+# Model types whose layers `compute_flops_per_token` describes: full, sliding-window or multi-head latent attention,
+# with linear attention, Mamba or convolution layers in between. The weights are counted from the model itself, so any
+# MLP or experts layout works.
 _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "beam",
     "deepseek_v3",
@@ -1887,16 +1936,20 @@ _FLOPS_PER_TOKEN_MODEL_TYPES = (
     "gpt_oss",
     "granite",
     "granitemoe",
+    "lfm2",
     "llama",
     "ministral",
     "mistral",
     "mixtral",
+    "nemotron_h",
     "olmo2",
     "phi3",
     "phimoe",
     "qwen2",
     "qwen2_moe",
     "qwen3",
+    "qwen3_5_moe_text",
+    "qwen3_5_text",
     "qwen3_moe",
     "qwen3_vl_moe_text",
     "qwen3_vl_text",
@@ -1929,6 +1982,9 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # `input_linear`), so the routed experts below can't be told apart
     if Version(transformers.__version__) < Version("5.0.0") and getattr(config, "num_experts_per_tok", None):
         return None
+    # Nemotron-H's config has no `layer_types` before transformers 5.5, so its attention layers can't be told apart
+    if config.model_type == "nemotron_h" and Version(transformers.__version__) < Version("5.5.0"):
+        return None
 
     # Weights: the embedding is a lookup, and norms and biases aren't matmuls. Routed experts are stacked along their
     # first dimension, and a token only goes through `num_experts_per_tok` of them.
@@ -1948,14 +2004,16 @@ def compute_flops_per_token(model: PreTrainedModel, seq_len: int) -> int | None:
     # doesn't. Derive it when missing, like transformers' own modeling code does.
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     # A token attends to at most `sliding_window` tokens on sliding-window layers. Configs without `layer_types`
-    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer.
+    # (Mistral, Phi-3) apply their `sliding_window`, if any, to every layer. The other layers (linear attention, Mamba,
+    # convolution, MLP only) have no attention score: their projections and convolutions are in the weights, and their
+    # recurrent state updates, about 1% of the total, are left out.
     sliding_window = getattr(config, "sliding_window", None)
     layer_types = getattr(config, "layer_types", None) or config.num_hidden_layers * [
         "sliding_attention" if sliding_window else "full_attention"
     ]
     attended = 0
     for layer_type in layer_types:
-        if layer_type == "full_attention":
+        if layer_type in ("full_attention", "attention"):  # `attention`: Nemotron-H's name before transformers 5.13
             attended += seq_len
         elif layer_type == "sliding_attention":
             attended += min(seq_len, sliding_window)
