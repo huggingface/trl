@@ -46,11 +46,13 @@ for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layer
 
 
 def pytest_collection_modifyitems(items):
-    # The chat template tests keep the last tokenizer they loaded (`_from_pretrained` in test_chat_template_utils.py).
-    # With `--dist loadgroup`, a group per tiny model sends the tests of one model to the same worker, in a row, so
-    # that the worker loads the tokenizer once for all of them.
+    # The chat template tests keep the last tokenizer they loaded (`_from_pretrained` in test_chat_template_utils.py
+    # and in test_data_utils.py). With `--dist loadgroup`, a group per tiny model sends the tests of one model to the
+    # same worker, in a row, so that the worker loads the tokenizer once for all of them.
     for item in items:
-        if item.path.name != "test_chat_template_utils.py" or item.get_closest_marker("parametrize") is None:
+        if item.path.name not in ("test_chat_template_utils.py", "test_data_utils.py"):
+            continue
+        if item.get_closest_marker("parametrize") is None:
             continue
         for value in item.callspec.params.values():
             # A (model, chat template) pair stands for the same tiny model with another form of its chat template

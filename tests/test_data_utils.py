@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import textwrap
 from time import strftime
 
@@ -40,6 +41,15 @@ from .testing_utils import TrlTestCase, require_vision
 
 if is_vision_available():
     from PIL import Image
+
+
+# The tiny models carry the full-size tokenizer of the model they stand for, and loading it is most of the time of a
+# test of `TestApplyChatTemplate`. The tests of one tiny model run in a row on one worker (see
+# `pytest_collection_modifyitems` in conftest.py), so the last tokenizer loaded is kept. These tests only render chat
+# templates: they set nothing on the tokenizer.
+@functools.lru_cache(maxsize=1)
+def _from_pretrained(model_name):
+    return AutoTokenizer.from_pretrained(model_name)
 
 
 @require_vision
@@ -638,7 +648,7 @@ class TestApplyChatTemplate(TrlTestCase):
     @pytest.mark.parametrize("example", conversational_examples)
     @pytest.mark.parametrize("tokenizer_id", tokenizers)
     def test_apply_chat_template(self, tokenizer_id, example):
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
+        tokenizer = _from_pretrained(tokenizer_id)
         result = apply_chat_template(example, tokenizer)
 
         # Checking if the result is a dictionary
@@ -665,7 +675,7 @@ class TestApplyChatTemplate(TrlTestCase):
     @pytest.mark.parametrize("example", conversational_examples + non_conversational_examples)
     @pytest.mark.parametrize("tokenizer_id", tokenizers)
     def test_maybe_apply_chat_template(self, tokenizer_id, example):
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
+        tokenizer = _from_pretrained(tokenizer_id)
         result = maybe_apply_chat_template(example, tokenizer)
 
         # Checking if the result is a dictionary
