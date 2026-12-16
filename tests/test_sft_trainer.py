@@ -2551,6 +2551,24 @@ class TestSFTTrainer(TrlTestCase):
                 ),
             ),
             pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version("5.24.0") <= Version(transformers.__version__) < Version("5.28.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        raises=TypeError,
+                        reason="transformers 5.24 to 5.27 fail the MiniCPM-V 4.7 forward on the router logits of its MoE backbone, "
+                        "fixed in huggingface/transformers#51943",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 id="qwen4-moe",
                 marks=pytest.mark.skipif(
@@ -2711,6 +2729,24 @@ class TestSFTTrainer(TrlTestCase):
                     pytest.mark.xfail(
                         raises=ValueError,
                         reason="Qwen4-Exp doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version("5.24.0") <= Version(transformers.__version__) < Version("5.28.0")
+                        and not Version(transformers.__version__).is_devrelease,
+                        raises=TypeError,
+                        reason="transformers 5.24 to 5.27 fail the MiniCPM-V 4.7 forward on the router logits of its MoE backbone, "
+                        "fixed in huggingface/transformers#51943",
                         strict=True,
                     ),
                 ],
@@ -3422,7 +3458,7 @@ class TestSFTTrainer(TrlTestCase):
         "trainer_cls, topic",
         [
             (SFTTrainer, "trl/SFTTrainer"),
-            # A subclass, like a copy of the trainer's code (e.g. Unsloth's `UnslothSFTTrainer`), keeps its `_name`
+            # A subclass, like a copy of the trainer's code (e.g., Unsloth's `UnslothSFTTrainer`), keeps its `_name`
             (type("MySFTTrainer", (SFTTrainer,), {}), "trl/SFTTrainer"),
             (type("MySFTTrainer", (SFTTrainer,), {"_name": "My SFT"}), "trl/other"),
         ],

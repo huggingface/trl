@@ -111,7 +111,7 @@ def clone_chat_template(
     # Set the EOS token from the source tokenizer (important for generation)
     tokenizer.eos_token = tokenizer_source.eos_token
     model.config.get_text_config().eos_token_id = tokenizer.eos_token_id
-    if model.can_generate():  # Non-generative models (e.g. SequenceClassification) may not have a generation_config
+    if model.can_generate():  # Non-generative models (e.g., SequenceClassification) may not have a generation_config
         model.generation_config.eos_token_id = tokenizer.eos_token_id
 
     # Resize model embeddings to include any new tokens, optionally rounding up to a multiple
@@ -871,6 +871,10 @@ llama3_2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2.jinja").read_text(enco
 
 llava_next_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next.jinja").read_text(encoding="utf-8")
 
+minicpm5_chat_template = (_CHAT_TEMPLATES_DIR / "minicpm5.jinja").read_text(encoding="utf-8")
+
+minicpmv4_7_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7.jinja").read_text(encoding="utf-8")
+
 mistral_chat_template = (_CHAT_TEMPLATES_DIR / "mistral.jinja").read_text(encoding="utf-8")
 
 mistral_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v2.jinja").read_text(encoding="utf-8")
@@ -1164,7 +1168,12 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_template
-    elif chat_template in [lfm2_2_5_v3_chat_template, lfm2_2_5_v4_chat_template, lfm2_2_5_vl_chat_template]:
+    elif chat_template in [
+        lfm2_2_5_v3_chat_template,
+        lfm2_2_5_v3_training_chat_template,
+        lfm2_2_5_v4_chat_template,
+        lfm2_2_5_vl_chat_template,
+    ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_v3_template
@@ -1236,7 +1245,7 @@ def supports_tool_calling(processing_class) -> bool:
     This tests that (1) the template doesn't error when rendering a conversation with ``user → assistant (with
     tool_calls) → tool`` roles, and (2) every part of the tool-calling exchange — the assistant's tool call name, its
     arguments, and the tool message content — actually appears in the rendered output. Some templates silently swallow
-    `tool_calls` (e.g. the basic Llama 3 template, which only reads `message['content']`) or tool messages (e.g.
+    `tool_calls` (e.g., the basic Llama 3 template, which only reads `message['content']`) or tool messages (e.g.,
     Cohere2, Phi3); both cases must be rejected.
 
     For VLMs (processors), the messages are converted to multimodal format via
@@ -1282,7 +1291,7 @@ def supports_tool_calling(processing_class) -> bool:
         #   (Idefics2, Idefics3, LlavaNext, SmolVLM)
         return False
     except TypeError:
-        # Best-effort fallback for templates that reject dict args (e.g. DeepSeek-V3). This is a chat template
+        # Best-effort fallback for templates that reject dict args (e.g., DeepSeek-V3). This is a chat template
         # bug (see transformers#45419), and the training chat template fixes it to avoid blocking users.
         tool_calls[0]["function"]["arguments"] = f'{{"{_arg_key_sentinel}": "{_arg_val_sentinel}"}}'
         try:
@@ -1456,7 +1465,7 @@ def get_chat_template_end_of_turn_token_id(
     suffix = text[index + len("dummy reply") :] if index != -1 else ""
     tokenizer = processing_class.tokenizer if is_vlm else processing_class
     suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"]
-    # The last token after the final turn, e.g. gpt-oss's <|return|>, not its <|end|> (#8564)
+    # The last token after the final turn, e.g., gpt-oss's <|return|>, not its <|end|> (#8564)
     token_id = next((t for t in reversed(suffix_ids) if tokenizer.decode([t]).strip() != ""), None)
     return token_id if token_id in tokenizer.get_added_vocab().values() else None
 
@@ -1573,6 +1582,8 @@ lfm2_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v2_training.jinja"
 
 lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja").read_text(encoding="utf-8")
 
+lfm2_2_5_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3_training.jinja").read_text(encoding="utf-8")
+
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
@@ -1582,6 +1593,10 @@ llama3_1_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2_trainin
 llama3_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2_training.jinja").read_text(encoding="utf-8")
 
 llava_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next_training.jinja").read_text(encoding="utf-8")
+
+minicpm5_training_chat_template = (_CHAT_TEMPLATES_DIR / "minicpm5_training.jinja").read_text(encoding="utf-8")
+
+minicpmv4_7_training_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7_training.jinja").read_text(encoding="utf-8")
 
 mistral_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_training.jinja").read_text(encoding="utf-8")
 
@@ -1935,6 +1950,9 @@ def get_training_chat_template(
     if chat_template == lfm2_v3_chat_template:
         return lfm2_v3_training_chat_template
 
+    if chat_template == lfm2_2_5_v3_chat_template:
+        return lfm2_2_5_v3_training_chat_template
+
     if chat_template == llama3_chat_template:
         return llama3_training_chat_template
 
@@ -1949,6 +1967,12 @@ def get_training_chat_template(
 
     if chat_template == llava_next_chat_template:
         return llava_next_training_chat_template
+
+    if chat_template == minicpm5_chat_template:
+        return minicpm5_training_chat_template
+
+    if chat_template == minicpmv4_7_chat_template:
+        return minicpmv4_7_training_chat_template
 
     if chat_template == mistral_chat_template:
         return mistral_training_chat_template
@@ -2140,14 +2164,14 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
                 raise ValueError(f"`tool_calls[{idx}]['function']` must be a dict.")
             if not isinstance(func.get("name"), str):
                 raise ValueError(f"`tool_calls[{idx}]['function']['name']` must be a string.")
-            # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
+            # Some templates (e.g., Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in func or func["arguments"] is None:
                 func["arguments"] = {}
         else:
             # Handle flat structure: {"name": ..., "arguments": ...}
             if not isinstance(tool_call.get("name"), str):
                 raise ValueError(f"`tool_calls[{idx}]['name']` must be a string.")
-            # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
+            # Some templates (e.g., Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in tool_call or tool_call["arguments"] is None:
                 tool_call["arguments"] = {}
 
@@ -2173,7 +2197,7 @@ def parse_response(
         ids (`list[int]`):
             List of token sequences.
         prefix (`list[int]`):
-            Token IDs of the chat-prompt context that came before `ids` (e.g. the rendered chat template up to and
+            Token IDs of the chat-prompt context that came before `ids` (e.g., the rendered chat template up to and
             including the assistant header / any template-emitted thinking opener). Only used when the tokenizer has a
             new-style `response_template` set and the installed transformers supports it (>= 5.13); ignored for legacy
             `response_schema`.

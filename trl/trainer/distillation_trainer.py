@@ -200,8 +200,9 @@ def _chunked_divergence_loss(
     n_valid_tensor = valid.sum()
     h_s = student_hidden_states.reshape(-1, student_hidden_states.size(-1))
     h_t = teacher_hidden_states.reshape(-1, teacher_hidden_states.size(-1))
-    # On Triton devices, only the valid positions are projected. Elsewhere (e.g. Neuron), the number of valid positions
-    # would change the tile shapes on every batch and trigger a recompilation, so every position is projected instead.
+    # On Triton devices, only the valid positions are projected. Elsewhere (e.g., Neuron), the number of valid
+    # positions would change the tile shapes on every batch and trigger a recompilation, so every position is projected
+    # instead.
     compact = _use_triton(student_hidden_states.device)
     if compact:
         h_s, h_t = h_s[valid], h_t[valid]
@@ -278,7 +279,7 @@ class DistillationTrainer(_BaseTrainer):
             (loaded like `model`, using `args.teacher_model_init_kwargs`), an instantiated
             [`~transformers.PreTrainedModel`], or a mapping from teacher ID to either of those, in which case the
             `teacher_id` column of each row selects its teacher. Every teacher must share the student's vocabulary. May
-            be omitted by subclasses that supply the teacher another way (e.g. a remote server).
+            be omitted by subclasses that supply the teacher another way (e.g., a remote server).
         args ([`DistillationConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
@@ -289,7 +290,7 @@ class DistillationTrainer(_BaseTrainer):
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -334,7 +335,7 @@ class DistillationTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
     """
 
@@ -625,7 +626,7 @@ class DistillationTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -676,7 +677,7 @@ class DistillationTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -785,7 +786,7 @@ class DistillationTrainer(_BaseTrainer):
         self._forward_redirection = _ForwardRedirection()
 
         # Teacher model setup
-        # `teacher_model` may be None: subclasses (e.g. ServerDistillationTrainer) supply the teacher another way. A
+        # `teacher_model` may be None: subclasses (e.g., ServerDistillationTrainer) supply the teacher another way. A
         # single teacher is a one-entry mapping keyed by `None`, so one or several teachers share one code path.
         if teacher_model is None:
             teacher_models, teacher_models_init_kwargs = {}, {}
@@ -831,7 +832,7 @@ class DistillationTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -1246,17 +1247,17 @@ class DistillationTrainer(_BaseTrainer):
                             multimodal_fields.setdefault(k, []).append(v)
                 # Merge the per-prompt fields so the result matches the single batched `apply_chat_template` call used
                 # when there are no environments: image fields (pixel_values, image_grid_thw, ...) are flattened over
-                # patches/images and concatenated; per-token fields (e.g. token_type_ids) stay batched per prompt.
+                # patches/images and concatenated; per-token fields (e.g., token_type_ids) stay batched per prompt.
                 multimodal_fields = {
                     k: torch.cat(v) if isinstance(v[0], torch.Tensor) else [row for prompt_v in v for row in prompt_v]
                     for k, v in multimodal_fields.items()
                 }
                 return prompt_ids, images, multimodal_fields
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
@@ -1386,7 +1387,7 @@ class DistillationTrainer(_BaseTrainer):
 
     def _get_tool_suffix_ids(self, tool_messages):
         """Get token IDs for tool result formatting by using a minimal dummy conversation."""
-        # Use the real tool name instead of a dummy: some templates (e.g. GPT-OSS) derive the tool response
+        # Use the real tool name instead of a dummy: some templates (e.g., GPT-OSS) derive the tool response
         # header from the assistant's tool call name.
         dummy_tool_calls = [{"type": "function", "function": {"name": tool_messages[0]["name"], "arguments": {}}}]
         dummy_messages = [
@@ -1429,7 +1430,7 @@ class DistillationTrainer(_BaseTrainer):
                 prefix_ids = prefix_ids.tolist()
                 full_ids = full_ids.tolist()
 
-        # Some chat templates render whitespace after the token that ends the assistant turn (e.g. Qwen3 renders
+        # Some chat templates render whitespace after the token that ends the assistant turn (e.g., Qwen3 renders
         # "<|im_end|>\n"). The model stops generating at that token, so drop the whitespace to start the suffix right
         # after it.
         while not self._tokenizer.decode(prefix_ids[-1:]).strip():
@@ -1438,8 +1439,8 @@ class DistillationTrainer(_BaseTrainer):
         if full_ids[: len(prefix_ids)] != prefix_ids:
             raise ValueError("Unexpected tokenization: the trimmed prefix IDs are not a prefix of the full IDs.")
         suffix_ids = full_ids[len(prefix_ids) :]
-        # Some chat templates (e.g. GLM) open the tool result with the token the model stops on. The completion already
-        # ends with it, so drop it.
+        # Some chat templates (e.g., GLM) open the tool result with the token the model stops on. The completion
+        # already ends with it, so drop it.
         if suffix_ids[0] in self.eos_token_ids:
             suffix_ids = suffix_ids[1:]
         return suffix_ids
@@ -1582,16 +1583,27 @@ class DistillationTrainer(_BaseTrainer):
                         **multimodal_fields,
                         "num_images": [len(img_list) if img_list else 0 for img_list in images],
                     }
+                # LFM2-VL needs its tile counts to split pixel_values per sample (#8935)
+                if images is not None and "spatial_shapes" in multimodal_fields:
+                    num_images = multimodal_fields["num_images"]
+                    image_info = self.processing_class.image_processor(
+                        images=images, return_tensors="pt", return_row_col_info=True
+                    )
+                    tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
+                    if self.processing_class.image_processor.use_thumbnail:
+                        tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
+                    num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
                 split_fields = split_pixel_values_by_grid(multimodal_fields)
                 loop_multimodal_fields = {}
                 for k, v in split_fields.items():
                     selected = [v[i] for i in idxs_with_tool]
-                    # Per-token type-id fields may arrive as tensors (e.g. via the padding workaround);
+                    # Per-token type-id fields may arrive as tensors (e.g., via the padding workaround);
                     # convert them to lists so they follow the same left-padding path as list-valued
                     # per-token fields below, keeping them aligned with the left-padded input_ids.
                     if k in ("token_type_ids", "mm_token_type_ids") and isinstance(selected[0], torch.Tensor):
                         selected = [s.tolist() for s in selected]
-                    # Per-token fields (e.g. token_type_ids) need zero-padding to match extended prompt length
+                    # Per-token fields (e.g., token_type_ids) need zero-padding to match extended prompt length
                     if isinstance(selected[0], list):
                         selected = [
                             s + [0] * (len(pct) - len(s))
@@ -1602,6 +1614,7 @@ class DistillationTrainer(_BaseTrainer):
                     loop_multimodal_fields[k] = selected
                 loop_multimodal_fields = unsplit_pixel_values_by_grid(loop_multimodal_fields)
                 loop_multimodal_fields.pop("num_images", None)
+                loop_multimodal_fields.pop("num_tiles", None)
                 if "pixel_values" in loop_multimodal_fields and loop_multimodal_fields["pixel_values"].numel() == 0:
                     for key in ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]:
                         loop_multimodal_fields.pop(key, None)
@@ -2031,7 +2044,7 @@ class DistillationTrainer(_BaseTrainer):
             num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
+        # `image_grid_thw` (e.g., Inkling 2) also return more rows than images, but their grid splits them.
         elif (
             images is not None
             and "image_grid_thw" not in forward_kwargs
@@ -2296,7 +2309,7 @@ class DistillationTrainer(_BaseTrainer):
         loss_mask = loss_mask.to(student_lm_head.weight.device)
         # On VLMs the logit post-processing lives on `text_config`, so read it through `get_text_config()`.
         student_config = unwrapped_student.config.get_text_config()
-        # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real 0.0 is kept
+        # `logit_scale` is None on models that don't scale (e.g., MPT); read that as unscaled (1.0). A real 0.0 is kept
         # as-is. Muse Glimmer applies the same pre-softcap multiplier under the name `output_multiplier`.
         student_logit_scale = getattr(student_config, "logit_scale", None)
         if student_logit_scale is None:
@@ -2449,7 +2462,7 @@ class DistillationTrainer(_BaseTrainer):
         metrics = {}
         for key, val in self._metrics[mode].items():
             # Filter out NaN values before averaging. With logging_steps > 1, a naive sum()/len() would let a single
-            # NaN contaminate valid data from other batches. Only return None when no valid values remain (e.g. JSON
+            # NaN contaminate valid data from other batches. Only return None when no valid values remain (e.g., JSON
             # loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None

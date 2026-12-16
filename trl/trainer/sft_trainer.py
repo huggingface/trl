@@ -611,7 +611,7 @@ class SFTTrainer(_BaseTrainer):
             are truncated to `max_length` during preparation. With `skip_prepare_dataset=True`, preparation is skipped
             and the collator is expected to handle the dataset as is.
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -829,7 +829,7 @@ class SFTTrainer(_BaseTrainer):
             )
         if self._is_vision_dataset and args.padding_free:
             raise ValueError(
-                "Padding-free training is yet not supported for vision datasets. Please set `padding_free=False` in "
+                "Padding-free training is not yet supported for vision datasets. Please set `padding_free=False` in "
                 "the `SFTConfig`."
             )
         if (
@@ -843,10 +843,10 @@ class SFTTrainer(_BaseTrainer):
             )
         if self._is_vision_dataset and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision datasets. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision datasets. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `'keep_end'` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
         # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
@@ -875,7 +875,7 @@ class SFTTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -940,7 +940,7 @@ class SFTTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -1032,7 +1032,7 @@ class SFTTrainer(_BaseTrainer):
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
 
         # Data collator
-        # Recurrent and convolutional layers (e.g. gated DeltaNet) pass the packed rows as they are to varlen kernels
+        # Recurrent and convolutional layers (e.g., gated DeltaNet) pass the packed rows as they are to varlen kernels
         # that only take a single row, so BFD-packed batches are flattened for these models
         # (huggingface/transformers#50185)
         text_config = model.config.get_text_config()
@@ -1578,7 +1578,7 @@ class SFTTrainer(_BaseTrainer):
 
                 dataset = dataset.map(truncate, fn_kwargs={"sl": sl}, **map_kwargs)
 
-                # Drop examples left fully masked by truncation (e.g. a prompt alone filling `max_length` with
+                # Drop examples left fully masked by truncation (e.g., a prompt alone filling `max_length` with
                 # `truncation_mode="keep_start"`), since they contribute no loss.
                 if isinstance(dataset, Dataset):  # `IterableDataset.filter` does not support `desc`
                     map_kwargs["desc"] = f"Dropping fully masked examples from {dataset_name} dataset"
@@ -1653,7 +1653,7 @@ class SFTTrainer(_BaseTrainer):
         ignore_keys: list[str] | None = None,
         metric_key_prefix: str = "eval",
     ) -> dict[str, float]:
-        # When a dataset is passed directly to `evaluate` (e.g. a held-out test set), preprocess it the same way
+        # When a dataset is passed directly to `evaluate` (e.g., a held-out test set), preprocess it the same way
         # `__init__` does, so that `evaluate` accepts the same dataset types as the trainer (language modeling,
         # prompt-completion, etc.). `_prepare_dataset` is idempotent: it skips datasets that are already tokenized. A
         # `str` selects a dataset that was already prepared at init time, so it's left untouched.

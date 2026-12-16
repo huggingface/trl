@@ -51,7 +51,7 @@ class DistillationConfig(_BaseConfig):
         teacher_model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
             Keyword arguments passed to `AutoModelForCausalLM.from_pretrained` when instantiating the teacher model
             from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from teacher ID to loading
-            kwargs instead, e.g. `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`. Omitted teachers use
+            kwargs instead, e.g., `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`. Omitted teachers use
             the default loading kwargs.
         disable_dropout (`bool`, *optional*, defaults to `False`):
             Whether to disable dropout in the student model during training.
@@ -223,7 +223,7 @@ class DistillationConfig(_BaseConfig):
         metadata={
             "help": "Keyword arguments passed to `AutoModelForCausalLM.from_pretrained` when instantiating the "
             "teacher model from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from "
-            "teacher ID to loading kwargs instead, e.g. `{'math': {'dtype': 'bfloat16'}, 'code': {'revision': "
+            "teacher ID to loading kwargs instead, e.g., `{'math': {'dtype': 'bfloat16'}, 'code': {'revision': "
             "'main'}}`. Omitted teachers use the default loading kwargs."
         },
     )
