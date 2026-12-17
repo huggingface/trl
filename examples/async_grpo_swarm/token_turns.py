@@ -21,17 +21,16 @@ token ids, not through OpenEnv's capture server. The next prompt is the previous
 history, vLLM neither templates nor parses tool calls, and an agent's turns extend one training row instead of forking a
 row per turn. Earlier replies keep their think blocks, as they were sampled. config.yaml selects it with
 `roles.agent.harness=token_turns:TokenTurnsRuntime`, and `roles.agent.params.engines` pins each agent to one vLLM
-data-parallel engine, so its prefix stays cached.
+data-parallel engine, picked at random, so its prefix stays cached.
 
-The capture server never sees these calls, so `install`, which the rollout loop calls, makes OpenEnv's team export and
-TRL's trace conversion read the turns recorded here. OpenEnv has no hook for either.
+The capture server never sees these calls, so `install`, which the rollout loop and its team processes call, makes
+OpenEnv's team export and TRL's trace conversion read the turns recorded here. OpenEnv has no hook for either.
 """
 
 import asyncio
 import copy
 import dataclasses
 import gc
-import itertools
 import logging
 import queue
 import random
@@ -53,7 +52,6 @@ ATTEMPTS = 10
 _HISTORY_THINK = "{%- if loop.index0 > ns.last_query_index %}"
 LOOP = None
 _tokenizers = queue.Queue()  # the fast tokenizer can't be used by two threads at once; each team runs in its own
-_engines = itertools.count()
 _turns = {}  # session id -> the member's calls, as HarborTurns
 
 
@@ -112,7 +110,7 @@ class TokenTurnsRuntime(ToolLoopRuntime):
         self._prompt_ids = []
         self._rendered = 0
         engines = member.spec.params.get("engines")
-        self._engine = next(_engines) % engines if engines else None
+        self._engine = random.randrange(engines) if engines else None
 
     async def _complete(self, tools, spec, room=None):
         if not spec.train:

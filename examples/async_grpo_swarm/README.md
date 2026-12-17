@@ -10,7 +10,7 @@ of the 4 agents' grades, and every agent's whole session is a training sample. T
 
 | file | what it is |
 |---|---|
-| `async_grpo_swarm.py` | training script: tasks, team factory, the rollout loop and the trainer |
+| `async_grpo_swarm.py` | training script: tasks, team factory, the rollout loop (one process per team) and the trainer |
 | `config.yaml` | the run: team, rollouts, training (2 nodes, 6 trainer GPUs + 10 vLLM engines) |
 | `team/` | Legion's team (`team.yaml`) and the agents' instructions (`team.md`) |
 | `legion_world.py` | OpenEnv sandbox world with Legion's tools and per-team board |
@@ -67,8 +67,9 @@ and `roles.agent.params.engines=4`, and lower `max_concurrent_rollouts`.
 
 ## Throughput notes
 
-- Rollouts are bound by the rollout process's Python, not by vLLM: it tops out at ~17-18 model calls/s (prompt
-  rendering, trace building, Docker CLI calls), whatever the number of teams.
+- One Python process running every team tops out at ~17-18 model calls/s (prompt rendering, trace building, Docker
+  CLI calls), whatever the number of teams, so the rollout loop runs each team in its own process
+  (`ProcessTeamSession`), up to `max_concurrent_rollouts` processes.
 - The next limit is the trainer node's CPU (sandboxes and their sidecars). 176 teams on one 88-core node made every
   episode ~2x slower than 128.
 - A step at GA 32 on 6 GPUs trains ~400 agent sessions (~13 problems of 8 teams).

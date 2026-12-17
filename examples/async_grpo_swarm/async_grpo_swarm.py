@@ -20,14 +20,16 @@ accelerate launch --config_file ../../trl/accelerate_configs/fsdp2.yaml async_gr
 """
 
 import json
+import multiprocessing
 import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
 import token_turns
 from huggingface_hub import hf_hub_download, snapshot_download
-from openenv.harbor.swarm.session import TeamSessionFactory
+from openenv.harbor.swarm.session import TeamSession, TeamSessionFactory
 
 from trl import AsyncGRPOConfig, TrlParser
 from trl.experimental.async_grpo.openenv_harness import HarnessAsyncGRPOTrainer
@@ -70,11 +72,53 @@ class TeamScriptArguments:
     )
 
 
+class ProcessTeamSession(TeamSession):
+    """A team episode run in one of the rollout loop's team processes, so teams don't share one process's Python."""
+
+    processes = None
+
+    def wait_for_completion(self, timeout_s=None):
+        code, self.result = self.processes.submit(run_team, self).result()
+        return code
+
+
+def run_team(session):
+    return TeamSession.wait_for_completion(session), session.result
+
+
+class ProcessTeamSessionFactory(TeamSessionFactory):
+    def create(self, task, seed=None, episode_id=None):
+        session = super().create(task, seed, episode_id)
+        return ProcessTeamSession(self, session._task_dir, session._instruction, episode_id)
+
+
 class SwarmRolloutLoop(HarnessAsyncGRPOTrainer.loop_cls):
-    """The harness's rollout loop, with the trained agents' model calls recorded by `token_turns`."""
+    """The harness's rollout loop, with each team in its own process and the trained agents' model calls recorded by
+    `token_turns`."""
 
     async def setup(self):
         token_turns.install(self)
+        ProcessTeamSession.processes = ProcessPoolExecutor(
+            self.config.max_concurrent_rollouts,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=token_turns.install,
+            initargs=(self,),
+        )
+
+    async def close(self):
+        ProcessTeamSession.processes.shutdown(wait=False)
+
+    def __getstate__(self):
+        # The team processes' copy of the loop: what token_turns reads, and the shared policy version
+        keys = (
+            "config",
+            "tokenizer",
+            "eos_token_ids",
+            "chat_template_kwargs",
+            "num_sampler_logprobs",
+            "vllm_server_url",
+        )
+        return {key: self.__dict__[key] for key in (*keys, "_model_version_value")}
 
 
 class SwarmTrainer(HarnessAsyncGRPOTrainer):
@@ -104,7 +148,7 @@ def main(script_args, training_args):
     training_args.model_init_kwargs = model_init_kwargs
     tasks = task_dirs(script_args, training_args.output_dir)
     factory = partial(
-        TeamSessionFactory,
+        ProcessTeamSessionFactory,
         tasks=tasks,
         team=script_args.team,
         overrides=script_args.team_overrides,

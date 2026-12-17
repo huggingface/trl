@@ -36,7 +36,7 @@ sandbox_compose:
   - legion_boards_compose.yaml
   - math_image_compose.yaml
 
-# Rollouts: 8 teams per problem, 128 teams at once
+# Rollouts: 8 teams per problem, 128 teams at once, each in its own process
 num_generations: 8
 max_concurrent_rollouts: 128
 max_completion_length: 12288
