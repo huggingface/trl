@@ -565,6 +565,14 @@ class TestApplyChatTemplate(TrlTestCase):
             ),
         ),
         pytest.param(
+            "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            id="minicpm-v4.7",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.18.0"),
+                reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
             id="qwen4-moe",
             marks=pytest.mark.skipif(
@@ -704,7 +712,7 @@ class TestApplyChatTemplate(TrlTestCase):
         assert result["prompt"] == expected
 
     def test_apply_chat_template_preference_round_trips_with_generation_prompt_insertion(self):
-        # Regression test: when the generation prompt inserts extra tokens (e.g. an opening `<think>` tag, as in
+        # Regression test: when the generation prompt inserts extra tokens (e.g., an opening `<think>` tag, as in
         # DeepSeek-R1-style templates), the prompt is reduced to the common prefix of the rendered prompt+chosen and
         # prompt+rejected strings. The completions must be sliced against the *final* prompt; slicing `chosen` before
         # the prompt shrinks again against `rejected` used to silently drop the leading `<think>` tag from `chosen`.
