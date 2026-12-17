@@ -3021,12 +3021,18 @@ class TestGRPOTrainer(TrlTestCase):
             top_k=10,
             vllm_structured_outputs_regex=r"\d+",
         )
-        model_config = {"logprobs_mode": "processed_logprobs", "return_sampling_mask": server_returns_sampling_mask}
+        server_info = {
+            "model_config": {
+                "logprobs_mode": "processed_logprobs",
+                "return_sampling_mask": server_returns_sampling_mask,
+            },
+            "weight_transfer_config": {"backend": "nccl"},
+        }
         with (  # stand in for the vLLM server
             patch.object(VLLMClient, "check_server"),
             patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
             patch.object(VLLMClient, "init_communicator"),
-            patch.object(VLLMClient, "get_server_info", return_value={"model_config": model_config}),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
         ):
             if server_returns_sampling_mask:
                 trainer = GRPOTrainer(

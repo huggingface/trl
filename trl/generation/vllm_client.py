@@ -783,15 +783,8 @@ class VLLMClient:
             "actual_token_ids": actual_token_ids,
         }
 
-    def init_communicator(self, device: torch.device | str | int = 0):
-        """
-        Initializes the weight update group in a distributed setup for model synchronization.
-
-        Args:
-            device (`torch.device`, `str` or `int`, *optional*, defaults to `0`):
-                Device of trainer main process. It's the device that will be used for the weights synchronization. Can
-                be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
-        """
+    def _check_weight_transfer(self, device: torch.device | str | int) -> torch.device:
+        """Check that the server and the device support weight updates, and read which weights the server preserves."""
         server_info = self.get_server_info()
         # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
         if server_info["weight_transfer_config"] is None:
@@ -802,6 +795,26 @@ class VLLMClient:
         # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
         # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
         self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
+
+        # A device without an index (e.g., `torch.device("cuda")`) means the current device
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        if device.type != "cuda":
+            raise NotImplementedError(
+                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
+                f"`'{device}'`. Generation through the server is unaffected."
+            )
+        return device
+
+    def init_communicator(self, device: torch.device | str | int = 0):
+        """
+        Initializes the weight update group in a distributed setup for model synchronization.
+
+        Args:
+            device (`torch.device`, `str` or `int`, *optional*, defaults to `0`):
+                Device of trainer main process. It's the device that will be used for the weights synchronization. Can
+                be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
+        """
+        device = self._check_weight_transfer(device)
 
         # The trainer joins the vLLM workers as an extra rank; it is rank 0, so the workers are offset by one.
         world_size = self.get_world_size() + 1
@@ -814,14 +827,7 @@ class VLLMClient:
         if _HAS_STATEFUL_TRAINER_ENGINE:
             init_info["packed"] = True
 
-        # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
-        # without an index (e.g., `torch.device("cuda")`) means the current device, which is already the right one.
-        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        if device.type != "cuda":
-            raise NotImplementedError(
-                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
-                f"`'{device}'`. Generation through the server is unaffected."
-            )
+        # vLLM builds the trainer side of the group on the current device, so point it at the requested one
         if device.index is not None:
             torch.cuda.set_device(device)
 
