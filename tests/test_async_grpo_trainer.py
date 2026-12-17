@@ -804,7 +804,9 @@ class TransformersVLLMServer:
                     if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
                         return
                     status, payload = server.post(urlsplit(self.path).path, json.loads(body or "{}"))
-                self.reply(status, payload)
+                # The client can also disconnect while the server generates (#8378)
+                with contextlib.suppress(BrokenPipeError):
+                    self.reply(status, payload)
 
             def reply(self, status, payload):
                 is_text = isinstance(payload, str)
