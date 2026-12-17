@@ -38,7 +38,7 @@ uv pip install git+https://huggingface.co/spaces/openenv/browsergym_env
 Setup (Option B - Clone OpenEnv repo, for development):
 
 ```sh
-git clone https://github.com/huggingface/OpenEnv.git
+git clone https://github.com/openenv/OpenEnv.git
 cd OpenEnv/envs/browsergym_env
 uv pip install -e .
 ```
@@ -52,10 +52,9 @@ python examples/grpo_browsergym/browsergym_llm.py --vllm-mode colocate
 
 # Spin up vLLM server (Terminal 1)
 ```sh
-CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3-0.6B --host 0.0.0.0 --port 8001 \
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3-0.6B --gpu-memory-utilization 0.9 --host 0.0.0.0 --port 8001 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 # Run training (Terminal 2)
@@ -294,7 +293,7 @@ def main() -> None:
             self._step_count = 0
 
         def _ensure_large_max_size(self):
-            """Raise WebSocket max message size for large observations (e.g. accessibility trees).
+            """Raise WebSocket max message size for large observations (e.g., accessibility trees).
 
             openenv-core<=0.2.1 does not pass max_size to ws_connect, so the websockets library
             defaults to 1MB. We force a connection and patch it to 100MB before any messages are sent.
@@ -460,6 +459,8 @@ def main() -> None:
     print("=" * 80)
 
     trainer.train()
+
+    trainer.end()
 
 
 if __name__ == "__main__":

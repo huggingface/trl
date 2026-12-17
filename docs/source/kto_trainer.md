@@ -45,7 +45,7 @@ trainer.train()
 Execute the script using the following command:
 
 ```bash
-accelerate launch train_kto.py
+torchrun --nproc_per_node 8 train_kto.py
 ```
 
 Distributed across 8 x H100 GPUs, the training takes approximately 30 minutes. You can verify the training progress by checking the reward graph. An increasing trend in the reward margin indicates that the model is improving and generating better responses over time.
@@ -100,7 +100,7 @@ The [`KTOTrainer`] tokenizes each input using the model's tokenizer.
 
 ### Computing the loss
 
-The KL divergence term used by the KTO loss is estimated by pairing each prompt with a mismatched completion drawn from elsewhere in the batch. For this reason, loss types that estimate the KL term (all except `apo_zero_unpaired`) require a per-device train batch size greater than 1 and a sequential sampling strategy, so that the mismatched pairs are stable across a batch.
+The KL divergence term used by the KTO loss is estimated by pairing each prompt with a mismatched completion drawn from elsewhere in the batch. For this reason, loss types that estimate the KL term (all except `apo_zero_unpaired`) require a per-device train batch size greater than 1 and a sequential sampling strategy, so that the mismatched pairs are stable across a batch. To keep desirable and undesirable examples mixed within each batch, the trainer shuffles the training dataset once during preparation, using `seed`.
 
 The loss used in KTO (Eq. 7 of the [paper](https://huggingface.co/papers/2402.01306)) is defined as follows:
 
@@ -119,7 +119,7 @@ $$
 
 Here  \\( x \\) is the prompt,  \\( y \\) is the completion,  \\( \pi_{\theta} \\) is the policy model being trained,  \\( \pi_{\mathrm{ref}} \\) is the reference model,  \\( \sigma \\) is the sigmoid function,  \\( \beta > 0 \\) controls the deviation from the reference model, and  \\( \mathrm{KL} \\) is the estimated KL divergence term. The weight  \\( w(y) \\) is `desirable_weight` for desirable completions and `undesirable_weight` for undesirable ones, used to counter an imbalance between the number of desirable and undesirable examples.
 
-#### Loss Types
+#### Loss types
 
 | `loss_type=` | Description |
 | --- | --- |
@@ -139,8 +139,8 @@ While training and evaluating, we record the following metrics:
 - `kl`: The average estimated KL divergence between the policy and reference model, used as the reference point in the KTO loss.
 - `learning_rate`: The current learning rate, which may change dynamically if a scheduler is used.
 - `grad_norm`: The L2 norm of the gradients, computed before gradient clipping.
-- `logits/chosen`: The average logit values assigned by the model to the tokens in the chosen (desirable) completion. This metric is omitted when `use_liger_kernel=True` because the chunked path does not materialize logits.
-- `logits/rejected`: The average logit values assigned by the model to the tokens in the rejected (undesirable) completion. This metric is omitted when `use_liger_kernel=True` because the chunked path does not materialize logits.
+- `logits/chosen`: The average logit values assigned by the model to the tokens in the chosen (desirable) completion.
+- `logits/rejected`: The average logit values assigned by the model to the tokens in the rejected (undesirable) completion.
 - `logps/chosen`: The average log-probability assigned by the model to the tokens in the chosen (desirable) completion.
 - `logps/rejected`: The average log-probability assigned by the model to the tokens in the rejected (undesirable) completion.
 - `rewards/chosen`: The average implicit reward computed for the chosen (desirable) completion, computed as  \\( \beta \log \frac{\pi_{\theta}(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)} \\).
@@ -153,10 +153,7 @@ While training and evaluating, we record the following metrics:
 
 Some argument combinations are intentionally restricted in the current [`KTOTrainer`] implementation:
 
-- With `use_liger_kernel=True`:
-  - `compute_metrics` is not supported,
-  - PEFT adapters targeting `lm_head` and prompt-learning PEFT methods are not supported,
-  - the MoE load-balancing auxiliary loss is not supported.
+- PEFT adapters targeting `lm_head` are not supported (use `modules_to_save=["lm_head"]` instead).
 - `sync_ref_model=True` is not supported when training with PEFT models that do not keep a standalone `ref_model`.
 - `sync_ref_model=True` cannot be combined with `precompute_ref_log_probs=True`.
 - `precompute_ref_log_probs=True` is not supported with `IterableDataset` (train or eval) or with vision datasets.
@@ -207,11 +204,7 @@ You can also continue training your [`~peft.PeftModel`]. For that, first load a 
 > [!TIP]
 > When training adapters, you typically use a higher learning rate than full fine-tuning since only new parameters are being learned.
 
-### Train with Liger Kernel
-
-Liger Kernel is a collection of Triton kernels for LLM training that boosts multi-GPU throughput by 20%, cuts memory use by 60% (enabling up to 4× longer context), and works seamlessly with tools like FlashAttention, PyTorch FSDP, and DeepSpeed. For more information, see [Liger Kernel Integration](liger_kernel_integration).
-
-## Tool Calling with KTO
+## Tool calling with KTO
 
 The [`KTOTrainer`] fully supports fine-tuning models with _tool calling_ capabilities. In this case, each dataset example should include:
 
@@ -220,9 +213,9 @@ The [`KTOTrainer`] fully supports fine-tuning models with _tool calling_ capabil
 
 For details on the expected dataset structure, see the [Dataset Format — Tool Calling](dataset_formats#tool-calling) section.
 
-## Training Vision Language Models
+## Training vision language models
 
-[`KTOTrainer`] fully supports training Vision-Language Models (VLMs). To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision Dataset](dataset_formats#vision-dataset) section.
+[`KTOTrainer`] fully supports training Vision-Language Models (VLMs). To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision datasets](dataset_formats#vision-datasets) section.
 
 ```python
 from trl import KTOConfig, KTOTrainer
@@ -252,7 +245,7 @@ We provide an example script to train a model using the KTO method. The script i
 To test the KTO script with the [Qwen2 0.5B model](https://huggingface.co/Qwen/Qwen2-0.5B-Instruct) on the [UltraFeedback dataset](https://huggingface.co/datasets/trl-lib/kto-mix-14k), run the following command:
 
 ```bash
-accelerate launch trl/scripts/kto.py \
+torchrun --nproc_per_node 8 trl/scripts/kto.py \
     --model_name_or_path Qwen/Qwen2-0.5B-Instruct \
     --dataset_name trl-lib/kto-mix-14k \
     --num_train_epochs 1 \
@@ -261,12 +254,12 @@ accelerate launch trl/scripts/kto.py \
 
 ## Usage tips
 
-### For Mixture of Experts Models: Enabling the auxiliary loss
+### For mixture of experts models: Enabling the auxiliary loss
 
 MOEs are the most efficient if the load is about equally distributed between experts.  
 To ensure that we train MOEs similarly during preference-tuning, it is beneficial to add the auxiliary loss from the load balancer to the final loss.
 
-This option is enabled by setting `output_router_logits=True` in the model config (e.g. [`~transformers.MixtralConfig`]).  
+This option is enabled by setting `output_router_logits=True` in the model config (e.g., [`~transformers.MixtralConfig`]).  
 To scale how much the auxiliary loss contributes to the total loss, use the hyperparameter `router_aux_loss_coef=...` (default: `0.001`) in the model config.
 
 ### Batch size recommendations

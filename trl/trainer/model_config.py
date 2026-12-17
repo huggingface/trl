@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from dataclasses import dataclass, field
 
 
@@ -27,7 +28,7 @@ class ModelConfig:
     Parameters:
         model_name_or_path (`str`, *optional*):
             Model checkpoint for weights initialization.
-        model_revision (`str`, *optional*, defaults to `"main"`):
+        model_revision (`str`, *optional*):
             Specific model version to use. It can be a branch name, a tag name, or a commit id.
         dtype (`Literal["auto", "bfloat16", "float16", "float32"]`, *optional*, defaults to `"float32"`):
             Override the default `torch.dtype` and load the model under this dtype. Possible values are
@@ -49,7 +50,8 @@ class ModelConfig:
         lora_dropout (`float`, *optional*, defaults to `0.05`):
             LoRA dropout.
         lora_target_modules (`str | list[str]`, *optional*):
-            LoRA target modules.
+            LoRA target modules. A single value other than a module name, such as `"all-linear"` or a regex, is passed
+            to PEFT as a string.
         lora_target_parameters (`str | list[str]`, *optional*):
             List of target parameters for LoRA.
         lora_modules_to_save (`list[str]`, *optional*):
@@ -82,22 +84,24 @@ class ModelConfig:
         default=None,
         metadata={"help": "Model checkpoint for weights initialization."},
     )
-    model_revision: str = field(
-        default="main",
+    model_revision: str | None = field(
+        default=None,
         metadata={"help": "Specific model version to use. It can be a branch name, a tag name, or a commit id."},
     )
     dtype: str | None = field(
         default="float32",
         metadata={
-            "help": "Override the default `torch.dtype` and load the model under this dtype. It defaults to `'float32'`.",
+            "help": "Override the default `torch.dtype` and load the model under this dtype. Possible values are "
+            "`'bfloat16'` (`torch.bfloat16`), `'float16'` (`torch.float16`), `'float32'` (`torch.float32`) and "
+            "`'auto'` (automatically derive the dtype from the model's weights).",
             "choices": ["auto", "bfloat16", "float16", "float32"],
         },
     )
     attn_implementation: str | None = field(
         default=None,
         metadata={
-            "help": "Which attention implementation to use. You can run `--attn_implementation=flash_attention_2`, in "
-            "which case you must install this manually by running `pip install flash-attn --no-build-isolation`."
+            "help": "Which attention implementation to use. More information in the [Kernels Hub Integrations "
+            "Guide](https://huggingface.co/docs/trl/kernels_hub)."
         },
     )
     use_peft: bool = field(
@@ -118,7 +122,10 @@ class ModelConfig:
     )
     lora_target_modules: list[str] | None = field(
         default=None,
-        metadata={"help": "LoRA target modules."},
+        metadata={
+            "help": "LoRA target modules. A single value other than a module name, such as `'all-linear'` or a regex, "
+            "is passed to PEFT as a string."
+        },
     )
     lora_target_parameters: list[str] | None = field(
         default=None,
@@ -159,7 +166,7 @@ class ModelConfig:
     )
     bnb_4bit_quant_type: str = field(
         default="nf4",
-        metadata={"help": "Quantization type.", "choices": ["fp4", "nf4"]},
+        metadata={"help": "Quantization type (`'fp4'` or `'nf4'`).", "choices": ["fp4", "nf4"]},
     )
     use_bnb_nested_quant: bool = field(
         default=False,
@@ -167,12 +174,15 @@ class ModelConfig:
     )
     bnb_4bit_quant_storage: str | None = field(
         default=None,
-        metadata={"help": "Quantization storage dtype"},
+        metadata={"help": "Quantization storage dtype."},
     )
 
     def __post_init__(self):
         if self.load_in_8bit and self.load_in_4bit:
             raise ValueError("You can't use 8 bit and 4 bit precision at the same time")
 
-        if hasattr(self.lora_target_modules, "__len__") and len(self.lora_target_modules) == 1:
+        # PEFT reads a string as a regex or "all-linear", so a single module name must stay a list (#7795)
+        if isinstance(self.lora_target_modules, str):
+            self.lora_target_modules = [self.lora_target_modules]
+        if len(self.lora_target_modules or []) == 1 and not re.fullmatch(r"[\w.]+", self.lora_target_modules[0]):
             self.lora_target_modules = self.lora_target_modules[0]

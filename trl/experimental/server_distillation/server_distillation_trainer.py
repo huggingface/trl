@@ -92,7 +92,8 @@ def build_teacher_request_inputs(
 
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -102,9 +103,9 @@ def build_teacher_request_inputs(
         prompt_lengths = prompt_attention_mask.detach().cpu().sum(dim=1).to(torch.long)
     else:
         if labels is None:
-            raise ValueError("labels are required when prompt_attention_mask is not provided.")
+            raise ValueError("`labels` are required when `prompt_attention_mask` is not provided.")
         if labels.shape != input_ids.shape:
-            raise ValueError(f"labels must match input_ids shape, got {labels.shape} and {input_ids.shape}.")
+            raise ValueError(f"`labels` must match `input_ids` shape, got {labels.shape} and {input_ids.shape}.")
         full_lengths = attention_mask_cpu.sum(dim=1).to(torch.long)
         completion_lengths = (labels.detach().cpu() != -100).sum(dim=1).to(torch.long)
         prompt_lengths = full_lengths - completion_lengths
@@ -154,7 +155,7 @@ class ServerDistillationTrainer(DistillationTrainer):
         if args is None:
             args = ServerDistillationConfig(output_dir="tmp_server_distillation")
 
-        # No local teacher: the base sets `self.teacher_model = None`, then we attach the server client below.
+        # No local teacher: the base sets `self.teacher_models = {}`, then we attach the server client below.
         super().__init__(
             model=model,
             teacher_model=None,
@@ -268,7 +269,7 @@ class ServerDistillationTrainer(DistillationTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if completion_mask is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -336,9 +337,9 @@ class ServerDistillationTrainer(DistillationTrainer):
                 labels=trimmed_labels,
             )
 
-        # The base trainer disables Trainer's built-in grad-accum loss scaling (via `compute_loss_func`) because it
-        # normalizes by the global completion-token count. The server path normalizes locally with `batchmean` and does
-        # not consume `num_items_in_batch`, so it must re-apply that scaling itself.
+        # The base trainer sets `loss_is_scaled_for_ga = True` because it normalizes by the global completion-token
+        # count. The server path normalizes locally with `batchmean` and does not consume `num_items_in_batch`, so it
+        # must re-apply that scaling itself.
         if self.model.training:
             loss = loss / self.current_gradient_accumulation_steps
 
@@ -383,7 +384,7 @@ class ServerDistillationTrainer(DistillationTrainer):
         device = input_ids.device
         labels = inputs.get("labels")
         if labels is None:
-            raise ValueError("labels are required to align teacher-server logprobs with the student loss tensors.")
+            raise ValueError("`labels` are required to align teacher-server logprobs with the student loss tensors.")
 
         # The student loss slices tensors in padded-sequence coordinates starting at `aligned_prompt_length`.
         # Place each teacher completion into that same coordinate system by locating the first non-masked completion
@@ -482,7 +483,7 @@ class ServerDistillationTrainer(DistillationTrainer):
         actual_teacher_lps = torch.where(pad_mask_2d, 0.0, actual_teacher_lps)
 
         # Server path only supports "sampled" mode — config validation enforces this, but we guard
-        # explicitly so future relaxations of the config check don't silently change behaviour.
+        # explicitly so future relaxations of the config check don't silently change behavior.
         reverse_token_ids = self._get_reverse_kl_top_1_tokens(student_log_probs, completion_tokens)
         # The server path normalizes locally (batchmean), not by num_items_in_batch: teacher logprobs may not cover
         # every student completion token (the loss is summed over the trimmed teacher window), so the global token

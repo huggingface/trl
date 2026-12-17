@@ -15,9 +15,9 @@ To use kernels with TRL, you'd need to install the library in your Python enviro
 pip install kernels
 ```
 
-## Using Kernels from the Hub in TRL
+## Using kernels from the Hub in TRL
 
-Kernels can directly replace attention implementations, removing the need to manually compile attention backends like Flash Attention and boosting training speed just by pulling the respective attention kernel from the Hub.
+Kernels can directly replace attention implementations, removing the need to manually compile attention backends like FlashAttention and boosting training speed just by pulling the respective attention kernel from the Hub.
 
 You can specify a kernel when loading a model:
 
@@ -46,7 +46,7 @@ trl sft ... --attn_implementation kernels-community/flash-attn2
 > [!TIP]
 > Now you can leverage faster attention backends with a pre-optimized kernel for your hardware configuration from the Hub, speeding up both development and training.
 
-## Choosing and Pinning a Kernel Version
+## Choosing and pinning a kernel version
 
 Kernel repositories on the Hub are versioned as branches (`v1`, `v2`, `v3`, ...), and Transformers selects a default version for each repository. That default can change from one Transformers release to the next, so the same `attn_implementation` value does not always resolve to the same build.
 
@@ -69,51 +69,22 @@ Pinning is useful to make a training run reproducible, and to stay on a known-go
 > [!WARNING]
 > The `v3` builds for CUDA 12.8 currently fail in the backward pass for models using grouped-query attention. If your environment uses that CUDA version, pin `@v2` until [huggingface/kernels-community#1085](https://github.com/huggingface/kernels-community/issues/1085) is closed.
 
-## Comparing Attention Implementations
+## Comparing attention implementations
 
 We evaluated various attention implementations available in transformers, along with different kernel backends, using **TRL** and **SFT**.  
 The experiments were run on a single **H100 GPU** with **CUDA 12.9**, leveraging **Qwen3-8B** with a **batch size of 8**, **gradient accumulation of 1**, and **bfloat16** precision.  
 Keep in mind that the results shown here are specific to this setup and may vary with different training configurations.
 
 The following figure illustrates both **latency** (time per training step) and **peak allocated memory** for the different attention implementations and kernel backends.  
-Kernel-based implementations perform on par with custom-installed attention, and increasing the model’s `max_length` further enhances performance. Memory consumption is similar across all implementations, showing no significant differences. We get the same performance but with less friction, as described in [the following section](#flash-attention-vs-hub-kernels).
+Kernel-based implementations perform on par with custom-installed attention, and increasing the model’s `max_length` further enhances performance. Memory consumption is similar across all implementations, showing no significant differences. We get the same performance but with less friction, as described in [the following section](#flashattention-vs-hub-kernels).
 
 <div class="flex justify-center">
   <img src="https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/kernels_guide_latency.png" alt="Latency and Memory Usage" width="45%"/>
   <img src="https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/kernels_guide_peak_allocated_memory.png" alt="Latency and Memory Usage" width="45%"/>
 </div>
 
-## Flash Attention vs. Hub Kernels
+## FlashAttention vs. Hub kernels
 
-Building Flash Attention from source can be time-consuming, often taking anywhere from several minutes to hours, depending on your hardware, CUDA/PyTorch configuration, and whether precompiled wheels are available.  
+Building FlashAttention from source can be time-consuming, often taking anywhere from several minutes to hours, depending on your hardware, CUDA/PyTorch configuration, and whether precompiled wheels are available.  
 
 In contrast, **Hugging Face Kernels** provide a much faster and more reliable workflow. Developers don’t need to worry about complex setups—everything is handled automatically. In our benchmarks, kernels were ready to use in about **2.5 seconds**, with no compilation required. This allows you to start training almost instantly, significantly accelerating development. Simply specify the desired version, and `kernels` takes care of the rest.
-
-## Combining FlashAttention Kernels with Liger Kernels
-
-You can combine **FlashAttention kernels** with **Liger kernels** for additional TRL performance improvements.
-
-First, install the Liger kernel dependency:
-
-```bash
-pip install liger-kernel
-```
-
-Then, combine both in your code:
-
-```python
-from transformers import AutoModelForCausalLM
-from trl import SFTConfig
-
-model = AutoModelForCausalLM.from_pretrained(
-    "your-model-name",
-    attn_implementation="kernels-community/flash-attn2"  # choose the desired FlashAttention variant
-)
-
-training_args = SFTConfig(
-    use_liger_kernel=True,
-    # ... other TRL training args
-)
-```
-
-Learn more about the [Liger Kernel Integration](liger_kernel_integration).

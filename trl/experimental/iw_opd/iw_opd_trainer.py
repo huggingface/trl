@@ -17,15 +17,14 @@ import textwrap
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import nullcontext
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from accelerate.utils import DistributedType, broadcast_object_list, gather_object
+from accelerate.utils import DistributedType, broadcast_object_list, gather_object, set_seed
 from datasets import Dataset
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, TrainerCallback, is_trackio_available, is_wandb_available
@@ -42,11 +41,17 @@ from transformers.utils import is_peft_available, is_rich_available
 from ...extras.profiling import profiling_decorator
 from ...generation.vllm_generation import VLLMGeneration
 from ...import_utils import is_vllm_available
-from ...losses import FusedLinearJSDLoss
 from ...models import prepare_deepspeed
-from ...models.utils import _ForwardRedirection, unwrap_model_for_generation
+from ...models.utils import unwrap_model_for_generation
 from ...trainer.base_trainer import _BaseTrainer
-from ...trainer.utils import RepeatSampler, create_model_from_path, disable_dropout_in_model, pad, split_tensor_dict
+from ...trainer.utils import (
+    RepeatSampler,
+    create_model_from_path,
+    disable_dropout_in_model,
+    pad,
+    redact_secrets,
+    split_tensor_dict,
+)
 from .iw_opd_config import IWOPDConfig
 
 
@@ -165,7 +170,8 @@ def build_teacher_request_inputs(
 
     if input_ids.shape != attention_mask.shape:
         raise ValueError(
-            f"input_ids and attention_mask must have the same shape, got {input_ids.shape} and {attention_mask.shape}."
+            f"`input_ids` and `attention_mask` must have the same shape, got {input_ids.shape} and "
+            f"{attention_mask.shape}."
         )
 
     input_ids_cpu = input_ids.detach().cpu()
@@ -175,9 +181,9 @@ def build_teacher_request_inputs(
         prompt_lengths = prompt_attention_mask.detach().cpu().sum(dim=1).to(torch.long)
     else:
         if labels is None:
-            raise ValueError("labels are required when prompt_attention_mask is not provided.")
+            raise ValueError("`labels` are required when `prompt_attention_mask` is not provided.")
         if labels.shape != input_ids.shape:
-            raise ValueError(f"labels must match input_ids shape, got {labels.shape} and {input_ids.shape}.")
+            raise ValueError(f"`labels` must match `input_ids` shape, got {labels.shape} and {input_ids.shape}.")
         full_lengths = attention_mask_cpu.sum(dim=1).to(torch.long)
         completion_lengths = (labels.detach().cpu() != -100).sum(dim=1).to(torch.long)
         prompt_lengths = full_lengths - completion_lengths
@@ -367,7 +373,6 @@ class IWOPDTrainer(_BaseTrainer):
     - On-policy / off-policy mixing via `lmbda` (buffered across gradient accumulation)
     - Local teacher model or external teacher via vLLM server
     - Student on-policy generation via vLLM or model.generate()
-    - Liger kernel for memory-efficient fused JSD loss
     """
 
     _tag_names = ["trl", "iw-opd"]
@@ -402,12 +407,15 @@ class IWOPDTrainer(_BaseTrainer):
         callbacks: list[TrainerCallback] | None = None,
         optimizers: tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR] = (None, None),
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-        peft_config: Optional["PeftConfig"] = None,
+        peft_config: "PeftConfig | None" = None,
     ):
         if args is None:
             args = IWOPDConfig(output_dir="tmp_iw_opd")
 
         # ── Student model loading ──
+        # PEFT initializes the adapter weights randomly, so set_seed must be done before creating the model to ensure
+        # reproducibility.
+        set_seed(args.seed)
         model_init_kwargs = args.model_init_kwargs or {}
         if isinstance(model_init_kwargs, str):
             import json
@@ -440,7 +448,7 @@ class IWOPDTrainer(_BaseTrainer):
                 processing_class.pad_token = processing_class.eos_token
             # The model must agree with the tokenizer on the pad token from construction, so mirror it onto the model
             # configs.
-            model.config.pad_token_id = processing_class.pad_token_id
+            model.config.get_text_config().pad_token_id = processing_class.pad_token_id
             model.generation_config.pad_token_id = processing_class.pad_token_id
 
         # ── PEFT ──
@@ -452,7 +460,7 @@ class IWOPDTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             # ZeRO-3 + PEFT for non-quantized models:
@@ -481,20 +489,6 @@ class IWOPDTrainer(_BaseTrainer):
                 max_prompt_length=args.max_prompt_length,
             )
 
-        # ── Liger fused JSD loss ──
-        self.use_liger_loss = False
-        if args.use_liger_kernel:
-            self.liger_loss = FusedLinearJSDLoss(
-                beta=args.beta,
-                ignore_index=-100,
-                temperature=args.temperature,
-                compiled=False,
-                weight_hard_loss=0.0,
-                weight_soft_loss=1.0,
-            )
-            self.use_liger_loss = True
-            self._forward_redirection = _ForwardRedirection()
-
         # ── Teacher model setup ──
         self.teacher_client = None
         self.use_teacher_server = args.use_teacher_server
@@ -508,7 +502,7 @@ class IWOPDTrainer(_BaseTrainer):
         elif teacher_model is not None:
             if args.teacher_model_init_kwargs is not None and not isinstance(teacher_model, str):
                 raise ValueError(
-                    "You passed teacher_model_init_kwargs to the config, but your teacher_model is already "
+                    "You passed `teacher_model_init_kwargs` to the config, but your `teacher_model` is already "
                     "instantiated."
                 )
 
@@ -519,7 +513,7 @@ class IWOPDTrainer(_BaseTrainer):
             )
             if teacher_model_name_or_path is None:
                 raise ValueError(
-                    "IWOPDTrainer requires a local teacher model with `config._name_or_path` set so its "
+                    "`IWOPDTrainer` requires a local teacher model with `config._name_or_path` set so its "
                     "tokenizer can be validated against the student tokenizer."
                 )
 
@@ -542,7 +536,7 @@ class IWOPDTrainer(_BaseTrainer):
                     "IWOPDTrainer's built-in local-teacher loss assumes the student and teacher share the "
                     "same tokenizer. The loaded local teacher tokenizer does not match the student tokenizer, so "
                     "the teacher weights will be left unchanged for subclass overrides. Direct use of the base "
-                    "IWOPDTrainer with this local teacher remains unsupported.",
+                    "`IWOPDTrainer` with this local teacher remains unsupported.",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -649,7 +643,7 @@ class IWOPDTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and use_vllm is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -854,8 +848,8 @@ class IWOPDTrainer(_BaseTrainer):
                     prompts, completions = self._buffered_text_logs[i]
                     on_policy_prompts.extend(prompts)
                     on_policy_completions.extend(completions)
-            self._textual_logs["prompt"].extend(gather_object(on_policy_prompts))
-            self._textual_logs["completion"].extend(gather_object(on_policy_completions))
+            self._textual_logs["prompt"].extend(gather_object(redact_secrets(on_policy_prompts)))
+            self._textual_logs["completion"].extend(gather_object(redact_secrets(on_policy_completions)))
 
     @profiling_decorator
     def _generate_student_completions(self, slices: list[dict[str, torch.Tensor | Any]], on_policy_indices: list[int]):
@@ -891,9 +885,10 @@ class IWOPDTrainer(_BaseTrainer):
 
         # Generate completions — pass token IDs directly, no text decoding
         prompt_ids_list = [p.tolist() for p in local_prompts]
-        _, completion_ids, logprobs, logprob_token_ids = self.vllm_generation.generate(
+        _, completion_ids, logprobs, logprob_token_ids, _ = self.vllm_generation.generate(
             prompts=prompt_ids_list, images=None, num_generations=self.num_generations
         )
+        self.vllm_generation.sleep()
 
         # Process completions into the buffer
         self._store_completions_in_buffer(
@@ -903,7 +898,10 @@ class IWOPDTrainer(_BaseTrainer):
     def _generate_with_model(self, slices: list[dict[str, torch.Tensor | Any]], on_policy_indices: list[int]):
         """Fallback generation using model.generate() (no vLLM)."""
         with unwrap_model_for_generation(
-            self.model, self.accelerator, generation_kwargs=self.generation_kwargs
+            self.model,
+            self.accelerator,
+            generation_kwargs=self.generation_kwargs,
+            gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
         ) as unwrapped_model:
             for slice_idx in on_policy_indices:
                 slice_inputs = slices[slice_idx]
@@ -1110,7 +1108,7 @@ class IWOPDTrainer(_BaseTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -1367,7 +1365,7 @@ class IWOPDTrainer(_BaseTrainer):
                 ).logits
         elif self.use_teacher_server:
             raise NotImplementedError(
-                "Fetching full teacher logits with use_teacher_server=True is not supported. "
+                "Fetching full teacher logits with `use_teacher_server=True` is not supported. "
                 "Server-backed distillation only supports per-token logprobs via "
                 "`_get_teacher_token_logprobs_from_server`."
             )
@@ -1413,7 +1411,7 @@ class IWOPDTrainer(_BaseTrainer):
         device = input_ids.device
         labels = inputs.get("labels")
         if labels is None:
-            raise ValueError("labels are required to align teacher-server logprobs with the student loss tensors.")
+            raise ValueError("`labels` are required to align teacher-server logprobs with the student loss tensors.")
 
         # The student loss slices tensors in padded-sequence coordinates starting at `aligned_prompt_length`.
         # Place each teacher completion into that same coordinate system by locating the first non-masked completion
@@ -1512,7 +1510,7 @@ class IWOPDTrainer(_BaseTrainer):
         actual_teacher_lps = torch.where(pad_mask_2d, 0.0, actual_teacher_lps)
 
         # Server path only supports "sampled" mode — config validation enforces this, but we guard
-        # explicitly so future relaxations of the config check don't silently change behaviour.
+        # explicitly so future relaxations of the config check don't silently change behavior.
         reverse_token_ids = self._get_reverse_kl_top_1_tokens(student_log_probs, completion_tokens)
         # The server path normalizes locally (batchmean), not by num_items_in_batch: teacher logprobs may not cover
         # every student completion token (the loss is summed over the trimmed teacher window), so the global token
@@ -1573,10 +1571,6 @@ class IWOPDTrainer(_BaseTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         self._raise_if_local_teacher_tokenizer_mismatch()
-
-        if self.use_liger_loss:
-            loss = self._compute_liger_loss(model, inputs, num_items_in_batch=num_items_in_batch)
-            return (loss, None) if return_outputs else loss
 
         # Student forward pass
         student_outputs = model(
@@ -1678,99 +1672,6 @@ class IWOPDTrainer(_BaseTrainer):
 
         return (loss, student_outputs) if return_outputs else loss
 
-    def _liger_student_forward(self, student, inputs):
-        """Decoder-only forward used by the Liger JSD path (skips lm_head to save memory)."""
-        if hasattr(student, "get_decoder") and student.get_decoder() is not None:
-            decoder = student.get_decoder()
-        else:
-            decoder = getattr(student, getattr(student, "base_model_prefix", "model"), student)
-        return decoder(
-            input_ids=inputs["input_ids"],
-            attention_mask=inputs["attention_mask"],
-            use_cache=False,
-        )
-
-    def _compute_liger_loss(self, model, inputs, num_items_in_batch=None):
-        """Memory-efficient JSD using Liger kernel (operates on hidden states, not full logits)."""
-        # Route through the DDP/FSDP wrapper via _forward_redirection so that
-        # DDP.forward() is called and prepare_for_backward() fires correctly.
-        unwrapped_student = self.accelerator.unwrap_model(model)
-        student_outputs = self._forward_redirection(
-            model, unwrapped_student, self._liger_student_forward, unwrapped_student, inputs
-        )
-
-        self.teacher_model.eval()
-        unwrapped_teacher = self.accelerator.unwrap_model(self.teacher_model)
-        if hasattr(unwrapped_teacher, "get_decoder") and unwrapped_teacher.get_decoder() is not None:
-            base_teacher = unwrapped_teacher.get_decoder()
-        else:
-            base_teacher = getattr(
-                unwrapped_teacher, getattr(unwrapped_teacher, "base_model_prefix", "model"), unwrapped_teacher
-            )
-        with torch.no_grad():
-            teacher_outputs = base_teacher(
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs["attention_mask"],
-                use_cache=False,
-            )
-
-        student_hidden = student_outputs.last_hidden_state[:, :-1]
-        teacher_hidden = teacher_outputs.last_hidden_state[:, :-1]
-        del student_outputs, teacher_outputs
-
-        student_hidden = student_hidden.reshape(-1, student_hidden.shape[-1])
-        teacher_hidden = teacher_hidden.reshape(-1, teacher_hidden.shape[-1])
-
-        labels_mask = inputs["labels"] != -100
-        masked_input_ids = torch.where(labels_mask, inputs["input_ids"], torch.full_like(inputs["input_ids"], -100))
-        true_labels = masked_input_ids[:, 1:].reshape(-1)
-
-        student_head = unwrapped_student.get_output_embeddings()
-        teacher_head = unwrapped_teacher.get_output_embeddings()
-
-        loss = self.liger_loss(
-            student_input=student_hidden,
-            student_weight=student_head.weight,
-            teacher_input=teacher_hidden,
-            teacher_weight=teacher_head.weight,
-            true_labels=true_labels,
-            student_bias=getattr(student_head, "bias", None),
-            teacher_bias=getattr(teacher_head, "bias", None),
-        )
-
-        # The Liger JSD loss normalizes by the local number of valid tokens. Under gradient accumulation we want
-        # the global normalization, so rescale by `num_valid_local / num_items_in_batch`.
-        if num_items_in_batch is not None:
-            num_valid_local = (true_labels != -100).sum().clamp_min(1)
-            if isinstance(num_items_in_batch, torch.Tensor):
-                num_items_in_batch = num_items_in_batch.to(loss.device)
-            loss = loss * num_valid_local / num_items_in_batch
-
-        del student_hidden, teacher_hidden, true_labels
-        return loss
-
-    def _get_liger_zero3_lm_head_gather_ctx(self, model: nn.Module):
-        """Context manager for gathering lm_head parameters under Liger + ZeRO-3."""
-        if not self.use_liger_loss:
-            return nullcontext()
-
-        deepspeed_plugin = self.accelerator.state.deepspeed_plugin
-        if deepspeed_plugin is None or deepspeed_plugin.zero_stage != 3:
-            return nullcontext()
-
-        import deepspeed
-
-        unwrapped_student = self.accelerator.unwrap_model(model)
-        unwrapped_teacher = self.accelerator.unwrap_model(self.teacher_model)
-        student_head = unwrapped_student.get_output_embeddings()
-        teacher_head = unwrapped_teacher.get_output_embeddings()
-        params = [student_head.weight, teacher_head.weight]
-        if student_head.bias is not None:
-            params.append(student_head.bias)
-        if teacher_head.bias is not None:
-            params.append(teacher_head.bias)
-        return deepspeed.zero.GatheredParameters(params, modifier_rank=None)
-
     # ──────────────────────────────────────────────────────────────────────
     #  Training step & Logging
     # ──────────────────────────────────────────────────────────────────────
@@ -1782,8 +1683,7 @@ class IWOPDTrainer(_BaseTrainer):
         """Training step with on/off-policy loss tracking and completion stats."""
         buffer_steps = self.args.gradient_accumulation_steps
 
-        with self._get_liger_zero3_lm_head_gather_ctx(model):
-            loss = super().training_step(model, inputs, num_items_in_batch)
+        loss = super().training_step(model, inputs, num_items_in_batch)
 
         slice_idx = (self._buffer_step - 1) % buffer_steps
 
@@ -1836,7 +1736,7 @@ class IWOPDTrainer(_BaseTrainer):
                     self._on_policy_step_equiv,
                     self._off_policy_step_equiv,
                 ],
-                dtype=torch.float64,
+                dtype=torch.float32,
                 device=device,
             )
 

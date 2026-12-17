@@ -15,15 +15,12 @@
 import functools
 import signal
 import warnings
-from abc import abstractmethod
 from collections.abc import Callable
 
 import psutil
 import pytest
 import torch
-import torch.nn as nn
-from packaging.version import Version
-from transformers import is_bitsandbytes_available, is_comet_available, is_sklearn_available, is_wandb_available
+from transformers import is_bitsandbytes_available, is_comet_available, is_wandb_available
 from transformers.testing_utils import backend_device_count, torch_device
 from transformers.utils import (
     is_kernels_available,
@@ -32,40 +29,135 @@ from transformers.utils import (
     is_torch_available,
     is_torch_bf16_gpu_available,
     is_torch_xla_available,
+    is_triton_available,
     is_vision_available,
 )
 
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
 from trl.import_utils import (
-    is_harbor_available,
     is_jmespath_available,
-    is_joblib_available,
-    is_liger_kernel_available,
     is_math_verify_available,
     is_mergekit_available,
     is_openreward_available,
+    is_requests_available,
     is_vllm_available,
 )
 
 
-if is_peft_available():
-    import peft
+# ============================================================================
+# Tiny Model Revisions
+# ============================================================================
+# Tiny models are test fixtures: each one the tests load is pinned to a commit sha of its Hub repo, so that every TRL
+# commit, PR and release keeps testing against the files it was written for, whatever is later pushed to the Hub.
+#
+# To update a tiny model:
+# 1. Open a PR on its Hub repo (`--create-pr` in `scripts/generate_tiny_models`)
+# 2. In a TRL PR, temporarily set the model's entry to the Hub PR ref (e.g., "refs/pr/5") to run CI against it
+# 3. Once CI is green, merge the Hub PR
+# 4. Replace the PR ref with the commit sha that the merge created on the Hub `main`, then merge the TRL PR
+#
+# A new tiny model is pushed directly to the Hub `main`: add its entry with that commit sha.
+# ============================================================================
+
+MODEL_REVISIONS = {
+    "trl-internal-testing/small-Qwen2ForCausalLM-2.5": "b830994d3efdb531d8e2fda07d568895260700c9",
+    "trl-internal-testing/small-Qwen3ForCausalLM": "fffedda96f7480b1feea394e5d32d6b0f999be18",
+    "trl-internal-testing/tiny-BartModel": "3f66ee1917d23448af442a82b22601b65ef13957",
+    "trl-internal-testing/tiny-BeamForCausalLM": "81bd596f7b53bc5d843d1218a4521119aae05d51",
+    "trl-internal-testing/tiny-Cohere2ForCausalLM": "5ab7c17080fbe53a8f86417804dd1db29ee3e111",
+    "trl-internal-testing/tiny-CohereForCausalLM": "83a435edaadff74a1bbb4499f1b96c9c5725d43b",
+    "trl-internal-testing/tiny-DeepseekV3ForCausalLM": "2fb366d060ad5cea8917909f28ec1219ccb1ad2d",
+    "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528": "569162254a4c32144b6ad2adfc0e81cc943cbec9",
+    "trl-internal-testing/tiny-DiffusionGemmaForBlockDiffusion": "95af0b2bf27db2637cd62d086e27db3cc85c94ae",
+    "trl-internal-testing/tiny-FalconMambaForCausalLM": "32e6aa438302dfac0af01c357d268d631c3467ab",
+    "trl-internal-testing/tiny-GPT2LMHeadModel": "ce0e1654a5f88d887cae3899ed6a73a2e452a8ce",
+    "trl-internal-testing/tiny-GPTNeoXForCausalLM": "76f5e9019accfedbdc35b70518218ca2dac0909b",
+    "trl-internal-testing/tiny-GPTNeoXForSequenceClassification": "24554e9fc0c179af69687fbb447a75598f2ee448",
+    "trl-internal-testing/tiny-Gemma2ForCausalLM": "5b25f835b5ed059c0c282e79f7227f4a929ab235",
+    "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "82a229b52bdddb50c4d1d79d723e48579a9b79f7",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "0dc1746b7f9f623b748e735ed5a4302eb4baf346",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "dc158b424cdfd51c8ac42fef90e81cf47cd47b7d",
+    "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "e6819c4484603f2eaa6922e16c051f2b4fceea25",
+    "trl-internal-testing/tiny-GemmaForCausalLM": "08058fb469384b006af92d452849b0371f593a9a",
+    "trl-internal-testing/tiny-Glm4MoeForCausalLM": "9c73ba05132e99afd6e5bc13468e1f72c10c7c1a",
+    "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "9339c1e41517bf775383d28e286be70bcaef8334",
+    "trl-internal-testing/tiny-GlmMoeDsaForCausalLM": "63e79bf555786c95017516674a6a8f9a49c02ad5",
+    "trl-internal-testing/tiny-GptOssForCausalLM": "cb95c03d6ab62791e09ef922fc28856d18b45909",
+    "trl-internal-testing/tiny-GraniteMoeForCausalLM": "76b45c5376916fcc17bdeb598df3337cd14a4f5e",
+    "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM": "20f5f5324121827dbddfb64e22b1f0b3a424cfa5",
+    "trl-internal-testing/tiny-Idefics2ForConditionalGeneration": "05488b3ae9bb1815d8bc16019d3a60f5387e3f54",
+    "trl-internal-testing/tiny-Idefics3ForConditionalGeneration": "ae70d0c8b17b38347e1f7d15d064efc077048781",
+    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "03440e4f995792e355ee918423da6e1714fa12e5",
+    "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "5e761216759d5d040c09f458d5f077b9aaa5ac78",
+    "trl-internal-testing/tiny-InklingForConditionalGeneration": "0e2558582d4c6c8538d178db0c2df065ac5a9ac5",
+    "trl-internal-testing/tiny-InternVLForConditionalGeneration": "99c02d42d51fd4f83e12f19850a126627d473109",
+    "trl-internal-testing/tiny-LagunaForCausalLM": "5dfdec6ad858de57297e5b94aa0b4a4b225fb155",
+    "trl-internal-testing/tiny-Lfm2ForCausalLM": "a8b729ddf80657a21272c71d36a7edc2be1bf6b4",
+    "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5": "1e9ac722a12cea565443504973060b960a328c37",
+    "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5": "af6b0e20385279de1530104e215a3a2f5155d182",
+    "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5": "8fc8355b6992a35fdfdfde474e12023469624292",
+    "trl-internal-testing/tiny-LlamaForCausalLM-3": "fed7bca1617c3a3835860260e81aa387e7afe07d",
+    "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "c234f265b635252535f848a9609c50852614ac84",
+    "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "ca56c655e3da5ec96243a4b470faf767a3085783",
+    "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5": "c021fcddfafe13c9cab5cf7ce806f677156e9ffe",
+    "trl-internal-testing/tiny-LlamaForSequenceClassification-3.2": "769052e57a412de8772065109aeb4d646985f5e6",
+    "trl-internal-testing/tiny-LlavaForConditionalGeneration": "3738203c7cc82fe21eea97903905eda2c6263dba",
+    "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "34b0eb03416a48ccfa394261b109c845e6fee0f1",
+    "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7": "c2207f4e1f533d2756cc65b2bc7f7a2d9e720ae5",
+    "trl-internal-testing/tiny-Mistral3ForConditionalGeneration": "c8a2133eb87de190e95d4c06fe3073773965a001",
+    "trl-internal-testing/tiny-MistralForCausalLM-0.1": "d9e019faaeff83b77b8e047562a22325082a2a18",
+    "trl-internal-testing/tiny-MistralForCausalLM-0.2": "49f9e51102f6800add4544c2a6b62f3ed895dd5b",
+    "trl-internal-testing/tiny-MistralForCausalLM-0.3": "c13a38062672b0798abee01297a2f0e99a93c63d",
+    "trl-internal-testing/tiny-MistralForCausalLM-Nemo": "90e0a3dc588c918776bc855aeea06fc6539c2269",
+    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "9a878a791b40e08c176aeaaa7c4ee2d9cc19d77b",
+    "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration": "958ddba2004e280612427cb79c8f06b8b427b705",
+    "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "c9e83e8784d89e7e7f66f78e15adf10e3a93fdbb",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning": "0fd0a2356bc9530b41fb96f4981b52c6a2ac95fd",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-nano": "fd6746d3f4f5c3950d43c6c4adc909d5fd5dd483",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-super": "3099eedcee3794932297381fb276d8639aa2cf26",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-ultra": "6056386efc9b68589b7a3a5b5174f7275250a6f5",
+    "trl-internal-testing/tiny-OPTForCausalLM": "b62ab91d8bf79cfb278e9461352b33761596a307",
+    "trl-internal-testing/tiny-Olmo3ForCausalLM": "cb9b96ec80fe91efa16b1603292957296526745b",
+    "trl-internal-testing/tiny-PeftModel": "0b1efa692a53354c185750da2477f2ec616e1409",
+    "trl-internal-testing/tiny-PeftModel-2": "04c82ed36f7936065b195bce1a26ae5aa04a81d6",
+    "trl-internal-testing/tiny-Phi3ForCausalLM-3": "e82e6bc7a65dc695e68b5c80fc92df026948b290",
+    "trl-internal-testing/tiny-Phi3ForCausalLM-3.5": "52f76be6ee990d030045d3eba2e84cd355e02f11",
+    "trl-internal-testing/tiny-PhimoeForCausalLM": "0cef461bfb86d74930dc206ffe11f97d4bb8671a",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM": "dd5ab240989845a18dc176c6116b02bd74c19a5a",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5": "edca82771e1fad8f0b7ce110ffe770c682043fec",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill": "8b7f1eaa6e327610d36ea8f8a677e26f3e3c2e4d",
+    "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5": "58b5b1655194e908b2af57189fccd4254b894f20",
+    "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration": "c94ec1814fcc56a99924bf44690f924fdcb6d934",
+    "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration": "a2ae4f40e2b25c3b89a204dc3ed798b4ebc20318",
+    "trl-internal-testing/tiny-Qwen3ForCausalLM": "92ee0a3c801d3ffbec16626c3b9f5fe60e778253",
+    "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507": "a7138d16d33439cd402a801d072bd5ee63a9d8cb",
+    "trl-internal-testing/tiny-Qwen3ForSequenceClassification": "c892ea6c5849514ac3115d6e0df369279994e759",
+    "trl-internal-testing/tiny-Qwen3MoeForCausalLM": "c3314bf03b67c8e547516e9c5fda87c08a88d480",
+    "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder": "41ed00c633513d258fb895034e1b8b32c002b101",
+    "trl-internal-testing/tiny-Qwen3MoeForCausalLM-ResponseTemplate": "7437f810e325cc75beb536af291e99fa2dea5489",
+    "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "cf43fb018811873615cdc72180554037caf861dc",
+    "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration": "de6ab9a29f6abaf816cf177b647ca89793c4aa98",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": "52295e61bfae772c5db32892715bef185a953db1",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "cea8b0bc1c755a5c7761acbb0d4b4ca820216643",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": "20cf58a2b8a86f2e27d13d7d7db797b259f20dc4",
+    "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "258c6174e4f85abfbbc6a81b54466d8a1b15cd5c",
+    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": "158f7b462396e4e241e33fbc16f32ea47c253fe3",
+    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration": "0e09f18e51e451dfd5d54f9669139c0920614e17",
+    "trl-internal-testing/tiny-RemoteForCausalLM": "e857b87273d2b5db9c3ee15a0229d715a2e307ce",
+    "trl-internal-testing/tiny-SmolLM3ForCausalLM": "a93d8be3babaeb72402f6c9551689d1f9c2eb2ee",
+    "trl-internal-testing/tiny-SmolVLMForConditionalGeneration": "df69fd5879c0ebef28b4da09f215fb81a71825e6",
+    "trl-internal-testing/tiny-T5ForConditionalGeneration": "1e80b8121ed01c2d3fc14fd85c7f70edcc4e925d",
+}
 
 
 require_bitsandbytes = pytest.mark.skipif(not is_bitsandbytes_available(), reason="test requires bitsandbytes")
 require_comet = pytest.mark.skipif(not is_comet_available(), reason="test requires comet_ml")
-require_harbor = pytest.mark.skipif(not is_harbor_available(), reason="test requires harbor")
 require_kernels = pytest.mark.skipif(not is_kernels_available(), reason="test requires kernels")
-require_liger_kernel = pytest.mark.skipif(not is_liger_kernel_available(), reason="test requires liger-kernel")
 require_math_latex = pytest.mark.skipif(not is_math_verify_available(), reason="test requires math_verify")
 require_mergekit = pytest.mark.skipif(not is_mergekit_available(), reason="test requires mergekit")
 require_openreward = pytest.mark.skipif(not is_openreward_available(), reason="test requires openreward")
 require_peft = pytest.mark.skipif(not is_peft_available(), reason="test requires peft")
-# `LoraConfig.target_parameters` was added in peft 0.17.0; on older versions the field doesn't exist at all.
-require_peft_target_parameters = pytest.mark.skipif(
-    not is_peft_available() or Version(peft.__version__) < Version("0.17.0"),
-    reason="test requires peft>=0.17.0 for `LoraConfig.target_parameters`",
-)
+require_requests = pytest.mark.skipif(not is_requests_available(), reason="test requires requests")
 # Response parsing needs jmespath only on transformers < 5.13, which ships the legacy `response_schema` parser; the
 # new-style `response_template` parser doesn't use it. See `_SUPPORTS_RESPONSE_TEMPLATE`.
 require_response_parsing = pytest.mark.skipif(
@@ -73,29 +165,29 @@ require_response_parsing = pytest.mark.skipif(
     reason="test requires jmespath for response parsing on transformers below 5.13.0",
 )
 require_rich = pytest.mark.skipif(not is_rich_available(), reason="test requires rich")
-require_sklearn = pytest.mark.skipif(
-    not (is_sklearn_available() and is_joblib_available()), reason="test requires sklearn"
-)
 require_torch_accelerator = pytest.mark.skipif(
     torch_device is None or torch_device == "cpu", reason="test requires accelerator"
 )
 require_torch_multi_accelerator = pytest.mark.skipif(
     not is_torch_available() or backend_device_count(torch_device) <= 1, reason="test requires multiple accelerators"
 )
+require_triton = pytest.mark.skipif(not is_triton_available(), reason="test requires triton")
 require_vision = pytest.mark.skipif(not is_vision_available(), reason="test requires vision")
 require_vllm = pytest.mark.skipif(not is_vllm_available(), reason="test requires vllm")
 require_wandb = pytest.mark.skipif(not is_wandb_available(), reason="test requires wandb")
 require_no_wandb = pytest.mark.skipif(is_wandb_available(), reason="test requires no wandb")
+_cudnn_sdpa = (
+    torch.version.cuda is not None and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10)
+)
+require_cudnn_sdpa = pytest.mark.skipif(
+    not _cudnn_sdpa, reason="test requires an NVIDIA GPU of compute capability 9.x or 10.x, where SDPA uses cuDNN"
+)
+require_no_cudnn_sdpa = pytest.mark.skipif(
+    _cudnn_sdpa, reason="test requires no NVIDIA GPU of compute capability 9.x or 10.x, where SDPA uses cuDNN"
+)
 require_3_accelerators = pytest.mark.skipif(
     not (getattr(torch, torch_device, torch.cuda).device_count() >= 3),
     reason=f"test requires at least 3 {torch_device}s",
-)
-# `Trainer` wraps the model in `nn.DataParallel` whenever more than one accelerator is visible and no distributed
-# launcher is used. TRL trainers don't support it: they rewire `forward` on a single module instance, which
-# `DataParallel` breaks by replicating the module and scattering the inputs across devices.
-xfail_data_parallel = pytest.mark.xfail(
-    is_torch_available() and backend_device_count(torch_device) > 1,
-    reason="TRL trainers do not support nn.DataParallel (https://github.com/huggingface/trl/issues/6836)",
 )
 
 
@@ -117,7 +209,7 @@ def is_bf16_supported() -> bool:
     """Whether the current device has hardware bf16 support for `bf16=True` training.
 
     `is_torch_bf16_gpu_available` already covers CUDA (Ampere or newer), XPU, HPU, NPU, etc., and XLA devices are added
-    via `is_torch_xla_available`. On a CPU or a pre-Ampere GPU (e.g. T4), `bf16=True` raises "Your setup doesn't
+    via `is_torch_xla_available`. On a CPU or a pre-Ampere GPU (e.g., T4), `bf16=True` raises "Your setup doesn't
     support bf16/gpu", so tests should pass `bf16=is_bf16_supported()` instead of a hard-coded `True`.
 
     `transformers`' `TrainingArguments` validation also accepts `bf16=True` when `use_cpu=True` (CPU training is an
@@ -174,396 +266,3 @@ def kill_process(process):
         process.kill()
     except psutil.NoSuchProcess:
         pass
-
-
-def assert_verbose_allclose(tensor1, tensor2, rtol=1e-05, atol=1e-08, max_print=5, extra_info=""):
-    """
-    Assert that two tensors are element-wise equal within a tolerance, providing detailed information about mismatches.
-
-    Parameters:
-    tensor1 (torch.Tensor): First tensor to compare.
-    tensor2 (torch.Tensor): Second tensor to compare.
-    rtol (float): Relative tolerance.
-    atol (float): Absolute tolerance.
-    max_print (int): Maximum number of mismatched elements to print.
-    extra_info (str): Extra information to show at the start of the error message.
-
-    Raises:
-    AssertionError: If the tensors are not all close within the given tolerance.
-    """
-    # Check if the shapes of the tensors match
-    if tensor1.shape != tensor2.shape:
-        raise AssertionError("Input tensors must have the same shape.")
-
-    # Calculate the difference between the tensors
-    diff = torch.abs(tensor1 - tensor2)
-
-    # Determine the tolerance
-    tolerance = atol + rtol * torch.abs(tensor2)
-
-    # Find tolerance mismatched elements
-    tol_mismatched = diff > tolerance
-
-    # Find nan mismatched elements
-    nan_mismatched = torch.logical_xor(torch.isnan(tensor1), torch.isnan(tensor2))
-
-    # Find +inf mismatched elements
-    posinf_mismatched = torch.logical_xor(torch.isposinf(tensor1), torch.isposinf(tensor2))
-    # Find -inf mismatched elements
-    neginf_mismatched = torch.logical_xor(torch.isneginf(tensor1), torch.isneginf(tensor2))
-
-    # Find all mismatched elements
-    mismatched = torch.logical_or(
-        torch.logical_or(tol_mismatched, nan_mismatched),
-        torch.logical_or(posinf_mismatched, neginf_mismatched),
-    )
-
-    mismatched_indices = torch.nonzero(mismatched)
-
-    # Count the number of mismatched elements
-    num_mismatched = mismatched.sum().item()
-
-    # Check if all elements are close
-    all_close = num_mismatched == 0
-
-    # Raise AssertionError with detailed information if there are mismatches
-    if not all_close and num_mismatched >= 1:
-        mismatch_details = [f"Number of mismatched elements: {num_mismatched}"]
-        print_count = min(max_print, num_mismatched)
-        for index in mismatched_indices[:print_count]:
-            i = tuple(index.tolist())
-            mismatch_details.append(f"Mismatch at index {i}: tensor1[{i}] = {tensor1[i]}, tensor2[{i}] = {tensor2[i]}")
-        if num_mismatched > max_print:
-            mismatch_details.append(f"... and {num_mismatched - max_print} more mismatched elements.")
-
-        raise AssertionError(extra_info + "\n".join(mismatch_details))
-
-
-class HFAlignmentLoss:
-    def __init__(
-        self,
-        alpha: float = 1.0,
-        beta: float = 0.1,
-        ignore_index: int = -100,
-        use_ref_model: bool = False,
-        unpaired: bool = False,
-        compute_nll_loss: bool = True,
-        **kwargs,
-    ):
-        self.alpha = alpha
-        self.beta = beta
-        self.ignore_index = ignore_index
-        self.use_ref_model = use_ref_model
-        self.unpaired = unpaired
-        self.compute_nll_loss = compute_nll_loss
-
-    @abstractmethod
-    def alignment_loss(self):
-        pass
-
-    def get_batch_logps(
-        self,
-        logits: torch.FloatTensor,
-        labels: torch.LongTensor,
-        average_log_prob: bool = False,
-    ) -> torch.FloatTensor:
-        """Compute the log probabilities of the given labels under the given logits.
-
-        Args:
-            logits: Logits of the model (unnormalized). Shape: (batch_size, sequence_length, vocab_size)
-            labels: Labels for which to compute the log probabilities. Label tokens with a value of ignore_index are
-                ignored. Shape: (batch_size, sequence_length)
-            average_log_prob: If True, return the average log probability per (non-masked) token. Otherwise, return
-                the sum of the log probabilities of the (non-masked) tokens.
-            is_encoder_decoder: Whether the model is an encoder-decoder model.
-        Returns:
-            A tensor of shape (batch_size,) containing the average/sum log probabilities of the given labels under the
-            given logits.
-        """
-        if logits.shape[:-1] != labels.shape:
-            raise ValueError("Logits (batch and sequence length dim) and labels must have the same shape.")
-
-        loss_mask = labels != self.ignore_index
-
-        # dummy token; we'll ignore the losses on these tokens later
-        labels = torch.where(labels == self.ignore_index, 0, labels)
-
-        per_token_logps = torch.gather(logits.log_softmax(-1), dim=2, index=labels.unsqueeze(2)).squeeze(2)
-
-        if average_log_prob:
-            return (per_token_logps * loss_mask).sum(-1) / loss_mask.sum(-1)
-        else:
-            return (per_token_logps * loss_mask).sum(-1)
-
-    def get_ref_logps(
-        self,
-        ref_input: torch.FloatTensor,
-        ref_weight: torch.FloatTensor,
-        target: torch.LongTensor,
-        ref_bias: torch.FloatTensor,
-        average_log_prob: bool = True,
-        preference_labels: torch.Tensor = None,
-    ):
-        """Compute the log probabilities of the given labels under the given reference model."""
-
-        with torch.no_grad():
-            ref_logits = ref_input @ ref_weight.t()
-            if ref_bias is not None:
-                ref_logits = ref_logits + ref_bias
-            ref_all_logps = self.get_batch_logps(ref_logits, target, average_log_prob=average_log_prob)
-
-            if self.unpaired and preference_labels is not None:
-                # Split based on preference labels
-                return (
-                    ref_all_logps[preference_labels],
-                    ref_all_logps[~preference_labels],
-                )
-            else:
-                # Original paired behavior - split in half
-                return (
-                    ref_all_logps[: ref_input.shape[0] // 2],
-                    ref_all_logps[ref_input.shape[0] // 2 :],
-                )
-
-    def concatenated_forward(
-        self,
-        _input: torch.FloatTensor,
-        weight: torch.FloatTensor,
-        target: torch.LongTensor,
-        bias: torch.FloatTensor | None = None,
-        average_log_prob: bool = True,
-        preference_labels: torch.Tensor = None,
-        nll_target: torch.LongTensor | None = None,
-    ) -> tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]:
-        """Run the given model on the given batch of inputs, concatenating the chosen and rejected inputs together.
-
-        We do this to avoid doing two forward passes, because it's faster for FSDP.
-        """
-        len_chosen = _input.shape[0] // 2
-
-        outputs = _input @ weight.t()
-        if bias is not None:
-            outputs = outputs + bias
-        all_logits = outputs.float()
-
-        def cross_entropy_loss(logits, labels):
-            # Flatten the tokens
-            loss_fct = nn.CrossEntropyLoss(ignore_index=self.ignore_index)
-            logits = logits.view(-1, logits.shape[-1])
-            labels = labels.view(-1)
-            # Enable model parallelism
-            labels = labels.to(logits.device)
-            loss = loss_fct(logits, labels)
-            return loss
-
-        labels = nll_target if nll_target is not None else target
-        chosen_nll_loss = torch.tensor(0.0, device=all_logits.device)
-        if self.compute_nll_loss:
-            chosen_nll_loss = cross_entropy_loss(all_logits[:len_chosen], labels[:len_chosen])
-
-        all_logps = self.get_batch_logps(
-            all_logits,
-            target,
-            average_log_prob=average_log_prob,
-        )
-
-        if self.unpaired and preference_labels is not None:
-            # Split based on labels tensor
-            chosen_logps = all_logps[preference_labels]
-            rejected_logps = all_logps[~preference_labels]
-            chosen_logits = all_logits[preference_labels]
-            rejected_logits = all_logits[~preference_labels]
-        else:
-            # Original paired behavior - split in half
-            len_chosen = _input.shape[0] // 2
-            chosen_logps = all_logps[:len_chosen]
-            rejected_logps = all_logps[len_chosen:]
-            chosen_logits = all_logits[:len_chosen]
-            rejected_logits = all_logits[len_chosen:]
-
-        return (
-            chosen_logps,
-            rejected_logps,
-            chosen_logits,
-            rejected_logits,
-            chosen_nll_loss,
-        )
-
-    def get_batch_loss_metrics(
-        self,
-        weight: torch.FloatTensor,
-        _input: torch.FloatTensor,
-        target: torch.LongTensor,
-        bias: torch.FloatTensor = None,
-        ref_input: torch.FloatTensor = None,
-        ref_weight: torch.FloatTensor = None,
-        ref_bias: torch.FloatTensor = None,
-        average_log_prob: bool = True,
-        preference_labels: torch.Tensor = None,
-        nll_target: torch.LongTensor = None,
-        **loss_kwargs,
-    ):
-        """Compute the loss metrics for the given batch of inputs for train or test."""
-        forward_output = self.concatenated_forward(
-            _input, weight, target, bias, average_log_prob, preference_labels, nll_target
-        )
-        (
-            policy_chosen_logps,
-            policy_rejected_logps,
-            policy_chosen_logits,
-            policy_rejected_logits,
-            policy_nll_loss,
-        ) = forward_output[:5]
-
-        if self.use_ref_model:
-            ref_chosen_logps, ref_rejected_logps = self.get_ref_logps(
-                ref_input,
-                ref_weight,
-                target,
-                ref_bias,
-                average_log_prob,
-                preference_labels,
-            )
-            loss_kwargs["ref_chosen_logps"] = ref_chosen_logps
-            loss_kwargs["ref_rejected_logps"] = ref_rejected_logps
-        alignment_loss_outputs = self.alignment_loss(policy_chosen_logps, policy_rejected_logps, **loss_kwargs)
-        if isinstance(alignment_loss_outputs, tuple):
-            losses, *aggregated_aux_outputs = alignment_loss_outputs
-        else:
-            losses, aggregated_aux_outputs = alignment_loss_outputs, []
-
-        loss = policy_nll_loss * self.alpha + losses.mean()
-
-        if not self.unpaired:
-            return_vars = (
-                policy_chosen_logps,
-                policy_rejected_logps,
-                policy_chosen_logits.detach().mean(),
-                policy_rejected_logits.detach().mean(),
-                policy_nll_loss,
-            )
-            return loss, (*return_vars, *aggregated_aux_outputs)
-        else:
-            return_vars = (
-                policy_chosen_logps.detach().sum(),
-                policy_rejected_logps.detach().sum(),
-                policy_chosen_logits.detach().sum(),
-                policy_rejected_logits.detach().sum(),
-            )
-            return loss, (*return_vars, *aggregated_aux_outputs)
-
-
-class HFDistillationLoss:
-    def __init__(
-        self,
-        weight_hard_loss: float = 0.5,
-        weight_soft_loss: float = 0.5,
-        ignore_index: int = -100,
-        temperature: float = 1,
-    ):
-        self.weight_hard_loss = weight_hard_loss
-        self.weight_soft_loss = weight_soft_loss
-        self.ignore_index = ignore_index
-        self.temperature = temperature
-
-    @abstractmethod
-    def distillation_loss(self, student_logits, teacher_logits, **loss_kwargs):
-        """Abstract method for computing distillation loss."""
-        pass
-
-    def concatenated_forward(
-        self,
-        student_input: torch.FloatTensor,
-        student_weight: torch.FloatTensor,
-        teacher_input: torch.FloatTensor,
-        teacher_weight: torch.FloatTensor,
-        target: torch.LongTensor,
-        student_bias: torch.FloatTensor = None,
-        teacher_bias: torch.FloatTensor = None,
-    ) -> tuple[
-        torch.FloatTensor,
-        torch.FloatTensor,
-        torch.FloatTensor,
-        torch.FloatTensor,
-        torch.FloatTensor,
-    ]:
-        """Compute forward pass for both student and teacher models."""
-
-        student_batch_seq_len_size, student_hidden_size = student_input.shape
-        student_input_reshaped = student_input.view(-1, student_hidden_size)
-        teacher_batch_seq_len_size, teacher_hidden_size = teacher_input.shape
-        teacher_input_reshaped = teacher_input.view(-1, teacher_hidden_size)
-
-        student_outputs = student_input_reshaped @ student_weight.t()
-        if student_bias is not None:
-            student_outputs = student_outputs + student_bias
-
-        with torch.no_grad():
-            teacher_outputs = teacher_input_reshaped @ teacher_weight.t()
-            if teacher_bias is not None:
-                teacher_outputs = teacher_outputs + teacher_bias
-
-        student_logits = student_outputs.view(student_batch_seq_len_size, -1).float()
-        teacher_logits = teacher_outputs.view(teacher_batch_seq_len_size, -1).float()
-
-        if torch.all(target == self.ignore_index):
-            return torch.tensor(0.0)
-
-        def cross_entropy_loss(logits, labels):
-            # Flatten the tokens
-            loss_fct = nn.CrossEntropyLoss(ignore_index=self.ignore_index)
-            logits = logits.view(-1, logits.shape[-1])
-            labels = labels.view(-1)
-            # Enable model parallelism
-            labels = labels.to(logits.device)
-            loss = loss_fct(logits, labels)
-            return loss
-
-        labels = target
-        ce_loss = cross_entropy_loss(
-            student_logits.view(-1, student_logits.shape[-1]),
-            labels.view(-1),
-        )
-
-        return (
-            student_logits,
-            teacher_logits,
-            ce_loss,
-        )
-
-    def get_batch_loss_metrics(
-        self,
-        student_input: torch.FloatTensor,
-        student_weight: torch.FloatTensor,
-        teacher_input: torch.FloatTensor,
-        teacher_weight: torch.FloatTensor,
-        target: torch.LongTensor,
-        student_bias: torch.FloatTensor = None,
-        teacher_bias: torch.FloatTensor = None,
-        **loss_kwargs,
-    ):
-        """Compute the distillation loss metrics for the given batch."""
-        forward_output = self.concatenated_forward(
-            student_input,
-            student_weight,
-            teacher_input,
-            teacher_weight,
-            target,
-            student_bias,
-            teacher_bias,
-        )
-        (
-            student_logits,
-            teacher_logits,
-            hard_loss,
-        ) = forward_output
-
-        student_logits /= self.temperature
-        teacher_logits /= self.temperature
-
-        soft_loss = self.distillation_loss(
-            student_logits, teacher_logits, target=target, ignore_index=self.ignore_index, **loss_kwargs
-        )
-        # full loss
-        loss = self.weight_hard_loss * hard_loss + self.weight_soft_loss * soft_loss
-        return loss
