@@ -981,9 +981,17 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_train_sampler` and `_prepare_inputs`.
         self._buffered_inputs = None
 
-        # Ensure each process receives a unique seed so different processes generate different completions when
-        # generating with transformers. We could skip it if we use vLLM, but it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+
+        # Ensure each data-parallel group receives a unique seed so different groups generate different completions
+        # when generating with transformers, while the ranks of a tensor parallel group share one so they sample the same
+        # completions. We could skip it if we use vLLM, but it's safer to set it in all cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         # Generation config
         generation_kwargs = {
@@ -1115,7 +1123,8 @@ class DistillationTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=1,
-                batch_size=generation_batch_size,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=generation_batch_size // self._tp_size,
                 repeat_count=self.args.gradient_accumulation_steps,
             )
         return self._get_dataloader(
@@ -1142,7 +1151,8 @@ class DistillationTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=1,
-            batch_size=generation_batch_size,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=generation_batch_size // self._tp_size,
             repeat_count=self.args.gradient_accumulation_steps,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
