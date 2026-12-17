@@ -245,10 +245,12 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         finally:
             # Unblock other sessions before joining their threads, including on capture errors.
             stop_event.set()
-            await close_task
-            await asyncio.to_thread(self._session_pool.shutdown, wait=True)
-            for manager in self._session_managers:
-                await asyncio.to_thread(manager.shutdown)
+            try:
+                await close_task
+            finally:
+                await asyncio.to_thread(self._session_pool.shutdown, wait=True)
+                for manager in self._session_managers:
+                    await asyncio.to_thread(manager.shutdown)
 
     def _start_session_processes(self) -> None:
         # The rollout process is a daemon, and a daemon can't start processes
