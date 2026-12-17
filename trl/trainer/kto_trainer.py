@@ -796,7 +796,7 @@ class KTOTrainer(_BaseTrainer):
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during KTO training. Disabling falls
         # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
-        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
@@ -809,7 +809,9 @@ class KTOTrainer(_BaseTrainer):
                 (peft_config is None and not is_adapter_zero_initialized(model))
                 or (
                     isinstance(peft_config, LoraConfig)
-                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
                 )
             )
         ):
