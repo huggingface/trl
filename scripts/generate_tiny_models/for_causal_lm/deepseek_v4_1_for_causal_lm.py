@@ -24,7 +24,6 @@ from transformers import (
     DeepseekV41ForCausalLM,
     DeepseekV41TextConfig,
     DeepseekV41VisionConfig,
-    FineGrainedFP8Config,
 )
 
 from .._common import (
@@ -62,7 +61,7 @@ text_config = DeepseekV41TextConfig(
     head_dim=64,
     qk_rope_head_dim=8,
     q_lora_rank=32,
-    o_lora_rank=16,
+    o_lora_rank=32,  # one FP8 block of 32 rows per output group
     o_groups=2,
     n_routed_experts=4,
     n_shared_experts=1,
@@ -157,10 +156,7 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     print_config_diff(MODEL_ID, model)
     config.save_pretrained(tmp_dir)
     save_file(state_dict, os.path.join(tmp_dir, "model.safetensors"), metadata={"format": "pt"})
-    # Dequantized, as TRL loads it: the FP8 kernel fails on single-block weights (huggingface/kernels-community#1426)
-    model = DeepseekV41ForCausalLM.from_pretrained(
-        tmp_dir, device_map="cuda", quantization_config=FineGrainedFP8Config(dequantize=True)
-    )
+    model = DeepseekV41ForCausalLM.from_pretrained(tmp_dir, device_map="cuda")
     model.set_ngram_token_map(tokenizer)
     smoke_test(model, tokenizer)
     push_dir_to_hub(tmp_dir, model, tokenizer, None, "tiny")
