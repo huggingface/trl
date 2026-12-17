@@ -254,7 +254,7 @@ Patched LFM2-24B-A2B template, earlier revision. Same diff as `lfm2_training.jin
 
 ### `lfm2_2_5_v3_training.jinja`
 
-Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged.
+Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged. Also used for `lfm2_2_5_v5.jinja`, which the Hub repos ship since they adopted this template.
 
 ### `llama3_training.jinja`
 

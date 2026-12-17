@@ -68,6 +68,7 @@ from trl.chat_template_utils import (
     lfm2_2_5_chat_template,
     lfm2_2_5_v2_chat_template,
     lfm2_2_5_v4_chat_template,
+    lfm2_2_5_v5_chat_template,
     lfm2_2_5_vl_v2_chat_template,
     lfm2_chat_template,
     lfm2_v2_chat_template,
@@ -484,6 +485,13 @@ class TestAddResponseSchema:
         assert parse_response(tokenizer, response, prefix=prefix.input_ids) == messages[-1]
 
     @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(None, id="lfm2.5-moe"),
+            pytest.param(lfm2_2_5_v5_chat_template, id="lfm2.5-v5"),
+        ],
+    )
+    @pytest.mark.parametrize(
         "completion, expected",
         [
             pytest.param("</think>12<|im_end|>", {"role": "assistant", "content": "12"}, id="content"),
@@ -515,11 +523,13 @@ class TestAddResponseSchema:
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
     )
-    def test_add_response_schema_lfm2_5_think_prefill(self, completion, expected):
-        # The LFM2.5 v3 generation prompt ends with `<think>`, so the model's output starts inside the reasoning block,
-        # and closes it right away when it skips reasoning. Rendered history turns have no such prefill, so the
+    def test_add_response_schema_lfm2_5_think_prefill(self, chat_template, completion, expected):
+        # The later LFM2.5 generation prompts end with `<think>`, so the model's output starts inside the reasoning
+        # block, and closes it right away when it skips reasoning. Rendered history turns have no such prefill, so the
         # completion can't be sliced off a rendered conversation.
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5")
+        if chat_template is not None:  # later Hub revision
+            tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
         messages = [{"role": "user", "content": "What is 3*4?"}]
         prefix = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True)
@@ -2286,6 +2296,14 @@ _GEMMA4_EMPTY_THOUGHT = (
         pytest.param(
             "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
             id="lfm2.5-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5", lfm2_2_5_v5_chat_template),
+            id="lfm2.5-v5",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
                 reason="LFM2-MoE requires transformers>=5.0.0",
