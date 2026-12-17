@@ -211,6 +211,26 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_EP_OUTPUT_DIR": self.tmp_dir},
         )
 
+    @pytest.mark.parametrize("test_file", ["test_grpo_trainer.py", "test_rloo_trainer.py"])
+    def test_train_tensor_parallel(self, test_file):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                f"tests/{test_file}",
+                "-k",
+                "test_train_tensor_parallel_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_TP_OUTPUT_DIR": self.tmp_dir},
+        )
+
     @pytest.mark.parametrize(
         "config",
         [

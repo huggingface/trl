@@ -269,7 +269,7 @@ class ServerDistillationTrainer(DistillationTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if completion_mask is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -483,7 +483,7 @@ class ServerDistillationTrainer(DistillationTrainer):
         actual_teacher_lps = torch.where(pad_mask_2d, 0.0, actual_teacher_lps)
 
         # Server path only supports "sampled" mode — config validation enforces this, but we guard
-        # explicitly so future relaxations of the config check don't silently change behaviour.
+        # explicitly so future relaxations of the config check don't silently change behavior.
         reverse_token_ids = self._get_reverse_kl_top_1_tokens(student_log_probs, completion_tokens)
         # The server path normalizes locally (batchmean), not by num_items_in_batch: teacher logprobs may not cover
         # every student completion token (the loss is summed over the trimmed teacher window), so the global token

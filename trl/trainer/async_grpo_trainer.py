@@ -76,6 +76,7 @@ from transformers import (
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
 from transformers.utils import is_peft_available
@@ -262,7 +263,7 @@ class TreeRow:
                 - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
                   per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
                 - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
-                  sample that shares it, so there are more loss terms than labelled positions.
+                  sample that shares it, so there are more loss terms than labeled positions.
                 - `old_log_probs` (`M`), `advantages` (`M`): generator log-probability and advantage of each target.
                 - `segment_id` (`M`): index of the sample each target came from.
         """
@@ -402,21 +403,25 @@ def tree_attention(
     key,
     value,
     attention_mask,
-    tree_kv_index,
-    tree_cu_seqlens_q,
-    tree_cu_seqlens_k,
-    tree_max_seqlen_q,
-    tree_max_seqlen_k,
+    tree_kv_index=None,
+    tree_cu_seqlens_q=None,
+    tree_cu_seqlens_k=None,
+    tree_max_seqlen_q=None,
+    tree_max_seqlen_k=None,
     scaling=None,
     sliding_window=None,
     softcap=None,
     indices=None,
+    position_bias=None,
     **kwargs,
 ):
     """
     Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
     with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
-    the keys each query selected along its path as `indices`, and attend to them alone.
+    the keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias and
+    sinks (Inkling 2) pass the bias as `position_bias`, and run through FlexAttention. Attention that doesn't run over
+    the tokens, like Inkling 2's block attention residuals across each token's own layer outputs, gets no tree and runs
+    through SDPA.
 
     A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
     bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
@@ -429,6 +434,22 @@ def tree_attention(
         a2   ■   ■   ■   ■   ■
     ```
     """
+    if tree_kv_index is None:
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if position_bias is not None:
+        from ..kernels.tree_flex_attention import tree_flex_attention
+
+        return tree_flex_attention(
+            module,
+            query,
+            key,
+            value,
+            scaling,
+            position_bias,
+            kwargs["sinks"],
+            sliding_window,
+            kwargs["tree_paths"],
+        )
     dtype = get_target_dtype(query, module) or query.dtype
     if indices is not None:
         from ..kernels.sparse_attention import sparse_attention
@@ -471,20 +492,27 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. The
-    functions of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree
-    version, otherwise they run unchanged.
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method.
+    `"hybrid"` layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and
+    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The functions
+    of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version,
+    otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
             Model to patch.
         layer_type (`str`):
-            The layer type to patch: `"linear_attention"`, `"conv"` or `"indexed_attention"`.
+            The layer type to patch: `"linear_attention"`, `"conv"`, `"indexed_attention"` or `"hybrid"`.
 
     Returns:
         `bool`: whether the modeling module of the model's decoder has all the functions of a family of its layer type.
     """
-    from ..kernels.tree_gated_delta_rule import tree_causal_conv1d, tree_chunk_gated_delta_rule
+    from ..kernels.tree_flex_attention import tree_relative_distance
+    from ..kernels.tree_gated_delta_rule import (
+        tree_causal_conv1d,
+        tree_chunk_gated_delta_rule,
+        tree_dynamic_causal_conv1d,
+    )
     from ..kernels.tree_indexed_attention import (
         tree_prepare_compression_groups,
         tree_select_compression_indices,
@@ -506,6 +534,11 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
     }
+    hybrid = {
+        "causal_conv1d_fn": tree_causal_conv1d,
+        "dynamic_causal_conv1d_fn": tree_dynamic_causal_conv1d,
+        "get_relative_distance": tree_relative_distance,
+    }
     modeling = sys.modules[type(model.get_decoder()).forward.__module__]
     names = vars(modeling)
     if layer_type == "conv" and all(name in names for name in short_conv):
@@ -520,6 +553,12 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
         if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
             return False
+    elif layer_type == "hybrid" and all(name in names for name in hybrid):
+        text_config = model.config.get_text_config()
+        relative_distance = functools.partial(
+            tree_relative_distance, rel_extent=text_config.rel_extent, sliding_window=text_config.sliding_window_size
+        )
+        tree_ops = {**hybrid, "get_relative_distance": relative_distance}
     else:
         return False
     if (modeling, layer_type) in _PATCHED:
@@ -818,7 +857,7 @@ class RolloutSample:
     enqueued_at: float | None = None
 
 
-# Env vars the child must drop so accelerate's `PartialState()` initialises in
+# Env vars the child must drop so accelerate's `PartialState()` initializes in
 # single-process mode instead of trying to join the parent's process group.
 _CHILD_ENV_TO_STRIP = (
     "RANK",
@@ -1036,7 +1075,7 @@ class AsyncRolloutLoop:
                 self._environment_pool[name] = [instance]
                 self.tools += [method for method in methods if method not in self.tools]
             # Each environment that owns its reward via `get_reward` becomes an extra reward source, named after the env
-            # class (its per-rollout value is scored inline in `_generate_loop` and summed in `_score_group`). One
+            # class (its per-rollout value is scored in each rollout task and summed in `_score_group`). One
             # column per such class: mixing an env that owns its reward with one that does not is safe.
             for env_type in self._env_reward_types:
                 self.reward_func_names.append(env_type.__name__)
@@ -1243,7 +1282,7 @@ class AsyncRolloutLoop:
         """Size the KV cap from the vLLM server's load, polled from `/metrics`.
 
         Cut the cap by 30% when the server's KV cache usage passes 0.8, once the pool has drained below the previous
-        cut. Nothing is cancelled; admissions stop until enough rollouts finish. Grow it by 25% while usage stays under
+        cut. Nothing is canceled; admissions stop until enough rollouts finish. Grow it by 25% while usage stays under
         0.6 with nothing queued, once per turnover of the pool. Preemptions are reported, not acted on: a weight sync
         resets the server's caches, which preempts every running request.
         """
@@ -1295,6 +1334,29 @@ class AsyncRolloutLoop:
             )
             preemptions_seen = preemptions
 
+    async def _generate_and_score_environment(
+        self, prompt: Messages, tools: list[Callable], group_id: int, environment: object
+    ) -> tuple[Rollout, tuple[type, float] | None]:
+        rollout = await self.generate_one(prompt, tools, group_id=group_id)
+        env_reward = None
+        # Score while this rollout's environment still holds its final state. The environment is returned to the pool
+        # by the generate loop, so it cannot be reset by another rollout during the await. Keep the `(env class,
+        # reward)` record to let `_score_group` place it in the matching column; `None` stays aligned with the other
+        # per-rollout lists when the environment owns no reward.
+        if self._env_reward_types:
+            env_type = type(environment)
+            if env_type in self._env_reward_types:
+                get_reward = environment.get_reward
+                t0 = time.monotonic()
+                if inspect.iscoroutinefunction(get_reward):
+                    reward = await get_reward()
+                else:
+                    reward = await asyncio.get_running_loop().run_in_executor(self._tool_pool, get_reward)
+                self._rates["env/reward_s"][0] += time.monotonic() - t0
+                self._rates["env/reward_s"][1] += 1
+                env_reward = (env_type, reward)
+        return rollout, env_reward
+
     async def _generate_loop(self, stop_event: asyncio.Event) -> None:
         pending_groups: dict[int, RolloutGroup] = {}
         pending_completed: dict[int, int] = {}
@@ -1329,7 +1391,7 @@ class AsyncRolloutLoop:
                         )
                     # Draw a reusable environment instance for this rollout (creating one only if the pool is
                     # exhausted); it is returned to the pool when the task completes. Reset it BEFORE building the
-                    # prompt and capture its initial observation (e.g. a task instruction), since an environment can
+                    # prompt and capture its initial observation (e.g., a task instruction), since an environment can
                     # hold the task in the observation rather than in the dataset prompt. Mirror GRPOTrainer: fold the
                     # observation into the last prompt message. reset() may be stochastic, so this is done per generation (each
                     # generation gets its own observation -> its own prompt and prompt_ids). `environment` is a control
@@ -1398,7 +1460,9 @@ class AsyncRolloutLoop:
                         )
                         pending_completed[group_id] = 0
 
-                    task = asyncio.create_task(self.generate_one(prompt, tools, group_id=group_id))
+                    task = asyncio.create_task(
+                        self._generate_and_score_environment(prompt, tools, group_id, environment)
+                    )
                     rollout_tasks[task] = (group_id, name, environment, prompt, time.monotonic())
                     self._rollouts_unqueued += 1
                     dispatched += 1
@@ -1431,7 +1495,7 @@ class AsyncRolloutLoop:
                         raise task.exception()
                     self._total_rollouts += 1
 
-                    rollout = task.result()
+                    rollout, env_reward = task.result()
                     sequences, drifts = await asyncio.to_thread(_chain_to_sequences, rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
@@ -1449,26 +1513,9 @@ class AsyncRolloutLoop:
                     group.tool_call_counts.append(rollout.tool_call_count)
                     group.tool_failure_counts.append(rollout.tool_failure_count)
                     group.rollout_rewards.append(rollout.reward)
-                    # The environment owns the reward: score it now, while this rollout's environment still holds its
-                    # final state and before returning it to the pool. `get_reward` may be async awaiting yields to
-                    # in-flight requests instead of halting them. The env is returned to the pool only after scoring, so
-                    # a concurrent rollout can't draw and reset it during the await. Record `(env class, reward)` so
-                    # `_score_group` can place it in the matching env's reward column; rollouts whose env owns no reward
-                    # record `None` (turned into NaN and ignored) to stay aligned with the group's other per-rollout lists.
-                    if self._env_reward_types:
-                        env_type = type(environment)
-                        if env_type in self._env_reward_types:
-                            get_reward = environment.get_reward
-                            t0 = time.monotonic()
-                            if inspect.iscoroutinefunction(get_reward):
-                                reward = await get_reward()
-                            else:
-                                reward = await loop.run_in_executor(self._tool_pool, get_reward)
-                            self._rates["env/reward_s"][0] += time.monotonic() - t0
-                            self._rates["env/reward_s"][1] += 1
-                            group.env_rewards.append((env_type, reward))
-                        else:
-                            group.env_rewards.append(None)
+                    # Reward grading ran concurrently with the other rollouts. Only now, after grading, can this
+                    # rollout's environment be reset and reused.
+                    group.env_rewards.append(env_reward)
                     if environment is not None:
                         self._environment_pool[name].append(environment)
                     self._total_completion_tokens += len(rollout.completion_ids)
@@ -2011,7 +2058,7 @@ class AsyncRolloutLoop:
         self._rates["reward"][0] += float(scored.sum())
         self._rates["reward"][1] += len(scored)
         # Each reward function's mean over the rollouts it scored, dropped groups included, like `reward`. A function
-        # that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no reward) adds nothing.
+        # that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no reward) adds nothing.
         for name, func_rewards in zip(self.reward_func_names, per_func_rewards, strict=True):
             func_scored = func_rewards[~np.isnan(func_rewards)]
             if len(func_scored):
@@ -2033,7 +2080,7 @@ class AsyncRolloutLoop:
                 self._rates["reward_zero_std_groups"][1] += 1
             return []
 
-        # A reward source that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no
+        # A reward source that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no
         # reward) is not logged, rather than logged as NaN.
         used_columns = ~np.all(np.isnan(per_func_rewards), axis=1)
 
@@ -2239,7 +2286,7 @@ class AsyncRolloutWorker:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert — skip cleanly.
         if self._process._popen is not None:
             self._process.join(timeout=15)
@@ -2310,6 +2357,16 @@ class StepIntervalCallback(TrainerCallback):
             self.fn()
 
 
+class _StepMetricsCallback(TrainerCallback):
+    """Flushes the step metrics at the end of every optimization step."""
+
+    def __init__(self, trainer: "AsyncGRPOTrainer"):
+        self._trainer = trainer
+
+    def on_step_end(self, _args, _state, _control, **_kwargs):
+        self._trainer._log_step_metrics()
+
+
 class _OptimizerTimeCallback(TrainerCallback):
     """Times the optimizer step, which `training_step` cannot see.
 
@@ -2378,7 +2435,7 @@ class _EpochStopCallback(TrainerCallback):
 def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[str], max_traces: int = 16) -> None:
     """Log rollout samples to trackio as inspectable traces (prompt + completion + reward/advantage per sample).
 
-    Call from rank 0 during training, where the HF trackio callback has already initialised the run; the traces then
+    Call from rank 0 during training, where the HF trackio callback has already initialized the run; the traces then
     show up under the run's Traces tab so rollouts can be read directly instead of grepping logs. No-op unless trackio
     is the active logging backend (installed and listed in `report_to`). Best-effort: a trackio hiccup must never break
     training.
@@ -2387,7 +2444,7 @@ def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[
         samples (`list[RolloutSample]`):
             Consumed rollout samples to log; the first `max_traces` are recorded.
         step (`int`):
-            Step value the traces are logged under (e.g. the policy version, so the UI groups by policy).
+            Step value the traces are logged under (e.g., the policy version, so the UI groups by policy).
         report_to (`list[str]`):
             The training args' `report_to`; logging happens only when it contains `"trackio"`.
         max_traces (`int`, *optional*, defaults to `16`):
@@ -2767,7 +2824,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -2799,7 +2856,7 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
         if is_peft and model.prefix in name:
             continue
         # When module to save, remove its prefix and discard the original module
-        # and the other adapters' copies (e.g. a "ref" adapter)
+        # and the other adapters' copies (e.g., a "ref" adapter)
         if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
             continue
         name = name.replace("modules_to_save.default.", "")
@@ -3144,7 +3201,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
 
     To customize which prompts are sampled, how a rollout is generated or how advantages are computed, subclass
@@ -3262,20 +3319,27 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "before it, these layers do not pass the forward's keyword arguments down to the module-level "
                 "function tree packing patches, so they would scan across samples."
             )
-        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.26.0"):
+        if "indexed_attention" in layer_types and Version(transformers.__version__) < Version("5.27.0"):
             raise ValueError(
-                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.26.0: "
-                "before it, Qwen4-Exp's indexer `forward` doesn't return the selected key positions tree packing "
-                "computes along each sample's path, so its selection would read across samples."
+                f"Tree packing of {type(model).__name__}'s indexed attention layers requires transformers>=5.27.0: "
+                "before it, these layers do not select their keys through the module-level functions tree packing "
+                "patches, so their selection would read across samples."
+            )
+        if layer_types == {"hybrid", "hybrid_sliding"} and Version(transformers.__version__) < Version("5.27.1"):
+            raise ValueError(
+                f"Tree packing of {type(model).__name__}'s hybrid layers requires transformers>=5.27.1: before it, "
+                "Inkling 2's short convolutions and relative bias don't run through the module-level functions tree "
+                "packing patches, so they would read across samples."
             )
         recurrent_types = layer_types - {"indexed_attention"}
         if layer_types == {"hybrid", "hybrid_sliding"}:
-            from ..kernels.tree_inkling2 import patch_tree_inkling2
-
-            if not patch_tree_inkling2(model):
+            if model.config.get_text_config().attention_dropout:
+                raise ValueError("Tree packing of Inkling 2 requires `attention_dropout=0`.")
+            if not patch_tree_ops(model, "hybrid"):
                 raise ValueError(
-                    f"{type(model).__name__}'s hybrid layers aren't Inkling 2's (with transformers>=5.24.0), the only "
-                    "hybrid layers tree packing routes along each sample's own path."
+                    f"{type(model).__name__}'s hybrid layers don't run through the functions tree packing patches "
+                    "(Inkling 2's `causal_conv1d_fn`, `dynamic_causal_conv1d_fn` and `get_relative_distance`), so "
+                    "they would read across samples."
                 )
         elif recurrent_types and not patch_tree_ops(model, *recurrent_types):
             raise ValueError(
@@ -3283,22 +3347,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "packing patches (transformers' gated DeltaNet, Mamba2 or short convolution), so they would scan "
                 "across samples."
             )
-        if "indexed_attention" in layer_types and Version(transformers.__version__) >= Version("5.27.0"):
-            if not patch_tree_ops(model, "indexed_attention"):
-                raise ValueError(
-                    f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
-                    "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
-                    "selection would read across samples."
-                )
-        elif "indexed_attention" in layer_types:
-            from ..kernels.tree_qwen4_exp import patch_tree_qwen4_exp
-
-            if not patch_tree_qwen4_exp(model):
-                raise ValueError(
-                    f"{type(model).__name__}'s indexed attention layers aren't Qwen4-Exp's or Qwen4-MoE's, the only "
-                    "indexed attention layers tree packing routes along each sample's own path before "
-                    "transformers 5.27.0."
-                )
+        if "indexed_attention" in layer_types and not patch_tree_ops(model, "indexed_attention"):
+            raise ValueError(
+                f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
+                "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
+                "selection would read across samples."
+            )
         modeling = sys.modules[type(model.get_decoder()).forward.__module__]
         if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
             # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
@@ -3365,7 +3419,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -3509,7 +3563,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -3698,7 +3752,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self.add_callback(_OptimizerTimeCallback(self))
         self.add_callback(_TrainBeginCallback(self))
         self.add_callback(StepIntervalCallback(self._sync_weight, self.args.weight_sync_steps))
-        self.add_callback(StepIntervalCallback(self._log_step_metrics, 1))
+        self.add_callback(_StepMetricsCallback(self))
         if self._epoch_stop_groups is not None:
             self.add_callback(_EpochStopCallback(self, self._epoch_stop_groups))
 
@@ -3809,6 +3863,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             support_ids=sampling_mask,
             score_ids=sampler_ids,
             fused_lm_head=True,
+            # A cache would prepend its states to the tree's convolutions
+            use_cache=False,
             **router_kwargs,
             **unpad_tree(inputs),
         )
@@ -3964,7 +4020,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def _log_step_metrics(self) -> None:
         """Flush one optimizer step's worth of accounting: the time budget, what the batch held, and throughput.
 
-        Called from `on_step_end`, i.e. after `optimizer.step()`, so `perf/optimizer_s` covers this step.
+        Called from `on_step_end`, i.e., after `optimizer.step()`, so `perf/optimizer_s` covers this step.
         """
         time_after = time.perf_counter()
         metrics = self._metrics["train"]
