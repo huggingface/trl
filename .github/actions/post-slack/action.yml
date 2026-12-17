@@ -45,7 +45,7 @@ runs:
         # See also: https://api.slack.com/methods/chat.postMessage#channels
         # No top-level `text`: Slack only hides it from the message body when the
         # blocks are top-level too, and here they sit in an attachment to get the
-        # coloured bar. The attachment `fallback` carries the notification summary.
+        # colored bar. The attachment `fallback` carries the notification summary.
         payload: |
           {
             "channel": "${{ inputs.slack_channel }}",
