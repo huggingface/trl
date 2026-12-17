@@ -30,7 +30,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -78,6 +78,7 @@ from trl.trainer.async_grpo_trainer import (
     _iter_vllm_named_params,
     _reduce_metric,
     _spawn_stop_watcher,
+    patch_tree_ops,
     round_lora_rank,
     save_lora_adapter,
     select_adapter_sync,
@@ -4713,6 +4714,51 @@ class TestTreeIndexedAttention(TrlTestCase):
             tail = path[len(path) - len(path) % group_size :]
             expected = sorted([p for j in best for p in members[j].tolist()] + tail)
             assert sorted(p for p in indices[0, token].tolist() if p >= 0) == expected
+
+    def test_selection_of_a_chunk_of_queries_matches_the_full_selection(self):
+        _, tree, token_paths = self._tree()
+        last, _ = tree["tree_paths"].groups(4)
+        scores = torch.randn(1, len(token_paths), len(last), generator=torch.Generator().manual_seed(0))
+
+        full = tree_select_compression_indices(None, scores, None, 8, 4, **tree)
+        chunks = torch.arange(len(token_paths)).split(3)
+        chunked = [
+            tree_select_compression_indices(None, scores[:, chunk], None, 8, 4, tree_queries=chunk, **tree)
+            for chunk in chunks
+        ]
+
+        assert len(chunks) > 1
+        assert torch.equal(torch.cat(chunked, dim=1), full)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.28.0"),
+        reason="The indexer selector layers were introduced in transformers-5.28.0",
+    )
+    @pytest.mark.parametrize("kernelized", [False, True])
+    def test_selector_layer_follows_the_tree_in_chunks(self, kernelized):
+        from transformers.models.qwen4_moe import modeling_qwen4_moe
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration"
+        )
+        assert patch_tree_ops(model, "indexed_attention")
+        selector = next(m for m in model.modules() if isinstance(m, modeling_qwen4_moe.Qwen4MoeTextIndexerSelector))
+        _, tree, token_paths = self._tree()
+        last, _ = tree["tree_paths"].groups(selector.compress_ratio)
+        generator = torch.Generator().manual_seed(0)
+        q = torch.randn(1, len(token_paths), 2, selector.index_head_dim, generator=generator)
+        k = torch.randn(1, len(last), selector.index_head_dim, generator=generator)
+        scores = torch.einsum("bqhd,bkd->bqhk", q, k).relu().sum(dim=-2)
+        expected = tree_select_compression_indices(
+            None, scores, None, selector.token_budget, selector.compress_ratio, **tree
+        )
+        if kernelized:  # as `kernelize` does: the kernel's forward on the layer, which ignores the tree
+            selector.forward = MethodType(lambda self, q, k, attention_mask, **kwargs: None, selector)
+
+        with patch("trl.kernels.tree_indexed_attention._SCORES_PER_CHUNK", 3 * q.shape[2] * k.shape[1]):
+            indices = selector(q, k, None, **tree)
+
+        assert torch.equal(indices, expected)
 
     @require_torch_accelerator
     @require_triton
