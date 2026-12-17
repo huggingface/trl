@@ -1594,6 +1594,7 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             # Silently drops both tool_calls and tool messages
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             # Olmo3 uses a bespoke function-calling schema (a `functions`/`function_calls` string on the
             # message plus an `environment` role) instead of the standard `tools`/`tool_calls`/`tool`
@@ -1880,6 +1881,7 @@ class TestGetChatTemplateEndOfTurnTokenId:
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", "<|eot_id|>", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", "<|eot_id|>", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", "<|eot_id|>", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", "</s>", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", "</s>", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", "</s>", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", "</s>", id="mistral0.3"),
