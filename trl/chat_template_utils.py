@@ -663,7 +663,7 @@ minicpm5_template = {
         },
         "tool_calls": {
             "open_pattern": r'<function name="(?P<name>[^"]+)">',
-            "close_pattern": r"</function>(?!(?:(?!<!\[CDATA\[).)*\]\]>)\s*",  # not inside CDATA
+            "close_pattern": r'</function>(?!(?:(?!"><!\[CDATA\[).)*\]\]></param>)\s*',  # not inside CDATA
             "repeats": True,
             "content": "xml-inline",
             "content_args": {

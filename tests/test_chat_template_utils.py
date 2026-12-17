@@ -786,6 +786,34 @@ class TestAddResponseSchema:
         response = rendered.input_ids[len(prefix.input_ids) :]
         assert parse_response(tokenizer, response, prefix=prefix.input_ids, tools=[multiply]) == assistant
 
+    @pytest.mark.parametrize(
+        "texts",
+        [
+            pytest.param(["x", "a[b[0]]>1"], id="end-marker-outside-cdata"),
+            pytest.param(["</function> <![CDATA[", "x"], id="start-marker-inside-cdata"),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_minicpm5_cdata_markers(self, texts):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5")
+        tokenizer = add_response_schema(tokenizer)
+        tool_calls = [
+            {"type": "function", "function": {"name": "write_file", "arguments": {"text": text}}} for text in texts
+        ]
+        messages = [
+            {"role": "user", "content": "Write the files."},
+            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+        ]
+        prefix = tokenizer.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False
+        )
+        rendered = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=True, enable_thinking=False)
+        response = rendered.input_ids[len(prefix.input_ids) :]
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids)["tool_calls"] == tool_calls
+
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
