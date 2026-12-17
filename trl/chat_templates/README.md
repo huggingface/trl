@@ -265,6 +265,10 @@ Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6
 
 Original Mistral 7B v0.3 chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.3` and `mistralai/Mixtral-8x22B-Instruct-v0.1`). Renders the `[INST] ... [/INST]` format, with the system message prepended to the user turn only when it is the last message (a conversation that ends with an assistant turn drops it), and `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` blocks for tool calling. It raises unless every tool call ID is a 9-character alphanumeric string, so `supports_tool_calling` reports that it does not support tool calling.
 
+### `mistral_nemo.jinja`
+
+Original Mistral Nemo chat template (as shipped by `mistralai/Mistral-Nemo-Instruct-2407`). Same as `mistral_7b_v0_3.jinja`, without the space after `[INST]`, `[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]` and before the assistant content, which is not trimmed. `supports_tool_calling` also reports that it does not support tool calling, for the same reason.
+
 ### `mistral_large_4.jinja`
 
 Original Mistral Large 4 chat template (as shipped by `mistralai/Mistral-Large-4-1T-A52B` before [6c0166e](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/commit/6c0166e17ab8a3d504ff1553804abec9fb0993dc)). Same format as `mistral_medium_3_5.jinja`, without the default system prompt, with `reasoning_effort` set to `low`, `medium` or `high` (defaults to `high`), and with `response_format` (JSON object or JSON schema) written into the `[MODEL_SETTINGS]` block.
@@ -703,6 +707,10 @@ Patched earlier Mistral template. Diff vs `mistral_v3.jinja`: wraps the assistan
 ### `mistral_7b_v0_3_training.jinja`
 
 Patched Mistral 7B v0.3 template. Diff vs `mistral_7b_v0_3.jinja`: wraps both assistant branches (the `[TOOL_CALLS] [...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `mistral_nemo_training.jinja`
+
+Patched Mistral Nemo template. Diff vs `mistral_nemo.jinja`: same change as `mistral_7b_v0_3_training.jinja`, wrapping both assistant branches (the `[TOOL_CALLS][...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_large_4_training.jinja`
 
