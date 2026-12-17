@@ -26,7 +26,13 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from transformers import PreTrainedModel, PreTrainedTokenizerBase, ProcessorMixin, is_bitsandbytes_available
+from transformers import (
+    AutoConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    ProcessorMixin,
+    is_bitsandbytes_available,
+)
 from transformers.utils import (
     is_peft_available,
     is_torch_mlu_available,
@@ -127,7 +133,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -214,7 +220,7 @@ class VLLMGeneration:
             - "transformers" will use the Transformers model implementation.
             - "terratorch" will use the TerraTorch model implementation.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
-            Trust remote code (e.g., from HuggingFace) when downloading the model and tokenizer.
+            Trust remote code (e.g., from Hugging Face) when downloading the model and tokenizer.
 
         > Parameters for generation:
 
@@ -416,6 +422,17 @@ class VLLMGeneration:
                     if isinstance(module, bnb.nn.Linear8bitLt):
                         raise ValueError("vLLM does not support in-flight 8-bit quantization.")
 
+            # vLLM builds the engine from the checkpoint, quantized if the checkpoint is, but the weight sync sends
+            # unquantized weights, which a quantized engine can't load
+            config = AutoConfig.from_pretrained(model.name_or_path, trust_remote_code=self.trust_remote_code)
+            quant_method = config.to_dict().get("quantization_config", {}).get("quant_method")
+            if quant_method is not None:
+                raise ValueError(
+                    f"`{model.name_or_path}` is quantized ({quant_method}), so vLLM would build a quantized engine "
+                    "from it, but the weight sync sends unquantized weights, which a quantized engine can't load. "
+                    "Train from an unquantized checkpoint of the model."
+                )
+
             # Build LLM initialization kwargs
             self.llm = LLM(
                 model=model.name_or_path,
@@ -497,7 +514,7 @@ class VLLMGeneration:
             if is_peft_model(module) and module.prefix in name:
                 continue
             # When module to save, remove its prefix and discard the original module
-            # and the other adapters' copies (e.g. a "ref" adapter)
+            # and the other adapters' copies (e.g., a "ref" adapter)
             if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
                 continue
             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
@@ -548,7 +565,7 @@ class VLLMGeneration:
                         if model.prefix in name:
                             continue
                         # When module to save, remove its prefix and discard the original module
-                        # and the other adapters' copies (e.g. a "ref" adapter)
+                        # and the other adapters' copies (e.g., a "ref" adapter)
                         if "original_module" in name or (
                             "modules_to_save." in name and "modules_to_save.default." not in name
                         ):
@@ -602,8 +619,12 @@ class VLLMGeneration:
                 for _ in self._iter_named_params():  # take part in the gather collectives
                     pass
         elif self.mode == "colocate":
-            for name, param in self._iter_named_params():
-                self.llm.llm_engine.model_executor.driver_worker.model_runner.model.load_weights([(name, param)])
+            # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing hook
+            # re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights` directly
+            # skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their checkpoint
+            # layout. See https://github.com/vllm-project/vllm/pull/57011
+            model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
+            model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
 
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
@@ -681,8 +702,7 @@ class VLLMGeneration:
         max_completion_length = self.max_completion_length
 
         # Sleep level 2 discards the weights, so waking up isn't enough: they must be re-pushed from the training
-        # model. vLLM's `reload_weights` can't be used here, as it reloads the initial checkpoint from disk rather
-        # than the current training weights. See https://github.com/vllm-project/vllm/issues/29341
+        # model
         if self.mode == "colocate" and self.enable_sleep_mode and self._llm_weights_sleeping:
             self.sync_weights()
 
@@ -819,7 +839,7 @@ class VLLMGeneration:
                 vllm_prompts = [{"prompt_token_ids": ids} for ids in all_prompts]
 
             # When PEFT is used, DDP gradient all-reduce only covers the small LoRA parameters, so
-            # NCCL operations complete very quickly. On non-NVLink hardware (e.g. A40/A100), vLLM's
+            # NCCL operations complete very quickly. On non-NVLink hardware (e.g., A40/A100), vLLM's
             # TP NCCL collective can race with NCCL's internal P2P/SHM channel cleanup from that
             # all-reduce, causing llm.generate() to hang. A barrier on the default process group
             # forces NCCL to fully drain before vLLM's TP communication starts. We pass device_ids
