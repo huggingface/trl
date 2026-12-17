@@ -323,7 +323,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                     trace = entries
                 except (ValueError, TypeError, KeyError) as exc:
                     # A session that exited non-zero already reported a failed rollout, whose capture may be
-                    # untrainable (e.g. fatal validation findings). Drop it like a transport failure; a malformed
+                    # untrainable (e.g., fatal validation findings). Drop it like a transport failure; a malformed
                     # capture from a successful rollout still stops the worker.
                     if exit_code != 0:
                         logger.warning("capture of failed rollout (exit code %s) rejected: %s", exit_code, exc)

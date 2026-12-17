@@ -312,7 +312,7 @@ def make_harness_trainer(tmp_path, vllm_server_url, factory, session_processes):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @pytest.mark.parametrize("session_processes", [pytest.param(0, id="threads"), pytest.param(2, id="processes")])
 def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, make_vllm_server, session_processes):
@@ -339,7 +339,7 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, make
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_harness_trainer_closes_sessions_in_session_processes_on_stop(tmp_path, make_vllm_server):
     server = make_vllm_server(VLLM_MODEL)

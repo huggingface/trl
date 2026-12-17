@@ -198,7 +198,7 @@ class CPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -260,7 +260,7 @@ class CPOTrainer(_BaseTrainer):
 
         if args.generate_during_eval and not (is_wandb_available() or is_comet_available()):
             raise ValueError(
-                "`generate_during_eval=True` requires Weights and Biases or Comet to be installed."
+                "`generate_during_eval=True` requires Weights & Biases or Comet to be installed."
                 " Please install `wandb` or `comet-ml` to resolve."
             )
 
