@@ -68,7 +68,7 @@ class WeightTransferClient:
         compute_dtype: str | None = None,
     ):
         if not is_vllm_available():
-            raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
+            raise ImportError("vLLM is required to use `WeightTransferClient`. Install it with: `pip install vllm`")
         self.vllm = vllm_client
         self.compute_dtype = compute_dtype
         self._weight_update_info = weight_update_info
@@ -134,7 +134,7 @@ class WeightTransferClient:
                 '`--weight-transfer-config \'{"backend":"nccl"}\'`, and that the trainer can reach it on the '
                 "port it advertises."
             ) from exc
-        logger.info("Initialised weight-transfer NCCL group with vLLM")
+        logger.info("Initialized weight-transfer NCCL group with vLLM")
 
     def send_weights(self, iterator) -> None:
         if self.model_update_group is None:
