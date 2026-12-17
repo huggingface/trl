@@ -130,10 +130,6 @@ class AsyncGRPOConfig(_BaseConfig):
             Maximum number of rollouts running at once. Each one holds an environment, may run synchronous tool calls,
             and keeps a connection to the vLLM server, so set it to what those resources can take. Below it, the number
             of rollouts in flight follows the vLLM server's KV-cache usage and `max_staleness`.
-        rollout_processes (`int`, *optional*, defaults to `1`):
-            Number of rollout processes. Each runs `max_concurrent_rollouts / rollout_processes` rollouts on every
-            `rollout_processes`-th prompt. One process's Python is capped at about one core, which bounds model calls
-            per second when rollouts do much Python work per call (agent harnesses, sandboxes).
         max_staleness (`int`, *optional*, defaults to `4`):
             Maximum number of weight update steps a rollout sample can lag behind the current model version before
             being dropped. Generation is held to it: a new group of rollouts starts only while the tokens queued and in
@@ -388,14 +384,6 @@ class AsyncGRPOConfig(_BaseConfig):
             "help": "Maximum number of rollouts running at once. Each one holds an environment, may run synchronous "
             "tool calls, and keeps a connection to the vLLM server, so set it to what those resources can take. Below "
             "it, the number of rollouts in flight follows the vLLM server's KV-cache usage and `max_staleness`."
-        },
-    )
-    rollout_processes: int = field(
-        default=1,
-        metadata={
-            "help": "Number of rollout processes. Each runs `max_concurrent_rollouts / rollout_processes` rollouts on "
-            "every `rollout_processes`-th prompt. One process's Python is capped at about one core, which bounds model "
-            "calls per second when rollouts do much Python work per call (agent harnesses, sandboxes)."
         },
     )
     max_staleness: int = field(

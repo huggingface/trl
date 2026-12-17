@@ -952,11 +952,8 @@ class AsyncRolloutLoop:
         dataset_start_index: int = 0,
         consumed_groups: list[int] | None = None,
         max_dropped_groups: int | None = None,
-        rollout_process_index: int = 0,
     ):
         self.config = config
-        # This process takes every `rollout_processes`-th prompt; group ids stay positions in the shared prompt order
-        self._process_index = rollout_process_index
         self._max_dropped_groups = max_dropped_groups
         self._dropped_in_a_row = 0
         self.model_name = model_name
@@ -1239,9 +1236,7 @@ class AsyncRolloutLoop:
             return
         kv_tokens = sum(map(int, kv_matches))
         max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
-        # The rollout processes share the server's cache
-        kv_slots = kv_tokens // max_model_len // self.config.rollout_processes
-        self._kv_cap = max(1, min(self.config.max_concurrent_rollouts, kv_slots))
+        self._kv_cap = max(1, min(self.config.max_concurrent_rollouts, kv_tokens // max_model_len))
 
     async def _control_loop(self, stop_event: asyncio.Event) -> None:
         """Size the KV cap from the vLLM server's load, polled from `/metrics`.
@@ -1707,9 +1702,7 @@ class AsyncRolloutLoop:
                 self._row_index, self._epoch = 0, self._epoch + 1
                 accepted_in_epoch = False
                 row = next(self._dataset_iter)
-            if group_id % self.config.rollout_processes != self._process_index:
-                pass  # another rollout process's prompt
-            elif group_id in self._consumed_groups:
+            if group_id in self._consumed_groups:
                 accepted_in_epoch = True
                 yield group_id, self._row_index, None
             elif self.filter_prompt(self._row_index, row, self._epoch):
@@ -2112,7 +2105,7 @@ class AsyncRolloutLoop:
 
 
 class AsyncRolloutWorker:
-    """Parent-side controller: spawns `config.rollout_processes` child processes running `AsyncRolloutLoop`.
+    """Parent-side controller: spawns a child process running `AsyncRolloutLoop`.
 
     The trainer holds this object on rank 0. The child does the actual rollout work; this class only manages lifecycle
     (start/stop) and exposes the shared `mp.Queue` (`rollout_buffer`) and `mp.Value` (`model_version`) the trainer
@@ -2141,10 +2134,9 @@ class AsyncRolloutWorker:
         self._model_version_value = ctx.Value("i", 0)
         self.token_allowance = ctx.Value("q", 2**62)
         self._stop_event_mp = ctx.Event()
-        n = config.rollout_processes
-        self._child_ready_events = [ctx.Event() for _ in range(n)]
-        # Liveness state shared with each child. Wall-clock seconds because monotonic() is per-process.
-        self._heartbeat_values = [ctx.Value("d", 0.0) for _ in range(n)]
+        self._child_ready_event = ctx.Event()
+        # Liveness state shared with the child. Wall-clock seconds because monotonic() is per-process.
+        self._heartbeat_value = ctx.Value("d", 0.0)
         self._failed_event = ctx.Event()
         self._exception_info_queue = ctx.Queue(maxsize=1)
         # Metrics the child measures, drained by the trainer in `log()`. Bounded and dropped-on-full in the child, so a
@@ -2156,7 +2148,7 @@ class AsyncRolloutWorker:
         self._loop_kwargs = loop_kwargs
         self._loop_cls = loop_cls
         self._child_ready_timeout = child_ready_timeout
-        self._processes: list[mp.Process] = []
+        self._process: mp.Process | None = None
 
     @property
     def model_version(self) -> int:
@@ -2172,12 +2164,11 @@ class AsyncRolloutWorker:
         self.model_version = model_version
 
     def start(self) -> None:
-        if self._processes:
-            logger.warning("`AsyncRolloutWorker.start()` called but child processes are already running; ignoring.")
+        if self._process is not None:
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
-        for heartbeat in self._heartbeat_values:
-            heartbeat.value = time.time()
+        self._heartbeat_value.value = time.time()
         try:
             pickle.dumps(self._loop_kwargs)
         except (pickle.PicklingError, AttributeError, TypeError) as e:
@@ -2189,55 +2180,45 @@ class AsyncRolloutWorker:
                 "instance instead (tools are registered under their `__name__`, so they must be module-level "
                 "functions)."
             ) from e
-        config = self._loop_kwargs["config"]
-        n = config.rollout_processes
-        # Each child runs its share of the rollouts on every n-th prompt
-        child_config = copy.copy(config)
-        child_config.max_concurrent_rollouts = max(1, config.max_concurrent_rollouts // n)
-        for index in range(n):
-            process = self._mp_ctx.Process(
-                target=_child_main,
-                args=(
-                    self._loop_cls,
-                    {**self._loop_kwargs, "config": child_config, "rollout_process_index": index},
-                    self.rollout_buffer,
-                    self._model_version_value,
-                    self.token_allowance,
-                    self._stop_event_mp,
-                    self._child_ready_events[index],
-                    self._heartbeat_values[index],
-                    self._failed_event,
-                    self._exception_info_queue,
-                    self.metrics_queue,
-                ),
-                name=f"grpo-rollout-worker-child-{index}",
-                daemon=True,
-            )
-            process.start()
-            self._processes.append(process)
+        self._process = self._mp_ctx.Process(
+            target=_child_main,
+            args=(
+                self._loop_cls,
+                self._loop_kwargs,
+                self.rollout_buffer,
+                self._model_version_value,
+                self.token_allowance,
+                self._stop_event_mp,
+                self._child_ready_event,
+                self._heartbeat_value,
+                self._failed_event,
+                self._exception_info_queue,
+                self.metrics_queue,
+            ),
+            name="grpo-rollout-worker-child",
+            daemon=True,
+        )
+        self._process.start()
         logger.info(
-            f"AsyncRolloutWorker spawned {n} child process(es) pids={[p.pid for p in self._processes]}, "
-            f"{child_config.max_concurrent_rollouts} rollouts each; waiting up to {self._child_ready_timeout}s for "
-            "the ready signals"
+            f"AsyncRolloutWorker spawned child pid={self._process.pid}; "
+            f"waiting up to {self._child_ready_timeout}s for the ready signal"
         )
         # spawn re-imports torch+transformers+trl+vllm in the child — slow on cold launch. Poll
         # liveness so an early crash surfaces immediately instead of after the full timeout.
         deadline = time.monotonic() + self._child_ready_timeout
-        while not all(event.is_set() for event in self._child_ready_events):
-            time.sleep(1.0)
-            for process in self._processes:
-                if not process.is_alive():
-                    exit_code = process.exitcode
-                    self.stop()
-                    raise RuntimeError(
-                        f"`AsyncRolloutWorker` child {process.name} exited during init (exitcode={exit_code}). "
-                        "Check the child's stderr for the traceback."
-                    )
+        while not self._child_ready_event.wait(timeout=1.0):
+            if not self._process.is_alive():
+                exit_code = self._process.exitcode
+                self._process = None
+                raise RuntimeError(
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
+                    "Check the child's stderr for the traceback."
+                )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"`AsyncRolloutWorker` children did not all signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
-        logger.info("AsyncRolloutWorker children are ready")
+        logger.info("AsyncRolloutWorker child is ready")
 
     def check_health(self, stale_after_s: float) -> None:
         """Raise if the child crashed or hasn't ticked the heartbeat within `stale_after_s`."""
@@ -2248,27 +2229,26 @@ class AsyncRolloutWorker:
             except queue.Empty:
                 cause = None
             raise RuntimeError("Rollout worker child has failed; see chained exception.") from cause
-        age = time.time() - min(heartbeat.value for heartbeat in self._heartbeat_values)
+        age = time.time() - self._heartbeat_value.value
         if age > stale_after_s:
-            raise RuntimeError(f"Rollout worker heartbeat stale: {age:.0f}s > {stale_after_s:.0f}s; a child is hung.")
+            raise RuntimeError(f"Rollout worker heartbeat stale: {age:.0f}s > {stale_after_s:.0f}s; child is hung.")
 
     def stop(self) -> None:
-        if not self._processes:
+        if self._process is None:
             return
-        logger.info("Stopping AsyncRolloutWorker child processes...")
+        logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        for process in self._processes:
-            # If Process.start() raised (e.g. pickle failure during spawn), _popen is None and .join() would assert
-            if process._popen is None:
-                continue
-            process.join(timeout=15)
-            if process.is_alive():
-                logger.warning(f"Child {process.name} did not exit within 15s; terminating.")
-                process.terminate()
-                process.join(timeout=5)
-                if process.is_alive():
-                    process.kill()
-        self._processes = []
+        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # _popen is None and .join() would assert — skip cleanly.
+        if self._process._popen is not None:
+            self._process.join(timeout=15)
+            if self._process.is_alive():
+                logger.warning("Child did not exit within 15s; terminating.")
+                self._process.terminate()
+                self._process.join(timeout=5)
+                if self._process.is_alive():
+                    self._process.kill()
+        self._process = None
 
 
 # A reward function is a callable that returns a list of floats (the rewards). The callable receives prompts,

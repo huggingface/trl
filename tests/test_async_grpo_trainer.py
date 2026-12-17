@@ -3798,25 +3798,6 @@ class TestRolloutStartIndex(TrlTestCase):
         _group_id, row_index, row = next(loop._repeat_iterator())
         assert (row_index, row["prompt"]) == (0, [{"role": "user", "content": "row_0"}])
 
-    def test_rollout_processes_split_the_prompts(self):
-        # Each process takes every 3rd prompt; together they cover every position once, under its global group id
-        dataset = Dataset.from_dict({"prompt": [[{"role": "user", "content": f"row_{i}"}] for i in range(10)]})
-        groups = {}
-        for index in range(3):
-            loop = _rollout_loop(
-                dataset=dataset,
-                num_generations=2,
-                dataset_start_index=4,
-                rollout_processes=3,
-                rollout_process_index=index,
-            )
-            for group_id, row_index, row in itertools.islice(loop._repeat_iterator(), 10):
-                assert group_id % 3 == index
-                assert row_index == (4 + group_id) % 10
-                assert row["prompt"] == [{"role": "user", "content": f"row_{row_index}"}]
-                groups.setdefault(group_id, set()).add(index)
-        assert sorted(groups) == list(range(15))
-
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
