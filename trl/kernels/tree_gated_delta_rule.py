@@ -111,6 +111,21 @@ def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, 
     )
 
 
+def tree_dynamic_causal_conv1d(conv, hidden_states, static_weight, dynamic_weights, tree_paths, **tree):
+    """
+    Tree version of Inkling 2's `dynamic_causal_conv1d_fn` (`conv`, unused): causal convolution over a packed tree `(1,
+    channels, tokens)` whose taps are the static per-channel weights plus each token's own weights, shared within each
+    head. The window of a token runs back along its own root path, into its parent segments.
+    """
+    _, tokens, num_heads, width = dynamic_weights.shape
+    channels = hidden_states.shape[1]
+    # Past the root, the window reads the zero row appended at index -1
+    x = torch.cat((hidden_states[0].T, hidden_states.new_zeros(1, channels)))
+    windows = x[tree_paths.sources(width)].view(tokens, width, num_heads, -1).permute(0, 2, 3, 1)
+    weights = static_weight.float().T.view(num_heads, -1, width) + dynamic_weights[0].float().unsqueeze(-2)
+    return (windows.float() * weights).sum(-1).reshape(1, tokens, channels)
+
+
 class TreeConv1d(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, sources, cu_seqlens, silu, dilation):
@@ -410,6 +425,12 @@ GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 4096 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
@@ -1101,7 +1122,8 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 # --- Chunk-local WY representation and its gradients ---
 
 
-PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
+# 2 warps can spill registers (#8832) and are slower, but are the only ones fla validated on Blackwell (fla issue 913)
+PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [4]
 PREPARE_WY_REPR_BWD_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else [2, 3, 4]
 
 
@@ -1801,7 +1823,7 @@ def chunk_bwd_dqkwg(
     if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_4_0 and not TRITON_ABOVE_3_7_1:
         raise RuntimeError(
             "Triton >= 3.4.0 and < 3.7.1 on Hopper GPUs produces incorrect results for "
-            "gated chunk_bwd_dqkwg (see #640). Please upgrade Triton to >= 3.7.1 or "
+            "gated `chunk_bwd_dqkwg` (see #640). Please upgrade Triton to >= 3.7.1 or "
             "use a supported Triton version (this vendored path has no TileLang backend)."
         )
 

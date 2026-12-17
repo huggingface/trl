@@ -139,7 +139,7 @@ class TestActivationOffloading(TrlTestCase):
 
     @require_torch_accelerator
     def test_real_hf_model(self):
-        """Test with an actual HuggingFace model"""
+        """Test with an actual Hugging Face model"""
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         model = AutoModelForCausalLM.from_pretrained(model_id).to(torch_device)
 

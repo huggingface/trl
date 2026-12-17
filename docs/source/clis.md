@@ -658,12 +658,13 @@ This will print out the system information, including the GPU information, the C
 ```txt
 Copy-paste the following information when reporting an issue:
 
-- Platform: Linux-5.15.0-1048-aws-x86_64-with-glibc2.31
-- Python version: 3.11.9
-- PyTorch version: 2.4.1
+- Platform: Linux-6.8.0-1066-aws-x86_64-with-glibc2.35
+- Python version: 3.13.9
+- TRL version: 1.21.0.dev0
+- PyTorch version: 2.15.0
 - accelerator(s): NVIDIA H100 80GB HBM3
-- Transformers version: 4.45.0.dev0
-- Accelerate version: 0.34.2
+- Transformers version: 5.27.1
+- Accelerate version: 1.16.0
 - Accelerate config: 
   - compute_environment: LOCAL_MACHINE
   - distributed_type: DEEPSPEED
@@ -682,16 +683,12 @@ Copy-paste the following information when reporting an issue:
   - tpu_use_cluster: False
   - tpu_use_sudo: False
   - tpu_env: []
-- Datasets version: 3.0.0
-- HF Hub version: 0.24.7
-- TRL version: 0.12.0.dev0+acb4d70
-- bitsandbytes version: 0.41.1
-- DeepSpeed version: 0.15.1
-- Diffusers version: 0.30.3
-- Liger-Kernel version: 0.3.0
-- LLM-Blender version: 0.0.2
-- OpenAI version: 1.46.0
-- PEFT version: 0.12.0
+- Datasets version: 5.2.0
+- HF Hub version: 2.7.0
+- bitsandbytes version: 0.51.0
+- DeepSpeed version: 0.20.3
+- Liger-Kernel version: not installed
+- PEFT version: 0.22.0
 - vLLM version: not installed
 ```
 

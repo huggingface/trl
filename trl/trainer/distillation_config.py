@@ -51,7 +51,7 @@ class DistillationConfig(_BaseConfig):
         teacher_model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
             Keyword arguments passed to `AutoModelForCausalLM.from_pretrained` when instantiating the teacher model
             from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from teacher ID to loading
-            kwargs instead, e.g. `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`. Omitted teachers use
+            kwargs instead, e.g., `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`. Omitted teachers use
             the default loading kwargs.
         disable_dropout (`bool`, *optional*, defaults to `False`):
             Whether to disable dropout in the student model during training.
@@ -223,7 +223,7 @@ class DistillationConfig(_BaseConfig):
         metadata={
             "help": "Keyword arguments passed to `AutoModelForCausalLM.from_pretrained` when instantiating the "
             "teacher model from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from "
-            "teacher ID to loading kwargs instead, e.g. `{'math': {'dtype': 'bfloat16'}, 'code': {'revision': "
+            "teacher ID to loading kwargs instead, e.g., `{'math': {'dtype': 'bfloat16'}, 'code': {'revision': "
             "'main'}}`. Omitted teachers use the default loading kwargs."
         },
     )
@@ -448,13 +448,13 @@ class DistillationConfig(_BaseConfig):
             self.pad_to_multiple_of = 128 if self.device.type == "neuron" else None
 
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError(f"beta must be in [0.0, 1.0], got {self.beta}.")
+            raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
 
         if self.parallelism_config is not None and (
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "DistillationTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
+                "`DistillationTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
                 "or `parallelism_config.sp_size > 1`) yet. Distillation builds model inputs after generation "
                 "inside the trainer, so Transformers' context-parallel / Ulysses sequence-parallel input "
                 "sharding cannot be applied to the raw generation batch. Set both `cp_size=1` and `sp_size=1`, "
