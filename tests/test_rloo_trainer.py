@@ -2720,7 +2720,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
         ],
     )
     def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
-        # Gemma 4's processor pads by default: shorter prompts must not keep the pad tokens (#8871)
+        # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
         dataset = load_dataset(dataset_name, dataset_config, split="train")
         dataset = dataset.select([0, 6])  # two prompts of different token lengths
 

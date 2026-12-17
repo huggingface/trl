@@ -218,7 +218,7 @@ class TestSDFTTrainer(TrlTestCase):
         ],
     )
     def test_train_vlm_prompts_not_padded(self, prompts):
-        # Gemma 4's processor pads by default: shorter prompts must not keep the pad tokens (#8871)
+        # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
         dataset = Dataset.from_dict(
             {"prompt": prompts, "privileged_context": ["Example answer: 4.", "Example answer: Paris."]}
         )
