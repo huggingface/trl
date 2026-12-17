@@ -390,7 +390,7 @@ class TestChunkedDivergenceLoss(TrlTestCase):
         completion_mask.reshape(-1)[torch.randperm(B * K, generator=g, device=device)[:n_masked]] = 0
         return student_hidden, teacher_hidden, student_w, teacher_w, completion_mask
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
     def test_matches_naive_full_vocab(self, beta, device):
@@ -3149,7 +3149,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self):
         if torch.version.hip:
@@ -3165,7 +3165,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3177,7 +3177,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_teacher_image_mask_raises(self):
         if torch.version.hip:
@@ -3193,7 +3193,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
             teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",

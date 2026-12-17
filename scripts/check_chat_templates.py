@@ -109,6 +109,7 @@ REPOS = [
     "HuggingFaceM4/idefics2-8b",
     "HuggingFaceM4/Idefics3-8B-Llama3",
     "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "HuggingFaceTB/SmolLM3-3B",
     "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
     "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
     "LiquidAI/d1-3B",
