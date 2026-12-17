@@ -363,7 +363,7 @@ class VLLMClient:
 
     def get_world_size(self) -> int:
         """
-        Returns the number of workers of the vLLM server, i.e. `tensor_parallel_size * data_parallel_size`.
+        Returns the number of workers of the vLLM server, i.e., `tensor_parallel_size * data_parallel_size`.
         """
         return self._get(f"{self.base_url}/get_world_size")["world_size"]
 
@@ -731,7 +731,7 @@ class VLLMClient:
                     Actual token IDs, same shape as `actual_logprobs`.
         """
         if temperature <= 0:
-            raise ValueError(f"temperature must be positive, got {temperature}")
+            raise ValueError(f"`temperature` must be positive, got {temperature}")
 
         chunk_size = chunk_size if chunk_size > 0 else len(sequences)
         chunks = [
@@ -815,12 +815,12 @@ class VLLMClient:
             init_info["packed"] = True
 
         # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
-        # without an index (e.g. `torch.device("cuda")`) means the current device, which is already the right one.
+        # without an index (e.g., `torch.device("cuda")`) means the current device, which is already the right one.
         device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if device.type != "cuda":
             raise NotImplementedError(
                 f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
-                f"'{device}'. Generation through the server is unaffected."
+                f"`'{device}'`. Generation through the server is unaffected."
             )
         if device.index is not None:
             torch.cuda.set_device(device)
@@ -894,7 +894,7 @@ class VLLMClient:
         Args:
             metadata (`list[tuple[str, str, list[int]]]`):
                 One `(name, dtype, shape)` triplet per tensor, in the order they are streamed. Dtypes are vLLM style,
-                i.e. `"bfloat16"` rather than `"torch.bfloat16"`.
+                i.e., `"bfloat16"` rather than `"torch.bfloat16"`.
             named_params (`Iterator[tuple[str, torch.Tensor]]`):
                 Iterator yielding the `(name, tensor)` pairs described by `metadata`. Each tensor is sent in the dtype
                 `metadata` declares.

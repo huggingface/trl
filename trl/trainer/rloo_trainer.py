@@ -21,6 +21,7 @@ import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -69,6 +70,7 @@ from .utils import (
     get_callable_name,
     get_config_model_id,
     identity,
+    is_adapter_zero_initialized,
     is_async_callable,
     model_accepts_images,
     nanmax,
@@ -183,13 +185,13 @@ class RLOOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            ignored. The format of the samples can be either:
+            passed to the reward functions as keyword arguments. The format of the samples can be either:
 
             - [Standard](dataset_formats#standard): Each sample contains plain text.
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -220,7 +222,7 @@ class RLOOTrainer(_BaseTrainer):
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
     """
@@ -236,7 +238,7 @@ class RLOOTrainer(_BaseTrainer):
         "citation": textwrap.dedent("""\
             @inproceedings{ahmadian2024back,
                 title        = {{Back to Basics: Revisiting REINFORCE-Style Optimization for Learning from Human Feedback in LLMs}},
-                author       = {Arash Ahmadian and Chris Cremer and Matthias Gall{\'{e}} and Marzieh Fadaee and Julia Kreutzer and Olivier Pietquin and Ahmet {\"{U}}st{\"{u}}n and Sara Hooker},
+                author       = {Arash Ahmadian and Chris Cremer and Matthias Gall{\\'{e}} and Marzieh Fadaee and Julia Kreutzer and Olivier Pietquin and Ahmet {\\"{U}}st{\\"{u}}n and Sara Hooker},
                 year         = 2024,
                 booktitle    = {Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), {ACL} 2024, Bangkok, Thailand, August 11-16, 2024},
                 pages        = {12248--12267},
@@ -297,9 +299,10 @@ class RLOOTrainer(_BaseTrainer):
                     "The `model_init_kwargs` will be ignored."
                 )
             if quantization_config is not None:
-                logger.warning(
-                    "You passed `quantization_config` to the trainer, but your model is already instantiated. The "
-                    "`quantization_config` will be ignored."
+                raise ValueError(
+                    "You passed `quantization_config` to the trainer, but your model is already instantiated. "
+                    "Quantization can only be applied when the model is loaded from a model identifier (`str`). "
+                    "Either pass the model as a model identifier, or omit `quantization_config`."
                 )
         # Non-quantized models do not have the `is_loaded_in_{8,4}bit` attributes, whereas quantized models do
         _is_quantized_model = getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False)
@@ -341,7 +344,7 @@ class RLOOTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -354,9 +357,9 @@ class RLOOTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -376,7 +379,7 @@ class RLOOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -420,7 +423,7 @@ class RLOOTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -452,13 +455,26 @@ class RLOOTrainer(_BaseTrainer):
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        elif is_peft_model(model) and args.beta != 0.0:
-            # If the model is a PEFT model with a pretrained adapter, we need to create a "ref" adapter that is a copy
-            # of the "default" adapter, so that we can use it as the reference model during RLOO training. Before PEFT
-            # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
-            # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-            # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
+        # adapter, a frozen copy of the "default" one, used as the reference model during RLOO training. Disabling falls
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
+        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
+        # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
+        # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
+        # probs with adapters disabled, i.e., with the base model. The fix only allows adapters targeting the same
+        # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        if (
+            is_peft_model(model)
+            and args.beta != 0.0
+            and (
+                (peft_config is None and not is_adapter_zero_initialized(model))
+                or (
+                    isinstance(peft_config, LoraConfig)
+                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                )
+            )
+        ):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
@@ -467,14 +483,16 @@ class RLOOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "PEFT<0.20.0 can't add a frozen reference adapter alongside one that uses `target_parameters` "
-                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled). "
-                    "Upgrade to `peft>=0.20.0` to train against a copy of your adapter instead. If you wrapped the "
-                    "model only to apply LoRA, pass a `peft_config` to the trainer instead; if you wrapped it "
-                    "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
-                    "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
+                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled), "
+                    "which doesn't match your adapter at the start of training. Upgrade to `peft>=0.20.0` to train "
+                    "against a copy of your adapter instead."
                 )
             else:
-                model.add_adapter("ref", default_config)
+                ref_config = default_config
+                if isinstance(default_config, LoraConfig):
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
+                    ref_config = replace(default_config, init_lora_weights=True)
+                model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
                         ref_name = name.replace(".default.", ".ref.")
@@ -662,7 +680,7 @@ class RLOOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -929,17 +947,17 @@ class RLOOTrainer(_BaseTrainer):
             if self.beta == 0.0:
                 raise ValueError(
                     "You passed `sync_ref_model=True` while `beta=0.0`, which means the reference model is not used "
-                    "during training. Consequently, RLOOTrainer does not create a `ref_model` instance, and there is "
-                    "nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
+                    "during training. Consequently, `RLOOTrainer` does not create a `ref_model` instance, and there "
+                    "is nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
                 )
             if is_peft_model(model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, RLOOTrainer does not keep a separate reference model in memory; instead, it recovers "
-                    "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
-                    "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
-                    "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
-                    "feature request at https://github.com/huggingface/trl/issues."
+                    "With PEFT, `RLOOTrainer` does not keep a separate reference model in memory; instead, it "
+                    "recovers reference behavior by temporarily disabling the adapter. As a result, there is no "
+                    "standalone `ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full "
+                    "fine-tuning if you need a synced reference model. If you need `sync_ref_model` to work with "
+                    "PEFT, please open a feature request at https://github.com/huggingface/trl/issues."
                 )
             self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
 
@@ -1311,7 +1329,7 @@ class RLOOTrainer(_BaseTrainer):
         # Allow reward functions to log additional scalar metrics.
         reward_kwargs["log_metric"] = self._log_metric
 
-        async_funcs_info = []  # async custom functions for asyncio.gather
+        async_reward_funcs = []  # async custom functions for asyncio.gather
 
         for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names, strict=True)
@@ -1333,47 +1351,51 @@ class RLOOTrainer(_BaseTrainer):
                     with torch.inference_mode():
                         rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             elif is_async_callable(reward_func):  # Separate async reward funcs to run them in parallel later
-                async_funcs_info.append((i, reward_func, reward_func_name))
+                async_reward_funcs.append((i, reward_func, reward_func_name))
             else:
                 # Run synchronous reward function
                 with profiling_context(self, reward_func_name):
-                    output_reward_func = reward_func(
+                    rewards = reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
                     # Convert None values to NaN
-                    output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                    if len(output_reward_func) != len(prompts):
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(output_reward_func)} rewards, but "
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
                             f"function returns exactly one reward per completion."
                         )
-                    rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                    rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # Execute async custom functions in parallel using asyncio.gather
-        if async_funcs_info:
+        if async_reward_funcs:
 
-            async def _invoke_async(index, func, func_name):
-                with profiling_context(self, func_name):
-                    output = await func(
+            async def _invoke_async(i, reward_func, reward_func_name):
+                with profiling_context(self, reward_func_name):
+                    rewards = await reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
-                    output = [r if r is not None else torch.nan for r in output]
-                    if len(output) != len(prompts):
+                    # Convert None values to NaN
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{func_name}' returned {len(output)} rewards, but {len(prompts)} "
-                            f"were expected (one per prompt-completion pair). Make sure the reward function returns "
-                            f"exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
+                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            f"function returns exactly one reward per completion."
                         )
-                    return index, output
+                    return i, rewards
 
             async def _run_async_funcs():
-                coros = [_invoke_async(i, func, func_name) for (i, func, func_name) in async_funcs_info]
+                coros = [
+                    _invoke_async(i, reward_func, reward_func_name)
+                    for i, reward_func, reward_func_name in async_reward_funcs
+                ]
                 return await asyncio.gather(*coros)
 
             async_results = asyncio.run_coroutine_threadsafe(_run_async_funcs(), self.async_loop).result()
-            for idx, output_reward_func in async_results:
-                rewards_per_func[:, idx] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+            for i, rewards in async_results:
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # If all reward functions return None for a given row, issue a detailed warning
         if torch.isnan(rewards_per_func).all(dim=1).any():
@@ -1386,7 +1408,7 @@ class RLOOTrainer(_BaseTrainer):
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
             row_reward_kwargs["completion"] = completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
 
@@ -1412,10 +1434,10 @@ class RLOOTrainer(_BaseTrainer):
                 images.append(prompt_images)
             images = images if has_images else None
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
@@ -1423,6 +1445,7 @@ class RLOOTrainer(_BaseTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
@@ -1437,7 +1460,8 @@ class RLOOTrainer(_BaseTrainer):
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -1567,6 +1591,10 @@ class RLOOTrainer(_BaseTrainer):
             completions = [[{"role": "assistant", "content": content}] for content in contents]
         else:
             completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
 
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -1708,7 +1736,7 @@ class RLOOTrainer(_BaseTrainer):
             num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
+        # `image_grid_thw` (e.g., Inkling 2) also return more rows than images, but their grid splits them.
         elif (
             images is not None
             and "image_grid_thw" not in forward_kwargs
@@ -1789,8 +1817,8 @@ class RLOOTrainer(_BaseTrainer):
                     )
                 else:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
-                    # - New adapter: disabling adapters yields the base model.
-                    # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
+                    # - Adapter that starts as the base model: disabling adapters yields it.
+                    # - Otherwise (pretrained adapter, PiSSA, ...): an initial copy is loaded under the name "ref".
                     model = self.accelerator.unwrap_model(self.model)
                     with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
                         ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
@@ -1955,7 +1983,7 @@ class RLOOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The RLOOTrainer does not support returning outputs")
+            raise ValueError("The `RLOOTrainer` does not support returning outputs")
         return self._compute_loss(model, inputs)
 
     def _compute_loss(self, model, inputs):
@@ -2046,7 +2074,7 @@ class RLOOTrainer(_BaseTrainer):
             # Filter out NaN values before averaging. A reward function that returns None for all samples
             # in a batch produces NaN for that batch's metric. With logging_steps > 1, a naive sum()/len()
             # would let a single NaN contaminate valid data from other batches. Only return None when no
-            # valid values remain (e.g. JSON loggers crash on float NaN).
+            # valid values remain (e.g., JSON loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
@@ -2101,6 +2129,10 @@ class RLOOTrainer(_BaseTrainer):
                     )
                 else:
                     df = df_base
+
+                if logging_backend.__name__ == "wandb":
+                    # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
+                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
 
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text

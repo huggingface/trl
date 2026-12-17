@@ -55,7 +55,7 @@ class GRPOConfig(_BaseConfig):
         cast_lm_head_to_fp32 (`bool`, *optional*, defaults to `False`):
             Whether to cast the language modeling head of the policy and reference models to float32. As recommended by
             the [ScaleRL](https://huggingface.co/papers/2510.13786) recipe. This flag is only supported when the model
-            has untied word embedding and language modeling head layers i.e. `tie_word_embeddings` in the model config
+            has untied word embedding and language modeling head layers i.e., `tie_word_embeddings` in the model config
             is False.
 
         > Parameters that control the data preprocessing
@@ -337,7 +337,7 @@ class GRPOConfig(_BaseConfig):
             the candidate set each token was sampled from, which requires vLLM 0.28 or later and, in server mode, a
             server started with `--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30); otherwise, the IS
             ratios are biased. vLLM bounds that candidate set with `top_k`, so `top_p < 1`, `min_p > 0` and structured
-            outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` (e.g. `top_k=512`).
+            outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` (e.g., `top_k=512`).
             Structured outputs, which would otherwise stall training, also require that candidate set. vLLM also
             applies `repetition_penalty` to the logprobs it returns, so `repetition_penalty != 1.0` requires
             `vllm_importance_sampling_correction=False`.
@@ -477,7 +477,7 @@ class GRPOConfig(_BaseConfig):
         metadata={
             "help": "Whether to cast the language modeling head of the policy and reference models to float32. "
             "As recommended by the [ScaleRL](https://huggingface.co/papers/2510.13786) recipe. This flag is only "
-            "supported when the model has untied word embedding and language modeling head layers i.e. "
+            "supported when the model has untied word embedding and language modeling head layers i.e., "
             "`tie_word_embeddings` in the model config is False."
         },
     )
@@ -815,7 +815,7 @@ class GRPOConfig(_BaseConfig):
         default="group",
         metadata={
             "help": "Specifies the scaling strategy for rewards. Supported values are: "
-            "`True` or `group'` (default): rewards are scaled by the standard deviation within each group, ensuring "
+            "`True` or `'group'` (default): rewards are scaled by the standard deviation within each group, ensuring "
             "unit variance within a group. "
             "`'batch'`: rewards are scaled by the standard deviation across the entire batch, as recommended in the "
             "PPO Lite paper. "
@@ -967,7 +967,7 @@ class GRPOConfig(_BaseConfig):
             "server mode, a server started with `--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30); "
             "otherwise, the IS ratios are biased. vLLM bounds that candidate set with `top_k`, so `top_p < 1`, `min_p "
             "> 0` and structured outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` "
-            "(e.g. `top_k=512`). Structured outputs, which would otherwise stall training, also require that "
+            "(e.g., `top_k=512`). Structured outputs, which would otherwise stall training, also require that "
             "candidate set. vLLM also applies `repetition_penalty` to the logprobs it returns, so `repetition_penalty "
             "!= 1.0` requires `vllm_importance_sampling_correction=False`."
         },
@@ -1114,7 +1114,7 @@ class GRPOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "GRPOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
+                "`GRPOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
                 "`parallelism_config.sp_size > 1`) yet. GRPO builds model inputs after generation inside the trainer, "
                 "so Transformers' context-parallel / Ulysses sequence-parallel input sharding cannot be applied to the "
                 "raw generation batch. Set both `cp_size=1` and `sp_size=1`, or disable `parallelism_config`."
@@ -1131,7 +1131,7 @@ class GRPOConfig(_BaseConfig):
         ):
             raise ValueError(
                 "`top_p < 1.0`, `min_p > 0.0` or structured outputs need `top_k > 0`: vLLM bounds the candidate set "
-                "it returns for each sampled token with `top_k` (e.g. `top_k=512`). Alternatively, set "
+                "it returns for each sampled token with `top_k` (e.g., `top_k=512`). Alternatively, set "
                 "`vllm_importance_sampling_correction=False`."
             )
 
@@ -1146,8 +1146,8 @@ class GRPOConfig(_BaseConfig):
 
         if self.log_completions_hub_repo is not None and not self.log_completions:
             raise ValueError(
-                "log_completions_hub_repo is set, but log_completions is False. Enable log_completions to upload "
-                "completions to the Hub, or unset log_completions_hub_repo."
+                "`log_completions_hub_repo` is set, but `log_completions` is `False`. Enable `log_completions` to "
+                "upload completions to the Hub, or unset `log_completions_hub_repo`."
             )
 
         # `auto_find_batch_size` halves the train batch size on OOM, and the generation batch is derived from it. The
@@ -1155,9 +1155,9 @@ class GRPOConfig(_BaseConfig):
         # prompt. There's no way to preserve the invariant while shrinking the batch, so reject it up front.
         if self.auto_find_batch_size:
             raise ValueError(
-                "auto_find_batch_size is not supported by GRPO, because the generation batch must contain full "
-                "prompt groups of num_generations completions, and reducing the batch size on out-of-memory breaks "
-                "this invariant. Set auto_find_batch_size=False and lower per_device_train_batch_size instead."
+                "`auto_find_batch_size` is not supported by GRPO, because the generation batch must contain full "
+                "prompt groups of `num_generations` completions, and reducing the batch size on out-of-memory breaks "
+                "this invariant. Set `auto_find_batch_size=False` and lower `per_device_train_batch_size` instead."
             )
 
         num_processes = self.world_size
@@ -1169,8 +1169,8 @@ class GRPOConfig(_BaseConfig):
             # Just ensure the value is divisible by the global batch size
             if self.generation_batch_size % (self.per_device_train_batch_size * num_processes) != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size "
-                    f"({self.per_device_train_batch_size * num_processes})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({self.per_device_train_batch_size * num_processes})."
                 )
             self.steps_per_generation = self.generation_batch_size // (
                 self.per_device_train_batch_size * num_processes
@@ -1179,7 +1179,7 @@ class GRPOConfig(_BaseConfig):
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
             raise ValueError(
-                "'generation_batch_size' and 'steps_per_generation' can not be both configured at the same time"
+                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time"
             )
 
         if self.do_eval and self.eval_strategy != "no":
@@ -1197,7 +1197,7 @@ class GRPOConfig(_BaseConfig):
         # num_generations.
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations "
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
                 f"({self.num_generations})."
             )
 
@@ -1227,8 +1227,8 @@ class GRPOConfig(_BaseConfig):
             and self.vllm_importance_sampling_clip_min >= self.vllm_importance_sampling_clip_max
         ):
             raise ValueError(
-                f"vllm_importance_sampling_clip_min ({self.vllm_importance_sampling_clip_min}) must be less than "
-                f"vllm_importance_sampling_clip_max ({self.vllm_importance_sampling_clip_max})."
+                f"`vllm_importance_sampling_clip_min` ({self.vllm_importance_sampling_clip_min}) must be less than "
+                f"`vllm_importance_sampling_clip_max` ({self.vllm_importance_sampling_clip_max})."
             )
 
         if (

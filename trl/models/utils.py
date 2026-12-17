@@ -44,7 +44,7 @@ def remove_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     for param in iter_params(optimizer_offload.module, recurse=True):
         param.ds_active_sub_modules.clear()
@@ -75,7 +75,7 @@ def add_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     # Invalidate parameter coordinator trace to prevent stale state
     # after generation forward passes (fixes ZeRO-3 + GKD compatibility)
@@ -330,7 +330,7 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
 class _ForwardRedirection:
     """Implements the `forward-redirection`.
 
-    Taken from Pytorch-lightning:
+    Taken from PyTorch Lightning:
     https://github.com/Lightning-AI/pytorch-lightning/blob/02311d03fb982560246eead7c08104481fac9579/src/lightning/pytorch/strategies/strategy.py#L602
 
     A method call to a wrapped module gets rerouted through the wrapper's `forward` method instead.
@@ -359,7 +359,7 @@ class _ForwardRedirection:
             # Unpatch ourselves immediately before calling the method `method_name`
             # because itself may want to call the real `forward`
             original_module.forward = original_forward  # type: ignore[method-assign]
-            # Call the actual method e.g. `.training_step(...)`
+            # Call the actual method e.g., `.training_step(...)`
             out = method(*_args, **_kwargs)
             self.on_after_inner_forward(wrapper_module, original_module)
             return out
