@@ -2799,7 +2799,9 @@ class TestAddFusedLMHeadLoss:
         torch.testing.assert_close(out.aux_loss, ref_out.aux_loss, atol=1e-5, rtol=1e-5)
 
     @pytest.mark.parametrize("model_id", _FUSED_LM_HEAD_LOSS_MODEL_IDS)
-    def test_backward_matches_reference(self, model_id):
+    def test_backward_matches_reference(self, model_id, monkeypatch):
+        # The fla Hub kernel computes in TF32, too imprecise for the tolerance below (#9067)
+        monkeypatch.setenv("USE_HUB_KERNELS", "NO")
         ref_model, chunked_model, input_ids, labels, num_items = self._setup(model_id)
 
         ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
@@ -2819,7 +2821,7 @@ class TestAddFusedLMHeadLoss:
             ref_grad = ref_param.grad
             assert (chunked_grad is None) == (ref_grad is None), f"grad presence mismatch on model.{name}"
             if ref_grad is not None:
-                # Hub Mamba kernels amplify the rounding difference of the fused loss (#8726)
+                # Linear attention layers amplify the rounding difference of the fused loss (#8726)
                 atol = 1e-3 * ref_grad.abs().max().item()
                 torch.testing.assert_close(
                     chunked_grad, ref_grad, atol=atol, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
