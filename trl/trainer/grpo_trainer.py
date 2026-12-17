@@ -398,7 +398,7 @@ class GRPOTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
         # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
@@ -658,7 +658,7 @@ class GRPOTrainer(_BaseTrainer):
             if len(args.reward_weights) != len(reward_funcs):
                 raise ValueError(
                     f"Number of reward weights ({len(args.reward_weights)}) must match number of reward "
-                    f"functions ({len(reward_funcs)})"
+                    f"functions ({len(reward_funcs)})."
                 )
             self.reward_weights = torch.tensor(args.reward_weights, dtype=torch.float32)
         else:
@@ -3184,7 +3184,7 @@ class GRPOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The `GRPOTrainer` does not support returning outputs")
+            raise ValueError("The `GRPOTrainer` does not support returning outputs.")
         return self._compute_loss(model, inputs)
 
     @staticmethod
@@ -3440,7 +3440,7 @@ class GRPOTrainer(_BaseTrainer):
             )
             per_token_loss = -phi_seq * advantages * per_token_logps * vespo_mask
         else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
+            raise ValueError(f"Unknown loss type: {self.loss_type}.")
 
         if self.off_policy_mask_threshold is not None:
             per_token_loss = per_token_loss * off_policy_mask
@@ -3486,7 +3486,7 @@ class GRPOTrainer(_BaseTrainer):
             policy_loss = loss.detach()
             loss = loss / normalizer
         else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
+            raise ValueError(f"Unknown loss type: {self.loss_type}.")
 
         # Entropy bonus: add entropy regularization to encourage exploration. _entropy_bonus_enabled is set
         # whenever a non-zero static coef is set OR adaptive mode is enabled (adaptive stays enabled even when

@@ -731,7 +731,7 @@ class VLLMClient:
                     Actual token IDs, same shape as `actual_logprobs`.
         """
         if temperature <= 0:
-            raise ValueError(f"`temperature` must be positive, got {temperature}")
+            raise ValueError(f"`temperature` must be positive, got {temperature}.")
 
         chunk_size = chunk_size if chunk_size > 0 else len(sequences)
         chunks = [
