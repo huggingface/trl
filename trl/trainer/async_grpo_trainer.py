@@ -17,6 +17,7 @@ import bisect
 import contextvars
 import copy
 import functools
+import heapq
 import inspect
 import itertools
 import json
@@ -2527,24 +2528,30 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             ctx.run(log_rollout_traces, samples, step=step, report_to=self.report_to)
 
     def __iter__(self):
+        pending = []
+        seq = itertools.count()
         while True:
             t0 = time.time()
             while True:
                 try:
-                    sample = self.queue.get(timeout=self.poll_interval_s)
-                    break
+                    item = self.queue.get_nowait() if pending else self.queue.get(timeout=self.poll_interval_s)
                 except queue.Empty:
+                    if pending:
+                        break
                     # Returning here would broadcast None through accelerate's dispatch loop.
                     self.check_health_fn(self.stale_after_s)
+                    continue
+                if isinstance(item, int):
+                    self.dropped_groups.add(item)
+                else:
+                    heapq.heappush(pending, (item.model_version, next(seq), item))
+            sample = heapq.heappop(pending)[-1]
             now = time.time()
             wait_s = now - t0
             self.wait_s += wait_s
             if wait_s > 1.0:
                 logger.info(f"waited {wait_s:.1f}s for sample (qsize={self.queue.qsize()})")
 
-            if isinstance(sample, int):
-                self.dropped_groups.add(sample)
-                continue
             self.consumed_tokens += len(sample.input_ids)
             self.token_allowance.value = self.consumed_tokens + self.lookahead_tokens
 
@@ -2564,7 +2571,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
             # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
             # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
-            self.metrics["rollout/queue_size"].append(float(self.queue.qsize()))
+            self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
             if sample.enqueued_at is not None:
                 self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
             # Freshness

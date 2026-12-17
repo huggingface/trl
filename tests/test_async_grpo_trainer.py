@@ -68,6 +68,7 @@ from trl.trainer.async_grpo_trainer import (
     DataCollatorForRollout,
     Rollout,
     RolloutGroup,
+    RolloutQueueDataset,
     RolloutSample,
     TokenBudgetBatcher,
     TrainingSequence,
@@ -5230,6 +5231,43 @@ class TestTokenAllowance(TrlTestCase):
             loop._loop.run_until_complete(run())
         finally:
             loop._loop.close()
+
+
+class TestRolloutQueueDataset(TrlTestCase):
+    def test_pulls_the_oldest_policy_version_first(self):
+        rollout_queue = queue.Queue()
+        for model_version, group_id in [(2, 0), (0, 1), (1, 2), (0, 3)]:
+            rollout_queue.put(
+                RolloutSample(
+                    prompt=[],
+                    completion=[],
+                    input_ids=np.arange(4),
+                    completion_mask=np.ones(4, dtype=np.int64),
+                    old_log_probs=np.zeros(4, dtype=np.float32),
+                    sampling_mask=np.array([], dtype=np.int64),
+                    sampling_mask_counts=np.zeros(4, dtype=np.int64),
+                    sampler_ids=np.full((4, 1), -1),
+                    sampler_log_probs=np.full((4, 1), -np.inf, dtype=np.float32),
+                    advantage=1.0,
+                    model_version=model_version,
+                    group_id=group_id,
+                    metrics={},
+                )
+            )
+        rollout_queue.put(4)
+        dropped_groups = set()
+        dataset = RolloutQueueDataset(
+            rollout_queue,
+            model_version_fn=lambda: 2,
+            check_health_fn=lambda stale_after_s: None,
+            stale_after_s=60.0,
+            metrics=defaultdict(list),
+            dropped_groups=dropped_groups,
+            token_allowance=mp.Value("q", 0),
+        )
+        samples = list(itertools.islice(dataset, 4))
+        assert [sample["group_id"] for sample in samples] == [1, 3, 2, 0]
+        assert dropped_groups == {4}
 
 
 class TestToolExecution(TrlTestCase):
