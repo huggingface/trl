@@ -11,11 +11,14 @@ task_manifest: tasks/manifest.json
 
 # Team: Legion's, 4 agents, each on its own copy of the problem. The team reward is the mean of the 4 copies' grades.
 # Each agent has OpenEnv's bash, read_file and write_file; the board is Legion's, used from bash (`legion-tool`), as in
-# team/team.md. An agent that stops is woken 3 times with the board prompt, then gets Legion's final prompt. Each run of
-# an agent has 30 turns of at most 12288 tokens in a 32768-token context; 55 minutes an agent and 60 a team.
+# team/team.md. Agents sample through token_turns.py, each pinned to one of vLLM's 10 data-parallel engines. An agent
+# that stops is woken 3 times with the board prompt, then gets Legion's final prompt. Each run of an agent has 30 turns
+# of at most 12288 tokens in a 32768-token context; 55 minutes an agent and 60 a team.
 team: team/team.yaml
 team_overrides:
   - worlds.sandbox.factory=legion_world:LegionWorld
+  - roles.agent.harness=token_turns:TokenTurnsRuntime
+  - roles.agent.params.engines=10
   - worlds.sandbox.kwargs.team=team/team.yaml
   - worlds.sandbox.kwargs.legion_names=true
   - roles.agent.tools=[bash,read_file,write_file]
@@ -28,17 +31,14 @@ team_overrides:
   - roles.agent.context=32768
   - roles.agent.budget.wall_s=3300
   - deadline_s=3600
-sandbox: docker
 # Mounts the boards' sockets in every sandbox, and runs it from the math image.
 sandbox_compose:
   - legion_boards_compose.yaml
   - math_image_compose.yaml
 
-# Rollouts: 8 teams per problem, 128 teams at once over 8 rollout processes. One process's Python tops out at ~17-18
-# model calls/s, so a single process leaves vLLM mostly idle at this team count.
+# Rollouts: 8 teams per problem, 128 teams at once
 num_generations: 8
 max_concurrent_rollouts: 128
-rollout_processes: 8
 max_completion_length: 12288
 token_budget: 65536
 top_p: 1.0

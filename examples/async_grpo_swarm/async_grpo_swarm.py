@@ -21,17 +21,11 @@ accelerate launch --config_file ../../trl/accelerate_configs/fsdp2.yaml async_gr
 
 import json
 import os
-import re
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-import cache_salt  # noqa: F401
-import pin_engines  # noqa: F401
-import pyarrow.parquet as pq
-import retry_transport  # noqa: F401
-import token_turns  # noqa: F401
-from datasets import Dataset
+import token_turns
 from huggingface_hub import hf_hub_download, snapshot_download
 from openenv.harbor.swarm.session import TeamSessionFactory
 
@@ -41,14 +35,14 @@ from trl.experimental.async_grpo.openenv_harness import HarnessAsyncGRPOTrainer
 
 @dataclass
 class TeamScriptArguments:
-    model_name_or_path: str = "Qwen/Qwen3-0.6B"
+    model_name_or_path: str = "Qwen/Qwen3.5-9B"
     model_revision: str = "main"
     dataset_name: str = field(
-        default="HuggingFaceSwarms/aops-math-sft-tasks", metadata={"help": "Hub dataset of Harbor task directories."}
+        default="HuggingFaceSwarms/aops-math-rl-tasks", metadata={"help": "Hub dataset of Harbor task directories."}
     )
-    dataset_revision: str = "ff014373964be6987dad34c087bd741945767e57"
+    dataset_revision: str = "e85291774427451e99f35422c90efa9ef77662a9"
     task_manifest: str = field(
-        default="tasks/manifest_numeric_1k.json",
+        default="tasks/manifest.json",
         metadata={
             "help": "JSON file, local or in the dataset, whose `tasks` lists task directories in the dataset's `tasks/`."
         },
@@ -70,70 +64,21 @@ class TeamScriptArguments:
     team_overrides: list[str] = field(
         default_factory=list, metadata={"help": "Team overrides, as `key=value` (for example `roles.agent.count=2`)."}
     )
-    sandbox: str = field(default="docker", metadata={"help": "Harbor environment type of the task sandboxes."})
     sandbox_compose: list[str] = field(
         default_factory=list,
         metadata={"help": "Docker Compose files merged into every task sandbox's (Harbor's `extra_docker_compose`)."},
     )
-    task_image: str | None = field(
-        default=None,
-        metadata={
-            "help": "Image the task sandboxes run instead of their own (hf-sandbox runs unprivileged and needs "
-            "one with a writable /app and /tests)."
-        },
-    )
-    sandbox_kwargs: list[str] = field(
-        default_factory=list,
-        metadata={
-            "help": "Options of the sandboxes' Harbor environment, as `key=value` (`job_timeout=1h` for hf-sandbox)."
-        },
-    )
 
 
-class LoggingTeamSessionFactory(TeamSessionFactory):
-    """
-    [`TeamSessionFactory`] that, given `members_dir`, also writes every member's whole sessions, one row per
-    session, to `members_dir/<team_id>.parquet`. The trainer's completions hold only the team's last model call.
-    """
+class SwarmRolloutLoop(HarnessAsyncGRPOTrainer.loop_cls):
+    """The harness's rollout loop, with the trained agents' model calls recorded by `token_turns`."""
 
-    def __init__(self, *, members_dir=None, **kwargs):
-        super().__init__(**kwargs)
-        self.members_dir = members_dir
+    async def setup(self):
+        token_turns.install(self)
 
-    def log(self, r):
-        super().log(r)
-        if self.members_dir is None:
-            return
-        # The capture keeps each turn's context as its own conversation: keep those no longer one extends
-        sessions = [
-            (m, c)
-            for m in r.members
-            for c in m.conversations
-            if not any(
-                len(o.messages) > len(c.messages) and o.messages[: len(c.messages)] == c.messages
-                for o in m.conversations
-            )
-        ]
-        rows = [
-            {
-                "team_id": r.team_id,
-                "task": r.task_id,
-                "ok": r.ok,
-                "reward": r.reward,
-                "member": m.name,
-                "role": m.role,
-                "credit": m.credit,
-                "conversation": c.root_id,
-                "conversation_role": c.role,
-                "messages": c.messages,
-            }
-            for m, c in sessions
-        ]
-        if rows:
-            pq.write_table(
-                Dataset.from_list(rows, on_mixed_types="use_json").data.table,
-                os.path.join(self.members_dir, f"{r.team_id}.parquet"),
-            )
+
+class SwarmTrainer(HarnessAsyncGRPOTrainer):
+    loop_cls = SwarmRolloutLoop
 
 
 def task_dirs(script_args, output_dir):
@@ -150,17 +95,7 @@ def task_dirs(script_args, output_dir):
     root = snapshot_download(
         local_dir=os.path.join(output_dir, "tasks"), allow_patterns=[f"tasks/{name}/*" for name in names], **kwargs
     )
-    tasks = [Path(root) / "tasks" / name for name in names]
-    for task in tasks:
-        config = task / "task.toml"
-        text = config.read_text()
-        if script_args.task_image:
-            text = re.sub(r"(?m)^docker_image = .*$", f'docker_image = "{script_args.task_image}"', text)
-        if script_args.sandbox == "hf-sandbox":
-            # An HF Sandbox cannot change its network policy after it starts, so every phase gets setup's (public)
-            text = re.sub(r'(?m)^network_mode = "allowlist"$', 'network_mode = "public"', text)
-        config.write_text(text)
-    return tasks
+    return [Path(root) / "tasks" / name for name in names]
 
 
 def main(script_args, training_args):
@@ -168,28 +103,20 @@ def main(script_args, training_args):
     model_init_kwargs.setdefault("revision", script_args.model_revision)
     training_args.model_init_kwargs = model_init_kwargs
     tasks = task_dirs(script_args, training_args.output_dir)
-    # With log_completions, every member's sessions go next to the completions, and to the same Hub dataset
-    members_dir = None
-    if training_args.log_completions:
-        members_dir = os.path.join(training_args.output_dir, "completions", "members")
-        os.makedirs(members_dir, exist_ok=True)
-    environment_kwargs = dict(option.split("=", 1) for option in script_args.sandbox_kwargs)
-    if script_args.sandbox_compose:
-        environment_kwargs["extra_docker_compose"] = [str(Path(f).resolve()) for f in script_args.sandbox_compose]
     factory = partial(
-        LoggingTeamSessionFactory,
-        members_dir=members_dir,
+        TeamSessionFactory,
         tasks=tasks,
         team=script_args.team,
         overrides=script_args.team_overrides,
-        environment_kwargs=environment_kwargs or None,
+        environment_kwargs={"extra_docker_compose": [str(Path(f).resolve()) for f in script_args.sandbox_compose]}
+        if script_args.sandbox_compose
+        else None,
         llm_url=f"{training_args.vllm_server_base_url}/v1",
         model=script_args.model_name_or_path,
-        sandbox=script_args.sandbox,
         trials_dir=os.path.join(training_args.output_dir, "trials"),
         log_path=os.path.join(training_args.output_dir, "teams.jsonl"),
     )
-    trainer = HarnessAsyncGRPOTrainer(
+    trainer = SwarmTrainer(
         model=script_args.model_name_or_path,
         harness_session_factory=factory,
         train_dataset=TeamSessionFactory.dataset(tasks),

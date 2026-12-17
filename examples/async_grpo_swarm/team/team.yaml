@@ -1,34 +1,11 @@
-# Legion's team.yaml with a 1 s minimum gap between an agent's posts instead of 5 s: agents sleep to respect the gap,
-# 14% of command time in a profiled run.
-# Legion experiments/aops-math/team.yaml at huggingface/legion@f20d9fa5 (#293: board-tool guidance in team.md;
-# #289: final prompt "Wrap up now"), unchanged below this header except min_post_gap. OpenEnv keeps the team shape
-# (4 agents, team.md, the board, the final prompt) and ignores the infrastructure keys (inference sampling included),
-# the loop budget and loop.prompt, which config.yaml passes as params.share.
-# A team on one AoPS problem, sharing a message board. What it needs and how to launch: README.md.
-name: team-${N:-4}
-mode: team
-compute:
-  kind: local
-model: Qwen/Qwen3.5-9B
-naming: consecutive-id
-inference:
-  api_format: vllm_chat_completions
-  urls: ${SERVER_URL:-http://localhost:8000/v1}
-  api_key_env: ${INFERENCE_API_KEY_ENV:-}
-  reasoning_effort: 'off'
-  # Qwen3.5-9B model card's non-thinking preset for reasoning tasks (the repo has no generation_config.json)
-  temperature: 1.0
-  top_p: 1.0
-  top_k: 40
-task:
-  repo: HuggingFaceSwarms/aops-math-bench
-  selector: math-${TASK_ID:-1e0f5b785c687e40}
-  revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
+# A team of 4 agents on one AoPS problem, sharing Legion's message board: Legion's experiments/aops-math/team.yaml at
+# huggingface/legion@f20d9fa5, with only the keys OpenEnv and legion_world.py read. The minimum gap between an agent's
+# posts is 1 s instead of 5 s: agents sleep to respect it, 14% of command time in a profiled run. OpenEnv reads a
+# Legion file only when it has no `roles`, so config.yaml sets the roles through `team_overrides`.
+name: team-4
 agents:
-  count: ${N:-4}
+  count: 4
 team_file: team.md
-selector:  # after the final round, choose one agent's Trial using the workers' inference settings
-  enabled: true
 resources:
   message_board:
     channels: [general]
@@ -39,28 +16,6 @@ resources:
       max_posts: 40
       max_channels: 1
 tools: [message_board.post, message_board.read, message_board.wait]
-environment:
-  backend: podman
-workers:
-  agents_per_worker: ${N:-4}
-  turn_timeout: 6m
 loop:
-  prompt: "Read the board first; if you haven't posted, post a one-line plan. Before you agree with a result, check it another way or say \"not checked\". If a teammate posted a different answer, test it or name the wrong step. Continue until /app/answer.txt holds your final answer, then stop."
-  every: 24h          # no timed re-prompts: agents are prompted once, then woken by board posts
-  notices: true
-  on: ["message_board.channel", "message_board.mention", "message_board.thread"]
-  wake:
-    min_gap: 20s
-    max: null
-  while:
-    until: 30m
-    until_from: first_turn
-    quiet: 45s        # stop once every agent has been idle 45 s, then the final round
-    max_rounds: 1000
-    agent_output_tokens: 49152   # per agent, reasoning tokens included
-  final:              # sent to an agent as soon as it reaches 49152, else when the loop stops
-    agent_output_tokens: 2048
+  final:
     prompt: "Wrap up now: make sure /app/answer.txt holds just your final answer (the value only), then stop."
-limits:
-  run_timeout_seconds: 2400
-  agent_max_turns: 60
