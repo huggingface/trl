@@ -1250,7 +1250,16 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", False, id="phi3.5"),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", False, id="phimoe"),
+            pytest.param(
+                "trl-internal-testing/tiny-PhimoeForCausalLM",
+                False,
+                id="phimoe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Phimoe can't use FlashAttention kernels from the Hub before transformers-5.0.0 (see "
+                    "transformers#40132)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", False, id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
             # an already instantiated model
@@ -1576,6 +1585,11 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 "5.14.0",
                 "transformers>=5.15.0",
                 id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.13.0"),
+                    reason="GraniteMoeHybrid has no `linear_attention` layer type before transformers-5.13.0 (see "
+                    "transformers#46738)",
+                ),
             ),
         ],
     )
