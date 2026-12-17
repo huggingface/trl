@@ -15,13 +15,16 @@
 import textwrap
 from time import strftime
 
+import numpy as np
 import pytest
+import torch
 import transformers
 from datasets import Dataset, DatasetDict
 from packaging.version import Version
-from transformers import AutoProcessor, AutoTokenizer, is_vision_available
+from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin, is_vision_available
 
 from trl.data_utils import (
+    _tokenize,
     apply_chat_template,
     extract_prompt,
     is_conversational,
@@ -1375,3 +1378,89 @@ class TestMaybeConvertToChatML(TrlTestCase):
             ]
         }
         assert maybe_convert_to_chatml(example) == example
+
+
+class TestTokenize(TrlTestCase):
+    class _TensorReturningProcessor(ProcessorMixin):
+        attributes = []
+
+        def __init__(self):
+            pass
+
+        def apply_chat_template(self, conversation, tokenize=True, return_dict=True, **kwargs):
+            n = sum(
+                len(block["text"]) if isinstance(m["content"], list) else len(m["content"])
+                for m in conversation
+                for block in (m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}])
+            )
+            return {
+                "input_ids": torch.tensor([list(range(1, n + 1))]),
+                "attention_mask": torch.tensor([[1] * n]),
+            }
+
+        def __call__(self, text, **kwargs):
+            n = len(text)
+            return {
+                "input_ids": torch.tensor([list(range(1, n + 1))]),
+                "attention_mask": torch.tensor([[1] * n]),
+            }
+
+    class _ArrayReturningTokenizer(PreTrainedTokenizerBase):
+        def __init__(self):
+            pass
+
+        def apply_chat_template(self, conversation, tokenize=True, return_dict=True, **kwargs):
+            return {"input_ids": np.array([1, 2, 3]), "attention_mask": np.array([1, 1, 1])}
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [1, 2], "attention_mask": [1, 1]}
+
+    @pytest.mark.parametrize(
+        "inputs,expected_len",
+        [
+            ([{"role": "user", "content": "hello"}], 5),
+            ("hello!", 6),
+        ],
+    )
+    def test_processor_tensor_outputs_converted_to_lists(self, inputs, expected_len):
+        processor = self._TensorReturningProcessor()
+        result = _tokenize(processor, inputs)
+        assert isinstance(result["input_ids"], list)
+        assert isinstance(result["attention_mask"], list)
+        assert result["input_ids"] == list(range(1, expected_len + 1))
+        assert result["attention_mask"] == [1] * expected_len
+
+    def test_tokenizer_array_and_list_outputs(self):
+        tokenizer = self._ArrayReturningTokenizer()
+        chat_result = _tokenize(tokenizer, [{"role": "user", "content": "hi"}])
+        assert isinstance(chat_result["input_ids"], list)
+        assert chat_result["input_ids"] == [1, 2, 3]
+
+        text_result = _tokenize(tokenizer, "hi")
+        assert isinstance(text_result["input_ids"], list)
+        assert text_result["input_ids"] == [1, 2]
+
+    def test_streaming_dpo_collation_with_tensor_processor(self):
+        from trl.trainer.dpo_trainer import DataCollatorForPreference
+
+        processor = self._TensorReturningProcessor()
+        row = {
+            "prompt": [{"role": "user", "content": "abc"}],
+            "chosen": [{"role": "assistant", "content": "de"}],
+            "rejected": [{"role": "assistant", "content": "fghi"}],
+        }
+        dataset = Dataset.from_list([row]).to_iterable_dataset()
+
+        def tokenize_fn(example):
+            return {
+                "prompt_ids": _tokenize(processor, example["prompt"])["input_ids"],
+                "chosen_ids": _tokenize(processor, example["chosen"])["input_ids"],
+                "rejected_ids": _tokenize(processor, example["rejected"])["input_ids"],
+            }
+
+        tokenized = dataset.map(tokenize_fn)
+        collator = DataCollatorForPreference(pad_token_id=0)
+        batch = collator([next(iter(tokenized))])
+        assert batch["input_ids"].shape == (2, 7)
+        assert batch["attention_mask"].sum(-1).tolist() == [5, 7]
+        assert batch["completion_mask"].sum(-1).tolist() == [2, 4]

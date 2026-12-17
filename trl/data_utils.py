@@ -398,10 +398,11 @@ def _tokenize(
         )
     else:  # non-conversational: plain text string
         result = processing_class(text=input)
-    # VLMs emit a batch dimension even for single examples; unwrap it
+    # VLMs emit a batch dimension even for single examples; unwrap it and convert tensors/arrays to plain lists
+    # (some processors, such as PixtralProcessor, return PyTorch tensors by default).
     if is_vlm:
-        return {k: v[0] for k, v in result.items()}
-    return result
+        return {k: v[0].tolist() if hasattr(v[0], "tolist") else v[0] for k, v in result.items()}
+    return {k: v.tolist() if hasattr(v, "tolist") else v for k, v in result.items()}
 
 
 def common_prefix_length(ids: list[int], other_ids: list[int]) -> int:
