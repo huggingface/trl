@@ -363,7 +363,8 @@ class GRPOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `GRPOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model and the reward models "
+                    "given as strings, if any."
                 )
             if quantization_config is not None:
                 raise ValueError(
