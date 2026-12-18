@@ -2030,9 +2030,10 @@ class AsyncDistillationTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         if self.accelerator.is_main_process and self.rollout_worker:
-            while True:
+            metrics_queue = self.rollout_worker.metrics_queue
+            for _ in range(metrics_queue.qsize()):
                 try:
-                    for key, value in self.rollout_worker.metrics_queue.get_nowait().items():
+                    for key, value in metrics_queue.get(timeout=1.0).items():
                         # The worker only generates training rollouts, so its metrics always go to the train metrics
                         self._metrics["train"][key].append(value)
                 except queue.Empty:

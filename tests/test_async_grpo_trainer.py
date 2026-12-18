@@ -5174,10 +5174,14 @@ class TestWorkerMetricPush(TrlTestCase):
     """The worker's payload has the same shape as the trainer's sink, so draining it is an append."""
 
     def test_counters_and_rates_ride_along_and_reset(self):
-        loop = _rollout_loop()
+        loop = _rollout_loop(metrics_queue=mp.Queue(maxsize=1))
+        loop._metrics_queue.put_nowait({})
         loop._counters["tools/search/call_count"] += 2
         loop._rates["tools/latency_s"][0] += 3.0
         loop._rates["tools/latency_s"][1] += 2
+        loop._push_metrics({})
+        assert loop._metrics_queue.get(timeout=5) == {}
+
         loop._push_metrics({"rollout/score_s": 0.5})
 
         payload = loop._metrics_queue.get(timeout=5)

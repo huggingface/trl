@@ -1736,16 +1736,16 @@ class AsyncRolloutLoop:
                 await asyncio.sleep(sleep)
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
-        """Send metrics to the trainer, along with the counters and rates accumulated since the last push."""
+        """Send metrics to the trainer, along with the counters and rates accumulated since the last successful push."""
         payload = dict(values)
         payload.update(self._counters)
         payload.update({key: (num, den) for key, (num, den) in self._rates.items()})
-        self._counters.clear()
-        self._rates.clear()
         try:
             self._metrics_queue.put_nowait(payload)
         except queue.Full:
-            pass  # never block generation
+            return
+        self._counters.clear()
+        self._rates.clear()
 
     def _push_rollout_metrics(
         self,
@@ -4178,9 +4178,10 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         if self.accelerator.is_main_process and self.rollout_worker:
-            while True:
+            metrics_queue = self.rollout_worker.metrics_queue
+            for _ in range(metrics_queue.qsize()):
                 try:
-                    for key, value in self.rollout_worker.metrics_queue.get_nowait().items():
+                    for key, value in metrics_queue.get(timeout=1.0).items():
                         # The worker only generates training rollouts, so its metrics always go to the train metrics
                         self._metrics["train"][key].append(value)
                 except queue.Empty:
