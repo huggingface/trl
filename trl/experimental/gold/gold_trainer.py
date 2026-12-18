@@ -81,7 +81,7 @@ from ..utils import (
     empty_cache,
     is_byte_level_tokenizer,
     piece_bytes,
-    supports_byte_offsets,
+    supports_char_spans,
 )
 from .gold_config import GOLDConfig
 
@@ -329,7 +329,7 @@ class ULDLoss(nn.Module):
         if student_tokenizer is not None and teacher_tokenizer is not None:
             self.student_special_ids = {i for i, t in student_tokenizer.added_tokens_decoder.items() if t.special}
             tokenizers = (student_tokenizer, teacher_tokenizer)
-            if self.use_extended_uld and not all(supports_byte_offsets(t.backend_tokenizer) for t in tokenizers):
+            if self.use_extended_uld and not all(supports_char_spans(t.backend_tokenizer) for t in tokenizers):
                 raise NotImplementedError(
                     "Cross-tokenizer ULD currently supports only ByteLevel BPE tokenizers (Llama-3, Qwen, SmolLM, "
                     "Phi, Mistral v0.3+, …) and byte-fallback BPE without a Strip decoder (Gemma). "
@@ -1082,8 +1082,8 @@ class XTokenLoss(nn.Module):
         teacher_logits,
         student_labels,
         teacher_labels,
-        student_byte_offsets,
-        teacher_byte_offsets,
+        student_spans,
+        teacher_spans,
         loss_counts=None,
     ):
         teacher_logits = teacher_logits.detach()
@@ -1096,7 +1096,7 @@ class XTokenLoss(nn.Module):
         if student_logits.shape[-1] > self.student_vocab_size:
             student_logits = student_logits[..., : self.student_vocab_size]
 
-        alignment = self._get_alignment(student_labels, teacher_labels, student_byte_offsets, teacher_byte_offsets)
+        alignment = self._get_alignment(student_labels, teacher_labels, student_spans, teacher_spans)
 
         top_idx = projection = None
         if self.loss_type == "p_kl" and any(paired for *_, paired in alignment):
@@ -1135,7 +1135,7 @@ class XTokenLoss(nn.Module):
                 kd_terms.append(student_logits[i].sum() * 0.0)
                 continue
 
-            # Alignment offsets describe the labels, one position after their prediction logits.
+            # Character spans describe the labels, one position after their prediction logits.
             s_logits_i = student_logits[i, s0 - 1 : s0 + ss - 1]
             t_logits_i = teacher_logits[i, t0 - 1 : t0 + ts - 1]
             valid_pairs_total += len(paired)
@@ -1170,7 +1170,7 @@ class XTokenLoss(nn.Module):
             return scale * kd + ce
         return self.kl_weight * kd + self.ce_scale * ce
 
-    def _get_alignment(self, student_labels, teacher_labels, student_offsets, teacher_offsets):
+    def _get_alignment(self, student_labels, teacher_labels, student_spans, teacher_spans):
         s_starts, s_sizes = self._answer_spans(
             student_labels, skip_eos=self.skip_student_eos, eos_token_id=self.student_eos_token_id
         )
@@ -1182,7 +1182,7 @@ class XTokenLoss(nn.Module):
             paired = []
             if ss > 0 and ts > 0:
                 s_groups, t_groups = ULDLoss._align_by_char_spans(
-                    student_offsets[i, s0 : s0 + ss].tolist(), teacher_offsets[i, t0 : t0 + ts].tolist()
+                    student_spans[i, s0 : s0 + ss].tolist(), teacher_spans[i, t0 : t0 + ts].tolist()
                 )
                 paired = [(sg, tg) for sg, tg in zip(s_groups, t_groups, strict=True) if sg and tg]
             alignment.append((s0, ss, t0, ts, paired))
@@ -1618,7 +1618,7 @@ class GOLDTrainer(SFTTrainer):
 
         self.xtoken_loss_fn = None
         if args.xtoken_loss_type != "none":
-            if not all(supports_byte_offsets(t.backend_tokenizer) for t in (self._tokenizer, self.teacher_tokenizer)):
+            if not all(supports_char_spans(t.backend_tokenizer) for t in (self._tokenizer, self.teacher_tokenizer)):
                 raise NotImplementedError(
                     "X-Token requires ByteLevel BPE or byte-fallback BPE without a Strip decoder."
                 )
@@ -1812,10 +1812,10 @@ class GOLDTrainer(SFTTrainer):
                     if self._teacher_processor is not None:
                         inputs["_raw_images"] = pending["_gold_vlm_raw_images"]
                         inputs["_raw_prompts"] = pending["_gold_vlm_raw_prompts"]
-                _, teacher_labels, _, teacher_spans, _ = self._build_cross_tokenizer_teacher_inputs(inputs)
-                student_offsets, teacher_offsets = self._get_xtoken_offsets(inputs, teacher_labels, teacher_spans)
+                _, teacher_labels, _, teacher_completion_spans, _ = self._build_cross_tokenizer_teacher_inputs(inputs)
+                student_spans, teacher_spans = self._get_xtoken_spans(inputs, teacher_labels, teacher_completion_spans)
                 alignment = self.xtoken_loss_fn._get_alignment(
-                    inputs["labels"], teacher_labels, student_offsets, teacher_offsets
+                    inputs["labels"], teacher_labels, student_spans, teacher_spans
                 )
                 counts += counts.new_tensor(
                     [int((inputs["labels"][:, 1:] != -100).sum()), sum(len(p) for *_, p in alignment)]
@@ -2992,17 +2992,19 @@ class GOLDTrainer(SFTTrainer):
 
         return teacher_input_ids, teacher_labels, teacher_attention_mask, teacher_spans, teacher_forward_kwargs
 
-    def _get_xtoken_offsets(self, inputs, teacher_labels, teacher_spans):
-        student_offsets = torch.zeros(*inputs["labels"].shape, 2, dtype=torch.long)
-        teacher_offsets = torch.zeros(*teacher_labels.shape, 2, dtype=torch.long)
+    def _get_xtoken_spans(self, inputs, teacher_labels, teacher_completion_spans):
+        student_spans = torch.zeros(*inputs["labels"].shape, 2, dtype=torch.long)
+        teacher_spans = torch.zeros(*teacher_labels.shape, 2, dtype=torch.long)
         for row, labels in enumerate(inputs["labels"].cpu()):
             mask = labels != -100
             ids = inputs["input_ids"][row].cpu()[mask].tolist()
             spans = decode_char_spans(self._tokenizer, ids, self._student_special_ids)
-            student_offsets[row, mask] = torch.tensor(spans, dtype=torch.long).reshape(-1, 2)
+            student_spans[row, mask] = torch.tensor(spans, dtype=torch.long).reshape(-1, 2)
             teacher_mask = teacher_labels[row].cpu() != -100
-            teacher_offsets[row, teacher_mask] = torch.tensor(teacher_spans[row], dtype=torch.long).reshape(-1, 2)
-        return student_offsets, teacher_offsets
+            teacher_spans[row, teacher_mask] = torch.tensor(teacher_completion_spans[row], dtype=torch.long).reshape(
+                -1, 2
+            )
+        return student_spans, teacher_spans
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         # Extract multimodal fields (pixel_values, image_grid_thw, ...) for student forward passes.
@@ -3055,9 +3057,13 @@ class GOLDTrainer(SFTTrainer):
                 num_items_in_batch=num_items_in_batch,
             )
         elif (self.use_uld_loss or self.xtoken_loss_fn is not None) and self.teacher_tokenizer is not None:
-            teacher_input_ids, teacher_labels, teacher_attention_mask, teacher_spans, teacher_forward_kwargs = (
-                self._build_cross_tokenizer_teacher_inputs(inputs)
-            )
+            (
+                teacher_input_ids,
+                teacher_labels,
+                teacher_attention_mask,
+                teacher_completion_spans,
+                teacher_forward_kwargs,
+            ) = self._build_cross_tokenizer_teacher_inputs(inputs)
             teacher_input_ids = teacher_input_ids.to(self.accelerator.device)
             teacher_labels = teacher_labels.to(self.accelerator.device)
             teacher_attention_mask = teacher_attention_mask.to(self.accelerator.device)
@@ -3118,7 +3124,7 @@ class GOLDTrainer(SFTTrainer):
                 teacher_labels=teacher_labels,
                 student_input_ids=inputs["input_ids"],
                 teacher_input_ids=teacher_input_ids,
-                teacher_spans=teacher_spans,
+                teacher_spans=teacher_completion_spans,
             )
 
             if hasattr(self.uld_loss_fn, "last_matched_loss") and hasattr(self.uld_loss_fn, "last_unmatched_loss"):
@@ -3141,15 +3147,15 @@ class GOLDTrainer(SFTTrainer):
                 self._unmatched_step_eq += step_eq
 
         if self.xtoken_loss_fn is not None and self.teacher_tokenizer is not None:
-            student_offsets, teacher_offsets = self._get_xtoken_offsets(inputs, teacher_labels, teacher_spans)
+            student_spans, teacher_spans = self._get_xtoken_spans(inputs, teacher_labels, teacher_completion_spans)
 
             loss = self.xtoken_loss_fn(
                 student_logits=outputs_student.logits,
                 teacher_logits=outputs_teacher.logits,
                 student_labels=inputs["labels"],
                 teacher_labels=teacher_labels,
-                student_byte_offsets=student_offsets,
-                teacher_byte_offsets=teacher_offsets,
+                student_spans=student_spans,
+                teacher_spans=teacher_spans,
                 loss_counts=self._xtoken_loss_counts if num_items_in_batch is not None else None,
             )
 

@@ -2197,7 +2197,7 @@ def test_vlm_uld_cross_arch_train_step_smoke(tmp_path, vlm_dataset):
     """Cross-arch VLM (tiny SmolVLM student → tiny Qwen3-VL teacher) runs one off-policy ULD step.
 
     Exercises `_build_teacher_vlm_inputs` (teacher rendered through its own processor), the separate teacher image
-    forward, and byte-offset ULD alignment on real logits, ending in a finite loss.
+    forward, and character-span ULD alignment on real logits, ending in a finite loss.
     """
     student = AutoModelForImageTextToText.from_pretrained(_TINY_SMOLVLM, dtype=torch.bfloat16)
     teacher = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
@@ -2670,7 +2670,7 @@ class TestXTokenLoss(TrlTestCase):
         student_logits = torch.randn(1, 3, student_vocab + 2)
         teacher_logits = torch.randn(1, 3, teacher_vocab + 2)
         labels = torch.tensor([[-100, 1, 2]])
-        byte_offsets = torch.tensor([[[0, 0], [0, 3], [3, 6]]])
+        spans = torch.tensor([[[0, 0], [0, 3], [3, 6]]])
 
         for loss_type in ("p_kl", "h_kl"):
             loss_fn = XTokenLoss(
@@ -2683,8 +2683,8 @@ class TestXTokenLoss(TrlTestCase):
                 teacher_logits,
                 labels,
                 labels,
-                byte_offsets,
-                byte_offsets,
+                spans,
+                spans,
             )
             assert torch.isfinite(loss)
 
@@ -2765,7 +2765,7 @@ class TestXTokenLoss(TrlTestCase):
         )
         logits = torch.randn(1, 4, vocab_size)
         labels = torch.tensor([[-100, 1, 2, 3]])
-        byte_offsets = torch.tensor([[[0, 0], [0, 2], [2, 4], [4, 6]]])
+        spans = torch.tensor([[[0, 0], [0, 2], [2, 4], [4, 6]]])
 
         for loss_type in ("p_kl", "h_kl"):
             loss_fn = XTokenLoss(
@@ -2775,7 +2775,7 @@ class TestXTokenLoss(TrlTestCase):
                 student_eos_token_id=5,
                 teacher_eos_token_id=5,
             )
-            loss = loss_fn(logits, logits, labels, labels, byte_offsets, byte_offsets)
+            loss = loss_fn(logits, logits, labels, labels, spans, spans)
 
             assert torch.isfinite(loss)
             assert loss_fn.last_kl_loss.abs().item() < 1e-5
@@ -2823,8 +2823,8 @@ class TestXTokenLoss(TrlTestCase):
         student = torch.tensor([[[0.8, 0.1, 0.1]] * 3]).log().requires_grad_()
         teacher = torch.tensor([[[0.4, 0.1, 0.3, 0.05, 0.05, 0.05, 0.05]] * 3]).log()
         labels = torch.tensor([[-100, 1, 2]])
-        offsets = torch.tensor([[[0, 0], [0, 1], [1, 2]]])
-        loss = loss_fn(student, teacher, labels, labels, offsets, offsets)
+        spans = torch.tensor([[[0, 0], [0, 1], [1, 2]]])
+        loss = loss_fn(student, teacher, labels, labels, spans, spans)
         # Common set {0, 1} is sliced from the full-vocab log-probs without renormalizing; L1 on the top uncommon
         # probabilities is |0.1 - 0.3|
         kl_common = F.kl_div(
@@ -2875,11 +2875,11 @@ class TestXTokenLoss(TrlTestCase):
         teacher = torch.randn(2, 3, 4)
         student_labels = torch.tensor([[-100, 1, 2, 3], [-100, 1, 2, -100]])
         teacher_labels = torch.tensor([[-100, 1, 3], [-100, 1, -100]])
-        student_offsets = torch.tensor([[[0, 0], [0, 1], [1, 2], [2, 3]]] * 2)
-        teacher_offsets = torch.tensor([[[0, 0], [0, 2], [2, 3]]] * 2)
-        full = loss_fn(student, teacher, student_labels, teacher_labels, student_offsets, teacher_offsets)
+        student_spans = torch.tensor([[[0, 0], [0, 1], [1, 2], [2, 3]]] * 2)
+        teacher_spans = torch.tensor([[[0, 0], [0, 2], [2, 3]]] * 2)
+        full = loss_fn(student, teacher, student_labels, teacher_labels, student_spans, teacher_spans)
         full_grad = torch.autograd.grad(full, student)[0]
-        # Independent counts after shifting, EOS removal (KD only), and byte-span alignment.
+        # Independent counts after shifting, EOS removal (KD only), and character-span alignment.
         counts = torch.tensor([5, 2] if skip_eos else [5, 3])
         accumulated = sum(
             loss_fn(
@@ -2887,8 +2887,8 @@ class TestXTokenLoss(TrlTestCase):
                 teacher[i : i + 1],
                 student_labels[i : i + 1],
                 teacher_labels[i : i + 1],
-                student_offsets[i : i + 1],
-                teacher_offsets[i : i + 1],
+                student_spans[i : i + 1],
+                teacher_spans[i : i + 1],
                 loss_counts=counts,
             )
             for i in range(2)
@@ -2921,10 +2921,10 @@ class TestXTokenLoss(TrlTestCase):
         student_labels[1, -1] = -100
         teacher_labels[1, -1] = -100
         valid_chunks = torch.tensor([[True, True], [True, False]], device=torch_device)
-        student_offsets = torch.tensor([[[0, 0], [0, 1], [1, 2], [2, 3]]] * 2, device=torch_device)
-        teacher_offsets = torch.tensor([[[0, 0], [0, 2], [2, 3]]] * 2, device=torch_device)
+        student_spans = torch.tensor([[[0, 0], [0, 1], [1, 2], [2, 3]]] * 2, device=torch_device)
+        teacher_spans = torch.tensor([[[0, 0], [0, 2], [2, 3]]] * 2, device=torch_device)
         with torch.autocast(torch_device, dtype=torch.bfloat16, enabled=use_autocast):
-            loss = loss_fn(student, teacher, student_labels, teacher_labels, student_offsets, teacher_offsets)
+            loss = loss_fn(student, teacher, student_labels, teacher_labels, student_spans, teacher_spans)
         loss.backward()
 
         reference = student.detach().clone().requires_grad_()
@@ -2970,8 +2970,8 @@ class TestXTokenLoss(TrlTestCase):
         student = torch.randn(1, 3, 4, requires_grad=True)
         teacher = torch.randn_like(student, requires_grad=True)
         labels = torch.full((1, 3), -100)
-        offsets = torch.zeros(1, 3, 2, dtype=torch.long)
-        loss = loss_fn(student, teacher, labels, labels, offsets, offsets)
+        spans = torch.zeros(1, 3, 2, dtype=torch.long)
+        loss = loss_fn(student, teacher, labels, labels, spans, spans)
         loss.backward()
         torch.testing.assert_close(loss, torch.tensor(0.0))
         assert torch.count_nonzero(student.grad) == 0
@@ -2982,8 +2982,8 @@ class TestXTokenLoss(TrlTestCase):
         student = torch.randn(1, 3, 4, requires_grad=True)
         student_labels = torch.tensor([[1, 2, 3]])
         teacher_labels = torch.full((1, 3), -100)
-        offsets = torch.tensor([[[0, 1], [1, 2], [2, 3]]])
-        loss = loss_fn(student, torch.randn_like(student), student_labels, teacher_labels, offsets, offsets)
+        spans = torch.tensor([[[0, 1], [1, 2], [2, 3]]])
+        loss = loss_fn(student, torch.randn_like(student), student_labels, teacher_labels, spans, spans)
         expected = F.cross_entropy(student[:, :2].reshape(-1, 4), student_labels[:, 1:].reshape(-1))
         torch.testing.assert_close(loss, expected)
         loss.backward()
@@ -3006,15 +3006,15 @@ class TestXTokenLoss(TrlTestCase):
         student_logits = torch.randn(1, 3, 4)
         student_labels = torch.tensor([[-100, 1, 3]])
         teacher_labels = torch.full((1, 3), -100)
-        byte_offsets = torch.tensor([[[0, 0], [0, 1], [1, 2]]])
+        spans = torch.tensor([[[0, 0], [0, 1], [1, 2]]])
 
         loss = loss_fn(
             student_logits,
             torch.randn(1, 3, 4),
             student_labels,
             teacher_labels,
-            byte_offsets,
-            byte_offsets,
+            spans,
+            spans,
         )
 
         expected = torch.nn.functional.cross_entropy(student_logits[:, :2].flatten(0, 1), torch.tensor([1, 3]))

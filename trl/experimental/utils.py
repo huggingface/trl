@@ -143,7 +143,7 @@ def is_byte_level_tokenizer(backend) -> bool:
     return "ByteLevel" in repr(backend.pre_tokenizer) or "ByteLevel" in repr(backend.decoder)
 
 
-def supports_byte_offsets(backend) -> bool:
+def supports_char_spans(backend) -> bool:
     """Whether token pieces preserve decoded bytes, including byte-fallback BPE without a Strip decoder."""
     return is_byte_level_tokenizer(backend) or (
         isinstance(backend.model, BPE) and backend.model.byte_fallback and "Strip" not in repr(backend.decoder)
