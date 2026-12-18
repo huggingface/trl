@@ -2031,13 +2031,18 @@ class AsyncDistillationTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         if self.accelerator.is_main_process and self.rollout_worker:
             metrics_queue = self.rollout_worker.metrics_queue
+            deadline = time.monotonic() + 1.0
             for _ in range(metrics_queue.qsize()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    for key, value in metrics_queue.get(timeout=1.0).items():
-                        # The worker only generates training rollouts, so its metrics always go to the train metrics
-                        self._metrics["train"][key].append(value)
+                    payload = metrics_queue.get(timeout=remaining)
                 except queue.Empty:
                     break
+                # The worker only generates training rollouts, so its metrics always go to the train metrics
+                for key, value in payload.items():
+                    self._metrics["train"][key].append(value)
 
         metrics = {}
         for key, val in self._metrics[mode].items():
