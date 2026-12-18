@@ -76,6 +76,34 @@ When using the teacher server:
 - `distillation_weight` must be `1.0` (pure distillation; a convex blend with the policy loss needs the full-vocabulary logits)
 - `distillation_mode` must be `"sampled_token"` (reverse KL on the realized token) or `"topk_logits"`. The server returns the teacher's own top-k log-probs, so `topk_logits` distills over the teacher's top-k support (it cannot use the student's, unlike the local objective); with a `"live"` teacher the two supports nearly coincide. `full_logits` is unavailable.
 
+## Logged metrics
+
+While training and evaluating, we record the following metrics:
+
+- `completions/mean_length`: The average length of generated completions.
+- `completions/min_length`: The minimum length of generated completions.
+- `completions/max_length`: The maximum length of generated completions.
+- `completions/mean_terminated_length`: The average length of generated completions that terminate with EOS.
+- `completions/min_terminated_length`: The minimum length of generated completions that terminate with EOS.
+- `completions/max_terminated_length`: The maximum length of generated completions that terminate with EOS.
+- `completions/clipped_ratio`: The ratio of truncated (clipped) completions.
+- `self_distillation/distillation_loss`: The average per-token distillation loss over the completion tokens of the reprompted samples. Logged only when `distillation_weight` is nonzero.
+- `sdpo/distillation_loss`: The same value as `self_distillation/distillation_loss`.
+- `self_distillation/policy_loss`: The policy gradient loss, before it is weighted by `1 - distillation_weight`. Logged only when `distillation_weight` is below `1.0`.
+- `self_distillation/server_logprob_abs_diff`: The average absolute difference between the log-probabilities of the completion tokens under the local student and under the teacher server. A sudden jump can indicate stale server weights or numerical drift. Logged only when `use_teacher_server=True`.
+- `self_distillation/rewards/{reward_func_name}`: The average reward from a specific reward function.
+- `self_distillation/reward_mean`: The average reward after summing rewards across functions (weighted by `reward_weights`).
+- `self_distillation/reward_std`: The standard deviation of the summed rewards over the full batch.
+- `self_distillation/reward_min`: The minimum summed reward.
+- `self_distillation/reward_max`: The maximum summed reward.
+- `self_distillation/group_reward_std_mean`: The standard deviation of the summed rewards within the generations of a prompt, averaged over the prompts. Always `1.0` when `scale_rewards="none"`.
+- `self_distillation/flat_group_fraction`: The fraction of prompts whose generations all get the same reward, i.e. with a reward standard deviation of at most `diagnostics_flat_tolerance`. Always `0.0` when `scale_rewards="none"`.
+- `self_distillation/success_group_fraction`: The fraction of prompts with at least one generation whose reward reaches `success_reward_threshold`.
+- `self_distillation/success_sample_fraction`: The fraction of samples with a successful generation to use in their teacher reprompt.
+- `self_distillation/feedback_available_fraction`: The fraction of samples with a non-empty `privileged_context`.
+- `self_distillation/feedback_used_fraction`: The fraction of samples whose teacher reprompt includes that feedback.
+- `self_distillation/reprompt_sample_fraction`: The fraction of samples with a teacher reprompt, built from a successful generation, feedback or both. The other samples do not contribute to the distillation loss.
+
 ## Callbacks
 
 The trainer emits a small set of callback hooks that are useful for debugging, observability, and tests. These hooks are intended as practical integration points for experimental self-distillation workflows.

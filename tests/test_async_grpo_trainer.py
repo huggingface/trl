@@ -68,6 +68,7 @@ from trl.trainer.async_grpo_trainer import (
     DataCollatorForRollout,
     Rollout,
     RolloutGroup,
+    RolloutQueueDataset,
     RolloutSample,
     TokenBudgetBatcher,
     TrainingSequence,
@@ -883,7 +884,7 @@ def stub_weight_transfer(monkeypatch):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncGRPOTrainer(TrlTestCase):
     @pytest.mark.usefixtures("stub_weight_transfer")
@@ -3205,7 +3206,7 @@ def _vision_parameter_names(model) -> set[str]:
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncGRPOTrainerVLM(TrlTestCase):
     """Text-only training on vision-language checkpoints. The vision tower is loaded (so parameter names match the
@@ -3836,7 +3837,7 @@ class TestRolloutStartIndex(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @pytest.mark.usefixtures("stub_rollout_worker", "stub_weight_transfer")
 class TestRolloutStateCheckpoint(TrlTestCase):
@@ -4128,6 +4129,40 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
             ]
             # The first poll only records the server's running total; each later poll reports what was added since
             assert preemptions[0] == 0 and set(preemptions[1:]) == {1}
+        finally:
+            loop._loop.close()
+
+    def test_environment_rewards_are_concurrent(self):
+        class ConcurrentRewardEnvironment:
+            barrier = None
+            next_reward = 0
+
+            def reset(self, **kwargs):
+                type(self).next_reward += 1
+                self.reward = float(type(self).next_reward)
+
+            async def get_reward(self):
+                await asyncio.wait_for(type(self).barrier.wait(), timeout=1)
+                return self.reward
+
+        loop = self._make_loop(ConcurrentRewardEnvironment)
+
+        async def fake_generate_one(prompt, tools, group_id=0):
+            return Rollout([{"role": "assistant", "content": "x"}], [2], [])
+
+        async def run():
+            ConcurrentRewardEnvironment.barrier = asyncio.Barrier(2)
+            loop.generate_one = fake_generate_one
+            stop_event = asyncio.Event()
+            worker = asyncio.create_task(loop._generate_loop(stop_event))
+            group = await asyncio.wait_for(loop._groups_to_score.get(), timeout=5)
+            stop_event.set()
+            await asyncio.wait_for(worker, timeout=5)
+            return group
+
+        try:
+            group = loop._loop.run_until_complete(run())
+            assert sorted(reward for _, reward in group.env_rewards) == [1.0, 2.0]
         finally:
             loop._loop.close()
 
@@ -4579,19 +4614,15 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.22.0"),
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
 )
-_QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.26.0"),
-    reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
-)
-_QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.26.0"),
-    reason="Qwen4-MoE was introduced in transformers-5.26.0",
+_INDEXED_ATTENTION_BEFORE_5_27 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.0"),
+    reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
 )
 
 
-_INKLING2_BEFORE_5_24 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.24.0.dev0"),
-    reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
+_INKLING2_BEFORE_5_27_1 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.1"),
+    reason="Tree packing of Inkling 2 requires transformers>=5.27.1",
 )
 
 
@@ -4753,7 +4784,7 @@ class TestTreeIndexedAttention(TrlTestCase):
             # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="qwen4-exp",
-            marks=_QWEN4_EXP_BEFORE_5_26,
+            marks=_INDEXED_ATTENTION_BEFORE_5_27,
         ),
         pytest.param(
             "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
@@ -4769,7 +4800,7 @@ class TestTreeIndexedAttention(TrlTestCase):
             # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="qwen4-moe",
-            marks=_QWEN4_MOE_BEFORE_5_26,
+            marks=_INDEXED_ATTENTION_BEFORE_5_27,
         ),
         pytest.param("trl-internal-testing/tiny-NemotronHForCausalLM-nano", {}, id="nemotron3-nano"),
         pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", {}, id="lfm2", marks=_LFM2_CONV_BEFORE_5_22),
@@ -4838,7 +4869,7 @@ class TestTreeIndexedAttention(TrlTestCase):
                     Version("5.27.0") <= Version(transformers.__version__) < Version("5.28.0")
                     and not Version(transformers.__version__).is_devrelease,
                     raises=ValueError,
-                    reason="transformers 5.27 refuses Flash Attention on the language model of Gemma 4 Unified even "
+                    reason="transformers 5.27 refuses FlashAttention on the language model of Gemma 4 Unified even "
                     "without images, fixed in huggingface/transformers#51880",
                     strict=True,
                 ),
@@ -4849,14 +4880,22 @@ class TestTreeIndexedAttention(TrlTestCase):
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="inkling2",
-            marks=_INKLING2_BEFORE_5_24,
+            marks=[
+                _INKLING2_BEFORE_5_27_1,
+                pytest.mark.xfail(
+                    Version(transformers.__version__).is_devrelease,
+                    raises=RuntimeError,
+                    reason="transformers main loads part of the dequantized FP8 checkpoint in bf16 (see #9114)",
+                    strict=True,
+                ),
+            ],
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="inkling2-loop",
-            marks=_INKLING2_BEFORE_5_24,
+            marks=_INKLING2_BEFORE_5_27_1,
         ),
         pytest.param(
             "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -4966,7 +5005,7 @@ class TestTreePackingParity(TrlTestCase):
         if "indexed_attention" in (getattr(model.config.get_text_config(), "layer_types", None) or []):
             reference = "sdpa"
         packed_loss, packed_grads = run([packed])
-        # Text-only inputs: Flash Attention goes on the language model, even if the full model refuses it (#8763)
+        # Text-only inputs: FlashAttention goes on the language model, even if the full model refuses it (#8763)
         model.get_decoder().set_attn_implementation(reference)
         with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
             alone_loss, alone_grads = run(alone)
@@ -5202,6 +5241,43 @@ class TestTokenAllowance(TrlTestCase):
             loop._loop.close()
 
 
+class TestRolloutQueueDataset(TrlTestCase):
+    def test_pulls_the_oldest_policy_version_first(self):
+        rollout_queue = queue.Queue()
+        for model_version, group_id in [(2, 0), (0, 1), (1, 2), (0, 3)]:
+            rollout_queue.put(
+                RolloutSample(
+                    prompt=[],
+                    completion=[],
+                    input_ids=np.arange(4),
+                    completion_mask=np.ones(4, dtype=np.int64),
+                    old_log_probs=np.zeros(4, dtype=np.float32),
+                    sampling_mask=np.array([], dtype=np.int64),
+                    sampling_mask_counts=np.zeros(4, dtype=np.int64),
+                    sampler_ids=np.full((4, 1), -1),
+                    sampler_log_probs=np.full((4, 1), -np.inf, dtype=np.float32),
+                    advantage=1.0,
+                    model_version=model_version,
+                    group_id=group_id,
+                    metrics={},
+                )
+            )
+        rollout_queue.put(4)
+        dropped_groups = set()
+        dataset = RolloutQueueDataset(
+            rollout_queue,
+            model_version_fn=lambda: 2,
+            check_health_fn=lambda stale_after_s: None,
+            stale_after_s=60.0,
+            metrics=defaultdict(list),
+            dropped_groups=dropped_groups,
+            token_allowance=mp.Value("q", 0),
+        )
+        samples = list(itertools.islice(dataset, 4))
+        assert [sample["group_id"] for sample in samples] == [1, 3, 2, 0]
+        assert dropped_groups == {4}
+
+
 class TestToolExecution(TrlTestCase):
     @staticmethod
     def _call(name, **arguments):
@@ -5306,6 +5382,43 @@ class TestReconciler(TrlTestCase):
         assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 20, 30]
         assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 0, 1]
         assert rows[0].sampling_mask == [[], [], [], [10, 12], [11], [], [30, 31, 32]]
+
+    def test_sampler_logprobs_follow_the_sampled_tokens(self):
+        turn1 = TurnRecord(
+            [1, 2, 3],
+            [10, 11],
+            [-0.1, -0.2],
+            output_sampler_ids=np.array([[10, 12], [11, -1]]),
+            output_sampler_logprobs=np.array([[-0.125, -2.5], [-0.25, -np.inf]], dtype=np.float32),
+        )
+        turn2 = TurnRecord(
+            [1, 2, 3, 10, 11, 20],
+            [30],
+            [-0.5],
+            output_sampler_ids=np.array([[31, 30, 32]]),
+            output_sampler_logprobs=np.array([[-0.25, -0.5, -4.0]], dtype=np.float32),
+        )
+        rows = _finalize([turn1, turn2])
+        assert len(rows) == 1
+        assert rows[0].sampler_ids.tolist() == [
+            [-1, -1, -1],
+            [-1, -1, -1],
+            [-1, -1, -1],
+            [10, 12, -1],
+            [11, -1, -1],
+            [-1, -1, -1],
+            [31, 30, 32],
+        ]
+        inf = math.inf
+        assert rows[0].sampler_logprobs.tolist() == [
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-0.125, -2.5, -inf],
+            [-0.25, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-0.25, -0.5, -4.0],
+        ]
 
     def test_clean_chain_stays_one_row(self):
         # Turn 2's re-tokenized prompt starts with the held tokens (gen [10,11] + tool [20,21]), so it extends the row.
@@ -5454,7 +5567,10 @@ class TestGenerateOneTurn(TrlTestCase):
         assert requests[0][1]["logprobs"] == 2
         assert requests[0][1]["return_tokens_as_token_ids"] is True
         assert (turn.output_ids, turn.output_log_probs, turn.output_sampling_mask) == ([4, 5], [-0.1, -0.2], None)
-        assert turn.output_sampler_logprobs == [{7: -0.05, 4: -0.1}, {5: -0.2}]
+        assert turn.output_sampler_ids.tolist() == [[7, 4], [5, -1]]
+        np.testing.assert_array_equal(
+            turn.output_sampler_logprobs, np.array([[-0.05, -0.1], [-0.2, -np.inf]], dtype=np.float32)
+        )
 
     # vLLM 0.32.0 (vllm-project/vllm#58181) changed the entries from `token: "token_id:<id>"` to `token_id: <id>`
     @pytest.mark.parametrize(
@@ -5489,7 +5605,8 @@ class TestGenerateOneTurn(TrlTestCase):
             [-1.0, 0.0],
             [[4, 7, 6], [5]],
         )
-        assert turn.output_sampler_logprobs == [{7: -0.5, 4: -1.0}, {5: 0.0, 8: -9999.0}]
+        assert turn.output_sampler_ids.tolist() == [[7, 4], [5, 8]]
+        assert turn.output_sampler_logprobs.tolist() == [[-0.5, -1.0], [0.0, -9999.0]]
 
     def _check(self, loop, model_config, generate_status, version="0.31.0"):
         class FakeSession:
@@ -5601,6 +5718,27 @@ class TestRolloutLoop(TrlTestCase):
         loop.generate_one_turn = generate_one_turn
         rollout = asyncio.run(loop.generate_one([{"role": "user", "content": "2+2?"}], []))
         assert rollout.completion == [{"role": "assistant", "reasoning_content": "Let me add.", "content": "4"}]
+
+    def test_custom_generate_one_turn_with_sampler_logprobs_as_dicts(self):
+        # TRL v1.20 took `output_sampler_logprobs` as one dict per token, keyed by token id
+        loop = _rollout_loop(num_sampler_logprobs=2)
+        output_ids = loop.tokenizer.encode("4<|im_end|>", add_special_tokens=False)
+
+        async def generate_one_turn(prompt_ids):
+            sampler_logprobs = [{token: -0.25, token + 1: -2.5} for token in output_ids]
+            return TurnRecord(
+                prompt_ids, output_ids, [-0.1] * len(output_ids), output_sampler_logprobs=sampler_logprobs
+            )
+
+        loop.generate_one_turn = generate_one_turn
+        rollout = asyncio.run(loop.generate_one([{"role": "user", "content": "2+2?"}], []))
+        with pytest.warns(FutureWarning, match="output_sampler_ids"):
+            rows, _drifts = _chain_to_sequences(rollout)
+        num_prompt = len(rollout.turns[0].prompt_ids)
+        assert rows[0].sampler_ids.tolist() == [[-1, -1]] * num_prompt + [[t, t + 1] for t in output_ids]
+        assert rows[0].sampler_logprobs.tolist() == [[-math.inf, -math.inf]] * num_prompt + [[-0.25, -2.5]] * len(
+            output_ids
+        )
 
     def test_max_tool_calling_iterations_caps_turns(self):
         # max_iters=0: even though turn 1 is a tool call, the loop breaks before executing it.
@@ -5748,7 +5886,7 @@ class TestCustomRolloutLoop(TrlTestCase):
 
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_trainer_loop_cls_runs_in_the_rollout_process(self):
@@ -5842,10 +5980,32 @@ class TestScoreGroupOptionThree(TrlTestCase):
 
     def test_one_advantage_per_conversation_stamped_on_every_row(self):
         # conv 0: one row; conv 1: two rows (a fork).
-        seq_a = TrainingSequence([1, 2, 3, 10, 11], [0, 0, 0, 1, 1], [0, 0, 0, -0.1, -0.2], [[]] * 5, [{}] * 5, "c0")
-        seq_b1 = TrainingSequence([1, 2, 3, 20, 21], [0, 0, 0, 1, 1], [0, 0, 0, -0.3, -0.4], [[]] * 5, [{}] * 5, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 3, 10, 11],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, -0.1, -0.2],
+            [[]] * 5,
+            np.zeros((5, 0)),
+            np.zeros((5, 0)),
+            "c0",
+        )
+        seq_b1 = TrainingSequence(
+            [1, 2, 3, 20, 21],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, -0.3, -0.4],
+            [[]] * 5,
+            np.zeros((5, 0)),
+            np.zeros((5, 0)),
+            "c1",
+        )
         seq_b2 = TrainingSequence(
-            [1, 2, 3, 20, 99, 30], [0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, -0.5], [[]] * 6, [{}] * 6, "c1"
+            [1, 2, 3, 20, 99, 30],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 0, -0.5],
+            [[]] * 6,
+            np.zeros((6, 0)),
+            np.zeros((6, 0)),
+            "c1",
         )
         group = _group([[seq_a], [seq_b1, seq_b2]], completions_ids=[[10, 11], [20, 21, 30]])
 
@@ -5874,9 +6034,17 @@ class TestScoreGroupOptionThree(TrlTestCase):
 
     def test_candidate_sets_are_laid_end_to_end(self):
         seq_a = TrainingSequence(
-            [1, 2, 10, 11], [0, 0, 1, 1], [0, 0, -0.1, -0.2], [[], [], [10, 12], [11]], [{}] * 4, "c0"
+            [1, 2, 10, 11],
+            [0, 0, 1, 1],
+            [0, 0, -0.1, -0.2],
+            [[], [], [10, 12], [11]],
+            np.zeros((4, 0)),
+            np.zeros((4, 0)),
+            "c0",
         )
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c1")
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b]], completions_ids=[[10, 11], [20]])
 
         samples = asyncio.run(_rollout_loop(reward_funcs=[two_reward])._score_group(group))
@@ -5887,8 +6055,12 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[1].sampling_mask.tolist() == [] and samples[1].sampling_mask_counts.tolist() == [0, 0, 0]
 
     def test_async_callable_class_reward_func_is_awaited(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
 
         loop = _rollout_loop(reward_funcs=[AsyncTwoReward()])
@@ -5900,9 +6072,15 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[1].advantage == pytest.approx(1.0)
 
     def test_metrics_are_per_conversation_and_independent(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b1 = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        seq_b2 = TrainingSequence([1, 2, 20, 30], [0, 0, 0, 1], [0, 0, 0, -0.3], [[]] * 4, [{}] * 4, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b1 = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
+        seq_b2 = TrainingSequence(
+            [1, 2, 20, 30], [0, 0, 0, 1], [0, 0, 0, -0.3], [[]] * 4, np.zeros((4, 0)), np.zeros((4, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b1, seq_b2]], completions_ids=[[10], [20, 30]])
 
         loop = _rollout_loop(reward_funcs=[two_reward])
@@ -5922,9 +6100,15 @@ class TestScoreGroupOptionThree(TrlTestCase):
         def maybe_none(completions, **kwargs):
             return [None, 2.0, 4.0]
 
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        seq_c = TrainingSequence([1, 2, 30], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c2")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
+        seq_c = TrainingSequence(
+            [1, 2, 30], [0, 0, 1], [0, 0, -0.3], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c2"
+        )
         group = _group([[seq_a], [seq_b], [seq_c]], completions_ids=[[10], [20], [30]])
 
         samples = asyncio.run(_rollout_loop(reward_funcs=[maybe_none])._score_group(group))
@@ -5955,8 +6139,12 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
 
     def _score(self, loop, reward_funcs):
         for group_id, reward_func in enumerate(reward_funcs):
-            seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-            seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
+            seq_a = TrainingSequence(
+                [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+            )
+            seq_b = TrainingSequence(
+                [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+            )
             group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
             group.group_id = group_id
             group.queued_at = time.monotonic()
@@ -5998,7 +6186,14 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
             return [float(ids[0]) if ids[0] else None for ids in completion_ids]
 
         loop = _rollout_loop(reward_funcs=[first_token_reward])
-        seqs = [[TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, f"c{i}")] for i in range(2)]
+        seqs = [
+            [
+                TrainingSequence(
+                    [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), f"c{i}"
+                )
+            ]
+            for i in range(2)
+        ]
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[1, 10], [2, 10]])))  # kept
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[3, 10], [3, 10]])))  # dropped, duplicated
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[0, 10], [4, 10]])))  # dropped, one scored
@@ -6013,7 +6208,7 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @pytest.mark.usefixtures("stub_weight_transfer")
 class TestEpochStop(TrlTestCase):
@@ -6053,7 +6248,7 @@ class TestEpochStop(TrlTestCase):
         no_fork, num_prompts = self._train(fork_k=1)
         forked, _ = self._train(fork_k=3)
 
-        # Both stop after num_train_epochs=2 full passes over the prompts, i.e. ~2 x num_prompts distinct
+        # Both stop after num_train_epochs=2 full passes over the prompts, i.e., ~2 x num_prompts distinct
         # groups, plus at most one micro-batch of overshoot — regardless of the fork rate. (HF's own
         # state.epoch is meaningless here: it's global_step/max_steps over an infinite IterableDataset,
         # so we judge epochs by distinct prompt-groups trained, which is what the callback targets.)
@@ -6318,7 +6513,7 @@ class TestSelectAdapterSync(TrlTestCase):
                 _server_info({"max_lora_rank": 32, "max_loras": 2}), self._peft_model(), self._args(max_staleness=1)
             )
 
-    # --- behaviour changes proposed after the DP=2 runs; strict xfail so flipping the code flips these ------------
+    # --- behavior changes proposed after the DP=2 runs; strict xfail so flipping the code flips these ------------
 
     @pytest.mark.xfail(
         strict=True,
@@ -6348,7 +6543,7 @@ class TestSelectAdapterSync(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @require_peft
 class TestAsyncGRPOTrainerPeft(TrlTestCase):
@@ -6636,7 +6831,7 @@ def _start_stop_watcher_and_exit(stop_event):
 
 class TestStopWatcher:
     def test_stop_event_can_be_set_after_the_worker_exited(self):
-        # A worker that dies (e.g. on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
+        # A worker that dies (e.g., on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
         # sets the stop event
         ctx = mp.get_context("spawn")
         stop_event = ctx.Event()

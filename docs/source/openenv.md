@@ -530,10 +530,7 @@ dataset = Dataset.from_dict({
 ```bash
 python examples/grpo_multi_env/grpo_multi_env.py \
     --wordle-url https://openenv-wordle.hf.space \
-    --catch-url https://openenv-openspiel-env.hf.space \
-    --vllm-mode colocate \
-    --gradient-accumulation-steps 4 \
-    --num-generations 8
+    --catch-url https://openenv-openspiel-env.hf.space
 ```
 
 > [!TIP]

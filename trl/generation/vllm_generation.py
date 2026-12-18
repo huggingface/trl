@@ -133,7 +133,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -220,7 +220,7 @@ class VLLMGeneration:
             - "transformers" will use the Transformers model implementation.
             - "terratorch" will use the TerraTorch model implementation.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
-            Trust remote code (e.g., from HuggingFace) when downloading the model and tokenizer.
+            Trust remote code (e.g., from Hugging Face) when downloading the model and tokenizer.
 
         > Parameters for generation:
 
@@ -458,7 +458,15 @@ class VLLMGeneration:
                 # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
                 # while asleep, so the colocated trainer could not use the memory that sleep frees.
                 **({"enable_extensible_kv_cache": False} if is_vllm_available(min_version="0.34.0") else {}),
+                # Weights are passed by reference to the engine in this process (vLLM >= 0.36)
+                **(
+                    {"weight_transfer_config": {"backend": "inproc"}}
+                    if is_vllm_available(min_version="0.36.0")
+                    else {}
+                ),
             )
+            if is_vllm_available(min_version="0.36.0"):
+                self.llm.init_weight_transfer_engine({"init_info": {}})
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
             # Sleep level 2 discards the weights and the KV cache; track them so that generate() knows it must re-push
@@ -514,7 +522,7 @@ class VLLMGeneration:
             if is_peft_model(module) and module.prefix in name:
                 continue
             # When module to save, remove its prefix and discard the original module
-            # and the other adapters' copies (e.g. a "ref" adapter)
+            # and the other adapters' copies (e.g., a "ref" adapter)
             if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
                 continue
             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
@@ -565,7 +573,7 @@ class VLLMGeneration:
                         if model.prefix in name:
                             continue
                         # When module to save, remove its prefix and discard the original module
-                        # and the other adapters' copies (e.g. a "ref" adapter)
+                        # and the other adapters' copies (e.g., a "ref" adapter)
                         if "original_module" in name or (
                             "modules_to_save." in name and "modules_to_save.default." not in name
                         ):
@@ -619,18 +627,25 @@ class VLLMGeneration:
                 for _ in self._iter_named_params():  # take part in the gather collectives
                     pass
         elif self.mode == "colocate":
-            # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing hook
-            # re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights` directly
-            # skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their checkpoint
-            # layout. See https://github.com/vllm-project/vllm/pull/57011
-            model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
-            model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
+            if is_vllm_available(min_version="0.36.0"):
+                self.llm.start_weight_update()
+                self.llm.update_weights({"update_info": {"weights": self._iter_named_params()}})
+                self.llm.finish_weight_update()
+            else:
+                # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing
+                # hook re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights`
+                # directly skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their
+                # checkpoint layout. See https://github.com/vllm-project/vllm/pull/57011
+                model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
+                model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
 
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
             self.vllm_client.reset_prefix_cache()
+            self.vllm_client.reset_encoder_cache()
         elif self.mode == "colocate":
             self.llm.reset_prefix_cache()
+            self.llm.llm_engine.reset_encoder_cache()
 
     def _place_features(self, features: dict | None, prompt_ids: list[int]) -> dict | None:
         """Point the image features at the image tokens of `prompt_ids`.
@@ -839,7 +854,7 @@ class VLLMGeneration:
                 vllm_prompts = [{"prompt_token_ids": ids} for ids in all_prompts]
 
             # When PEFT is used, DDP gradient all-reduce only covers the small LoRA parameters, so
-            # NCCL operations complete very quickly. On non-NVLink hardware (e.g. A40/A100), vLLM's
+            # NCCL operations complete very quickly. On non-NVLink hardware (e.g., A40/A100), vLLM's
             # TP NCCL collective can race with NCCL's internal P2P/SHM channel cleanup from that
             # all-reduce, causing llm.generate() to hang. A barrier on the default process group
             # forces NCCL to fully drain before vLLM's TP communication starts. We pass device_ids

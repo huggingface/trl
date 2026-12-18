@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 
 import pytest
@@ -151,7 +152,7 @@ class TestDataCollatorForVisionPreference(TrlTestCase):
     )
     @require_vision
     def test_mm_token_type_ids_shape(self):
-        # Regression test: when the processor returns mm_token_type_ids (e.g. Qwen2.5-VL after
+        # Regression test: when the processor returns mm_token_type_ids (e.g., Qwen2.5-VL after
         # transformers#43972), the collator must concatenate it with zeros for the completion part
         # so that its shape matches input_ids. Without the fix this raises an IndexError in the model.
         from PIL import Image
@@ -1338,7 +1339,7 @@ class TestDPOTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_padding_free(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
@@ -2063,7 +2064,7 @@ class TestDPOTrainerVLM(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self):
         if torch.version.hip:
@@ -2079,7 +2080,7 @@ class TestDPOTrainerVLM(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 args=training_args,
@@ -2160,6 +2161,33 @@ class TestDPOTrainerVLM(TrlTestCase):
                 torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    @require_vision
+    def test_vlm_with_tools(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        dataset = dataset.add_column("tools", [json.dumps([tool])] * len(dataset))
+
+        training_args = DPOConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = DPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
 
     def test_train_vlm_with_max_length(self):
         # Regression test for #5283: mm_token_type_ids must be truncated alongside input_ids when max_length is set,
@@ -2292,7 +2320,7 @@ class TestDPOTrainerVLM(TrlTestCase):
                 truncation_mode="keep_end",
                 report_to="none",
             )
-        with pytest.raises(ValueError, match="truncation_mode='keep_end' is not supported for vision datasets"):
+        with pytest.raises(ValueError, match="`truncation_mode='keep_end'` is not supported for vision datasets"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
                 args=training_args,
