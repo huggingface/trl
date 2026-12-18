@@ -28,7 +28,7 @@ from trl.experimental.server_distillation import (
 )
 from trl.experimental.server_distillation.server_distillation_trainer import _add_tail_bucket, _jsd_divergence
 
-from ..testing_utils import TrlTestCase
+from ..testing_utils import TrlTestCase, torch_device
 
 
 def _make_server_config_kwargs(tmp_path):
@@ -244,7 +244,7 @@ class TestServerDistillationTrainerRaggedGrad(TrlTestCase):
     @classmethod
     def setup_class(cls):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
-        cls.device = "cuda" if torch.cuda.is_available() else "cpu"
+        cls.device = torch_device
         cls.tokenizer = AutoTokenizer.from_pretrained(model_id)
         cls.tokenizer.pad_token = cls.tokenizer.eos_token
         cls.model_id = model_id

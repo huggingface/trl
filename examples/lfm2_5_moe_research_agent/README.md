@@ -35,11 +35,11 @@ def get_weather(city: str, unit: str) -> str:
 
 model_id = "trl-lib/LFM2.5-8B-A1B-SFT-function-calling"
 tokenizer = add_response_schema(AutoTokenizer.from_pretrained(model_id))
-model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cuda")
+model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
 
 messages = [{"role": "user", "content": "Is it warmer in Lisbon or in Oslo right now? Answer in Fahrenheit."}]
 prompt = tokenizer.apply_chat_template(messages, tools=[get_weather], add_generation_prompt=True)["input_ids"]
-output = model.generate(torch.tensor([prompt], device="cuda"), max_new_tokens=128, do_sample=False)
+output = model.generate(torch.tensor([prompt], device=model.device), max_new_tokens=128, do_sample=False)
 print(parse_response(tokenizer, output[0, len(prompt) :].tolist(), prefix=prompt, tools=[get_weather]))
 ```
 

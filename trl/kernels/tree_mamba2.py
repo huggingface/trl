@@ -71,6 +71,9 @@ from .tree_gated_delta_rule import (
 from .utils import device_ctx
 
 
+_AMP_DEVICE_TYPE = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cuda"
+
+
 def tree_mamba2_chunk_scan(
     scan, hidden_states, dt, A, B, C, chunk_size, D=None, dt_bias=None, dt_limit=(0.0, math.inf), **tree
 ):
@@ -153,7 +156,7 @@ class TreeSSD(torch.autograd.Function):
 
 class TreeMamba2Mixer(torch.autograd.Function):
     @staticmethod
-    @torch.amp.custom_fwd(device_type="cuda")
+    @torch.amp.custom_fwd(device_type=_AMP_DEVICE_TYPE)
     def forward(ctx, zxbcdt, conv_w, conv_b, dt_bias, A, D, norm_w, out_w, out_b, act, dt_limit, P, G, eps, tree):
         ctx.meta = act, dt_limit, P, G, eps, tree
         with device_ctx(zxbcdt.device):
@@ -166,7 +169,7 @@ class TreeMamba2Mixer(torch.autograd.Function):
         return F.linear(normed, out_w, out_b)
 
     @staticmethod
-    @torch.amp.custom_bwd(device_type="cuda")
+    @torch.amp.custom_bwd(device_type=_AMP_DEVICE_TYPE)
     def backward(ctx, dout):
         zxbcdt, conv_w, conv_b, dt_bias, A, D, norm_w, out_w, y, rstd = ctx.saved_tensors
         act, dt_limit, P, G, eps, tree = ctx.meta

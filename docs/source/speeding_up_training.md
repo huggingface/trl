@@ -54,7 +54,7 @@ training_args = GRPOConfig(..., use_vllm=True, vllm_mode="server")
 You can customize the server configuration by passing additional arguments. For more information, see [vLLM integration](vllm_integration).
 
 > [!WARNING]
-> When using vLLM, ensure that the GPUs assigned for training and generation are separate to avoid resource conflicts. For instance, if you plan to use 4 GPUs for training and another 4 for vLLM generation, you can specify GPU allocation using `CUDA_VISIBLE_DEVICES`.  
+> When using vLLM, ensure that the GPUs assigned for training and generation are separate to avoid resource conflicts. For instance, if you plan to use 4 GPUs for training and another 4 for vLLM generation, you can specify GPU allocation using `CUDA_VISIBLE_DEVICES` (`ZE_AFFINITY_MASK` on Intel XPU).  
 >
 > Set GPUs **0-3** for vLLM generation:  
 >
@@ -92,7 +92,7 @@ training_args = RLOOConfig(..., use_vllm=True, vllm_mode="server")
 You can customize the server configuration by passing additional arguments. For more information, see [vLLM integration](vllm_integration).
 
 > [!WARNING]
-> When using vLLM, ensure that the GPUs assigned for training and generation are separate to avoid resource conflicts. For instance, if you plan to use 4 GPUs for training and another 4 for vLLM generation, you can specify GPU allocation using `CUDA_VISIBLE_DEVICES`.  
+> When using vLLM, ensure that the GPUs assigned for training and generation are separate to avoid resource conflicts. For instance, if you plan to use 4 GPUs for training and another 4 for vLLM generation, you can specify GPU allocation using `CUDA_VISIBLE_DEVICES` (`ZE_AFFINITY_MASK` on Intel XPU).  
 >
 > Set GPUs **0-3** for vLLM generation:
 >

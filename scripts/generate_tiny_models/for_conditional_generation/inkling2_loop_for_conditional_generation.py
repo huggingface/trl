@@ -163,6 +163,6 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     with open(os.path.join(tmp_dir, "hf_quant_config.json"), "w") as f:
         json.dump(hf_quant_config, f, indent=2)
 
-    model = Inkling2LoopForConditionalGeneration.from_pretrained(tmp_dir, device_map="cuda")
+    model = Inkling2LoopForConditionalGeneration.from_pretrained(tmp_dir, device_map="auto")
     smoke_test(model, processor)
     push_dir_to_hub(tmp_dir, model, processor, generation_config, "tiny")

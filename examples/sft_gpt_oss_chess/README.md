@@ -107,7 +107,7 @@ gpt-oss-20b stores the weights of its experts, about 90% of its parameters, in M
 
 ```python
 model = AutoModelForCausalLM.from_pretrained(
-    training_args.output_dir, quantization_config=Mxfp4Config(), dtype=torch.bfloat16, device_map="cuda"
+    training_args.output_dir, quantization_config=Mxfp4Config(), dtype=torch.bfloat16, device_map="auto"
 )
 model.save_pretrained(f"{training_args.output_dir}-mxfp4")
 ```

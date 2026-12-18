@@ -53,7 +53,7 @@ dataset = dataset.filter(lambda image: image["bytes"], input_columns="image").ca
 dataset = dataset.shuffle(seed=0).select(range(args.num_clocks))
 processor = AutoProcessor.from_pretrained(args.model)
 processor.tokenizer.padding_side = "left"
-model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="cuda")
+model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="auto")
 if args.adapter:
     from peft import PeftModel
 

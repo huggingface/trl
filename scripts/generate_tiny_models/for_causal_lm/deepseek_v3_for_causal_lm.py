@@ -96,6 +96,6 @@ print_config_diff(MODEL_ID, model)
 with tempfile.TemporaryDirectory() as tmp_dir:
     config.save_pretrained(tmp_dir)
     save_file(state_dict, os.path.join(tmp_dir, "model.safetensors"), metadata={"format": "pt"})
-    model = DeepseekV3ForCausalLM.from_pretrained(tmp_dir, dtype=torch.bfloat16, device_map="cuda")
+    model = DeepseekV3ForCausalLM.from_pretrained(tmp_dir, dtype=torch.bfloat16, device_map="auto")
     smoke_test(model, tokenizer)
     push_dir_to_hub(tmp_dir, model, tokenizer, generation_config, "tiny")
