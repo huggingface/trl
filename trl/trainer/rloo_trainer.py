@@ -192,7 +192,7 @@ class RLOOTrainer(_BaseTrainer):
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -345,7 +345,7 @@ class RLOOTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -358,7 +358,7 @@ class RLOOTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
                 "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
@@ -380,7 +380,7 @@ class RLOOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -424,7 +424,7 @@ class RLOOTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -458,12 +458,12 @@ class RLOOTrainer(_BaseTrainer):
 
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during RLOO training. Disabling falls
-        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g. pretrained), and for an
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
         # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-        # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
+        # probs with adapters disabled, i.e., with the base model. The fix only allows adapters targeting the same
         # parameters, which holds here since the "ref" adapter reuses the "default" config.
         if (
             is_peft_model(model)
@@ -681,7 +681,7 @@ class RLOOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -856,10 +856,27 @@ class RLOOTrainer(_BaseTrainer):
         self._pending_extra_logs = defaultdict(list)
         self._pending_metrics = defaultdict(list)
 
-        # Ensure each process receives a unique seed to prevent duplicate completions when generating with
-        # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
-        # it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+        # Rewards are gathered from every process, where the rows of a tensor parallel group appear once per rank, so
+        # each process must generate whole groups
+        generation_rows = args.per_device_train_batch_size * args.steps_per_generation
+        if self._tp_size > 1 and generation_rows % self.num_generations != 0:
+            raise ValueError(
+                f"With tensor parallelism, `per_device_train_batch_size * steps_per_generation` ({generation_rows}) "
+                f"must be divisible by `num_generations` ({self.num_generations}), so that each process generates "
+                "whole groups."
+            )
+
+        # Ensure each data-parallel group receives a unique seed to prevent duplicate completions when generating with
+        # transformers if num_generations exceeds per_device_train_batch_size, while the ranks of a tensor parallel group
+        # share one so they sample the same completions. We could skip it if we use vLLM, but it's safer to set it in all
+        # cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         if self.use_vllm:
             # Initialize vLLM generation backend
@@ -998,7 +1015,8 @@ class RLOOTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=self.num_generations,
-                batch_size=self.args.generation_batch_size // self.num_generations,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
                 repeat_count=self.num_iterations * self.args.steps_per_generation,
             )
         return self._get_dataloader(
@@ -1041,7 +1059,8 @@ class RLOOTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
-            batch_size=self.args.generation_batch_size // self.num_generations,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
             repeat_count=self.num_iterations * self.args.steps_per_generation,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -1446,6 +1465,7 @@ class RLOOTrainer(_BaseTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
@@ -1460,7 +1480,8 @@ class RLOOTrainer(_BaseTrainer):
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -1735,7 +1756,7 @@ class RLOOTrainer(_BaseTrainer):
             num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
         # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
+        # `image_grid_thw` (e.g., Inkling 2) also return more rows than images, but their grid splits them.
         elif (
             images is not None
             and "image_grid_thw" not in forward_kwargs
@@ -2073,7 +2094,7 @@ class RLOOTrainer(_BaseTrainer):
             # Filter out NaN values before averaging. A reward function that returns None for all samples
             # in a batch produces NaN for that batch's metric. With logging_steps > 1, a naive sum()/len()
             # would let a single NaN contaminate valid data from other batches. Only return None when no
-            # valid values remain (e.g. JSON loggers crash on float NaN).
+            # valid values remain (e.g., JSON loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
@@ -2130,7 +2151,7 @@ class RLOOTrainer(_BaseTrainer):
                     df = df_base
 
                 if logging_backend.__name__ == "wandb":
-                    # wandb.Table can't type messages whose keys differ, e.g. image and text blocks (#8983)
+                    # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
                     df = df.copy()
                     for column in ["prompt", "completion"]:
                         df[column] = [

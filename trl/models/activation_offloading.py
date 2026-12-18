@@ -76,7 +76,7 @@ def _get_unique_tensor_key(tensor: torch.Tensor) -> tuple:
 
 
 def _is_dense(tensor: torch.Tensor) -> bool:
-    """Whether `tensor` covers its memory without gaps or overlaps in some dimension order, e.g. a transposed tensor."""
+    """Whether `tensor` covers its memory without gaps or overlaps in some dimension order, e.g., a transposed tensor."""
     order = sorted(range(tensor.dim()), key=tensor.stride, reverse=True)
     return tensor.permute(order).is_contiguous()
 
@@ -261,7 +261,7 @@ class OffloadActivations(saved_tensors_hooks):
             has_broadcast = 0 in activation.stride()
 
             # No broadcast - copy views with a storage offset or gaps into their own storage, so the later as_strided
-            # reconstruction stays in bounds. `clone()` keeps the strides of a dense tensor, e.g. a transposed one:
+            # reconstruction stays in bounds. `clone()` keeps the strides of a dense tensor, e.g., a transposed one:
             # backward kernels such as SDPA's memory-efficient attention depend on the layout of what they saved.
             # Done on the compute stream, before `wait_stream` below, so that wait also covers this clone.
             if not has_broadcast and (activation.storage_offset() != 0 or not _is_dense(activation)):
@@ -703,7 +703,7 @@ def get_act_offloading_ctx_manager(
             unwrapped_model.output.linear.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
             output_head_detected = True
 
-    # Check for HuggingFace model output heads
+    # Check for Hugging Face model output heads
     elif hasattr(unwrapped_model, "lm_head"):
         unwrapped_model.lm_head.register_forward_pre_hook(lambda *args: noop_ctx.__enter__())
         unwrapped_model.lm_head.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)

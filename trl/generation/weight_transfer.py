@@ -134,7 +134,7 @@ class WeightTransferClient:
                 '`--weight-transfer-config \'{"backend":"nccl"}\'`, and that the trainer can reach it on the '
                 "port it advertises."
             ) from exc
-        logger.info("Initialised weight-transfer NCCL group with vLLM")
+        logger.info("Initialized weight-transfer NCCL group with vLLM")
 
     def send_weights(self, iterator) -> None:
         if self.model_update_group is None:

@@ -33,7 +33,7 @@ def _is_package_available(pkg_name: str, return_version: bool = False) -> tuple[
     if package_exists and return_version:
         try:
             # importlib.metadata works with the distribution name. The packages TRL checks have the same name as their
-            # distribution, up to `_` vs `-`, which importlib.metadata normalizes (e.g. `liger_kernel`/`liger-kernel`)
+            # distribution, up to `_` vs `-`, which importlib.metadata normalizes (e.g., `liger_kernel`/`liger-kernel`)
             package_version = importlib.metadata.version(pkg_name)
         except importlib.metadata.PackageNotFoundError:
             # If we cannot find the metadata (because of editable install for example), try to import directly.
@@ -82,7 +82,7 @@ def is_requests_available() -> bool:
 def is_vllm_available(min_version: str | None = None) -> bool:
     _vllm_available, _vllm_version = _is_package_available("vllm", return_version=True)
     if _vllm_available:
-        # Use base_version to drop any local segment (e.g. the "+cu129" in "0.24.0+cu129"), which PEP 440 orders
+        # Use base_version to drop any local segment (e.g., the "+cu129" in "0.24.0+cu129"), which PEP 440 orders
         # above the plain release and would otherwise fail the upper-bound check.
         _vllm_base_version = Version(Version(_vllm_version).base_version)
         if not (Version("0.23.0") <= _vllm_base_version < Version("0.36.0")):

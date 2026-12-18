@@ -105,6 +105,7 @@ from trl.chat_template_utils import (
     qwen3_thinking_2507_chat_template,
     qwen3_v2_chat_template,
     smollm2_chat_template,
+    smollm3_v2_chat_template,
     smolvlm_chat_template,
     supports_tool_calling,
 )
@@ -1809,6 +1810,7 @@ class TestGetChatTemplateEndOfTurnTokenId:
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", "</s>", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", "</s>", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", "</s>", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", "</s>", id="mistral-nemo"),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
                 "<|im_end|>",
@@ -2283,6 +2285,14 @@ _GEMMA4_EMPTY_THOUGHT = (
             ),
         ),
         pytest.param(
+            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+            id="lfm2.5-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
             id="lfm2.5-vl",
             marks=[
@@ -2297,6 +2307,7 @@ _GEMMA4_EMPTY_THOUGHT = (
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param(("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
@@ -2317,6 +2328,7 @@ _GEMMA4_EMPTY_THOUGHT = (
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
@@ -2635,6 +2647,8 @@ _GEMMA4_EMPTY_THOUGHT = (
         ),
         # SmolLM2 uses ChatML special tokens, which the tiny Qwen2.5 tokenizer has
         pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", smollm2_chat_template), id="smollm2"),
+        pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        pytest.param(("trl-internal-testing/tiny-SmolLM3ForCausalLM", smollm3_v2_chat_template), id="smollm3-v2"),
         pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm", marks=require_vision),
         pytest.param(
             ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
@@ -2697,7 +2711,7 @@ class TestGetTrainingChatTemplate:
         if new_chat_template is not None:
             tokenizer.chat_template = new_chat_template
         # Prefix-preservation is only meaningful for templates that actually support tool messages — the check
-        # itself renders one. Skip the assertion for tool-less templates (e.g. Gemma).
+        # itself renders one. Skip the assertion for tool-less templates (e.g., Gemma).
         if not supports_tool_calling(tokenizer):
             pytest.skip("Template does not support tool calling; prefix-preservation check is not applicable.")
         assert is_chat_template_prefix_preserving(tokenizer) is True
@@ -2896,8 +2910,11 @@ class TestGetTrainingChatTemplate:
     def test_behavior_unchanged_assistant_with_tool_calls(self, tokenizer_name):
         tokenizer = self._load(tokenizer_name)
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
-        if tokenizer_name == "trl-internal-testing/tiny-MistralForCausalLM-0.3":
-            # Mistral 7B v0.3 rejects tool calls without a 9-character alphanumeric ID
+        if tokenizer_name in (
+            "trl-internal-testing/tiny-MistralForCausalLM-0.3",
+            "trl-internal-testing/tiny-MistralForCausalLM-Nemo",
+        ):
+            # Mistral 7B v0.3 and Mistral Nemo reject tool calls without a 9-character alphanumeric ID
             tool_calls[0]["id"] = "call00001"
         messages = [
             {"role": "user", "content": "Multiply 3 by 4."},
@@ -2914,7 +2931,7 @@ class TestGetTrainingChatTemplate:
             ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv3_v5_chat_template),
             ("trl-internal-testing/tiny-DeepseekV3ForCausalLM", deepseekv3_v6_chat_template),
         ):
-            # Best-effort fallback for templates that reject dict args (e.g. DeepSeek-V3). This is a chat template
+            # Best-effort fallback for templates that reject dict args (e.g., DeepSeek-V3). This is a chat template
             # bug (see transformers#45419), and the training chat template fixes it to avoid blocking users.
             messages_before[1]["tool_calls"][0]["function"]["arguments"] = '{"a": 3, "b": 4}'
 
@@ -3531,7 +3548,7 @@ class TestDiffusionGemmaTrainingChatTemplate:
 
 
 class TestNamedChatTemplateVariants:
-    # A chat template shipped as named variants loads as a dict, e.g. {"default": ..., "tool_use": ..., "rag": ...}
+    # A chat template shipped as named variants loads as a dict, e.g., {"default": ..., "tool_use": ..., "rag": ...}
     def test_has_generation_markers(self):
         assert has_generation_markers({"default": cohere_training_chat_template}) is True
         assert has_generation_markers({"default": cohere_chat_template}) is False
