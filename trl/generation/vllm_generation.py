@@ -600,6 +600,9 @@ class VLLMGeneration:
         for name, buffer in persistent_buffers:
             # When using PEFT, we need to recover the original parameter name
             name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+            # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+            if is_peft_model(model) and model.prefix in name:
+                continue
             # When module to save, remove its prefix and discard the original module
             # and the other adapters' copies (e.g. a "ref" adapter)
             if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
