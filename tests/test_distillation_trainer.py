@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import math
 import os
 from collections import defaultdict
 from unittest.mock import patch
@@ -636,6 +637,34 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.18.0"),
+        reason="The cuDNN guard reads the head dims with get_head_shapes, added in transformers-5.18.0",
+    )
+    @require_vision
+    def test_train_grad_norm_is_finite_with_head_dim_256(self):
+        # Left-padded prompts give fully masked attention rows, which cuDNN SDPA mishandles on Blackwell GPUs (#8916)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            logging_steps=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        grad_norms = [log["grad_norm"] for log in trainer.state.log_history if "grad_norm" in log]
+        assert grad_norms and all(math.isfinite(grad_norm) for grad_norm in grad_norms)
+
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -739,6 +768,7 @@ class TestDistillationTrainer(TrlTestCase):
                     strict=True,
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -3144,6 +3174,43 @@ class TestDistillationTrainerVLM(TrlTestCase):
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    @pytest.mark.parametrize(
+        "dataset_name, dataset_config",
+        [
+            pytest.param("trl-internal-testing/zen-image", "conversational_prompt_only", id="conversational"),
+            pytest.param("trl-internal-testing/zen", "standard_prompt_only", id="standard"),
+        ],
+    )
+    def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
+        # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
+        dataset = load_dataset(dataset_name, dataset_config, split="train")
+        dataset = dataset.select([0, 6])  # two prompts of different token lengths
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with patch.object(DistillationTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss:
+            trainer.train()
+
+        pad_token_id = trainer.processing_class.tokenizer.pad_token_id
+        for call in compute_loss.call_args_list:
+            inputs = call.args[1]
+            assert pad_token_id not in inputs["prompt_ids"][inputs["prompt_mask"].bool()]
 
     @require_vision
     @require_kernels

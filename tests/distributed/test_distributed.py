@@ -114,6 +114,25 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_DISTILLATION_CONFIG": json.dumps(config_kwargs)},
         )
 
+    def test_dpo_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_dpo_trainer.py",
+                "-k",
+                "test_fsdp_ref_model_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
     @pytest.mark.parametrize(
         "test_file", ["test_async_grpo_trainer.py", "experimental/test_async_distillation_trainer.py"]
     )
@@ -209,6 +228,26 @@ class TestDistributed(TrlTestCase):
                 "no:cacheprovider",
             ],
             {**os.environ, "TRL_TEST_EP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    @pytest.mark.parametrize("test_file", ["test_grpo_trainer.py", "test_rloo_trainer.py"])
+    def test_train_tensor_parallel(self, test_file):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                f"tests/{test_file}",
+                "-k",
+                "test_train_tensor_parallel_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_TP_OUTPUT_DIR": self.tmp_dir},
         )
 
     @pytest.mark.parametrize(

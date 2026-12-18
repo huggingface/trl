@@ -1075,6 +1075,17 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 train_dataset=dataset,
             )
 
+    def test_init_rejects_device_map_in_model_init_kwargs(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="device_map"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=AsyncDistillationConfig(
+                    output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}, report_to="none"
+                ),
+                train_dataset=dataset,
+            )
+
     def _train_one_step_and_save(self, fsdp=False):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -1209,6 +1220,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", False, id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", False, id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", False, id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", False, id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", False, id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", False, id="mistral0.3"),
@@ -1250,7 +1262,16 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", False, id="phi3.5"),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", False, id="phimoe"),
+            pytest.param(
+                "trl-internal-testing/tiny-PhimoeForCausalLM",
+                False,
+                id="phimoe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Phimoe can't use FlashAttention kernels from the Hub before transformers-5.0.0 (see "
+                    "transformers#40132)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", False, id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
             # an already instantiated model
@@ -1576,15 +1597,21 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 "5.14.0",
                 "transformers>=5.15.0",
                 id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.13.0"),
+                    reason="GraniteMoeHybrid has no `linear_attention` layer type before transformers-5.13.0 (see "
+                    "transformers#46738)",
+                ),
             ),
         ],
     )
     def test_packed_recurrent_layers_require_min_transformers(self, model_id, fake_version, match):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none")
         with patch("transformers.__version__", fake_version), pytest.raises(ValueError, match=match):
             AsyncDistillationTrainer(
                 model=model_id,
-                args=AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=training_args,
                 train_dataset=dataset,
             )
 

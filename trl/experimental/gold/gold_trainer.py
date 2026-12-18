@@ -35,12 +35,11 @@ from accelerate.utils import (
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback, is_wandb_available
 from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -2305,6 +2304,7 @@ class GOLDTrainer(SFTTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
             )
             if needs_padding_workaround:
                 # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists

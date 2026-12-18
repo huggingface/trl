@@ -243,7 +243,7 @@ Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b
 
 ### `minicpm5.jinja`
 
-Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving.
+Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving. Response parsing uses `minicpm5_template`.
 
 ### `minicpmv4_7.jinja`
 
@@ -264,6 +264,10 @@ Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6
 ### `mistral_7b_v0_3.jinja`
 
 Original Mistral 7B v0.3 chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.3` and `mistralai/Mixtral-8x22B-Instruct-v0.1`). Renders the `[INST] ... [/INST]` format, with the system message prepended to the user turn only when it is the last message (a conversation that ends with an assistant turn drops it), and `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` blocks for tool calling. It raises unless every tool call ID is a 9-character alphanumeric string, so `supports_tool_calling` reports that it does not support tool calling.
+
+### `mistral_nemo.jinja`
+
+Original Mistral Nemo chat template (as shipped by `mistralai/Mistral-Nemo-Instruct-2407`). Same as `mistral_7b_v0_3.jinja`, without the space after `[INST]`, `[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]` and before the assistant content, which is not trimmed. `supports_tool_calling` also reports that it does not support tool calling, for the same reason.
 
 ### `mistral_large_4.jinja`
 
@@ -447,6 +451,14 @@ Qwen3-Coder-Next chat template (as shipped by `Qwen/Qwen3-Coder-Next`). Same as 
 ### `smollm2.jinja`
 
 Original SmolLM2 chat template (`HuggingFaceTB/SmolLM2-135M-Instruct`, `HuggingFaceTB/SmolLM2-360M-Instruct`, `HuggingFaceTB/SmolLM2-1.7B-Instruct`). Does not support tool calling.
+
+### `smollm3.jinja`
+
+Original SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B` before [fcdab60](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/commit/fcdab60028)). Reads the reasoning inline in the assistant `content`, and ships its own `{% generation %}` / `{% endgeneration %}` markers.
+
+### `smollm3_v2.jinja`
+
+SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B` since [fcdab60](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/commit/fcdab60028)). Same as `smollm3_training.jinja` without its header comment: the Hub repo adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `smollm3_training.jinja`.
 
 ### `smolvlm.jinja`
 
@@ -696,6 +708,10 @@ Patched earlier Mistral template. Diff vs `mistral_v3.jinja`: wraps the assistan
 
 Patched Mistral 7B v0.3 template. Diff vs `mistral_7b_v0_3.jinja`: wraps both assistant branches (the `[TOOL_CALLS] [...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
+### `mistral_nemo_training.jinja`
+
+Patched Mistral Nemo template. Diff vs `mistral_nemo.jinja`: same change as `mistral_7b_v0_3_training.jinja`, wrapping both assistant branches (the `[TOOL_CALLS][...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
 ### `mistral_large_4_training.jinja`
 
 Patched Mistral Large 4 template. Diff vs `mistral_large_4.jinja`: same change as `mistral_medium_3_5_training.jinja`, wrapping the assistant turn (content, tool calls and the end-of-turn token) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
@@ -906,6 +922,10 @@ Patched Qwen3-Coder-Next template. Same diff as `qwen3_coder_training.jinja`, ap
 Patched SmolLM2 template. Diff vs `smollm2.jinja`:
 
 Split the assistant message into its own branch so the `{% generation %}` / `{% endgeneration %}` markers wrap the assistant content. This enables `return_assistant_tokens_mask=True` to produce correct masks for SFT assistant-only loss.
+
+### `smollm3_training.jinja`
+
+Patched SmolLM3 template. Diff vs `smollm3.jinja`: the original's `{% generation %}` markers also cover the `<|im_start|>assistant\n` that opens the turn and, with thinking off, the empty thinking block after it, which the generation prompt already ends with. The training template emits them before the markers, so that `return_assistant_tokens_mask=True` doesn't train them. The rendered text is unchanged. Also used for `smollm3_v2.jinja`, which the Hub repo ships since it adopted this template.
 
 ### `smolvlm_training.jinja`
 

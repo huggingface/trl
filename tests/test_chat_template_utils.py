@@ -105,6 +105,7 @@ from trl.chat_template_utils import (
     qwen3_thinking_2507_chat_template,
     qwen3_v2_chat_template,
     smollm2_chat_template,
+    smollm3_v2_chat_template,
     smolvlm_chat_template,
     supports_tool_calling,
 )
@@ -754,6 +755,79 @@ class TestAddResponseSchema:
                 {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
                 {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
             ],
+        }
+
+    @pytest.mark.parametrize("enable_thinking", [False, True])
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_minicpm5(self, enable_thinking):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5")
+        tokenizer = add_response_schema(tokenizer)
+        # The template wraps this text in CDATA, so its tags don't end the argument or the call
+        text = "    <function>\n  <param>a & b</param>\n</function>\n"
+        arguments = {"path": "a.xml", "text": text, "tags": ["draft", "it's"], "options": {"mode": "w"}}
+        tool_calls = [
+            {"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}},
+            {"type": "function", "function": {"name": "write_file", "arguments": arguments}},
+            {"type": "function", "function": {"name": "list_files", "arguments": {}}},
+        ]
+        assistant = {"role": "assistant", "content": "Let me check.", "tool_calls": tool_calls}
+        if enable_thinking:
+            assistant["reasoning_content"] = "Hmmm."
+        messages = [{"role": "user", "content": "What is 3*4?"}, assistant]
+        prefix = tokenizer.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=enable_thinking
+        )
+        rendered = tokenizer.apply_chat_template(
+            messages, tokenize=True, return_dict=True, enable_thinking=enable_thinking
+        )
+        response = rendered.input_ids[len(prefix.input_ids) :]
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids, tools=[multiply]) == assistant
+
+    @pytest.mark.parametrize(
+        "texts",
+        [
+            pytest.param(["x", "a[b[0]]>1"], id="end-marker-outside-cdata"),
+            pytest.param(["</function> <![CDATA[", "x"], id="start-marker-inside-cdata"),
+        ],
+    )
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_minicpm5_cdata_markers(self, texts):
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5")
+        tokenizer = add_response_schema(tokenizer)
+        tool_calls = [
+            {"type": "function", "function": {"name": "write_file", "arguments": {"text": text}}} for text in texts
+        ]
+        messages = [
+            {"role": "user", "content": "Write the files."},
+            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+        ]
+        prefix = tokenizer.apply_chat_template(
+            messages[:1], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False
+        )
+        rendered = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=True, enable_thinking=False)
+        response = rendered.input_ids[len(prefix.input_ids) :]
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids)["tool_calls"] == tool_calls
+
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    def test_add_response_schema_minicpm5_eos_token(self):
+        # MiniCPM5 also stops on `</s>`, which is an HTML tag too: only the last one ends the turn
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5")
+        tokenizer = add_response_schema(tokenizer)
+        messages = [{"role": "user", "content": "What is 3*4?"}]
+        prefix = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True)
+        response = tokenizer("<s>11</s> 12</s>", add_special_tokens=False).input_ids
+        assert parse_response(tokenizer, response, prefix=prefix.input_ids) == {
+            "role": "assistant",
+            "content": "<s>11</s> 12",
         }
 
     @pytest.mark.parametrize(
@@ -1520,6 +1594,7 @@ class TestSupportsToolCalling:
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             # Silently drops both tool_calls and tool messages
             pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             # Olmo3 uses a bespoke function-calling schema (a `functions`/`function_calls` string on the
             # message plus an `environment` role) instead of the standard `tools`/`tool_calls`/`tool`
@@ -1806,9 +1881,11 @@ class TestGetChatTemplateEndOfTurnTokenId:
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", "<|eot_id|>", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", "<|eot_id|>", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", "<|eot_id|>", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", "</s>", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", "</s>", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", "</s>", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", "</s>", id="mistral0.3"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", "</s>", id="mistral-nemo"),
             pytest.param(
                 "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
                 "<|im_end|>",
@@ -2326,6 +2403,7 @@ _GEMMA4_EMPTY_THOUGHT = (
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v2_chat_template), id="mistral-v2"),
         pytest.param(("trl-internal-testing/tiny-MistralForCausalLM-0.2", mistral_v3_chat_template), id="mistral-v3"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
         pytest.param(
             "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
             id="mistral-large4",
@@ -2644,6 +2722,8 @@ _GEMMA4_EMPTY_THOUGHT = (
         ),
         # SmolLM2 uses ChatML special tokens, which the tiny Qwen2.5 tokenizer has
         pytest.param(("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", smollm2_chat_template), id="smollm2"),
+        pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        pytest.param(("trl-internal-testing/tiny-SmolLM3ForCausalLM", smollm3_v2_chat_template), id="smollm3-v2"),
         pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm", marks=require_vision),
         pytest.param(
             ("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", smolvlm_chat_template),
@@ -2905,8 +2985,11 @@ class TestGetTrainingChatTemplate:
     def test_behavior_unchanged_assistant_with_tool_calls(self, tokenizer_name):
         tokenizer = self._load(tokenizer_name)
         tool_calls = [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}]
-        if tokenizer_name == "trl-internal-testing/tiny-MistralForCausalLM-0.3":
-            # Mistral 7B v0.3 rejects tool calls without a 9-character alphanumeric ID
+        if tokenizer_name in (
+            "trl-internal-testing/tiny-MistralForCausalLM-0.3",
+            "trl-internal-testing/tiny-MistralForCausalLM-Nemo",
+        ):
+            # Mistral 7B v0.3 and Mistral Nemo reject tool calls without a 9-character alphanumeric ID
             tool_calls[0]["id"] = "call00001"
         messages = [
             {"role": "user", "content": "Multiply 3 by 4."},
@@ -3622,6 +3705,14 @@ class TestNamedChatTemplateVariants:
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param(
+            "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
+            id="minicpm5",
+            marks=pytest.mark.skipif(
+                not _SUPPORTS_RESPONSE_TEMPLATE,
+                reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
             id="mistral3",
             marks=[
@@ -4041,6 +4132,10 @@ class TestParseResponse:
         processing_class = self._load(model_name)
         if model_name == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration":
             pytest.skip("The Muse Spark Open response template reads argument values as JSON, before the tool schema.")
+        if model_name == "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5" and Version(
+            transformers.__version__
+        ) < Version("5.28.0"):
+            pytest.skip("Before transformers 5.28.0, `75001` is read as an int (see transformers#51683).")
         # A string that looks like a number must stay a string, and every other JSON type must come back typed
         arguments = {"zip_code": "75001", "days": 3, "threshold": 0.5, "metric": True, "fields": ["rain", "wind"]}
         tool_calls = [{"type": "function", "function": {"name": "get_weather", "arguments": arguments}}]

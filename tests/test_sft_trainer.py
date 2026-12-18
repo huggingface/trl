@@ -25,6 +25,7 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
     TrainingArguments,
@@ -420,6 +421,7 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -3713,6 +3715,115 @@ class TestSFTTrainer(TrlTestCase):
         assert batch["input_ids"].shape[1] % 128 == 0
         trainer.train()
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.parametrize(
+        "dataset_config", ["conversational_language_modeling", "conversational_prompt_completion"]
+    )
+    @require_vision
+    def test_vlm_with_chat_template_kwargs(self, dataset_config):
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_config, split="train")
+        dataset = dataset.add_column("chat_template_kwargs", [{"role_capital": True}] * len(dataset))
+
+        processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+        # A minimal Qwen2.5-VL template, where an additional argument `role_capital` capitalizes the roles
+        processor.chat_template = '{%- for message in messages -%}{{- "<|im_start|>" + (message.role.upper() if role_capital else message.role) + "\\n" -}}{%- for content in message.content -%}{%- if content.type == "image" -%}{{- "<|vision_start|><|image_pad|><|vision_end|>" -}}{%- else -%}{{- content.text -}}{%- endif -%}{%- endfor -%}{{- "<|im_end|>\\n" -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- "<|im_start|>" + ("ASSISTANT" if role_capital else "assistant") + "\\n" -}}{%- endif -%}'
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "<|im_start|>USER" in processor.decode(batch["input_ids"][0])
+
+    @pytest.mark.parametrize(
+        "dataset_config", ["conversational_language_modeling", "conversational_prompt_completion"]
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    @require_vision
+    def test_vlm_with_tools(self, dataset_config):
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_config, split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        dataset = dataset.add_column("tools", [json.dumps([tool])] * len(dataset))
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
+
+    @pytest.mark.parametrize("column", ["tools", "chat_template_kwargs"])
+    @require_vision
+    def test_vlm_raises_when_a_batch_mixes_template_arguments(self, column):
+        # The examples of a conversational batch are rendered together, so they must share `tools` and
+        # `chat_template_kwargs`
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        values = {
+            "tools": [json.dumps([tool]), json.dumps([])],
+            "chat_template_kwargs": [{"enable_thinking": True}, {"enable_thinking": False}],
+        }[column]
+        dataset = dataset.add_column(column, [values[i % 2] for i in range(len(dataset))])
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with pytest.raises(ValueError, match="must have the same `tools` and `chat_template_kwargs`"):
+            next(iter(trainer.get_train_dataloader()))
+
+    @require_vision
+    def test_vlm_batch_mixes_empty_and_missing_tools(self):
+        # An empty tool list and a missing one both render without tools, so a batch can mix them
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        dataset = dataset.add_column("tools", [[json.dumps([]), None][i % 2] for i in range(len(dataset))])
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "<tools>" not in trainer.processing_class.decode(batch["input_ids"][0])
 
     @pytest.mark.parametrize(
         "model_id",

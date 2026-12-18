@@ -458,7 +458,15 @@ class VLLMGeneration:
                 # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
                 # while asleep, so the colocated trainer could not use the memory that sleep frees.
                 **({"enable_extensible_kv_cache": False} if is_vllm_available(min_version="0.34.0") else {}),
+                # Weights are passed by reference to the engine in this process (vLLM >= 0.36)
+                **(
+                    {"weight_transfer_config": {"backend": "inproc"}}
+                    if is_vllm_available(min_version="0.36.0")
+                    else {}
+                ),
             )
+            if is_vllm_available(min_version="0.36.0"):
+                self.llm.init_weight_transfer_engine({"init_info": {}})
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
             # Sleep level 2 discards the weights and the KV cache; track them so that generate() knows it must re-push
@@ -619,18 +627,25 @@ class VLLMGeneration:
                 for _ in self._iter_named_params():  # take part in the gather collectives
                     pass
         elif self.mode == "colocate":
-            # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing hook
-            # re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights` directly
-            # skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their checkpoint
-            # layout. See https://github.com/vllm-project/vllm/pull/57011
-            model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
-            model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
+            if is_vllm_available(min_version="0.36.0"):
+                self.llm.start_weight_update()
+                self.llm.update_weights({"update_info": {"weights": self._iter_named_params()}})
+                self.llm.finish_weight_update()
+            else:
+                # `reload_weights` runs `start_reload` / `finish_reload` around `model.load_weights`, and the finishing
+                # hook re-applies the kernel-format conversion that some layers do once at load. Calling `load_weights`
+                # directly skips it, which overwrites rearranged expert weights (Blackwell FlashInfer MoE) with their
+                # checkpoint layout. See https://github.com/vllm-project/vllm/pull/57011
+                model_runner = self.llm.llm_engine.model_executor.driver_worker.model_runner
+                model_runner.reload_weights(weights_iterator=self._iter_named_params(), is_checkpoint_format=True)
 
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
             self.vllm_client.reset_prefix_cache()
+            self.vllm_client.reset_encoder_cache()
         elif self.mode == "colocate":
             self.llm.reset_prefix_cache()
+            self.llm.llm_engine.reset_encoder_cache()
 
     def _place_features(self, features: dict | None, prompt_ids: list[int]) -> dict | None:
         """Point the image features at the image tokens of `prompt_ids`.

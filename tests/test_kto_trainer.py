@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import multiprocess
 import pytest
 import torch
@@ -33,6 +35,7 @@ from trl.trainer.kto_trainer import (
     DataCollatorForUnpairedPreference,
     DataCollatorForVisionUnpairedPreference,
 )
+from trl.trainer.utils import use_adapter
 
 from .testing_utils import (
     TrlTestCase,
@@ -50,6 +53,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
 
@@ -332,6 +336,7 @@ class TestKTOTrainer(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
@@ -1114,10 +1119,11 @@ class TestKTOTrainer(TrlTestCase):
         assert "ref" not in trainer.model.peft_config
 
     @require_peft
-    def test_peft_ref_adapter_is_added_for_a_pissa_adapter(self):
-        # PiSSA moves the top singular directions of the base weights into the adapter, so the base model is no longer
-        # the initial model and a frozen copy of the adapter serves as the reference. Adding that copy must leave the
-        # trained model unchanged. `r=2`, below the rank of the tiny model's layers, so that PiSSA splits them.
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
+    def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
+        # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
+        # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
+        # `r=2`, below the rank of the tiny model's layers, so that the base weights are split.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
         with torch.no_grad():
@@ -1125,17 +1131,25 @@ class TestKTOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
 
+        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        if init_lora_weights == "corda":
+            sample_ids = torch.randint(0, 1000, (1, 64))
+            preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
+
         trainer = KTOTrainer(
             model=model,
             args=training_args,
             train_dataset=dataset,
-            peft_config=LoraConfig(r=2, init_lora_weights="pissa"),
+            peft_config=peft_config,
         )
 
         assert "ref" in trainer.model.peft_config
         with torch.no_grad():
             logits = trainer.model(input_ids.to(trainer.model.device)).logits
+            with use_adapter(trainer.model, adapter_name="ref"):
+                ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
+        torch.testing.assert_close(ref_logits.cpu(), expected_logits)
 
     @require_peft
     def test_train_peft_model(self):
@@ -2159,6 +2173,33 @@ class TestKTOTrainerVLM(TrlTestCase):
                 torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    @require_vision
+    def test_vlm_with_tools(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_unpaired_preference", split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        dataset = dataset.add_column("tools", [json.dumps([tool])] * len(dataset))
+
+        training_args = KTOConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = KTOTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
 
     def test_train_vlm_with_max_length(self):
         # Regression test: mm_token_type_ids (and KL_mm_token_type_ids) must be truncated alongside

@@ -384,7 +384,8 @@ class SDPOTrainer(_BaseTrainer):
         elif args.model_init_kwargs is not None:
             logger.warning(
                 "You passed `model_init_kwargs` to the self-distillation config, but `model` is already "
-                "instantiated. The `model_init_kwargs` will be ignored."
+                "instantiated. The `model_init_kwargs` will only be used to load the teacher model and the reward "
+                "models given as strings, if any."
             )
 
         self.model_kwarg_keys = (
@@ -997,6 +998,7 @@ class SDPOTrainer(_BaseTrainer):
                 tokenize=True,
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             prompt_ids = tokenized["input_ids"]
@@ -1007,8 +1009,9 @@ class SDPOTrainer(_BaseTrainer):
             bos_token = self._tokenizer.bos_token
             add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            # Some processors pad by default (huggingface/transformers#52162)
             prompt_ids = self.processing_class(
-                text=prompts, return_tensors=None, add_special_tokens=add_special_tokens
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
             )["input_ids"]
         return prompt_ids
 
