@@ -444,7 +444,7 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             eval_strategy="steps",
             eval_steps=2,
-            max_steps=2,  # stops right after the evaluation at step 2
+            max_steps=3,  # training resumes after the evaluation at step 2
             report_to="none",
         )
         trainer = RLOOTrainer(
