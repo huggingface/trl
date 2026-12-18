@@ -100,6 +100,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "c234f265b635252535f848a9609c50852614ac84",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "ca56c655e3da5ec96243a4b470faf767a3085783",
     "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5": "c021fcddfafe13c9cab5cf7ce806f677156e9ffe",
+    "trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama": "841d4e454137362bba8311632ac2c9aadd9502c2",
     "trl-internal-testing/tiny-LlamaForSequenceClassification-3.2": "769052e57a412de8772065109aeb4d646985f5e6",
     "trl-internal-testing/tiny-LlavaForConditionalGeneration": "3738203c7cc82fe21eea97903905eda2c6263dba",
     "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "72fb4db2bcb1ed51e14535e02c2cf2579960c614",
