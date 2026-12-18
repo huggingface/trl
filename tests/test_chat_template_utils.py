@@ -80,6 +80,7 @@ from trl.chat_template_utils import (
     mistral_v3_chat_template,
     muse_glimmer_chat_template,
     muse_glimmer_v2_chat_template,
+    muse_spark_chat_template,
     muse_spark_v2_chat_template,
     muse_spark_v3_chat_template,
     olmo3_instruct_chat_template,
@@ -2658,6 +2659,17 @@ _GEMMA4_EMPTY_THOUGHT = (
         pytest.param(
             "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
             id="muse-spark",
+            marks=[
+                require_vision,
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.0"),
+                    reason="Muse Spark Open was introduced in transformers-5.20.0",
+                ),
+            ],
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-MuseSparkForConditionalGeneration", muse_spark_chat_template),
+            id="muse-spark-v1",
             marks=[
                 require_vision,
                 pytest.mark.skipif(
