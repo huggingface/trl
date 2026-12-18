@@ -32,7 +32,7 @@ def launch_training_script(
 
     Parameters:
         script_name (`str`):
-            Script filename in `trl/scripts`, e.g. `"dpo.py"`.
+            Script filename in `trl/scripts`, e.g., `"dpo.py"`.
         launch_args (`list[str]`):
             Arguments consumed by `accelerate launch`.
         training_script_args (`list[str]`):
