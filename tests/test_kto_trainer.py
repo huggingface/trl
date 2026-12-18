@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import multiprocess
 import pytest
 import torch
@@ -2043,7 +2045,7 @@ class TestKTOTrainerVLM(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self):
         if torch.version.hip:
@@ -2059,7 +2061,7 @@ class TestKTOTrainerVLM(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             KTOTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 args=training_args,
@@ -2159,6 +2161,33 @@ class TestKTOTrainerVLM(TrlTestCase):
                 torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    @require_vision
+    def test_vlm_with_tools(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_unpaired_preference", split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        dataset = dataset.add_column("tools", [json.dumps([tool])] * len(dataset))
+
+        training_args = KTOConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = KTOTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
 
     def test_train_vlm_with_max_length(self):
         # Regression test: mm_token_type_ids (and KL_mm_token_type_ids) must be truncated alongside

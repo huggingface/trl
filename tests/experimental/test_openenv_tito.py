@@ -229,7 +229,7 @@ def random_reward(outcome):
 @require_vllm
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm_server_url):
     trainer = openenv_harness.HarnessAsyncGRPOTrainer(

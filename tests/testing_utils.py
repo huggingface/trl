@@ -52,7 +52,7 @@ from trl.import_utils import (
 #
 # To update a tiny model:
 # 1. Open a PR on its Hub repo (`--create-pr` in `scripts/generate_tiny_models`)
-# 2. In a TRL PR, temporarily set the model's entry to the Hub PR ref (e.g. "refs/pr/5") to run CI against it
+# 2. In a TRL PR, temporarily set the model's entry to the Hub PR ref (e.g., "refs/pr/5") to run CI against it
 # 3. Once CI is green, merge the Hub PR
 # 4. Replace the PR ref with the commit sha that the merge created on the Hub `main`, then merge the TRL PR
 #
@@ -209,7 +209,7 @@ def is_bf16_supported() -> bool:
     """Whether the current device has hardware bf16 support for `bf16=True` training.
 
     `is_torch_bf16_gpu_available` already covers CUDA (Ampere or newer), XPU, HPU, NPU, etc., and XLA devices are added
-    via `is_torch_xla_available`. On a CPU or a pre-Ampere GPU (e.g. T4), `bf16=True` raises "Your setup doesn't
+    via `is_torch_xla_available`. On a CPU or a pre-Ampere GPU (e.g., T4), `bf16=True` raises "Your setup doesn't
     support bf16/gpu", so tests should pass `bf16=is_bf16_supported()` instead of a hard-coded `True`.
 
     `transformers`' `TrainingArguments` validation also accepts `bf16=True` when `use_cpu=True` (CPU training is an
