@@ -4880,7 +4880,15 @@ class TestTreeIndexedAttention(TrlTestCase):
             # bf16 noise is a few percent on Inkling 2's gradients, fp32 keeps the check tight
             {"dtype": torch.float32},
             id="inkling2",
-            marks=_INKLING2_BEFORE_5_27_1,
+            marks=[
+                _INKLING2_BEFORE_5_27_1,
+                pytest.mark.xfail(
+                    Version(transformers.__version__).is_devrelease,
+                    raises=RuntimeError,
+                    reason="transformers main loads part of the dequantized FP8 checkpoint in bf16 (see #9114)",
+                    strict=True,
+                ),
+            ],
         ),
         pytest.param(
             "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
