@@ -166,9 +166,11 @@ def _child_main(
         if watcher.is_alive():
             logger.warning("Stop watcher did not exit within 1s.")
         # The parent stops draining the queues once it stops this process, so a feeder thread still writing blocks at
-        # exit, joining it forever. Mark the queues so the buffered writes are dropped instead.
-        for queue in (samples_queue, metrics_queue):
-            queue.cancel_join_thread()
+        # exit, joining it forever. Mark the queues so the buffered writes are dropped instead. Not after a failure:
+        # the parent is still reading, and a sample cut mid-write would block its next `get()` forever.
+        if not failed_event.is_set():
+            for queue in (samples_queue, metrics_queue):
+                queue.cancel_join_thread()
 
 
 def _parse_teacher_logprobs_at_position(position_logprobs: dict[str, dict] | None) -> tuple[list[int], list[float]]:
