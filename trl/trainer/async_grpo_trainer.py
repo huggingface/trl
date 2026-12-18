@@ -3341,6 +3341,16 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
+            if "attn_implementation" in model_init_kwargs:
+                raise ValueError(
+                    "`AsyncGRPOTrainer` packs samples into prefix trees and always uses tree attention, so "
+                    "`attn_implementation` can't be set in `model_init_kwargs`. Remove it."
+                )
+            if "device_map" in model_init_kwargs:
+                raise ValueError(
+                    "`AsyncGRPOTrainer` places the model on its device itself, so `device_map` can't be set in "
+                    "`model_init_kwargs`. Remove it."
+                )
             model_revision = model_init_kwargs.get("revision")
             model = create_model_from_path(
                 model,
