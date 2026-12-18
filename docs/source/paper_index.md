@@ -3,7 +3,7 @@
 <!-- Within sections, papers are sorted by publish dates -->
 
 > [!TIP]
-> Each paper below links to its Hugging Face paper page. You can also read any of them from the terminal with the `hf` CLI, e.g. `hf papers read 2402.03300` — particularly handy for coding agents.
+> Each paper below links to its Hugging Face paper page. You can also read any of them from the terminal with the `hf` CLI, e.g., `hf papers read 2402.03300` — particularly handy for coding agents.
 
 ## Group Relative Policy Optimization
 
@@ -353,7 +353,7 @@ Note that when using gradient accumulation, the loss is aggregated over the tota
 
 **📜 Paper**: https://huggingface.co/papers/1606.02647
 
-Online policy learning methods commonly use an optimized inference framework for rollout generation (e.g vLLM) that is separate from the training backend. This introduces a rollout-training mismatch, exemplified in the following PPO objective:
+Online policy learning methods commonly use an optimized inference framework for rollout generation (e.g., vLLM) that is separate from the training backend. This introduces a rollout-training mismatch, exemplified in the following PPO objective:
 
 $$
 \small{
@@ -490,6 +490,21 @@ $$
 
 TRL exposes the Importance Sampling granularity level through the `vllm_importance_sampling_mode` configuration parameter where `"sequence_*"` modes implement a sequence-level importance sampling ratio and `"token_*"` a per-token ratio.
 
+### MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention
+
+**📜 Paper**: https://huggingface.co/papers/2506.13585
+
+Introduces CISPO (Clipped IS-weight Policy Optimization), which clips the importance sampling weights instead of the token updates. Unlike the PPO-style clipping of GRPO, no token is dropped from the gradient, including the low-probability tokens that tend to drive reasoning. The clipped weight is detached and multiplies the advantage and the token log-probability, and the token losses are normalized over the active tokens of the global accumulated batch. Used in TRL via [`GRPOTrainer`] with `loss_type="cispo"`:
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    loss_type="cispo",
+    epsilon_high=5.0,  # upper bound of the importance sampling weight, the default with "cispo"
+)
+```
+
 ### The Art of Scaling Reinforcement Learning
 
 **📜 Paper**: https://huggingface.co/papers/2510.13786
@@ -608,7 +623,7 @@ training_args = GRPOConfig(
 ```
 
 While the paper doesn't specify a  \\( \textcolor{blue}{\delta} \\) value used, a good starting point could be  \\( \textcolor{blue}{\delta} = 0.5 \\). If training seems too conservative or too many sequences are masked, you can increase the value.
-For reference,  \\( \textcolor{blue}{\delta} = 1.0 \\) corresponds to an average log-ratio divergence of 1 nat per token, i.e. on sequences where this threshold is exceeded, the old policy was on average  \\( e^1 \approx 2.7 \\) times more likely to generate these tokens than the current policy.
+For reference,  \\( \textcolor{blue}{\delta} = 1.0 \\) corresponds to an average log-ratio divergence of 1 nat per token, i.e., on sequences where this threshold is exceeded, the old policy was on average  \\( e^1 \approx 2.7 \\) times more likely to generate these tokens than the current policy.
 
 - The **Keep Sampling Mask** strategy, which keeps top-k/top-p sampling unbiased. The sampler draws each token from a truncated support  \\( \textcolor{red}{\mathcal{S}_{i,t}} \\), the tokens left after truncation, so the policy log-probability is renormalized over that same support:
 
@@ -763,31 +778,11 @@ python examples/async_grpo_s3_aggregation/async_grpo_s3_aggregation.py --vllm-ur
 
 ## Optimal Advantage Regression
 
-Papers relating to the [`experimental.a2po.A2POTrainer`].
-
 ### Accelerating RL for LLM Reasoning with Optimal Advantage Regression
 
 **📜 Paper**: https://huggingface.co/papers/2505.20686
 
-A\*-PO (Optimal Advantage Regression) is a two-stage RL method for LLM reasoning that avoids both an online critic and multi-sample group rollouts. Stage 1 estimates the optimal value `V*(x) = β·log E_{y∼π_ref}[exp(r(x, y)/β)]` offline from reference-policy samples; Stage 2 performs on-policy updates with a single generation per prompt using a squared-error regression loss `(β·log(π(y|x)/π_ref(y|x)) − (r(x, y) − V*(x)))²`. This yields faster training and lower peak memory than PPO/GRPO/REBEL. The method assumes a binary verifiable reward and cannot exceed the reference policy's Pass@K. See [A2PO](a2po_trainer). The official code can be found in [ZhaolinGao/A-PO](https://github.com/ZhaolinGao/A-PO).
-
-```python
-from trl.experimental.a2po import A2POConfig, A2POTrainer
-
-# Hyperparameters from the paper (Qwen2.5, GSM8K/MATH)
-training_args = A2POConfig(
-    beta1=0.5,  # KL temperature for offline V* estimation
-    beta2=1e-3,  # KL temperature for the on-policy regression target
-    num_value_samples=8,  # N samples per prompt from the reference policy
-)
-trainer = A2POTrainer(
-    model=...,
-    reward_funcs=...,  # should return a binary reward in {0, 1}
-    args=training_args,
-    train_dataset=...,
-)
-trainer.train()
-```
+A\*-PO (Optimal Advantage Regression) is a two-stage RL method for LLM reasoning that avoids both an online critic and multi-sample group rollouts. Stage 1 estimates the optimal value `V*(x) = β·log E_{y∼π_ref}[exp(r(x, y)/β)]` offline from reference-policy samples; Stage 2 performs on-policy updates with a single generation per prompt using a squared-error regression loss `(β·log(π(y|x)/π_ref(y|x)) − (r(x, y) − V*(x)))²`. This yields faster training and lower peak memory than PPO/GRPO/REBEL. The method assumes a binary verifiable reward and cannot exceed the reference policy's Pass@K. The official code can be found in [ZhaolinGao/A-PO](https://github.com/ZhaolinGao/A-PO). TRL shipped an implementation as `A2POTrainer` up to v1.19; it is no longer part of the library and remains available in the git history.
 
 ## Direct Preference Optimization
 
@@ -871,7 +866,7 @@ trainer.train()
 
 **📜 Paper**: https://huggingface.co/papers/2309.16240
 
-Proposes  \(( f \\)-DPO, extending DPO by replacing the usual reverse-KL regularizer with a general \(( f \\)-divergence, letting you trade off mode-seeking vs mass-covering behavior (e.g. forward KL, JS,  \(( \alpha \\)-divergences). The only change is replacing the DPO log-ratio margin with an **f′ score**:
+Proposes  \(( f \\)-DPO, extending DPO by replacing the usual reverse-KL regularizer with a general \(( f \\)-divergence, letting you trade off mode-seeking vs mass-covering behavior (e.g., forward KL, JS,  \(( \alpha \\)-divergences). The only change is replacing the DPO log-ratio margin with an **f′ score**:
 
 $$
 \mathcal{L}_{f\text{-DPO}}(\pi_\theta)
@@ -1298,7 +1293,7 @@ training_args = DPOConfig(
     num_train_epochs=3,  # Appendix B.1 of the paper
     per_device_train_batch_size=16,  # total batch size of 128 on 8 GPUs (Appendix B.1 of the paper)
     max_grad_norm=10.0,  # Appendix B.1 of the paper
-    warmup_ratio=0.1,  # Appendix B.1 of the paper
+    warmup_steps=0.1,  # Appendix B.1 of the paper
 )
 ```
 
@@ -1433,7 +1428,7 @@ $$
 d_\theta(x_t, t)^\ell = \mathrm{softmax}\!\left( f_\theta(x_t, t)^\ell + \log\!\left(1 + \frac{K\,\alpha_t}{1 - \alpha_t}\, x_t^\ell\right) \right),
 $$
 
-i.e. an additive correction on the logit of the observed token, where \\( K \\) is the vocabulary size and \\( \alpha_t \\) the probability the uniform forward keeps the clean token. The paper reports that the LOO parameterization consistently improves generation. The block-diffusion SFT example [`examples/sft_diffusion_gemma/sft_diffusion_gemma.py`](https://github.com/huggingface/trl/blob/main/examples/sft_diffusion_gemma/sft_diffusion_gemma.py) exposes both parameterizations via `--model_prediction_type` (`mean` for the plain denoiser, matching the released checkpoint, or `mean_loo` for the LOO posterior):
+i.e., an additive correction on the logit of the observed token, where \\( K \\) is the vocabulary size and \\( \alpha_t \\) the probability the uniform forward keeps the clean token. The paper reports that the LOO parameterization consistently improves generation. The block-diffusion SFT example [`examples/sft_diffusion_gemma/sft_diffusion_gemma.py`](https://github.com/huggingface/trl/blob/main/examples/sft_diffusion_gemma/sft_diffusion_gemma.py) exposes both parameterizations via `--model_prediction_type` (`mean` for the plain denoiser, matching the released checkpoint, or `mean_loo` for the LOO posterior):
 
 ```bash
 torchrun --nproc_per_node 8 examples/sft_diffusion_gemma/sft_diffusion_gemma.py \
@@ -1570,7 +1565,7 @@ training_args = CPOConfig(
     learning_rate=1e-4,  # learning rate (official code)
     lr_scheduler_type="inverse_sqrt",  # scheduler (official code)
     num_train_epochs=1,  # Section 4.2 of the paper
-    warmup_ratio=0.01,  # warm-up ratio (Section 4.2 of the paper)
+    warmup_steps=0.01,  # warm-up ratio (Section 4.2 of the paper)
     max_length=512,  # max sequence length (Section 4.2 of the paper)
 )
 ```
@@ -1706,7 +1701,7 @@ Papers relating to training a student model with the help of a teacher model.
 
 **📜 Paper**: https://huggingface.co/papers/2306.13649
 
-Introduces Generalized Knowledge Distillation (GKD), which addresses distribution mismatch in KD for auto-regressive models by training the student on its own generated outputs with teacher feedback, instead of a fixed set of sequences. GKD supports flexible loss functions (e.g. beyond KL when the student cannot match the teacher) and integrates with RL fine-tuning (RLHF). The paper reports results on summarization, translation, arithmetic reasoning, and instruction-tuning. Used in TRL via [`experimental.gkd.GKDTrainer`], which exposes the paper's on/off-policy mixing (`lmbda`). [`DistillationTrainer`] implements the same generalized-JSD objective for the always-on-policy case. To reproduce the paper's setting, use this configuration:
+Introduces Generalized Knowledge Distillation (GKD), which addresses distribution mismatch in KD for auto-regressive models by training the student on its own generated outputs with teacher feedback, instead of a fixed set of sequences. GKD supports flexible loss functions (e.g., beyond KL when the student cannot match the teacher) and integrates with RL fine-tuning (RLHF). The paper reports results on summarization, translation, arithmetic reasoning, and instruction-tuning. Used in TRL via [`experimental.gkd.GKDTrainer`], which exposes the paper's on/off-policy mixing (`lmbda`). [`DistillationTrainer`] implements the same generalized-JSD objective for the always-on-policy case. To reproduce the paper's setting, use this configuration:
 
 ```python
 from trl.experimental.gkd import GKDConfig
@@ -1728,7 +1723,7 @@ training_args = GKDConfig(
 
 **📜 Paper**: https://huggingface.co/papers/2606.30406
 
-Structures post-training as three stages: general SFT, independent per-domain RL training of one expert per domain (e.g. verifiable-answer RL for math, sandboxed agent RL for software engineering), and a final MOPD stage that fuses the frozen domain experts into a single unified student. In that final stage, the student generates a trajectory per prompt, each trajectory is dispatched to its corresponding domain teacher (never averaged or ensembled across teachers), and the student is updated by minimizing the per-token reverse KL against that one teacher's distribution along the trajectory. Used in TRL via [`experimental.async_distillation.AsyncDistillationTrainer`] (more than one entry in `teacher_server_urls`) and [`DistillationTrainer`] (a mapping of teachers as `teacher_model`, see [Multiple teachers](distillation_trainer#multiple-teachers)), which implement this third, fusion stage, with each row's `teacher_id` column selecting which (already-trained) teacher scores it. Use `beta=1.0` to match the paper's reverse-KL objective.
+Structures post-training as three stages: general SFT, independent per-domain RL training of one expert per domain (e.g., verifiable-answer RL for math, sandboxed agent RL for software engineering), and a final MOPD stage that fuses the frozen domain experts into a single unified student. In that final stage, the student generates a trajectory per prompt, each trajectory is dispatched to its corresponding domain teacher (never averaged or ensembled across teachers), and the student is updated by minimizing the per-token reverse KL against that one teacher's distribution along the trajectory. Used in TRL via [`experimental.async_distillation.AsyncDistillationTrainer`] (more than one entry in `teacher_server_urls`) and [`DistillationTrainer`] (a mapping of teachers as `teacher_model`, see [Multiple teachers](distillation_trainer#multiple-teachers)), which implement this third, fusion stage, with each row's `teacher_id` column selecting which (already-trained) teacher scores it. Use `beta=1.0` to match the paper's reverse-KL objective.
 
 ### On the Position Bias of On-Policy Distillation
 
@@ -1754,7 +1749,7 @@ training_args = IWOPDConfig(
     top_p=1.0,  # Table 6 training decoding top-p
     max_prompt_length=2048,  # Table 6
     max_completion_length=16384,  # Table 6
-    warmup_ratio=0.0,  # Table 6
+    warmup_steps=0.0,  # Table 6
     use_vllm=True,  # Table 6 uses vLLM rollouts
     vllm_sync_frequency=1,  # refresh rollout policy after each update
     save_steps=10,  # Table 6 checkpoint frequency

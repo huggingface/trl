@@ -248,7 +248,7 @@ def format_example(example):
 
     Otherwise, directly query the required data.
 
-    Final answer must be enclosed in stars, e.g. *Yes* or *No*.
+    Final answer must be enclosed in stars, e.g., *Yes* or *No*.
     Facts:
     - The NCBI Taxonomy identifier for humans is taxid:9606.
     """)

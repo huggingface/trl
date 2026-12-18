@@ -12,5 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .a2po_config import A2POConfig
-from .a2po_trainer import A2POTrainer
+import contextlib
+
+import torch
+
+
+def device_ctx(device: torch.device):
+    # Only guard eager launches: Inductor emits its own device guards, and tracing a device switch inside an
+    # `autograd.Function` leaks side-effecting exchange nodes into the Dynamo graph.
+    if torch.compiler.is_compiling() or device.type not in ("cuda", "xpu"):
+        return contextlib.nullcontext()
+    return torch.get_device_module(device).device(device)
