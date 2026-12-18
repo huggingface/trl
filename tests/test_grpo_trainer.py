@@ -6312,6 +6312,30 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         trainer.train()
 
+    @require_vllm
+    @require_torch_accelerator
+    def test_vllm_generation_same_image_after_weight_sync(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0] * 4)  # the same image at every step
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="colocate",
+            max_steps=2,  # the second step generates after a weight sync
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=8,
+        )
+        trainer = GRPOTrainer(
+            model="HuggingFaceTB/SmolVLM-256M-Instruct",  # tiny models are too small for vLLM
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
     @pytest.mark.parametrize(
         "model_id",
         [
