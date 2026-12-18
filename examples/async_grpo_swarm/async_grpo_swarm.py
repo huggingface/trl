@@ -74,12 +74,12 @@ class TeamScriptArguments:
     )
 
 
-POLICY = None
+TRAINER = None
 
 
-def set_policy(policy):
-    global POLICY
-    POLICY = policy
+def set_trainer(trainer):
+    global TRAINER
+    TRAINER = trainer
 
 
 def run_team(session):
@@ -87,7 +87,7 @@ def run_team(session):
     result = asyncio.run(
         token_turns.run_team(
             session._task_dir,
-            policy=POLICY,
+            trainer=TRAINER,
             team=f.team,
             overrides=f.overrides,
             sandbox=f.sandbox,
@@ -116,10 +116,10 @@ class ProcessTeamSessionFactory(TeamSessionFactory):
 
     processes = None
 
-    def start(self, policy, processes):
-        """Start the team processes, each with the policy its agents sample with."""
+    def start(self, trainer, processes):
+        """Start the team processes, each with what its agents sample with (see `token_turns.run_team`)."""
         self.processes = ProcessPoolExecutor(
-            processes, mp_context=multiprocessing.get_context("spawn"), initializer=set_policy, initargs=(policy,)
+            processes, mp_context=multiprocessing.get_context("spawn"), initializer=set_trainer, initargs=(trainer,)
         )
 
     def create(self, task, seed=None, episode_id=None):
@@ -131,11 +131,16 @@ class ProcessTeamSessionFactory(TeamSessionFactory):
 
 
 class SwarmRolloutLoop(HarnessAsyncGRPOTrainer.loop_cls):
-    """The harness's rollout loop, with its teams' processes started with the trainer's policy."""
+    """The harness's rollout loop, with its teams' processes started with what the trainer samples with."""
 
     async def setup(self):
-        policy = token_turns.Policy(self.config, self.tokenizer, self.eos_token_ids, self._model_version_value)
-        self._factory.start(policy, self.config.max_concurrent_rollouts)
+        trainer = {
+            "config": self.config,
+            "tokenizer": self.tokenizer,
+            "eos_token_ids": self.eos_token_ids,
+            "model_version": self._model_version_value,
+        }
+        self._factory.start(trainer, self.config.max_concurrent_rollouts)
         gc.freeze()
 
     async def close(self):
