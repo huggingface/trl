@@ -73,6 +73,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
     TrainerCallback,
+    is_trackio_available,
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
@@ -106,7 +107,6 @@ from .utils import (
     get_config_model_id,
     get_peak_flops_per_device,
     is_async_callable,
-    is_trackio_available,
     nanmax,
     nanmin,
     pad,
