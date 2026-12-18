@@ -4004,6 +4004,7 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
+        "metrics_queue": mp.Queue(),
         **kwargs,
     }
     return loop_cls(config, **kwargs)
@@ -4112,7 +4113,6 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
                 loop.vllm_server_url = str(server.make_url("")).rstrip("/")
                 loop.session = session
                 await loop._init_kv_cap()
-                load["polls"] = 0
                 assert loop._kv_cap == 4
                 stop_event = asyncio.Event()
                 tasks = [
@@ -4143,8 +4143,12 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
                 if group is not None:  # the loop ends on a `None` sentinel for the score loop
                     groups.append(group)
             assert groups and all(len(group.completions) == 2 for group in groups)
+            payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
+            preemptions = [
+                p["rollout/vllm_preemption_count"] for p in payloads if "rollout/vllm_preemption_count" in p
+            ]
             # The first poll only records the server's running total; each later poll reports what was added since
-            assert loop._metric_window.snapshot()["rollout/vllm_preemption_count"] == load["polls"] - 1
+            assert preemptions[0] == 0 and set(preemptions[1:]) == {1}
         finally:
             loop._loop.close()
 
@@ -4218,7 +4222,16 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
         finally:
             loop._loop.close()
 
-        rates = loop._metric_window.snapshot()
+        rates = defaultdict(lambda: [0.0, 0.0])
+        while True:
+            try:
+                payload = loop._metrics_queue.get(timeout=1)
+            except queue.Empty:
+                break
+            for key, value in payload.items():
+                if isinstance(value, tuple):
+                    rates[key][0] += value[0]
+                    rates[key][1] += value[1]
         assert reset_threads and all(t is not threading.main_thread() for t in reset_threads)
         for key in ("env/reset_s", "env/reward_s", "tools/step/latency_s"):
             assert rates[key][0] / rates[key][1] >= 0.02
@@ -5186,15 +5199,22 @@ class TestWorkerMetricPush(TrlTestCase):
         loop._rates["tools/latency_s"][1] += 2
         loop._push_metrics({"rollout/score_s": 0.5})
 
-        payload = loop._metric_window.snapshot()
+        payload = loop._metrics_queue.get(timeout=5)
         assert payload == {
-            "rollout/score_s": (0.5, 1),
+            "rollout/score_s": 0.5,
             "tools/search/call_count": 2.0,
             "tools/latency_s": (3.0, 2.0),
         }
         # Counters carry deltas: whatever was pushed must not be pushed again.
         loop._push_metrics({})
-        assert loop._metric_window.snapshot() == {}
+        assert loop._metrics_queue.get(timeout=5) == {}
+
+    def test_full_queue_does_not_lose_window_updates(self):
+        loop = _rollout_loop(metrics_queue=mp.Queue(maxsize=1))
+        for _ in range(50):
+            loop._push_metrics({"rollout/score_s": 1.0})
+        assert loop._metrics_queue.get(timeout=5) == {"rollout/score_s": 1.0}
+        assert loop._metric_window.snapshot() == {"rollout/score_s": (50.0, 50)}
 
     @pytest.mark.parametrize(
         ("ends_on_eos", "clipped"),
@@ -5207,7 +5227,7 @@ class TestWorkerMetricPush(TrlTestCase):
         loop = _rollout_loop()
         completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
         loop._push_rollout_metrics(turns=1, sequences=1, completion_ids=completion_ids, drifts=[], duration_s=1.5)
-        payload = loop._metric_window.snapshot()
+        payload = loop._metrics_queue.get(timeout=5)
 
         assert payload["completions/mean_length"] == (3.0, 1.0)
         assert payload["completions/max_length"] == 3.0
@@ -6192,11 +6212,15 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
             loop._groups_to_score.put_nowait(group)
             loop._groups_to_score.put_nowait(None)
             loop._loop.run_until_complete(loop._score_loop(asyncio.Event()))
-        items = []
+        items, metrics = [], defaultdict(list)
         with contextlib.suppress(queue.Empty):
             while True:
                 items.append(loop.rollout_buffer.get(timeout=1))
-        return items, loop._metric_window.snapshot()
+        with contextlib.suppress(queue.Empty):
+            while True:
+                for key, value in loop._metrics_queue.get(timeout=1).items():
+                    metrics[key].append(value)
+        return items, metrics
 
     @pytest.mark.parametrize(
         "reward_func, reward",
@@ -6206,11 +6230,12 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
         items, metrics = self._score(_rollout_loop(), [reward_func, two_reward])
         assert items[0] == 0
         assert [s.group_id for s in items[1:]] == [1, 1]
-        assert metrics["frac_zero_std_groups"] == (1.0, 2)
-        assert metrics["reward"] == (reward[0] + 4.0, reward[1] + 2)
-        assert metrics["rewards/str_length_reward/mean"] == metrics["reward"]
-        assert metrics["tools/call_frequency"] == (5, 4)
-        assert metrics["tools/failure_frequency"] == (4, 5)
+        assert metrics["frac_zero_std_groups"] == [(1.0, 1), (0.0, 1)]
+        assert metrics["reward"] == [reward, (4.0, 2)]  # the dropped group still counts in the policy's reward
+        # So does each reward function's mean, except for a group the function didn't score
+        assert metrics["rewards/str_length_reward/mean"] == ([reward, (4.0, 2)] if reward[1] else [(4.0, 2)])
+        assert metrics["tools/call_frequency"] == [(4, 2), (1, 2)]
+        assert metrics["tools/failure_frequency"] == [(4, 4), (0, 1)]
 
     def test_reward_zero_std_groups_and_duplicate_frac(self):
         # The first token of each completion is its reward, and 0 means the reward func cannot score it.

@@ -1037,6 +1037,7 @@ def _child_main(
     heartbeat_value: MPValue,
     failed_event: MPEvent,
     exception_info_queue: MPQueue,
+    metrics_queue: MPQueue,
     metrics_conn: Connection,
 ) -> None:
     _scrub_child_env()
@@ -1045,6 +1046,7 @@ def _child_main(
 
     PartialState()
 
+    metrics_queue.cancel_join_thread()
     rollout_loop = loop_cls(
         **loop_kwargs,
         rollout_buffer=samples_queue,
@@ -1053,6 +1055,7 @@ def _child_main(
         heartbeat_value=heartbeat_value,
         failed_event=failed_event,
         exception_info_queue=exception_info_queue,
+        metrics_queue=metrics_queue,
     )
     threading.Thread(
         target=rollout_loop._serve_metrics, args=(metrics_conn,), name="rollout-metrics", daemon=True
@@ -1106,7 +1109,7 @@ class AsyncRolloutLoop:
         heartbeat_value: MPValue,
         failed_event: MPEvent,
         exception_info_queue: MPQueue,
-        *,
+        metrics_queue: MPQueue,
         tools: list[Callable] | None = None,
         environment_factory: Callable[[], object] | dict[str, Callable[[], object]] | None = None,
         score_queue_maxsize: int = 16,
@@ -1140,6 +1143,7 @@ class AsyncRolloutLoop:
         self._heartbeat_value = heartbeat_value  # shared mp.Value('d'); wall-clock seconds
         self._failed_event = failed_event  # shared mp.Event
         self._exception_info_queue = exception_info_queue  # shared mp.Queue(maxsize=1)
+        self._metrics_queue = metrics_queue
         self._metric_window = _MetricWindow()
         # Metric accumulators
         self._counters: dict[str, float] = defaultdict(float)
@@ -1782,7 +1786,8 @@ class AsyncRolloutLoop:
         """Flush pending counters and swap windows on the rollout loop. Only this thread waits on the pipe."""
 
         async def collect():
-            self._push_metrics({})
+            if self._counters or self._rates:
+                self._push_metrics({})
             return self._metric_window.snapshot()
 
         with connection:
@@ -1802,6 +1807,10 @@ class AsyncRolloutLoop:
         self._metric_window.update(payload)
         self._counters.clear()
         self._rates.clear()
+        try:
+            self._metrics_queue.put_nowait(payload)
+        except queue.Full:
+            pass
 
     def _push_rollout_metrics(
         self,
@@ -2317,6 +2326,7 @@ class AsyncRolloutWorker:
         self._heartbeat_value = ctx.Value("d", 0.0)
         self._failed_event = ctx.Event()
         self._exception_info_queue = ctx.Queue(maxsize=1)
+        self.metrics_queue = ctx.Queue(maxsize=4096)
         self._metrics_conn: Connection | None = None
         # Forwarded verbatim to AsyncRolloutLoop in the child.
         loop_kwargs["config"] = config
@@ -2370,6 +2380,7 @@ class AsyncRolloutWorker:
                 self._heartbeat_value,
                 self._failed_event,
                 self._exception_info_queue,
+                self.metrics_queue,
                 metrics_conn,
             ),
             name="grpo-rollout-worker-child",
