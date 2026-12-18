@@ -2962,6 +2962,48 @@ class TestRLOOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("bos_in_template", [True, False])
+    def test_train_vlm_token_type_ids_match_image_tokens(self, bos_in_template):
+        # Gemma 3's chat template starts the prompt with the BOS token. If the processor adds a second one when the
+        # prompts are tokenized again for the forward pass, token_type_ids are one token longer than the prompt and
+        # shifted by one position, which moves the bidirectional attention block off the image tokens. With a template
+        # that has no BOS token, the processor has to add it, or token_type_ids are one token short.
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        if not bos_in_template:
+            chat_template = trainer.processing_class.chat_template
+            assert chat_template.startswith("{{ bos_token }}")
+            trainer.processing_class.chat_template = chat_template.removeprefix("{{ bos_token }}")
+        image_token_id = trainer.model.config.image_token_id
+        recorded = []
+
+        def record_scoring_inputs(_module, _args, kwargs):
+            if kwargs.get("fused_lm_head"):  # scoring passes, not generation
+                recorded.append((kwargs["input_ids"], kwargs["token_type_ids"]))
+
+        with trainer.model.register_forward_pre_hook(record_scoring_inputs, with_kwargs=True):
+            trainer.train()
+
+        assert recorded  # the hook fired at all
+        for input_ids, token_type_ids in recorded:
+            assert token_type_ids.shape == input_ids.shape
+            assert torch.equal(token_type_ids.bool(), input_ids == image_token_id)
+
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [

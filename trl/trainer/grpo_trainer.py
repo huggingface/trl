@@ -2858,7 +2858,18 @@ class GRPOTrainer(_BaseTrainer):
                 )["prompt"]
                 for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
             ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
+            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
+            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
+            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
+            prompt_inputs = self.processing_class(
+                images=images,
+                text=prompts_text,
+                padding=True,
+                return_tensors="pt",
+                add_special_tokens=add_special_tokens,
+            )
             prompt_inputs = super()._prepare_inputs(prompt_inputs)
             forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
         else:
