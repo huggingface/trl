@@ -36,7 +36,7 @@ import time
 import traceback
 import uuid
 import warnings
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -893,8 +893,6 @@ class RolloutGroup:
             [`~trainer.async_grpo_trainer.Rollout`]`.reward` of each rollout.
         queued_at (`float`, *optional*, defaults to `0.0`):
             `time.monotonic()` when the group was queued for scoring.
-        admitted_at (`float`, *optional*, defaults to `0.0`):
-            `time.monotonic()` when the group's first rollout started.
         rewards (`np.ndarray`, *optional*):
             Total reward of each rollout, summed over every reward source, NaN when no source scored it. Set before
             [`~trainer.async_grpo_trainer.AsyncRolloutLoop.compute_advantages`] is called.
@@ -913,7 +911,6 @@ class RolloutGroup:
     env_rewards: list[tuple[type, float] | None]
     rollout_rewards: list[float | None]
     queued_at: float = 0.0
-    admitted_at: float = 0.0
     rewards: np.ndarray | None = None
 
 
@@ -990,7 +987,6 @@ def _child_main(
     samples_queue: MPQueue,
     model_version_value: MPValue,
     token_allowance: MPValue,
-    step_time: MPValue,
     stop_event: MPEvent,
     child_ready_event: MPEvent,
     heartbeat_value: MPValue,
@@ -1009,7 +1005,6 @@ def _child_main(
         rollout_buffer=samples_queue,
         model_version_value=model_version_value,
         token_allowance=token_allowance,
-        step_time=step_time,
         heartbeat_value=heartbeat_value,
         failed_event=failed_event,
         exception_info_queue=exception_info_queue,
@@ -1061,7 +1056,6 @@ class AsyncRolloutLoop:
         rollout_buffer: MPQueue,
         model_version_value: MPValue,
         token_allowance: MPValue,
-        step_time: MPValue,
         heartbeat_value: MPValue,
         failed_event: MPEvent,
         exception_info_queue: MPQueue,
@@ -1093,12 +1087,9 @@ class AsyncRolloutLoop:
         self.rollout_buffer = rollout_buffer  # shared mp.Queue
         self._model_version_value = model_version_value  # shared mp.Value
         self._token_allowance = token_allowance
-        self._step_time = step_time
         self._produced_tokens = 0
         self._rollouts_unqueued = 0
         self._tokens_per_rollout = 0.0
-        self._group_wall_s: deque[float] = deque(maxlen=64)
-        self._warned_min_staleness = False
         self._heartbeat_value = heartbeat_value  # shared mp.Value('d'); wall-clock seconds
         self._failed_event = failed_event  # shared mp.Event
         self._exception_info_queue = exception_info_queue  # shared mp.Queue(maxsize=1)
@@ -1453,7 +1444,7 @@ class AsyncRolloutLoop:
         loop = asyncio.get_running_loop()
         t_gated = None
         dispatched = 0
-        blocked_by, blocked_since = None, time.monotonic()
+        blocked_by, blocked_since, waited = None, time.monotonic(), 0.0
 
         try:
             while True:
@@ -1548,7 +1539,6 @@ class AsyncRolloutLoop:
                             row_index=row_index,
                             env_rewards=[],
                             rollout_rewards=[],
-                            admitted_at=time.monotonic(),
                         )
                         pending_completed[group_id] = 0
 
@@ -1572,7 +1562,7 @@ class AsyncRolloutLoop:
                     logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
                 now = time.monotonic()
                 for limit in ("staleness", "kv_cap", "max_concurrent"):
-                    self._rates[f"rollout/blocked_by_{limit}_frac"][0] += (now - blocked_since) * (limit == blocked_by)
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][0] += waited * (limit == blocked_by)
                     self._rates[f"rollout/blocked_by_{limit}_frac"][1] += now - blocked_since
                 if allowance_full:
                     blocked_by = "staleness"
@@ -1580,15 +1570,17 @@ class AsyncRolloutLoop:
                     blocked_by = "kv_cap"
                 else:
                     blocked_by = "max_concurrent"
-                blocked_since = now
+                blocked_since, waited = now, 0.0
                 self._concurrency = len(rollout_tasks)  # gauge, reported by the score loop's push
                 if not rollout_tasks:
                     if stop_event.is_set():
                         return
                     await asyncio.sleep(0.01)
+                    waited = time.monotonic() - now
                     continue
 
                 done, _ = await asyncio.wait(rollout_tasks, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
+                waited = time.monotonic() - now
                 if not done:
                     continue
 
@@ -1721,19 +1713,6 @@ class AsyncRolloutLoop:
             self._tokens_per_rollout = (
                 tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
             )
-            self._group_wall_s.append(time.monotonic() - group.admitted_at)
-            if self._step_time.value:
-                wall_steps = np.percentile(self._group_wall_s, 90) / self._step_time.value
-                min_staleness = max(math.ceil(wall_steps), 1)
-                if min_staleness > self.config.max_staleness and not self._warned_min_staleness:
-                    self._warned_min_staleness = True
-                    logger.warning(
-                        f"One group in ten takes more than {wall_steps:.1f} training steps from start to queue, so its "
-                        f"samples can be older than `max_staleness={self.config.max_staleness}` steps when trained, "
-                        f"and be dropped. Raise `max_staleness` to at least {min_staleness}, raise "
-                        "`gradient_accumulation_steps`, or shorten the rollouts."
-                    )
-                self._push_metrics({"rollout/staleness_min_feasible": float(min_staleness)})
 
             t_idle_start = time.monotonic()
 
@@ -2288,7 +2267,6 @@ class AsyncRolloutWorker:
         self.rollout_buffer = ctx.Queue()
         self._model_version_value = ctx.Value("i", 0)
         self.token_allowance = ctx.Value("q", 2**62)
-        self.step_time = ctx.Value("d", 0.0)
         self._stop_event_mp = ctx.Event()
         self._child_ready_event = ctx.Event()
         # Liveness state shared with the child. Wall-clock seconds because monotonic() is per-process.
@@ -2344,7 +2322,6 @@ class AsyncRolloutWorker:
                 self.rollout_buffer,
                 self._model_version_value,
                 self.token_allowance,
-                self.step_time,
                 self._stop_event_mp,
                 self._child_ready_event,
                 self._heartbeat_value,
@@ -3762,7 +3739,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
         self._current_train_step_time = 0.0
         self._last_step_end_time = None
-        self._active_step_times: deque[float] = deque(maxlen=10)
         self._rollout_dataset = None
         # Accumulated across one optimizer step's micro-batches, flushed by `_log_step_metrics`.
         self._step_forward_s = 0.0
@@ -4152,9 +4128,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
         if self.accelerator.is_main_process:
             metrics["perf/rollout_wait_s"].append(self._rollout_dataset.wait_s)
-            if step_s is not None:
-                self._active_step_times.append(step_s - self._rollout_dataset.wait_s)
-                self.rollout_worker.step_time.value = float(np.median(self._active_step_times))
             self._rollout_dataset.wait_s = 0.0
             if self._rollout_dataset.step_tokens:
                 self._rollout_dataset.lookahead_tokens = (

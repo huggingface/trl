@@ -436,7 +436,6 @@ class _StubRolloutWorker:
     ):
         self.rollout_buffer = queue.Queue()
         self.token_allowance = mp.Value("q", 0)
-        self.step_time = mp.Value("d", 0.0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
         self._candidate_sets = config.top_k > 0
         self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
@@ -3982,7 +3981,6 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
         "rollout_buffer": mp.Queue(),
         "model_version_value": mp.Value("i", 0),
         "token_allowance": mp.Value("q", 10**12),
-        "step_time": mp.Value("d", 0.0),
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
@@ -5205,7 +5203,6 @@ class TestTokenAllowance(TrlTestCase):
             dataset=dataset,
             reward_funcs=[alternating_reward],
             token_allowance=mp.Value("q", 1),
-            step_time=mp.Value("d", 2.0),
         )
 
         def drain():
@@ -5238,9 +5235,6 @@ class TestTokenAllowance(TrlTestCase):
                 stop_event.set()
                 await worker
                 payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-                assert [
-                    p["rollout/staleness_min_feasible"] for p in payloads if "rollout/staleness_min_feasible" in p
-                ] == [1.0, 1.0, 1.0]
                 assert sum(p.get("rollout/blocked_by_staleness_frac", (0.0, 0.0))[0] for p in payloads) > 0
 
         try:
