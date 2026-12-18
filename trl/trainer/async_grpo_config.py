@@ -232,7 +232,7 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Learning-rate schedule. Defaults to `constant`: when training is bounded by `num_train_epochs`, "
             "message-mode forks make the total step count unknown up front, so `max_steps` is only a safety ceiling "
-            "and a decay horizon can't be calibrated. Set a decaying schedule (e.g. `cosine`) together with an "
+            "and a decay horizon can't be calibrated. Set a decaying schedule (e.g., `cosine`) together with an "
             "explicit `max_steps` if you want LR decay."
         },
     )
@@ -441,7 +441,7 @@ class AsyncGRPOConfig(_BaseConfig):
         if (self.top_p < 1.0 or (self.min_p or 0.0) > 0.0) and self.top_k == 0:
             raise ValueError(
                 "`top_p < 1.0` or `min_p > 0.0` needs `top_k > 0`: vLLM bounds the candidate set it returns for each "
-                "sampled token with `top_k` (e.g. `top_k=512`)."
+                "sampled token with `top_k` (e.g., `top_k=512`)."
             )
 
         if self.num_generations < 2:
