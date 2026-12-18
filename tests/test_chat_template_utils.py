@@ -4210,8 +4210,8 @@ class TestParseResponse:
         for end in range(1, len(response)):
             parse_response(tokenizer, response[:end], prefix=prefix)
 
-    @pytest.mark.skipif(not _SUPPORTS_RESPONSE_TEMPLATE, reason="Requires the response_template parser (>= 5.13)")
     @pytest.mark.parametrize("content", ["Let's call the tool.", "Let's call the tool.\n", "Let's call the tool.\n\n"])
+    @pytest.mark.skipif(not _SUPPORTS_RESPONSE_TEMPLATE, reason="Requires the response_template parser (>= 5.13)")
     def test_parse_response_qwen3_keeps_newlines_before_tool_call(self, model_name, content):
         processing_class = self._load(model_name)
         tokenizer = processing_class.tokenizer if self.is_vlm else processing_class

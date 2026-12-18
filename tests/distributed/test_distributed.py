@@ -312,8 +312,8 @@ class TestDistributed(TrlTestCase):
         )
         # fmt: on
 
-    @require_peft
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    @require_peft
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
         deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
         # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank, and the teacher sync
