@@ -41,9 +41,8 @@ from openenv.core.llm_client import LLMResponse, ToolCall
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
 
 from ...chat_template_utils import add_response_schema, parse_response
-from .async_grpo_config import AsyncGRPOConfig
-from .async_grpo_trainer import AsyncGRPOTrainer
-from .async_rollout_worker import AsyncRolloutLoop, Rollout, TurnRecord
+from ...trainer.async_grpo_config import AsyncGRPOConfig
+from ...trainer.async_grpo_trainer import AsyncGRPOTrainer, AsyncRolloutLoop, Rollout, TurnRecord
 
 
 if TYPE_CHECKING:
@@ -154,7 +153,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         self._session_pool = ThreadPoolExecutor(
             max_workers=max(1, self.config.max_concurrent_rollouts), thread_name_prefix="harness-session"
         )
-        self._live_sessions: set = set()
+        self._live_sessions: dict = {}
         self._max_session_failures_per_slot = max_session_failures_per_slot
         self._max_session_backoff_s = max_session_backoff_s
         self._consecutive_session_failures = 0
@@ -202,10 +201,11 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             await stop_event.wait()
 
             def _close(session):
-                try:
-                    session.close()
-                except Exception:
-                    logger.warning("closing in-flight harness session on stop failed", exc_info=True)
+                if self._live_sessions.pop(session, False):
+                    try:
+                        session.close()
+                    except Exception:
+                        logger.warning("closing in-flight harness session on stop failed", exc_info=True)
 
             await asyncio.gather(*(asyncio.to_thread(_close, session) for session in list(self._live_sessions)))
 
@@ -236,7 +236,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         except Exception:
             logger.warning("harness session create failed; scoring rollout as unscorable", exc_info=True)
             return self._EMPTY_ROLLOUT, None
-        self._live_sessions.add(session)
+        self._live_sessions[session] = True
         timed_out = False
         trace: list[TraceEntry] = []
         tool_calls_by_name: dict[str, int] = {}
@@ -266,13 +266,13 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 ]
             else:
                 if not isinstance(session, TrainableSession):
-                    raise CaptureContractError("loop-owning training requires OpenEnv fetch_training_trace()")
+                    raise CaptureContractError("loop-owning training requires OpenEnv `fetch_training_trace()`")
                 loop_session = cast(TrainableSession, session)
                 exit_code = 0
                 try:
                     exit_code = loop_session.wait_for_completion()
                 except TimeoutError:
-                    logger.warning("harness agent timed out; training captured turns, timed_out flagged")
+                    logger.warning("harness agent timed out; training captured turns, `timed_out` flagged")
                     timed_out = True
                 try:
                     captured = loop_session.fetch_training_trace()
@@ -281,7 +281,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                     trace = entries
                 except (ValueError, TypeError, KeyError) as exc:
                     # A session that exited non-zero already reported a failed rollout, whose capture may be
-                    # untrainable (e.g. fatal validation findings). Drop it like a transport failure; a malformed
+                    # untrainable (e.g., fatal validation findings). Drop it like a transport failure; a malformed
                     # capture from a successful rollout still stops the worker.
                     if exit_code != 0:
                         logger.warning("capture of failed rollout (exit code %s) rejected: %s", exit_code, exc)
@@ -322,11 +322,11 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             logger.warning("harness rollout failed; scoring as unscorable", exc_info=True)
             return self._EMPTY_ROLLOUT, None
         finally:
-            self._live_sessions.discard(session)
-            try:
-                session.close()
-            except Exception:
-                logger.warning("harness session close failed", exc_info=True)
+            if self._live_sessions.pop(session, False):
+                try:
+                    session.close()
+                except Exception:
+                    logger.warning("harness session close failed", exc_info=True)
 
     def _sample_turn(
         self, turns: list[TurnRecord], turn_times: list[tuple[float, float, list[str]]], messages, tools, sampling
@@ -419,8 +419,8 @@ def _messages_from_trace(entries: list[TraceEntry]) -> list[Message]:
 
 class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
     """
-    [`experimental.async_grpo.AsyncGRPOTrainer`] whose rollouts are OpenEnv harness sessions, for example an agent
-    served by Harbor that runs its own loop.
+    [`AsyncGRPOTrainer`] whose rollouts are OpenEnv harness sessions, for example an agent served by Harbor that runs
+    its own loop.
 
     Each rollout creates a session from the factory and lets it run to completion. Without `harness_adapter`, the agent
     owns its loop and TRL trains on the `TrainingTrace` the session captured; with one, TRL samples each turn itself.
@@ -430,7 +430,7 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
 
     Args:
         model (`str` or [`~transformers.PreTrainedModel`]):
-            Model to be trained, as in [`experimental.async_grpo.AsyncGRPOTrainer`].
+            Model to be trained, as in [`AsyncGRPOTrainer`].
         harness_session_factory (`Callable[..., ResourceSessionFactory]`):
             Callable returning an OpenEnv `ResourceSessionFactory`, for example
             `functools.partial(HarborSessionFactory, server_url, ...)`. Without `harness_adapter`, it is called with
@@ -439,10 +439,10 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
             picklable: a module-level function, a `functools.partial` or a callable class instance, not a lambda.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
             Dataset of prompts. Each prompt is passed to the factory's `create` to start a session on its task.
-        args ([`experimental.async_grpo.AsyncGRPOConfig`], *optional*):
+        args ([`AsyncGRPOConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         processing_class ([`~transformers.PreTrainedTokenizerBase`], *optional*):
-            Processing class used to process the data, as in [`experimental.async_grpo.AsyncGRPOTrainer`].
+            Processing class used to process the data, as in [`AsyncGRPOTrainer`].
         harness_adapter (`HarnessAdapter`, *optional*):
             Adapter that lets TRL sample each turn of the session. If `None`, the agent owns its loop and TRL trains on
             what the session captured, which requires sampling the full vocabulary (`top_p=1.0`, `top_k=0`). Used in

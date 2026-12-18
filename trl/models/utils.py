@@ -13,27 +13,22 @@
 # limitations under the License.
 
 import itertools
-import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+import accelerate
 import torch
 import torch.nn as nn
 import transformers
 from accelerate import Accelerator
+from accelerate.utils import fsdp2_prepare_model
 from accelerate.utils.fsdp_utils import get_parameters_from_modules
 from packaging.version import Version
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
 from transformers import GenerationConfig, PreTrainedModel
-
-from ..import_utils import suppress_experimental_warning
-
-
-with suppress_experimental_warning():
-    from ..experimental.utils import create_reference_model as _create_reference_model
 
 
 if TYPE_CHECKING:
@@ -51,7 +46,7 @@ def remove_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     for param in iter_params(optimizer_offload.module, recurse=True):
         param.ds_active_sub_modules.clear()
@@ -82,7 +77,7 @@ def add_hooks(model: "DeepSpeedEngine") -> None:
     elif model.optimizer is not None:
         optimizer_offload = model.optimizer
     else:
-        raise RuntimeError("The model optimizer is None, which is not yet supported.")
+        raise RuntimeError("The model optimizer is `None`, which is not yet supported.")
 
     # Invalidate parameter coordinator trace to prevent stale state
     # after generation forward passes (fixes ZeRO-3 + GKD compatibility)
@@ -126,9 +121,17 @@ def _unwrap_model_for_generation(
     ```
     """
     unwrapped_model = accelerator.unwrap_model(model)
-    is_gradient_checkpointing = unwrapped_model.is_gradient_checkpointing
+    # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8135)
+    if Version(transformers.__version__) >= Version("5.23.0"):
+        is_gradient_checkpointing = unwrapped_model.is_activation_checkpointing
+        disable_checkpointing = unwrapped_model.activation_checkpointing_disable
+        enable_checkpointing = unwrapped_model.activation_checkpointing_enable
+    else:
+        is_gradient_checkpointing = unwrapped_model.is_gradient_checkpointing
+        disable_checkpointing = unwrapped_model.gradient_checkpointing_disable
+        enable_checkpointing = unwrapped_model.gradient_checkpointing_enable
     if is_gradient_checkpointing:
-        unwrapped_model.gradient_checkpointing_disable()
+        disable_checkpointing()
     from ..distributed import DistributedBackend
 
     if DistributedBackend(accelerator).is_zero3:
@@ -144,7 +147,7 @@ def _unwrap_model_for_generation(
     else:
         yield unwrapped_model
     if is_gradient_checkpointing:
-        unwrapped_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        enable_checkpointing(gradient_checkpointing_kwargs)
 
 
 @contextmanager
@@ -164,7 +167,7 @@ def _override_model_generation_config(model, generation_kwargs=None):
     Args:
         model ([`~transformers.PreTrainedModel`]):
             The model (typically unwrapped_model) whose generation_config to temporarily override.
-        generation_kwargs (`dict`):
+        generation_kwargs (`dict`, *optional*):
             Generation kwargs to be used to override model's generation config.
     """
     if (
@@ -283,7 +286,7 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
 
 
 def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
-    # Check if the model is already a FSDP model due to `Manual Wrapping` and if so, don't wrap it again
+    # Check if the model is already an FSDP model due to `Manual Wrapping` and if so, don't wrap it again
     if not isinstance(model, (FSDP, FSDPModule)):
         fsdp_plugin = accelerator.state.fsdp_plugin
         if fsdp_plugin.fsdp_version == 1:
@@ -304,21 +307,35 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
             }
             model = FSDP(model, **kwargs)
         elif fsdp_plugin.fsdp_version == 2:
-            from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+            # From accelerate 1.13.0, `fsdp2_prepare_model` keeps frozen parameters in their dtype and supports
+            # torch < 2.7. Remove the else branch once the accelerate floor reaches 1.13.0.
+            if Version(accelerate.__version__) >= Version("1.13.0"):
+                # Frozen, otherwise accelerate upcasts the parameters to fp32 as it does for a trained model
+                model.requires_grad_(False)
+                # `fsdp2_prepare_model` writes this model's layer classes into the shared plugin, restored for the
+                # models prepared after it
+                auto_wrap_policy = fsdp_plugin.auto_wrap_policy
+                transformer_cls_names_to_wrap = fsdp_plugin.transformer_cls_names_to_wrap
+                model = fsdp2_prepare_model(accelerator, model)
+                fsdp_plugin.auto_wrap_policy = auto_wrap_policy
+                fsdp_plugin.transformer_cls_names_to_wrap = transformer_cls_names_to_wrap
+            else:
+                from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-            mesh = getattr(accelerator, "torch_device_mesh", None)
-            ignored_params = get_parameters_from_modules(fsdp_plugin.ignored_modules, model, accelerator.device)
-            fsdp2_kwargs = {
-                "reshard_after_forward": fsdp_plugin.reshard_after_forward,
-                "offload_policy": fsdp_plugin.cpu_offload,
-                # `fully_shard` doesn't accept `None` in case of `MixedPrecisionPolicy`
-                "mp_policy": fsdp_plugin.mixed_precision_policy or MixedPrecisionPolicy(),
-                "mesh": mesh[tuple(accelerator.parallelism_config.fsdp_dim_names)] if mesh is not None else None,
-            }
-            # `ignored_params` is only supported in torch >= 2.7.0
-            if Version(torch.__version__) >= Version("2.7.0"):
-                fsdp2_kwargs["ignored_params"] = ignored_params
-            fully_shard(model, **fsdp2_kwargs)
+                ignored_params = get_parameters_from_modules(fsdp_plugin.ignored_modules, model, accelerator.device)
+                fsdp2_kwargs = {
+                    "reshard_after_forward": fsdp_plugin.reshard_after_forward,
+                    "offload_policy": fsdp_plugin.cpu_offload,
+                    # `fully_shard` doesn't accept `None` in case of `MixedPrecisionPolicy`
+                    "mp_policy": fsdp_plugin.mixed_precision_policy or MixedPrecisionPolicy(),
+                    "mesh": accelerator.torch_device_mesh[tuple(accelerator.parallelism_config.fsdp_dim_names)]
+                    if accelerator.torch_device_mesh is not None
+                    else None,
+                }
+                # `ignored_params` is only supported in torch >= 2.7.0
+                if Version(torch.__version__) >= Version("2.7.0"):
+                    fsdp2_kwargs["ignored_params"] = ignored_params
+                fully_shard(model, **fsdp2_kwargs)
         else:
             raise ValueError(f"FSDP version {fsdp_plugin.fsdp_version} is not supported.")
     model.eval()
@@ -328,7 +345,7 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
 class _ForwardRedirection:
     """Implements the `forward-redirection`.
 
-    Taken from Pytorch-lightning:
+    Taken from PyTorch Lightning:
     https://github.com/Lightning-AI/pytorch-lightning/blob/02311d03fb982560246eead7c08104481fac9579/src/lightning/pytorch/strategies/strategy.py#L602
 
     A method call to a wrapped module gets rerouted through the wrapper's `forward` method instead.
@@ -357,7 +374,7 @@ class _ForwardRedirection:
             # Unpatch ourselves immediately before calling the method `method_name`
             # because itself may want to call the real `forward`
             original_module.forward = original_forward  # type: ignore[method-assign]
-            # Call the actual method e.g. `.training_step(...)`
+            # Call the actual method e.g., `.training_step(...)`
             out = method(*_args, **_kwargs)
             self.on_after_inner_forward(wrapper_module, original_module)
             return out
@@ -387,24 +404,19 @@ def disable_gradient_checkpointing(model: PreTrainedModel, gradient_checkpointin
         gradient_checkpointing_kwargs (`dict`, *optional*):
             Additional kwargs for gradient checkpointing enabling.
     """
-    was_enabled = model.is_gradient_checkpointing
+    # transformers 5.23 renamed `gradient_checkpointing*` to `activation_checkpointing*` (see #8135)
+    if Version(transformers.__version__) >= Version("5.23.0"):
+        was_enabled = model.is_activation_checkpointing
+        disable_checkpointing = model.activation_checkpointing_disable
+        enable_checkpointing = model.activation_checkpointing_enable
+    else:
+        was_enabled = model.is_gradient_checkpointing
+        disable_checkpointing = model.gradient_checkpointing_disable
+        enable_checkpointing = model.gradient_checkpointing_enable
     if was_enabled:
-        model.gradient_checkpointing_disable()
+        disable_checkpointing()
     try:
         yield
     finally:
         if was_enabled:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs)
-
-
-def create_reference_model(
-    model: nn.Module, num_shared_layers: int | None = None, pattern: str | None = None
-) -> nn.Module:
-    warnings.warn(
-        "The `create_reference_model` function is now located in `trl.experimental.utils`. Please update your "
-        "imports to `from trl.experimental.utils import create_reference_model`. This import path will be removed in "
-        "TRL 1.0.0.",
-        FutureWarning,
-        stacklevel=2,
-    )
-    return _create_reference_model(model, num_shared_layers=num_shared_layers, pattern=pattern)
+            enable_checkpointing(gradient_checkpointing_kwargs)

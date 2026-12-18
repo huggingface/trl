@@ -148,7 +148,7 @@ class ScriptArguments:
     Arguments common to all scripts.
 
     Args:
-        dataset_name (`str`,, *optional*):
+        dataset_name (`str`, *optional*):
             Path or name of the dataset to load. If `datasets` is provided, this will be ignored.
         dataset_config (`str`, *optional*):
             Dataset configuration name. Corresponds to the `name` argument of the [`~datasets.load_dataset`] function.
@@ -294,7 +294,7 @@ class TrlParser(HfArgumentParser):
         for dataclass_type in dataclass_types:
             if "config" in dataclass_type.__dataclass_fields__:
                 raise ValueError(
-                    f"Dataclass {dataclass_type.__name__} has a field named 'config'. This field is reserved for the "
+                    f"Dataclass {dataclass_type.__name__} has a field named `config`. This field is reserved for the "
                     f"config file path and should not be used in the dataclass."
                 )
 

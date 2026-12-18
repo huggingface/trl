@@ -37,6 +37,7 @@ if is_wandb_available():
 # an explicit entry here and in `_TELEMETRY_TRAINER_NAMES`.
 _TELEMETRY_TRAINERS = {
     # Stable
+    "AsyncGRPOTrainer",
     "DistillationTrainer",
     "DPOTrainer",
     "GRPOTrainer",
@@ -45,9 +46,7 @@ _TELEMETRY_TRAINERS = {
     "RLOOTrainer",
     "SFTTrainer",
     # Experimental
-    "A2POTrainer",
     "AsyncDistillationTrainer",
-    "AsyncGRPOTrainer",
     "CPOTrainer",
     "GKDTrainer",
     "GMPOTrainer",
@@ -64,6 +63,7 @@ _TELEMETRY_TRAINERS = {
 # code, such as Unsloth's `UnslothSFTTrainer`. `GMPOTrainer` inherits GRPO's `_name`, so it has no entry of its own.
 _TELEMETRY_TRAINER_NAMES = {
     # Stable
+    "AsyncGRPO": "AsyncGRPOTrainer",
     "Distillation": "DistillationTrainer",
     "DPO": "DPOTrainer",
     "GRPO": "GRPOTrainer",
@@ -72,9 +72,7 @@ _TELEMETRY_TRAINER_NAMES = {
     "RLOO": "RLOOTrainer",
     "SFT": "SFTTrainer",
     # Experimental
-    "A2PO": "A2POTrainer",
     "AsyncDistillation": "AsyncDistillationTrainer",
-    "AsyncGRPO": "AsyncGRPOTrainer",
     "CPO": "CPOTrainer",
     "GKD": "GKDTrainer",
     "GOLD": "GOLDTrainer",
@@ -148,7 +146,7 @@ class _BaseTrainer(Trainer):
         if not isinstance(self.train_dataset, Dataset):
             dataset_source = "other"  # IterableDataset, torch Dataset, or no training dataset
         elif not self.train_dataset.cache_files:
-            dataset_source = "memory"  # e.g. `Dataset.from_dict`
+            dataset_source = "memory"  # e.g., `Dataset.from_dict`
         elif any("___" in part for part in Path(self.train_dataset.cache_files[0]["filename"]).parts):
             dataset_source = "hub"
         else:
@@ -205,8 +203,10 @@ class _BaseTrainer(Trainer):
             tags = set(tags)
         if hasattr(self.model.config, "unsloth_version"):
             tags.add("unsloth")
-        if "JOB_ID" in os.environ:
+        hf_jobs_flavor = None
+        if "HF_JOB_ID" in os.environ:
             tags.add("hf_jobs")
+            hf_jobs_flavor = os.environ.get("HF_JOB_FLAVOR")
         tags.update(self._tag_names)
 
         trackio_url = get_trackio_space_url()
@@ -233,5 +233,6 @@ class _BaseTrainer(Trainer):
             template_file=self._template_file,
             paper_title=self._paper.get("title"),
             paper_id=self._paper.get("id"),
+            hf_jobs_flavor=hf_jobs_flavor,
         )
         model_card.save(os.path.join(self.args.output_dir, "README.md"))

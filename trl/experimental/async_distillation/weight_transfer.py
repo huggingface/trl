@@ -15,6 +15,8 @@
 import contextlib
 import threading
 import time
+from fnmatch import fnmatchcase
+from itertools import compress
 
 import torch
 from accelerate.logging import get_logger
@@ -43,8 +45,8 @@ logger = get_logger(__name__)
 class WeightTransferClient:
     """Streams the student's weights to its own vLLM server over NCCL.
 
-    Ported verbatim from [`~trl.experimental.async_grpo.weight_transfer.WeightTransferClient`]. Only the student is
-    ever targeted: the teacher is static and never receives a weight update, so no analogous client exists for it.
+    Ported verbatim from [`~trl.generation.weight_transfer.WeightTransferClient`]. Only the student is ever targeted:
+    the teacher is static and never receives a weight update, so no analogous client exists for it.
 
     Each transfer runs its NCCL side on a daemon thread while the HTTP request that drives the server stays on the main
     thread: NCCL has no timeout and cannot be interrupted, so a failure surfaces as the HTTP error rather than a hang,
@@ -64,7 +66,7 @@ class WeightTransferClient:
         weight_update_info: dict,
     ):
         if not is_vllm_available():
-            raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
+            raise ImportError("vLLM is required to use `WeightTransferClient`. Install it with: `pip install vllm`")
         self.vllm = vllm_client
         self._weight_update_info = weight_update_info
         if not _HAS_STATEFUL_TRAINER_ENGINE:
@@ -73,6 +75,15 @@ class WeightTransferClient:
 
     def init_weight_transfer(self) -> None:
         self.vllm.wait_for_server_ready()
+        # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
+        # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
+        preserved = self.vllm.get_server_info()["model_config"].get("sleep_preserve_parameter_names") or []
+        info = self._weight_update_info
+        self._sent = [not any(fnmatchcase(name, pattern) for pattern in preserved) for name in info["names"]]
+        self._update_info = {
+            **info,
+            **{key: list(compress(info[key], self._sent)) for key in ("names", "dtype_names", "shapes")},
+        }
         inference_world_size = self.vllm.get_world_size()
         world_size = inference_world_size + 1
         master_address = get_ip()
@@ -111,7 +122,7 @@ class WeightTransferClient:
                 '`--weight-transfer-config \'{"backend":"nccl"}\'`, and that the trainer can reach it on the '
                 "port it advertises."
             ) from exc
-        logger.info("Initialised weight-transfer NCCL group with vLLM")
+        logger.info("Initialized weight-transfer NCCL group with vLLM")
 
     def send_weights(self, iterator) -> None:
         if self.model_update_group is None:
@@ -122,7 +133,11 @@ class WeightTransferClient:
         # The manifest is collected before FSDP2 upcasts low-precision parameters to fp32, and the server sizes its
         # receive buffers from it, so each tensor is sent in the dtype the manifest declares.
         dtypes = [getattr(torch, dtype_name) for dtype_name in self._weight_update_info["dtype_names"]]
-        iterator = ((name, tensor.to(dtype)) for (name, tensor), dtype in zip(iterator, dtypes, strict=True))
+        iterator = (
+            (name, tensor.to(dtype))
+            for (name, tensor), dtype, sent in zip(iterator, dtypes, self._sent, strict=True)
+            if sent
+        )
 
         error: list[BaseException] = []
 
@@ -143,7 +158,7 @@ class WeightTransferClient:
         thread = threading.Thread(target=trainer_send_weights, daemon=True)
         thread.start()
         try:
-            self.vllm.update_weights(self._weight_update_info)
+            self.vllm.update_weights(self._update_info)
             thread.join()
             if error:
                 raise error[0]
@@ -174,5 +189,4 @@ class WeightTransferClient:
         if self.model_update_group is None:
             return
         self.model_update_group.group.store = None
-        self.model_update_group.group.socket = None
         self.model_update_group = None

@@ -21,7 +21,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from functools import partial
 from itertools import takewhile
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -36,12 +36,11 @@ from accelerate.utils import (
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback, is_wandb_available
 from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -72,6 +71,7 @@ from ...trainer.utils import (
     global_then_local_main_first,
     identity,
     pad,
+    redact_secrets,
     split_tensor_dict,
 )
 from ..utils import (
@@ -119,7 +119,7 @@ def print_prompt_completions_sample_uld(
             List of completions corresponding to the prompts.
         step (`int`):
             Current training step number, used in the output title.
-        num_samples (`int` or `None`, *optional*, defaults to `None`):
+        num_samples (`int`, *optional*):
             Number of random samples to display. If `None` (default), all items will be displayed.
 
     Example:
@@ -660,7 +660,7 @@ class ULDLoss(nn.Module):
                 # Multiple tokens map to this group - merge by multiplying in the scalar probabilities of the tokens
                 if token_ids is None:
                     raise ValueError(
-                        "token_ids must be provided when merging multi-token groups. "
+                        "`token_ids` must be provided when merging multi-token groups. "
                         "They are needed to extract the scalar probabilities of the actually generated tokens."
                     )
 
@@ -870,7 +870,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     - Dense top-k: ``dict["indices"]`` / ``dict["likelihoods"]`` tensors.
     - Sparse multi-token: ``dict[(s_id, t_id)] -> count``.
 
-    Both are normalised to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
+    Both are normalized to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
     https://huggingface.co/papers/2605.21699.
     """
     key = (str(path), str(device), int(student_vocab_size), int(teacher_vocab_size))
@@ -901,8 +901,8 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         normalize_rows = True
     else:
         raise ValueError(
-            f"Unrecognised projection matrix format at {path}. Expected dict with "
-            "'indices'/'likelihoods' tensors or dict[(s_id, t_id)] -> count."
+            f"Unrecognized projection matrix format at {path}. Expected dict with "
+            "`'indices'`/`'likelihoods'` tensors or `dict[(s_id, t_id)] -> count`."
         )
 
     # Drop sentinels and entries outside the model vocabularies.
@@ -916,8 +916,14 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         row_sums.scatter_add_(0, indices[0], vals)
         vals = vals / row_sums[indices[0]].clamp_min(torch.finfo(vals.dtype).eps)
 
+    # Indices are bounds-filtered above, so skip torch's invariant checks (see #8384)
     sparse = torch.sparse_coo_tensor(
-        indices, vals, (student_vocab_size, teacher_vocab_size), device=device, dtype=torch.float32
+        indices,
+        vals,
+        (student_vocab_size, teacher_vocab_size),
+        device=device,
+        dtype=torch.float32,
+        check_invariants=False,
     ).coalesce()
     _SPARSE_PROJ_CACHE[key] = sparse
     return sparse
@@ -938,7 +944,7 @@ def _load_exact_token_map(path, device, *, student_vocab_size, teacher_vocab_siz
         raise FileNotFoundError(f"Projection matrix not found: {path}")
     data = torch.load(path, map_location="cpu", weights_only=True)
     if not (isinstance(data, dict) and "indices" in data and "likelihoods" in data):
-        raise ValueError(f"H-KL requires the dense top-k projection format ('indices'/'likelihoods'). Got: {path}")
+        raise ValueError(f"H-KL requires the dense top-k projection format (`'indices'`/`'likelihoods'`). Got: {path}")
 
     top_indices = data["indices"].long().to(device)
     top_likelihoods = data["likelihoods"].float().to(device)
@@ -1100,6 +1106,7 @@ class XTokenLoss(nn.Module):
                     projection.values()[keep],
                     (self.student_vocab_size, top_idx.numel()),
                     device=device,
+                    check_invariants=False,
                 ).coalesce()
 
         kd_terms = []
@@ -1302,7 +1309,7 @@ class GOLDTrainer(SFTTrainer):
             None,
         ),
         preprocess_logits_for_metrics: (Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None) = None,
-        peft_config: Optional["PeftConfig"] = None,
+        peft_config: "PeftConfig | None" = None,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = (args.model_init_kwargs or {}).get("revision") if isinstance(model, str) else None
@@ -1375,9 +1382,10 @@ class GOLDTrainer(SFTTrainer):
             self._is_cross_architecture_vlm = is_cross_architecture
             if is_cross_architecture:
                 warnings.warn(
-                    f"Cross-architecture VLM distillation detected: student is '{student_model_type}', "
-                    f"teacher is '{teacher_model_type}'. Images will be processed separately through each "
-                    "model's processor, which may increase memory usage and computation time."
+                    f"Cross-architecture VLM distillation detected: student is `'{student_model_type}'`, "
+                    f"teacher is `'{teacher_model_type}'`. Images will be processed separately through each "
+                    "model's processor, which may increase memory usage and computation time.",
+                    stacklevel=2,
                 )
             if is_cross_architecture or args.use_uld_loss or args.xtoken_loss_type != "none":
                 self._teacher_processor = (
@@ -1398,15 +1406,15 @@ class GOLDTrainer(SFTTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         if self._is_vlm and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision-language models. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `keep_end` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
 
         # Respect a user-provided data_collator for text; otherwise, pick the right collator based on modality.
@@ -1432,7 +1440,8 @@ class GOLDTrainer(SFTTrainer):
         teacher_model_init_kwargs = dict(args.teacher_model_init_kwargs or {})
         if not isinstance(teacher_model, str) and args.teacher_model_init_kwargs is not None:
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GOLDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GOLDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         dtype = teacher_model_init_kwargs.get("dtype")
         teacher_model_init_kwargs["dtype"] = dtype if dtype in ["auto", None] else getattr(torch, dtype)
@@ -1477,7 +1486,7 @@ class GOLDTrainer(SFTTrainer):
             if self.teacher_tokenizer.pad_token is None:
                 self.teacher_tokenizer.pad_token = self.teacher_tokenizer.eos_token
 
-        # Initialise to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
+        # Initialize to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
         self.xtoken_loss_fn = None
 
         super().__init__(
@@ -1507,6 +1516,25 @@ class GOLDTrainer(SFTTrainer):
             if args.xtoken_loss_type != "none"
             else None
         )
+
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        if (
+            self._is_vision_dataset
+            and "flash" in teacher_model.config.get_text_config()._attn_implementation
+            and (
+                teacher_model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    teacher_model.config.model_type in ("gemma4", "gemma4_unified")
+                    and teacher_model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
+        ):
+            raise ValueError(
+                "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
+                f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
+                "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
+                "`teacher_model_init_kwargs` instead."
+            )
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
@@ -1634,7 +1662,7 @@ class GOLDTrainer(SFTTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and use_vllm is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -1989,8 +2017,8 @@ class GOLDTrainer(SFTTrainer):
         )
         if batch_len % buffer_steps != 0:
             raise ValueError(
-                "The generation batch size must be divisible by gradient_accumulation_steps. Set "
-                "dataloader_drop_last=True or adjust per_device_train_batch_size / gradient_accumulation_steps."
+                "The generation batch size must be divisible by `gradient_accumulation_steps`. Set "
+                "`dataloader_drop_last=True` or adjust `per_device_train_batch_size` / `gradient_accumulation_steps`."
             )
 
         if self._vlm_collator is not None:
@@ -2036,8 +2064,8 @@ class GOLDTrainer(SFTTrainer):
                     and "teacher_prompt_ids" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing the 'teacher_prompt_ids' field. Use the default "
-                        "DataCollatorForChatML (or a collator that forwards it) so the teacher has its prompt."
+                        "Off-policy batch missing the `teacher_prompt_ids` field. Use the default "
+                        "`DataCollatorForChatML` (or a collator that forwards it) so the teacher has its prompt."
                     )
                 self._buffered_inputs[i] = slice_inputs
 
@@ -2091,6 +2119,7 @@ class GOLDTrainer(SFTTrainer):
             images=None,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         self._process_completions_to_buffer(
             slices,
@@ -2195,16 +2224,18 @@ class GOLDTrainer(SFTTrainer):
                 continue
 
             # TODO: add self.tools support
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
             )
             if needs_padding_workaround:
                 # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
@@ -2223,7 +2254,7 @@ class GOLDTrainer(SFTTrainer):
                     if len(prompt_ids) > prompt_max_length:
                         raise ValueError(
                             f"A tokenized VLM prompt has {len(prompt_ids)} tokens (including expanded image "
-                            f"tokens), exceeding the prompt budget of max_length - max_completion_length = "
+                            f"tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
                             f"{self.args.max_length} - {max_completion_length} = {prompt_max_length}. Increase `max_length` or set it to `None`."
                         )
 
@@ -2264,6 +2295,7 @@ class GOLDTrainer(SFTTrainer):
             images=generate_images,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         all_completion_texts = []
         for comp_ids in completion_ids:
@@ -2302,7 +2334,7 @@ class GOLDTrainer(SFTTrainer):
             synthetic_examples = []
             for i, example in enumerate(raw_for_slice):
                 synthetic = dict(example)
-                # Wrap as content blocks so VLM chat templates (e.g. SmolVLM) that index
+                # Wrap as content blocks so VLM chat templates (e.g., SmolVLM) that index
                 # `message.content[0]` can render the synthetic assistant turn.
                 synthetic["completion"] = [
                     {
@@ -2466,7 +2498,7 @@ class GOLDTrainer(SFTTrainer):
             prompt, add_generation_prompt=True, tokenize=False, **chat_template_kwargs
         )
         full_text = processing_class.apply_chat_template(prompt + completion, tokenize=False, **chat_template_kwargs)
-        # The generation prompt is not always a prefix of the full render (e.g. templates that open a `<think>` block
+        # The generation prompt is not always a prefix of the full render (e.g., templates that open a `<think>` block
         # in the generation prompt but strip it from rendered assistant turns), so split at the common prefix.
         prompt_text = "".join(
             x for x, _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, full_text, strict=False))
@@ -2482,7 +2514,7 @@ class GOLDTrainer(SFTTrainer):
     ) -> str | list[dict[str, Any]]:
         """Build the teacher prompt by enriching the final user turn with privileged context."""
         if privileged_context is None:
-            raise ValueError(f"`{privileged_context_column}` must not be None when `use_privileged_context=True`.")
+            raise ValueError(f"`{privileged_context_column}` must not be `None` when `use_privileged_context=True`.")
 
         privileged_context = str(privileged_context)
         if isinstance(prompt, list):
@@ -2496,7 +2528,7 @@ class GOLDTrainer(SFTTrainer):
             if last_message.get("role") != "user":
                 raise ValueError(
                     "Privileged-context teacher prompt construction expects the conversation to end with a user turn, "
-                    f"but the last message has role '{last_message.get('role')}'."
+                    f"but the last message has role `'{last_message.get('role')}'`."
                 )
             teacher_content = teacher_prompt_template.format(
                 prompt=GOLDTrainer._extract_text_content(last_message.get("content", "")),
@@ -2835,7 +2867,7 @@ class GOLDTrainer(SFTTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -3155,7 +3187,7 @@ class GOLDTrainer(SFTTrainer):
     def generate_on_policy_outputs(self, model, inputs, generation_config):
         # Generate output with respect to the prompt only
         # Drop sequence-aligned multimodal keys (token_type_ids, mm_token_type_ids): generate recomputes them from
-        # `input_ids` as it extends the sequence, and some models (e.g. Qwen3-VL) reject them as unknown
+        # `input_ids` as it extends the sequence, and some models (e.g., Qwen3-VL) reject them as unknown
         # `generate` kwargs.
         generate_kwargs = self._get_model_forward_kwargs(inputs, exclude=self._SEQUENCE_KEYS)
         generated_outputs = model.generate(
@@ -3269,8 +3301,8 @@ class GOLDTrainer(SFTTrainer):
 
         if on_policy and self._buffered_text_logs is not None and self._buffered_text_logs[slice_idx] is not None:
             prompt_texts, completion_texts = self._buffered_text_logs[slice_idx]
-            self._textual_logs["prompt"].extend(gather_object(prompt_texts))
-            self._textual_logs["completion"].extend(gather_object(completion_texts))
+            self._textual_logs["prompt"].extend(gather_object(redact_secrets(prompt_texts)))
+            self._textual_logs["completion"].extend(gather_object(redact_secrets(completion_texts)))
 
         loss_scalar = float(loss.detach())
         step_equiv = 1.0 / self.args.gradient_accumulation_steps

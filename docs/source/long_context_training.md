@@ -8,15 +8,15 @@ The example in this guide trains on exactly one such sequence per step, on a sin
 
 ## Run it
 
-You need one node with 8 H100s (or better), and `transformers>=5.17.0`: the example uses gradient checkpointing's `offload`, added in that release.
+You need one node with 8 H100s (or better), and `transformers>=5.23.0`: the example uses activation checkpointing's `offload`, under the name that release gives it.
 
-```sh
+```bash
 torchrun --nproc_per_node 8 examples/sft_qwen3_8b_1m_context/sft_qwen3_8b_1m_context.py
 ```
 
 The script fine-tunes Qwen3-8B on books from [PG-19](https://huggingface.co/datasets/emozilla/pg19), joined end to end until each one is about a million tokens long. After ten minutes or so of loading and tokenizing, the first step lands:
 
-```
+```text
 {'loss': 4.311, 'grad_norm': 29.25, 'num_tokens': 1049000.0, 'epoch': 0.25}
   8%|▊ | 1/12 [06:20<1:09:41, 380.10s/it]
 ```
@@ -121,12 +121,12 @@ With the loss chunked and the positions rescaled, one GPU takes us to 160k token
 
 The model and its optimizer account for a fixed 22 GB, whatever the sequence length. Above that, each red band is one layer's saved activation, 0.47 GB apiece. They stack up as the forward writes them, sit there, and come off one at a time as the backward consumes them. The grey on top is everything recomputed and thrown away within milliseconds.
 
-TRL already reduces them for you, and it is on by default. Gradient checkpointing keeps only what goes into each layer and throws away everything the layer computes inside itself: the attention scores, the wide MLP intermediate, the norms. When the backward pass needs them it runs the layer a second time to get them back. What survives is one saved tensor per layer, `sequence x hidden` each, and at long sequence lengths that is still the largest thing on the card.
+TRL already reduces them for you, and it is on by default. Activation checkpointing keeps only what goes into each layer and throws away everything the layer computes inside itself: the attention scores, the wide MLP intermediate, the norms. When the backward pass needs them it runs the layer a second time to get them back. What survives is one saved tensor per layer, `sequence x hidden` each, and at long sequence lengths that is still the largest thing on the card.
 
 The useful observation is that those tensors are not needed during the forward pass at all. They are written, left alone, and read much later. So they do not have to sit on the GPU in the meantime: they can be moved to CPU memory and brought back when the backward pass reaches them.
 
 ```python
-training_args = SFTConfig(..., gradient_checkpointing_kwargs={"offload": True})
+training_args = SFTConfig(..., activation_checkpointing_kwargs={"offload": True})
 ```
 
 <img src="https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/profile_layers_offload.png" alt="The same step with the activations offloaded, where almost no red bands remain resident"/>
@@ -143,7 +143,7 @@ This one is not free. Every saved activation crosses to the host and back, and t
 
 Chunked loss, offloaded activations: one card now trains on 256k tokens. How to reach one million? To see what stands in the way, look inside a single layer during the backward pass (grey peaks in the above profile).
 
-Gradient checkpointing means the forward keeps almost nothing: each layer stores its input and throws the rest away. The layer is recomputed later, when the backward reaches it, and that is the moment everything exists at once. In the MLP, one line of the model,
+Activation checkpointing means the forward keeps almost nothing: each layer stores its input and throws the rest away. The layer is recomputed later, when the backward reaches it, and that is the moment everything exists at once. In the MLP, one line of the model,
 
 ```python
 down_proj(act_fn(gate_proj(x)) * up_proj(x))
@@ -151,7 +151,7 @@ down_proj(act_fn(gate_proj(x)) * up_proj(x))
 
 four tensors are built at the full intermediate width, and the standard implementation keeps all four until the backward has walked past them. At a million tokens, on a model whose MLP widens every token from 2560 to 9728:
 
-```
+```text
 gate_proj(x)                             19 GB = 1,048,576 x 9728 x 2 bytes
 act_fn(gate_proj(x))                     19 GB
 up_proj(x)                               19 GB
@@ -178,7 +178,6 @@ There are two ways to run that exchange, context parallelism (CP) and Ulysses se
 | What gets split | the tokens | the attention heads |
 | How far it scales | any number of GPUs | up to the number of KV heads, 8 here |
 | Attention | SDPA, causal only | SDPA or FlashAttention |
-| Requires | accelerate 1.11 | accelerate 1.12, DeepSpeed 0.18.1 |
 
 **On FSDP2, use CP.** Each GPU keeps its own slice, and the other slices come to it in turn, so every token eventually sees every earlier token.
 

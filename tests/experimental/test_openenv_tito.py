@@ -17,6 +17,7 @@
 import asyncio
 import dataclasses
 import itertools
+import json
 import multiprocessing as mp
 import queue
 import random
@@ -24,6 +25,7 @@ import threading
 import time
 from collections import defaultdict
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -46,8 +48,10 @@ from openenv.core.harness import (
     VerifyResult,
 )
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, async_rollout_worker, openenv_harness
-from trl.experimental.async_grpo.async_rollout_worker import Rollout, TurnRecord, _chain_to_sequences, _SampleBuilder
+from trl import AsyncGRPOConfig
+from trl.experimental.async_grpo import openenv_harness
+from trl.trainer import async_grpo_trainer
+from trl.trainer.async_grpo_trainer import Rollout, TurnRecord, _chain_to_sequences, _SampleBuilder
 
 from ..testing_utils import is_ampere_or_newer, require_vllm
 
@@ -75,11 +79,11 @@ def test_lossless_capture_preserves_rewritten_tail_and_partial_mask():
     turns = convert(entries)
     rows, drifts = _chain_to_sequences(Rollout([], [], turns))
     assert len(rows) == 2 and drifts == [1]
-    assert rows[0].input_ids == [1, 2, 3, 4, 5]
-    assert rows[0].completion_mask == [0, 0, 1, 0, 1]
-    assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
-    assert rows[1].input_ids == [1, 2, 3, 4, 99, 6, 7]
-    assert rows[1].completion_mask == [0, 0, 0, 0, 0, 0, 1]
+    assert rows[0].input_ids.tolist() == [1, 2, 3, 4, 5]
+    assert rows[0].completion_mask.tolist() == [0, 0, 1, 0, 1]
+    assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
+    assert rows[1].input_ids.tolist() == [1, 2, 3, 4, 99, 6, 7]
+    assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 0, 1]
     assert sum(sum(row.completion_mask) for row in rows) == 3
 
 
@@ -113,8 +117,29 @@ def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter):
         assert factory_calls == [{"sampling": openenv_harness.training_sampling({"temperature": 0.8})}]
 
 
+class ServerInfoHandler(BaseHTTPRequestHandler):
+    """The `/server_info` of a vLLM server started with `--logprobs-mode processed_logprobs`."""
+
+    def do_GET(self):
+        body = json.dumps({"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs"}}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
 @pytest.fixture
-def make_loop():
+def vllm_server_url():
+    # The loop checks the server's logprobs mode before its first rollout (#8624)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ServerInfoHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def make_loop(vllm_server_url):
     PartialState()
     loops = []
 
@@ -122,6 +147,7 @@ def make_loop():
         config_fields = {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
         config_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in config_fields}
         config_kwargs.setdefault("temperature", 0.8)
+        config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
         config = AsyncGRPOConfig(
             max_completion_length=32,
             max_concurrent_rollouts=8,
@@ -202,18 +228,18 @@ def random_reward(outcome):
 @require_vllm
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
-def test_harness_trainer_produces_samples_from_sessions_in_the_rollout_process(tmp_path):
+def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm_server_url):
     trainer = openenv_harness.HarnessAsyncGRPOTrainer(
-        model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+        model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
         harness_session_factory=SessionFactory,
         args=AsyncGRPOConfig(
             output_dir=str(tmp_path),
             num_generations=2,
             max_steps=1,
             temperature=0.8,
-            vllm_server_base_url="http://127.0.0.1:9",
+            vllm_server_base_url=vllm_server_url,
             report_to="none",
         ),
         train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "task"}]] * 4}),
@@ -313,8 +339,8 @@ def test_timeout_preserves_verifier_reward_and_tokens(make_loop):
     result, _ = loop._run_session([])
     rows, _ = _chain_to_sequences(result)
     assert result.reward == 0.25
-    assert rows[0].input_ids == [1, 2, 3]
-    assert rows[0].completion_mask == [0, 1, 0]
+    assert rows[0].input_ids.tolist() == [1, 2, 3]
+    assert rows[0].completion_mask.tolist() == [0, 1, 0]
 
 
 def test_capture_error_closes_other_inflight_sessions(make_loop):
@@ -327,6 +353,7 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
         released.append(blocking.closed.wait(3))
 
     blocking.wait_for_completion = wait
+    blocking.close = MagicMock(side_effect=blocking.close)
     broken = Session(captured_entry())
     broken.row["prompt_token_ids"] = []
 
@@ -342,6 +369,7 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
         loop._run()
     assert blocking.closed.is_set() and broken.closed.is_set()
     assert released == [True]
+    blocking.close.assert_called_once()
     assert loop._stop_event.is_set()
 
 
@@ -486,16 +514,16 @@ def test_harbor_producer_defaults_and_partial_masks_round_trip():
     assert factory.sampling == policy
     turns = openenv_harness._turns_from_training_trace(trace)
     rows, _ = _chain_to_sequences(Rollout([], [], turns))
-    assert rows[0].input_ids == [10, 11, 12, 13, 14]
-    assert rows[0].completion_mask == [0, 0, 1, 0, 1]
-    assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
+    assert rows[0].input_ids.tolist() == [10, 11, 12, 13, 14]
+    assert rows[0].completion_mask.tolist() == [0, 0, 1, 0, 1]
+    assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
 
 
 def test_reconciliation_error_reaches_worker_failure_channel(make_loop, monkeypatch):
     session = Session(captured_entry())
     loop = make_loop(SimpleNamespace(create=lambda *args, **kwargs: session))
     monkeypatch.setattr(
-        async_rollout_worker, "_chain_to_sequences", MagicMock(side_effect=ValueError("invalid training sequence"))
+        async_grpo_trainer, "_chain_to_sequences", MagicMock(side_effect=ValueError("invalid training sequence"))
     )
     with pytest.raises(ValueError, match="invalid training sequence"):
         loop._run()
@@ -554,9 +582,9 @@ def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward)
     assert actual.tool_call_count == 2  # Usage includes the zero-masked agent call.
     rows, _ = _chain_to_sequences(actual)
     assert len(rows) == 1
-    assert rows[0].input_ids == [10, 11, 12]
-    assert rows[0].completion_mask == [0, 1, 0]
-    assert rows[0].old_log_probs == [0.0, -0.1, -0.2]
+    assert rows[0].input_ids.tolist() == [10, 11, 12]
+    assert rows[0].completion_mask.tolist() == [0, 1, 0]
+    assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, -0.1, -0.2])
     env.close.assert_called_once()
 
 

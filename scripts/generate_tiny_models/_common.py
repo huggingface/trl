@@ -18,15 +18,17 @@
 
 import argparse
 import os
-import re
 import tempfile
+import tomllib
 from pathlib import Path
 
 import torch
 from huggingface_hub import CommitOperationAdd, HfApi, ModelCard
 from huggingface_hub.errors import NotASafetensorsRepoError
+from packaging.requirements import Requirement
 from packaging.version import Version
 from safetensors import safe_open
+from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig, ProcessorMixin
 from transformers import set_seed as _set_seed
@@ -53,11 +55,11 @@ api = HfApi()
 
 def _transformers_floor_from_pyproject():
     """Read the `transformers>=X.Y.Z` floor from the repo's pyproject.toml."""
-    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
-    match = re.search(r'"transformers>=([^"]+)"', pyproject.read_text(encoding="utf-8"))
-    if match is None:
-        raise RuntimeError(f"Could not find a `transformers>=` bound in {pyproject}")
-    return match.group(1)
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
+    requirement = next(
+        Requirement(dep) for dep in pyproject["project"]["dependencies"] if Requirement(dep).name == "transformers"
+    )
+    return next(spec.version for spec in requirement.specifier if spec.operator == ">=")
 
 
 def check_transformers_version(expected_version=None):
@@ -148,22 +150,6 @@ def _flatten(d, prefix=""):
 _DIFF_IGNORE = {"_name_or_path", "transformers_version", "architectures", "model_type", "torch_dtype", "dtype"}
 
 
-_TORCH_TO_SAFETENSORS_DTYPE = {
-    torch.float32: "F32",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float64: "F64",
-    torch.float8_e4m3fn: "F8_E4M3",
-    torch.float8_e5m2: "F8_E5M2",
-    torch.int8: "I8",
-    torch.int16: "I16",
-    torch.int32: "I32",
-    torch.int64: "I64",
-    torch.uint8: "U8",
-    torch.bool: "BOOL",
-}
-
-
 def check_dtype_pattern(reference_id, model):
     """Flag tensors whose dtype diverges from the reference checkpoint.
 
@@ -175,21 +161,25 @@ def check_dtype_pattern(reference_id, model):
     `model` can also be the state dict that gets saved, when the script writes the checkpoint itself (quantized weights).
     """
     try:
-        metadata = api.get_safetensors_metadata(reference_id)
+        files_metadata = api.get_safetensors_metadata(reference_id).files_metadata.values()
     except NotASafetensorsRepoError:
-        print(f"[dtype_check] {reference_id}: not a safetensors repo, skipping")
-        return
-    ref_dtypes = {name: info.dtype for fm in metadata.files_metadata.values() for name, info in fm.tensors.items()}
+        # No transformers index: read the headers of the other safetensors files (e.g. Mistral's consolidated format)
+        filenames = [name for name in api.list_repo_files(reference_id) if name.endswith(".safetensors")]
+        if not filenames:
+            print(f"[dtype_check] {reference_id}: not a safetensors repo, skipping")
+            return
+        files_metadata = [api.parse_safetensors_file_metadata(reference_id, name) for name in filenames]
+    ref_dtypes = {name: info.dtype for fm in files_metadata for name, info in fm.tensors.items()}
 
-    if isinstance(model, nn.Module):
-        tiny_dtypes = {}
-        with tempfile.TemporaryDirectory() as tmp_dir:
+    tiny_dtypes = {}
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        if isinstance(model, nn.Module):
             model.save_pretrained(tmp_dir)
-            for path in Path(tmp_dir).glob("*.safetensors"):
-                with safe_open(path, "pt") as f:
-                    tiny_dtypes.update({name: f.get_slice(name).get_dtype() for name in f.keys()})
-    else:
-        tiny_dtypes = {name: _TORCH_TO_SAFETENSORS_DTYPE.get(tensor.dtype) for name, tensor in model.items()}
+        else:
+            save_file(model, os.path.join(tmp_dir, "model.safetensors"))
+        for path in Path(tmp_dir).glob("*.safetensors"):
+            with safe_open(path, "pt") as f:
+                tiny_dtypes.update({name: f.get_slice(name).get_dtype() for name in f.keys()})
 
     unmatched = [name for name in tiny_dtypes if name not in ref_dtypes]
     if unmatched:
@@ -319,8 +309,12 @@ def push_dir_to_hub(
         create_pr=exists and create_pr,
         revision=revision,
     )
+    # The `MODEL_REVISIONS` entry in tests/testing_utils.py that loads what was just pushed
     if commit_info.pr_url:
         print(f"[push_to_hub] PR opened: {commit_info.pr_url}")
+        print(f'[push_to_hub] Test it with: "{repo_id}": "{commit_info.pr_revision}",')
+    elif not exists:
+        print(f'[push_to_hub] Pin it with: "{repo_id}": "{commit_info.oid}",')
 
 
 def init_weights_tiny_model(model):
