@@ -52,7 +52,7 @@ from transformers.utils import is_peft_available
 
 from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import is_conversational
-from ...kernels.chunked_logprob import _MM_OUT_DTYPE
+from ...kernels.chunked_logprob import _MM_OUT_DTYPE_DEVICES
 from ...models.utils import _ForwardRedirection
 from ...trainer.base_trainer import _BaseTrainer
 from ...trainer.utils import (
@@ -238,9 +238,9 @@ class _Fp32Projection(torch.autograd.Function):
 
 
 def _project_fp32(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """`hidden @ weight.t()` with fp32 logits, from fp16/bf16 operands on CUDA with torch 2.8 or newer."""
+    """`hidden @ weight.t()` with fp32 logits, from fp16/bf16 operands on devices that support `out_dtype` matmuls."""
     low_precision = hidden.dtype in (torch.float16, torch.bfloat16) and weight.dtype == hidden.dtype
-    if _MM_OUT_DTYPE and hidden.device.type == "cuda" and low_precision:
+    if hidden.device.type in _MM_OUT_DTYPE_DEVICES and low_precision:
         return _Fp32Projection.apply(hidden, weight)
     return hidden.float() @ weight.float().t()
 
