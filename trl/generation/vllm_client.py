@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
+from functools import cached_property, partial
 from io import BytesIO
 from itertools import compress
 from urllib.parse import urlparse
@@ -32,7 +33,6 @@ from torch import nn
 from transformers.utils import get_json_schema
 
 from ..import_utils import is_requests_available, is_vllm_available
-from .nixl_weight_transfer import NixlWeightSender
 
 
 if is_requests_available():
@@ -42,18 +42,32 @@ if is_requests_available():
     from urllib3.util.retry import Retry
 
 
-if is_vllm_available():
-    from vllm.utils.network_utils import get_ip
+if is_vllm_available(min_version="0.26.0"):
+    from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
+
+    class _NamedParams(WeightSource):
+        """Expose TRL's metadata and a fresh parameter iterator for each synchronization."""
+
+        def __init__(self, metadata):
+            self.params = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, dtype, shape in metadata]
+            self.iterator = None
+
+        def metadata(self):
+            return self.params
+
+        def __iter__(self):
+            return self.iterator
+
+        # vLLM 0.33 changed metadata() to a cached property and renamed __iter__ to iter_full.
+        if is_vllm_available(min_version="0.33.0"):
+            metadata = cached_property(metadata)
+            iter_full = __iter__
+
 
 # vLLM 0.28.0 (vllm-project/vllm#50902) replaced the static `NCCLWeightTransferEngine.trainer_init` /
 # `trainer_send_weights` with a stateful trainer engine and moved `packed` from the per-update info to the init info.
 # The rendezvous and packed-broadcast helpers the statics were built on are still exposed, so they are called directly.
 _HAS_STATEFUL_TRAINER_ENGINE = is_vllm_available(min_version="0.28.0")
-if _HAS_STATEFUL_TRAINER_ENGINE:
-    from vllm.distributed.weight_transfer.nccl_common import trainer_init as open_trainer_endpoint
-    from vllm.distributed.weight_transfer.packed_tensor import packed_nccl_broadcast_producer
-elif is_vllm_available():
-    from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerSendWeightsArgs, NCCLWeightTransferEngine
 
 # vLLM 0.32.0 (vllm-project/vllm#58181) gave `/inference/v1/generate` its own logprob wire shape with integer token
 # IDs; before that it used the OpenAI shape with "token_id:<id>" placeholder strings.
@@ -292,8 +306,8 @@ class VLLMClient:
             self.base_url = f"http://{self.host}:{self.server_port}"
         self.group_port = group_port
         self.communicator = None
-        self._nixl_sender = None  # set on the first update when weights are synced over NIXL, see `init_communicator`
-        self._use_nixl = False
+        self._trainer_init = None
+        self._trainer_engine = None
         self._updating_weights = False  # set while inside `weight_update`
         self._preserved = []  # the server's `--sleep-preserve-parameter-names`, read in `init_communicator`
         self.check_server(connection_timeout)  # check server and fail after timeout
@@ -788,7 +802,10 @@ class VLLMClient:
 
     def init_communicator(self, device: torch.device | str | int = 0):
         """
-        Initializes the weight update group in a distributed setup for model synchronization.
+        Selects the weight-transfer backend configured on the vLLM server. NCCL connects immediately. Other
+        registered trainers must accept rank-only initialization and a full weight source. Their connection is
+        established on the first `update_model_params` or `update_named_params` call, when the metadata is known.
+        Individual updates then require a trainer that implements `weight_update` and `update_named_param`.
 
         Args:
             device (`torch.device`, `str` or `int`, *optional*, defaults to `0`):
@@ -796,9 +813,8 @@ class VLLMClient:
                 be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
         """
         server_info = self.get_server_info()
-        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
-        if device.type != "neuron" and server_info["weight_transfer_config"] is None:
+        if server_info["weight_transfer_config"] is None:
             raise RuntimeError(
                 f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
                 """`--weight-transfer-config '{"backend": "nccl"}'`."""
@@ -807,11 +823,34 @@ class VLLMClient:
         # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
         self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
 
-        # vllm-neuron has no weight-transfer engine: its workers read the weights over NIXL instead, through
-        # `NeuronNixlWorkerExtension`. The sender is built on the first update, once the tensors to send are known.
-        if device.type == "neuron":
-            self._use_nixl = True
+        backend = server_info["weight_transfer_config"]["backend"]
+        if backend != "nccl":
+            if not is_vllm_available(min_version="0.26.0"):
+                raise RuntimeError(f"The {backend!r} weight-transfer backend requires vLLM >= 0.26.0.")
+            from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
+            from vllm.plugins import load_general_plugins
+
+            load_general_plugins()
+            # vLLM exposes the backend's init_info_cls only through its lazy registry. TRL drives the
+            # transfer from the main process, while the other ranks participate in parameter gathers.
+            registry = WeightTransferTrainerFactory._registry
+            if backend not in registry:
+                raise ValueError(f"No vLLM trainer registered for weight-transfer backend {backend!r}.")
+            init_info = registry[backend]().init_info_cls(rank=0)
+            # vLLM 0.27 moved the backend name and configuration into the trainer init info.
+            kwargs = {}
+            if not is_vllm_available(min_version="0.27.0"):
+                from vllm.config.weight_transfer import WeightTransferConfig
+
+                kwargs = {"backend": backend, "config": WeightTransferConfig(backend=backend)}
+            # Defer the rendezvous until we have the first update's parameter metadata.
+            self._trainer_init = partial(
+                WeightTransferTrainerFactory.trainer_init, init_info=init_info, client=self, **kwargs
+            )
+            atexit.register(self.close_communicator)
             return
+
+        from vllm.utils.network_utils import get_ip
 
         # The trainer joins the vLLM workers as an extra rank; it is rank 0, so the workers are offset by one.
         world_size = self.get_world_size() + 1
@@ -826,6 +865,7 @@ class VLLMClient:
 
         # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
         # without an index (e.g. `torch.device("cuda")`) means the current device, which is already the right one.
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if device.type != "cuda":
             raise NotImplementedError(
                 f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
@@ -837,17 +877,31 @@ class VLLMClient:
         # The server blocks in the NCCL rendezvous while handling the request, so it must run concurrently with the
         # trainer joining the same rendezvous.
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(
-                self._post, f"{self.base_url}/init_weight_transfer_engine", json={"init_info": init_info}
-            )
+            future = executor.submit(self.init_weight_transfer_engine, init_info)
             if _HAS_STATEFUL_TRAINER_ENGINE:
+                from vllm.distributed.weight_transfer.nccl_common import trainer_init as open_trainer_endpoint
+
                 self.communicator = open_trainer_endpoint(init_info)
             else:
+                from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+
                 self.communicator = NCCLWeightTransferEngine.trainer_init(init_info)
             future.result()
 
         # When the client object is deleted, close the weight update group
         atexit.register(self.close_communicator)
+
+    def _incremental_trainer(self):
+        if self._trainer_engine is None:
+            raise RuntimeError(
+                "Call update_model_params or update_named_params first to initialize the weight source."
+            )
+        # Individual updates are optional extensions to vLLM's full-model send_weights protocol.
+        if not hasattr(self._trainer_engine, "update_named_param") or not hasattr(
+            self._trainer_engine, "weight_update"
+        ):
+            raise NotImplementedError("This vLLM backend only supports full weight updates via update_named_params.")
+        return self._trainer_engine
 
     @contextmanager
     def weight_update(self):
@@ -864,24 +918,31 @@ class VLLMClient:
         ...         client.update_named_param(name, param.data)
         ```
         """
-        if self._use_nixl:
-            raise NotImplementedError(
-                "Weight synchronization over NIXL sends the whole model at once. Use `update_named_params` or "
-                "`update_model_params` instead of `weight_update`."
-            )
-        self._start_weight_update()
+        if self._trainer_init is not None:
+            with self._incremental_trainer().weight_update():
+                yield
+            return
+        self.start_weight_update()
         self._updating_weights = True
         try:
             yield
         finally:
             self._updating_weights = False
-            self._finish_weight_update()
+            self.finish_weight_update()
 
-    def _start_weight_update(self):
+    # vLLM's VLLMWeightSyncClient protocol. The trainer engine controls the order of the HTTP requests.
+    def init_weight_transfer_engine(self, init_info: dict) -> None:
+        self._post(f"{self.base_url}/init_weight_transfer_engine", json={"init_info": init_info})
+
+    def update_weights(self, update_info: dict | list[dict]) -> None:
+        self._post(f"{self.base_url}/update_weights", json={"update_info": update_info})
+
+    def start_weight_update(self) -> None:
         self._post(f"{self.base_url}/start_weight_update", json={})
 
-    def _finish_weight_update(self):
-        self._post(f"{self.base_url}/finish_weight_update", json={})
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        payload = {} if weight_version is None else {"weight_version": weight_version}
+        self._post(f"{self.base_url}/finish_weight_update", json=payload)
 
     def update_named_param(self, name: str, weights: torch.Tensor):
         """
@@ -893,6 +954,10 @@ class VLLMClient:
             weights (`torch.Tensor`):
                 Tensor containing the updated weights.
         """
+        if self._trainer_init is not None:
+            if not any(fnmatchcase(name, pattern) for pattern in self._preserved):
+                self._incremental_trainer().update_named_param(name, weights)
+            return
         metadata = [(name, str(weights.dtype).removeprefix("torch."), list(weights.shape))]
         self.update_named_params(metadata, iter([(name, weights)]))
 
@@ -915,10 +980,6 @@ class VLLMClient:
         """
         # Weights the server preserves are left out of the update (see `init_communicator`)
         sent = [not any(fnmatchcase(name, pattern) for pattern in self._preserved) for name, _, _ in metadata]
-        names, dtype_names, shapes = (list(field) for field in zip(*compress(metadata, sent), strict=True))
-        update_info = {"names": names, "dtype_names": dtype_names, "shapes": shapes}
-        if not _HAS_STATEFUL_TRAINER_ENGINE:
-            update_info["packed"] = True
         # The server sizes its receive buffers from the metadata, so each tensor is sent in the dtype it declares: a
         # tensor's dtype can change after its metadata is collected (bitsandbytes casts the biases of a 4-bit layer to
         # the compute dtype in the first forward pass)
@@ -929,37 +990,52 @@ class VLLMClient:
             if keep
         )
 
-        if self._use_nixl:
-            if self._nixl_sender is None:
-                self._nixl_sender = NixlWeightSender(list(zip(names, dtype_names, shapes, strict=True)))
-                self._post(
-                    f"{self.base_url}/init_weight_transfer_engine", json={"init_info": self._nixl_sender.init_info}
-                )
-            # The workers read the staging buffer while handling the request, so it is filled first.
-            self._nixl_sender.write(named_params)
-            self._start_weight_update()
-            self._post(f"{self.base_url}/update_weights", json={"update_info": {}})
-            self._finish_weight_update()
+        if not any(sent):
+            # Exhaust the iterator to take part in distributed gathers even when every weight is preserved.
+            for _ in named_params:
+                pass
             return
 
+        if self._trainer_init is not None:
+            if self._trainer_engine is None:
+                self._weight_source = _NamedParams(compress(metadata, sent))
+                self._trainer_engine = self._trainer_init(source=self._weight_source)
+            self._weight_source.iterator = named_params
+            try:
+                self._trainer_engine.send_weights()
+            finally:
+                self._weight_source.iterator = None
+            return
+
+        names, dtype_names, shapes = (list(field) for field in zip(*compress(metadata, sent), strict=True))
+        update_info = {"names": names, "dtype_names": dtype_names, "shapes": shapes}
+        if not _HAS_STATEFUL_TRAINER_ENGINE:
+            update_info["packed"] = True
         if not self._updating_weights:
-            self._start_weight_update()
+            self.start_weight_update()
         # The workers block in the NCCL receive while handling the request, so it must run concurrently with the
         # trainer-side broadcast.
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(self._post, f"{self.base_url}/update_weights", json={"update_info": update_info})
+            future = executor.submit(self.update_weights, update_info)
             if _HAS_STATEFUL_TRAINER_ENGINE:
+                from vllm.distributed.weight_transfer.packed_tensor import packed_nccl_broadcast_producer
+
                 packed_nccl_broadcast_producer(
                     iterator=named_params, group=self.communicator, src=0, post_iter_func=lambda item: item[1]
                 )
             else:
+                from vllm.distributed.weight_transfer.nccl_engine import (
+                    NCCLTrainerSendWeightsArgs,
+                    NCCLWeightTransferEngine,
+                )
+
                 NCCLWeightTransferEngine.trainer_send_weights(
                     iterator=named_params,
                     trainer_args=NCCLTrainerSendWeightsArgs(group=self.communicator, packed=True),
                 )
             future.result()
         if not self._updating_weights:
-            self._finish_weight_update()
+            self.finish_weight_update()
 
     def update_model_params(self, model: nn.Module):
         """
@@ -990,6 +1066,11 @@ class VLLMClient:
         """
         Closes the weight update group and cleans up the communication group.
         """
+        if self._trainer_engine is not None:
+            self._trainer_engine.shutdown()
+            self._trainer_engine = None
+        self._trainer_init = None
+        self._weight_source = None
         if self.communicator is not None:
             # The group's store holds a socket to the trainer, which the server would keep waiting on.
             self.communicator.group.store = None
