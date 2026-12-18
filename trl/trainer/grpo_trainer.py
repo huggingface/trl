@@ -1211,10 +1211,27 @@ class GRPOTrainer(_BaseTrainer):
         self._pending_extra_logs = defaultdict(list)
         self._pending_metrics = defaultdict(list)
 
-        # Ensure each process receives a unique seed to prevent duplicate completions when generating with
-        # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
-        # it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+        # Rewards are gathered from every process, where the rows of a tensor parallel group appear once per rank, so
+        # each process must generate whole groups
+        generation_rows = args.per_device_train_batch_size * args.steps_per_generation
+        if self._tp_size > 1 and generation_rows % self.num_generations != 0:
+            raise ValueError(
+                f"With tensor parallelism, `per_device_train_batch_size * steps_per_generation` ({generation_rows}) "
+                f"must be divisible by `num_generations` ({self.num_generations}), so that each process generates "
+                "whole groups."
+            )
+
+        # Ensure each data-parallel group receives a unique seed to prevent duplicate completions when generating with
+        # transformers if num_generations exceeds per_device_train_batch_size, while the ranks of a tensor parallel group
+        # share one so they sample the same completions. We could skip it if we use vLLM, but it's safer to set it in all
+        # cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         if self.use_vllm:
             # vLLM normalizes its log-probs over the top-k/top-p/min-p candidate set, so the trainer must too
@@ -1435,7 +1452,8 @@ class GRPOTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=self.num_generations,
-                batch_size=self.args.generation_batch_size // self.num_generations,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
                 repeat_count=self.num_iterations * self.args.steps_per_generation,
             )
         return self._get_dataloader(
@@ -1478,7 +1496,8 @@ class GRPOTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
-            batch_size=self.args.generation_batch_size // self.num_generations,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
             repeat_count=self.num_iterations * self.args.steps_per_generation,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -3752,7 +3771,12 @@ class GRPOTrainer(_BaseTrainer):
 
                 if logging_backend.__name__ == "wandb":
                     # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
-                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
+                    df = df.copy()
+                    for column in ["prompt", "completion"]:
+                        df[column] = [
+                            messages if isinstance(messages, str) else json.dumps(messages, ensure_ascii=False)
+                            for messages in df[column]
+                        ]
 
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text

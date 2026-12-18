@@ -959,6 +959,14 @@ class VLLMClient:
             if response.status_code != 200:
                 raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
+    def reset_encoder_cache(self):
+        """
+        Resets the encoder cache for the model.
+        """
+        response = self.session.post(f"{self.base_url}/reset_encoder_cache")
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+
     def close_communicator(self):
         """
         Closes the weight update group and cleans up the communication group.

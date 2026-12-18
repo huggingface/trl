@@ -263,6 +263,7 @@ One micro-batch is `world_size` rows (remember packing flattens into 1 sequence)
 
 | metric                                                                   | meaning                                                                                                                              |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `num_tokens`                                                             | the total number of tokens forwarded so far, prompts and completions                                                                  |
 | `batch/forwarded_tokens_per_step`, `batch/trained_tokens_per_step`       | tokens in one optimizer step, forwarded and trained respectively                                                                      |
 | `batch/samples_per_step`                                                 | training samples per optimizer step                                                                                                  |
 | `batch/microbatches_per_step`                                            | counted, not read off the config                                                                                                     |
