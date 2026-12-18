@@ -1057,6 +1057,47 @@ class TestRepeatRandomSampler(TrlTestCase):
         assert sampled[12:16] == sampled[16:20] == sampled[20:24]
         assert sampled[24:28] == sampled[28:32] == sampled[32:36]
 
+    def test_set_epoch_makes_the_order_depend_only_on_seed_and_epoch(self):
+        # The Trainer calls `set_epoch` before every epoch. A run resuming into epoch 3 builds a fresh sampler and is
+        # told the epoch directly, so it must produce the same order as a run that got there by iterating.
+        dataset = list(range(8))
+        kwargs = dict(mini_repeat_count=1, batch_size=2, repeat_count=1, seed=42)
+
+        resuming = RepeatSampler(dataset, **kwargs)
+        resuming.set_epoch(2)
+        resumed_order = list(resuming)
+
+        uninterrupted = RepeatSampler(dataset, **kwargs)
+        for epoch in range(3):
+            uninterrupted.set_epoch(epoch)
+            order = list(uninterrupted)
+        assert order == resumed_order
+
+    def test_set_epoch_keeps_the_order_a_run_without_resume_has(self):
+        # `set_epoch(0)` is a no-op for the first epoch, so an uninterrupted run samples exactly what it sampled before.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(0)
+        assert list(sampler) == list(RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42))
+
+    def test_set_epoch_never_rewinds(self):
+        # Accelerate's skip wrapper starts its own counter at 0 and calls set_epoch(0) on a sampler already told the
+        # epoch it resumes into; that late call must not send it back to the first epoch.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(2)
+        sampler.set_epoch(0)  # a late call from the skip wrapper
+        reference = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        reference.set_epoch(2)
+        assert list(sampler) == list(reference)
+
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_set_epoch_without_seed_is_a_no_op(self, shuffle):
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, shuffle=shuffle)
+        sampler.set_epoch(3)
+        assert sorted(set(sampler)) == list(range(8))
+
 
 class TestRepeatIterableDataset(TrlTestCase):
     @staticmethod

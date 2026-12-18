@@ -15,6 +15,7 @@
 import asyncio
 import atexit
 import copy
+import json
 import math
 import textwrap
 import time
@@ -1439,6 +1440,10 @@ class RLOOTrainer(_BaseTrainer):
     def _tokenize_prompts(self, prompts: list):
         """Tokenize prompts and extract images/multimodal fields for generation."""
         if is_conversational({"prompt": prompts[0]}):
+            # Normalize string content to content blocks for VLM processors that don't handle plain strings.
+            if self._is_vlm:
+                prompts = [prepare_multimodal_messages(prompt) for prompt in prompts]
+
             # Extract images from messages for VLM support
             images = []
             has_images = False
@@ -2151,7 +2156,12 @@ class RLOOTrainer(_BaseTrainer):
 
                 if logging_backend.__name__ == "wandb":
                     # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
-                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
+                    df = df.copy()
+                    for column in ["prompt", "completion"]:
+                        df[column] = [
+                            messages if isinstance(messages, str) else json.dumps(messages, ensure_ascii=False)
+                            for messages in df[column]
+                        ]
 
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text
