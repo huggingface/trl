@@ -400,8 +400,8 @@ def _tokenize(
         result = processing_class(text=input)
     # VLMs emit a batch dimension even for single examples; unwrap it
     if is_vlm:
-        return {k: v[0] for k, v in result.items()}
-    return result
+        result = {k: v[0] for k, v in result.items()}
+    return {k: v.tolist() if hasattr(v, "tolist") else v for k, v in result.items()}
 
 
 def common_prefix_length(ids: list[int], other_ids: list[int]) -> int:
