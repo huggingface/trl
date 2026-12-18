@@ -2980,6 +2980,12 @@ class TestSFTTrainer(TrlTestCase):
                         "(huggingface/transformers#50595, huggingface/transformers#50975)",
                         strict=True,
                     ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__).is_devrelease,
+                        raises=AssertionError,
+                        reason="transformers main loads part of the dequantized FP8 checkpoint in bf16 (see #9114)",
+                        strict=True,
+                    ),
                 ],
             ),
             pytest.param(
