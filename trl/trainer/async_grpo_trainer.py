@@ -492,11 +492,11 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method.
-    `"hybrid"` layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and
-    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The functions
-    of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version,
-    otherwise they run unchanged.
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. From
+    transformers 5.28.0, the selection is called by an indexer selector layer, whose call is wrapped too. `"hybrid"`
+    layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and `dynamic_causal_conv1d_fn`, and
+    their relative bias reads the distances of `get_relative_distance`. The functions of the model's family are
+    wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -514,6 +514,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         tree_dynamic_causal_conv1d,
     )
     from ..kernels.tree_indexed_attention import (
+        tree_indexer_selector,
         tree_prepare_compression_groups,
         tree_select_compression_indices,
         tree_shift_right_ignore_eos,
@@ -582,6 +583,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
                     op, token_ids, shift, module.eos_token_id, **tree
                 ),
             )
+        for cls in [c for c in names.values() if isinstance(c, type) and c.__name__.endswith("IndexerSelector")]:
+            # Not `forward`: kernelizing the model replaces it on each layer
+            cls.__call__ = follow_tree(cls.__call__, tree_indexer_selector)
     _PATCHED.add((modeling, layer_type))
     return True
 
