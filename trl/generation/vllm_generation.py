@@ -540,9 +540,8 @@ class VLLMGeneration:
         Handles FSDP, DeepSpeed and PEFT. Gathering a parameter is a collective operation, so every process must
         iterate, even the ones that don't push the weights anywhere.
         """
-        # vLLM's Inkling 2 loader only takes the checkpoint names and layout, see
-        # https://github.com/huggingface/trl/issues/8877
-        if self.model.config.model_type in ("inkling2", "inkling2_loop"):
+        # vLLM takes the checkpoint names and layout, which transformers converts on load from 5.0 (#8877, #9129)
+        if Version(transformers.__version__) >= Version("5.0.0"):
             from transformers.core_model_loading import revert_weight_conversion
 
             for name, param in self._iter_model_params():
