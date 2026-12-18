@@ -97,9 +97,9 @@ If you want to implement a trainer for a new post-training method, first open an
 
 Based on the community and maintainer feedback, the next step will be to implement the trainer and config classes. See the following examples for inspiration:
 
-* Paired preference optimisation: [`dpo_trainer.py`](./trl/trainer/dpo_trainer.py) and [`dpo_config.py`](./trl/trainer/dpo_config.py)
-* RL-based optimisation: [`rloo_trainer.py`](./trl/trainer/rloo_trainer.py) and [`rloo_config.py`](./trl/trainer/rloo_config.py)
-* Online optimisation: [`online_dpo_trainer.py`](./trl/experimental/online_dpo/online_dpo_trainer.py) and [`online_dpo_config.py`](./trl/experimental/online_dpo/online_dpo_config.py)
+* Paired preference optimization: [`dpo_trainer.py`](./trl/trainer/dpo_trainer.py) and [`dpo_config.py`](./trl/trainer/dpo_config.py)
+* RL-based optimization: [`rloo_trainer.py`](./trl/trainer/rloo_trainer.py) and [`rloo_config.py`](./trl/trainer/rloo_config.py)
+* Online optimization: [`online_dpo_trainer.py`](./trl/experimental/online_dpo/online_dpo_trainer.py) and [`online_dpo_config.py`](./trl/experimental/online_dpo/online_dpo_config.py)
 
 ## Do you want to add documentation?
 
@@ -123,7 +123,7 @@ Follow these steps to start contributing:
 2. Clone your fork to your local disk, and add the base repository as a remote. The following command assumes you have your public SSH key uploaded to GitHub. See the following guide for more [information](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository).
 
    ```bash
-   git clone git@github.com:<your Github handle>/trl.git
+   git clone git@github.com:<your GitHub handle>/trl.git
    cd trl
    git remote add upstream https://github.com/huggingface/trl.git
    ```
