@@ -650,6 +650,40 @@ olmo3_template = {
     },
 }
 
+minicpm5_template = {
+    # One `<function>` block per call; strings with `<`, `&` or newlines are wrapped in CDATA, which may hold any tag:
+    # `<function name="write"><param name="path">a.html</param><param name="text"><![CDATA[<b>]]></param></function>`
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "reasoning_content": {
+            "open": "<think>",
+            "close_pattern": r"</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            "open_pattern": r'<function name="(?P<name>[^"]+)">',
+            "close_pattern": r'</function>(?!(?:(?!"><!\[CDATA\[).)*\]\]></param>)\s*',  # not inside CDATA
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": r'<param name="(?P<key>[^"]+)">(?:<!\[CDATA\[)?'
+                r"(?P<value>(?<=<!\[CDATA\[).*?(?=\]\]></param>)|(?<!<!\[CDATA\[).*?(?=</param>))(?:\]\]>)?</param>",
+                # Lists and dicts are Python literals (`['a', 'b']`), and the whitespace of a string is part of it
+                "value_parser": {
+                    "name": "json",
+                    "args": {"string_delims": [["'", "'"]], "allow_non_json": True, "strip": False},
+                },
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"<\|im_end\|>\s*|</s>$",
+            "content": "text",
+        },
+    },
+}
+
 # Gemma 4 frames each field with its own sentinels (`<|channel>thought\n...<channel|>`, one
 # `<|tool_call>call:<name>{...}<tool_call|>` block per call, content up to `<turn|>`/`<|tool_response>`/`<eos>`). Tool
 # arguments are JSON with unquoted keys and `<|"|>`-delimited strings, hence the `json` parser config. Mirrors the
@@ -1194,6 +1228,10 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, olmo3_template
+    elif chat_template in [minicpm5_chat_template, minicpm5_training_chat_template]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, minicpm5_template
     elif chat_template in [
         gemma4_chat_template,
         gemma4_v2_chat_template,
