@@ -306,7 +306,7 @@ class VLLMClient:
         response = self.session.post(url, **kwargs)
         if response.status_code != 200:
             raise Exception(f"Request failed: {response.status_code}, {response.text}")
-        return response.json() if response.content else {}
+        return response.json()
 
     def check_server(self, total_timeout: float = 0.0, retry_interval: float = 2.0):
         """
@@ -963,7 +963,9 @@ class VLLMClient:
         """
         Resets the encoder cache for the model.
         """
-        self._post(f"{self.base_url}/reset_encoder_cache")
+        response = self.session.post(f"{self.base_url}/reset_encoder_cache")
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
     def close_communicator(self):
         """
