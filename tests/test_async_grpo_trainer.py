@@ -1417,8 +1417,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_peft
     @pytest.mark.parametrize("target_modules", [["q_proj", "v_proj", "lm_head"], r".*_head$"])
+    @require_peft
     def test_peft_lm_head_raises(self, target_modules):
         # The chunked projection reads `lm_head.weight` directly, so a LoRA adapter on `lm_head` is silently
         # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head (#4612).
@@ -2050,8 +2050,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_response_parsing
     @pytest.mark.parametrize("tools", [[multiply_tool], [async_multiply_tool]])
+    @require_response_parsing
     def test_train_with_tools(self, tools: list[Callable], make_vllm_server):
         # In this test, we define a simple tool that multiplies two integers. Regardless of the input prompt,
         # the model will generate 3 completions, 2 of which will be valid tool calls. Among the 2 tool calls, one will
@@ -4747,11 +4747,11 @@ class TestTreeIndexedAttention(TrlTestCase):
         assert len(chunks) > 1
         assert torch.equal(torch.cat(chunked, dim=1), full)
 
+    @pytest.mark.parametrize("kernelized", [False, True])
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.28.0"),
         reason="The indexer selector layers were introduced in transformers-5.28.0",
     )
-    @pytest.mark.parametrize("kernelized", [False, True])
     def test_selector_layer_follows_the_tree_in_chunks(self, kernelized):
         from transformers.models.qwen4_moe import modeling_qwen4_moe
 
@@ -4777,9 +4777,9 @@ class TestTreeIndexedAttention(TrlTestCase):
 
         assert torch.equal(indices, expected)
 
+    @pytest.mark.parametrize("dilation", [1, 2])
     @require_torch_accelerator
     @require_triton
-    @pytest.mark.parametrize("dilation", [1, 2])
     def test_causal_conv1d_follows_each_path(self, dilation):
         from trl.kernels.tree_gated_delta_rule import tree_causal_conv1d
 
@@ -4814,8 +4814,6 @@ class TestTreeIndexedAttention(TrlTestCase):
             torch.testing.assert_close(actual, expected)
 
 
-@require_torch_accelerator
-@pytest.mark.usefixtures("stub_weight_transfer")
 @pytest.mark.parametrize(
     ("model_id", "model_init_kwargs"),
     [
@@ -4981,6 +4979,8 @@ class TestTreeIndexedAttention(TrlTestCase):
         pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", {}, id="internvl"),
     ],
 )
+@require_torch_accelerator
+@pytest.mark.usefixtures("stub_weight_transfer")
 class TestTreePackingParity(TrlTestCase):
     """A tree-packed micro-batch must give the GRPO loss and gradients of forwarding each of its samples on its own."""
 

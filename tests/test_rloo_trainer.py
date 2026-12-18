@@ -312,8 +312,8 @@ class TestRLOOTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -1069,8 +1069,8 @@ class TestRLOOTrainer(TrlTestCase):
 
         assert "ref" not in trainer.model.peft_config
 
-    @require_peft
     @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
+    @require_peft
     def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
         # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
         # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
@@ -1817,8 +1817,8 @@ class TestRLOOTrainer(TrlTestCase):
                 peft_config=lora_config,
             )
 
-    @require_peft
     @pytest.mark.parametrize("peft_config_name", ["prompt_tuning", "lora_bias"])
+    @require_peft
     def test_vllm_and_peft_without_lora_merge_raises(self, peft_config_name):
         # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which can't express the virtual
         # tokens of prompt tuning or a LoRA bias
@@ -3124,16 +3124,16 @@ class TestRLOOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.5.0"),
-        reason="Gemma4 models were introduced in transformers-5.5.0",
-    )
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [
             pytest.param("trl-internal-testing/zen-image", "conversational_prompt_only", id="conversational"),
             pytest.param("trl-internal-testing/zen", "standard_prompt_only", id="standard"),
         ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
         # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)

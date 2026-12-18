@@ -3022,8 +3022,6 @@ class TestAddFusedLMHeadLoss:
             out = offloaded_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
 
-    @require_peft
-    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
     @pytest.mark.parametrize(
         "peft_config_factory",
         [
@@ -3044,6 +3042,8 @@ class TestAddFusedLMHeadLoss:
             ),
         ],
     )
+    @require_peft
+    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
     def test_forward_matches_reference_with_peft(self, peft_config_factory):
         """Patching the inner causal LM (`peft_model.get_base_model()`) must produce a forward whose loss matches
         the unpatched PEFT reference for both LoRA-style (adapters live in the module tree) and prompt-learning
@@ -3227,10 +3227,6 @@ class TestComputeFlopsPerToken(TrlTestCase):
         attn_per_position = 2 * 2 * cfg.num_attention_heads * cfg.head_dim
         assert f_hi - f_lo == 3 * attn_per_position * seq_len * num_full_attention_layers
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.0.0"),
-        reason="`experts_implementation` was introduced in transformers 5.0.0",
-    )
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -3276,6 +3272,10 @@ class TestComputeFlopsPerToken(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"),
+        reason="`experts_implementation` was introduced in transformers 5.0.0",
     )
     def test_matches_forward_flops(self, model_id):
         # The estimate is 3 × the FLOPs of the forward pass. Eager attention runs the full `seq_len × seq_len` scores

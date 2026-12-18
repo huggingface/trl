@@ -419,8 +419,8 @@ class TestKTOTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
@@ -1118,8 +1118,8 @@ class TestKTOTrainer(TrlTestCase):
 
         assert "ref" not in trainer.model.peft_config
 
-    @require_peft
     @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
+    @require_peft
     def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
         # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
         # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.

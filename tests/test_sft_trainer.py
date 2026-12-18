@@ -516,8 +516,8 @@ class TestSFTTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
@@ -970,13 +970,6 @@ class TestSFTTrainer(TrlTestCase):
         )
         assert any("layers.0.mlp." in n for n in changed), f"No dense layer weight has changed, only {changed}."
 
-    @require_peft
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.0.0")
-        or not is_peft_available()
-        or Version(peft.__version__) >= Version("0.19.0"),
-        reason="Only transformers v5 with peft<0.19 skips the routed experts (#7765)",
-    )
     @pytest.mark.parametrize(
         "model_id, target_modules, target_parameters, expect_error",
         [
@@ -1140,6 +1133,13 @@ class TestSFTTrainer(TrlTestCase):
             ),
         ],
     )
+    @require_peft
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0")
+        or not is_peft_available()
+        or Version(peft.__version__) >= Version("0.19.0"),
+        reason="Only transformers v5 with peft<0.19 skips the routed experts (#7765)",
+    )
     def test_moe_lora_raises_when_peft_skips_routed_experts(
         self, model_id, target_modules, target_parameters, expect_error
     ):
@@ -1163,15 +1163,6 @@ class TestSFTTrainer(TrlTestCase):
                 peft_config=peft_config,
             )
 
-    @require_peft
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.0.0")
-        or not is_peft_available()
-        or not Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0"),
-        reason="Only transformers v5 with peft 0.19 to 0.21 skips the dense and shared expert layers (#7767)",
-    )
-    # peft 0.21.0 to 0.21.3 emit a false-positive pattern-key warning for v4 MoE target names (#7587)
-    @pytest.mark.filterwarnings("ignore:The following (rank|alpha)_pattern keys did not match:RuntimeWarning")
     @pytest.mark.parametrize(
         "model_id, target_modules, expect_warning",
         [
@@ -1303,6 +1294,15 @@ class TestSFTTrainer(TrlTestCase):
             ),
         ],
     )
+    @require_peft
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0")
+        or not is_peft_available()
+        or not Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0"),
+        reason="Only transformers v5 with peft 0.19 to 0.21 skips the dense and shared expert layers (#7767)",
+    )
+    # peft 0.21.0 to 0.21.3 emit a false-positive pattern-key warning for v4 MoE target names (#7587)
+    @pytest.mark.filterwarnings("ignore:The following (rank|alpha)_pattern keys did not match:RuntimeWarning")
     def test_moe_lora_warns_when_peft_skips_dense_and_shared_layers(
         self, model_id, target_modules, expect_warning, caplog
     ):
