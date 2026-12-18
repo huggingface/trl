@@ -51,6 +51,7 @@ from transformers.utils import (
     is_rich_available,
 )
 
+from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import (
     is_conversational,
     maybe_convert_to_chatml,
@@ -229,6 +230,12 @@ def build_teacher_inputs(
     teacher_labels = pad(labels_list, padding_side="right", padding_value=-100)
 
     return teacher_input_ids, teacher_labels, teacher_attention_mask.bool(), completion_spans
+
+
+def decode_completion(tokenizer, token_ids, eos_token_ids):
+    """Decode the assistant text up to end-of-turn, omitting special tokens inside the turn."""
+    end = next((i for i, token_id in enumerate(token_ids) if token_id in eos_token_ids), len(token_ids))
+    return tokenizer.decode(token_ids[:end], skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
 
 def decode_char_spans(
@@ -439,14 +446,12 @@ class ULDLoss(nn.Module):
         This version uses actual input_ids for accurate token mapping and multiplies probabilities for split tokens.
         Both student_input_ids and teacher_input_ids are required for optimal alignment.
         """
-        # Get answer regions (same as original)
-        student_answer_index, student_answer_size = self._get_start_and_size_answers(student_labels)
-        teacher_answer_index, teacher_answer_size = self._get_start_and_size_answers(teacher_labels)
-
-        if self.skip_student_eos:
-            student_answer_size = [size - 1 for size in student_answer_size]
-        if self.skip_teacher_eos:
-            teacher_answer_size = [size - 1 for size in teacher_answer_size]
+        student_answer_index, student_answer_size = self._get_start_and_size_answers(
+            student_labels, self.student_tokenizer, self.skip_student_eos
+        )
+        teacher_answer_index, teacher_answer_size = self._get_start_and_size_answers(
+            teacher_labels, self.teacher_tokenizer, self.skip_teacher_eos
+        )
 
         # Handle edge case where all answer sizes are 0
         if (
@@ -480,27 +485,27 @@ class ULDLoss(nn.Module):
                     distillation_losses.append(student_logits[i].sum() * 0.0)
                     continue
 
-            # The "bayesian" shift has no predictor logit for an answer span starting at index 0 (front-truncation can
-            # drop the whole prompt). Skip that unscorable leading span on both sides to keep them on a shared span.
+            # Only a target at position zero lacks a predictor. An unmatched prefix can already put the first
+            # aligned group past that position, in which case the whole group is scorable.
             if self.token_merge_strategy == "bayesian" and (student_start == 0 or teacher_start == 0):
                 if self.use_extended_uld:
-                    # Drop everything up to the end of the first aligned group pair.
-                    student_drop, teacher_drop = student_groups[0][-1] + 1, teacher_groups[0][-1] + 1
-                    student_groups = [[pos - student_drop for pos in group] for group in student_groups[1:]]
-                    teacher_groups = [[pos - teacher_drop for pos in group] for group in teacher_groups[1:]]
+                    if student_start + student_groups[0][0] == 0 or teacher_start + teacher_groups[0][0] == 0:
+                        student_groups = student_groups[1:]
+                        teacher_groups = teacher_groups[1:]
+                    if not student_groups:
+                        distillation_losses.append(student_logits[i].sum() * 0.0)
+                        continue
+                    student_drop, teacher_drop = student_groups[0][0], teacher_groups[0][0]
+                    student_groups = [[pos - student_drop for pos in group] for group in student_groups]
+                    teacher_groups = [[pos - teacher_drop for pos in group] for group in teacher_groups]
                 else:
-                    # Drop the first positional target from both sides.
                     student_drop = teacher_drop = 1
 
-                student_start, student_size = (
-                    student_start + student_drop,
-                    student_size - student_drop,
-                )
-                teacher_start, teacher_size = (
-                    teacher_start + teacher_drop,
-                    teacher_size - teacher_drop,
-                )
-                if student_size <= 0 or teacher_size <= 0 or (self.use_extended_uld and not student_groups):
+                student_start += student_drop
+                teacher_start += teacher_drop
+                student_size -= student_drop
+                teacher_size -= teacher_drop
+                if student_size <= 0 or teacher_size <= 0:
                     distillation_losses.append(student_logits[i].sum() * 0.0)
                     continue
 
@@ -817,20 +822,23 @@ class ULDLoss(nn.Module):
 
         return jsd_loss
 
-    def _get_start_and_size_answers(self, answer_tensors):
+    def _get_start_and_size_answers(self, answer_tensors, tokenizer, skip_eos):
         answers_index = []
         answers_size = []
 
         for answer in answer_tensors:
-            answer_mask = answer.ne(self.ignore_index)
-            if not answer_mask.any():
+            valid_indices = answer.ne(self.ignore_index).nonzero(as_tuple=True)[0]
+            if valid_indices.numel() == 0:
                 answers_index.append(0)
                 answers_size.append(0)
                 continue
 
-            valid_indices = answer_mask.nonzero(as_tuple=True)[0]
             answers_index.append(int(valid_indices[0].item()))
-            answers_size.append(int(answer_mask.sum().item()))
+            # A completion stopped at the length limit can end in a real content token.
+            size = valid_indices.numel()
+            if skip_eos and tokenizer is not None and answer[valid_indices[-1]].item() == tokenizer.eos_token_id:
+                size -= 1
+            answers_size.append(size)
         return answers_index, answers_size
 
 
@@ -1584,9 +1592,22 @@ class GOLDTrainer(SFTTrainer):
                 device=self.accelerator.device,
             )
         if self.teacher_tokenizer is not None:
+            # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
+            eos_token_ids = self.model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if self._tokenizer.eos_token_id not in eos_token_ids:
+                eos_token_ids = [self._tokenizer.eos_token_id, *eos_token_ids]
+            self.eos_token_ids = eos_token_ids
+
             # Exclude template markup, such as an empty think block, from the teacher's completion.
             self._student_turn_prefix = ""
             if processing_class.chat_template is not None:
+                end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class)
+                if end_of_turn_id is not None and end_of_turn_id not in self.eos_token_ids:
+                    self.eos_token_ids = [*self.eos_token_ids, end_of_turn_id]
                 marker = "GOLD_CONTENT_PROBE"
                 content = [{"type": "text", "text": marker}] if self._is_vlm else marker
                 probe = [{"role": "user", "content": content}, {"role": "assistant", "content": content}]
@@ -2933,16 +2954,12 @@ class GOLDTrainer(SFTTrainer):
                 "or ensure your custom collator preserves these fields."
             )
 
-        # The teacher reads content up to the first student special token and closes with its own EOS.
+        # Labels contain the supervised student ids, including the end-of-turn token when present.
         completion_texts, prefix_lens = [], []
-        special_ids = self._student_special_ids
         prefix = self._student_turn_prefix
-        for ids, labels in zip(inputs["input_ids"].tolist(), inputs["labels"].tolist(), strict=True):
-            completion_ids = [token_id for token_id, label in zip(ids, labels, strict=True) if label != -100]
-            content_len = next(
-                (k for k, token_id in enumerate(completion_ids) if token_id in special_ids), len(completion_ids)
-            )
-            text = self._tokenizer.decode(completion_ids[:content_len], clean_up_tokenization_spaces=False)
+        for labels in inputs["labels"].tolist():
+            completion_ids = [token_id for token_id in labels if token_id != -100]
+            text = decode_completion(self._tokenizer, completion_ids, self.eos_token_ids)
             prefix_len = len(prefix) if text.startswith(prefix) else 0
             completion_texts.append(text[prefix_len:])
             prefix_lens.append(prefix_len)

@@ -53,6 +53,7 @@ from trl.experimental.gold.gold_trainer import (
     build_teacher_inputs,
     build_teacher_inputs_from_completion_ids,
     decode_char_spans,
+    decode_completion,
 )
 from trl.experimental.utils import (
     DataCollatorForChatML,
@@ -91,9 +92,7 @@ def countdown_examples():
 
 
 def _teacher_inputs_from_collator(student_tok, teacher_tok, batch):
-    """Build teacher inputs the way `GOLDTrainer.compute_loss` does: the teacher continues from the text of the
-    student's completion, up to its first special token (its end-of-turn)."""
-    special_ids = {token_id for token_id, token in student_tok.added_tokens_decoder.items() if token.special}
+    """Build teacher inputs for the collator's supervised completions."""
     prompt_texts = []
     completion_texts = []
 
@@ -107,8 +106,7 @@ def _teacher_inputs_from_collator(student_tok, teacher_tok, batch):
         prompt_texts.append(student_tok.decode(prompt_ids, skip_special_tokens=False))
 
         completion_ids = input_ids_tensor[labels_tensor != -100].tolist()
-        content_len = next((k for k, tok in enumerate(completion_ids) if tok in special_ids), len(completion_ids))
-        completion_texts.append(student_tok.decode(completion_ids[:content_len], clean_up_tokenization_spaces=False))
+        completion_texts.append(decode_completion(student_tok, completion_ids, [student_tok.eos_token_id]))
 
     teacher_input_ids, teacher_labels, _, teacher_spans = build_teacher_inputs(
         teacher_tok, teacher_tok(prompt_texts)["input_ids"], completion_texts
@@ -627,9 +625,11 @@ def test_uld_rejects_rows_that_do_not_fit(tmp_path, max_length, max_completion_l
 
 
 def test_uld_teacher_does_not_see_the_student_template_inside_the_assistant_turn(tmp_path, llama_tokenizer):
-    """Qwen3's template opens every assistant turn with an empty think block. That is the student's template, not the
-    completion, so the teacher must read only the content after it, then close the turn with its own EOS."""
-    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there"}]
+    """Skip Qwen3's empty think block and internal special tokens while keeping the whole answer."""
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "<|object_ref_start|>Hello<|object_ref_end|> there"},
+    ]
     trainer = _uld_trainer(
         tmp_path,
         Dataset.from_dict({"messages": [messages]}),
@@ -798,11 +798,8 @@ def test_prepare_dataset_positional_uld_works_without_backend_tokenizer(tmp_path
 
 
 def _paired_texts(loss, student_tokenizer, teacher_tokenizer, student_ids):
-    """Align a student completion with the teacher's tokenization of its text, as `GOLDTrainer.compute_loss` does: the
-    teacher reads the completion up to its first special token, then appends its own EOS. Returns the decoded text of
-    each aligned (student, teacher) group."""
-    content_len = next((k for k, tok in enumerate(student_ids) if tok in loss.student_special_ids), len(student_ids))
-    completion_text = student_tokenizer.decode(student_ids[:content_len], clean_up_tokenization_spaces=False)
+    """Return each aligned pair of student and teacher token groups as decoded text."""
+    completion_text = decode_completion(student_tokenizer, student_ids, [student_tokenizer.eos_token_id])
     teacher_input_ids, teacher_labels, _, teacher_spans = build_teacher_inputs(
         teacher_tokenizer, [[]], [completion_text]
     )
@@ -1130,18 +1127,27 @@ def test_compute_distillation_loss_bayesian_shifts_answer_logits():
     assert not torch.allclose(observed, expected)
 
 
-@pytest.mark.parametrize("student_prompt, teacher_prompt", [(False, False), (False, True), (True, False)])
-@pytest.mark.parametrize("first", ["Hello", "\U0001f60a", ""])
-@pytest.mark.parametrize("extended", [False, True])
-def test_bayesian_zero_start_keeps_remaining_targets(llama_tokenizer, student_prompt, teacher_prompt, first, extended):
+@pytest.mark.parametrize(
+    "student_prefix, teacher_prompt, first, extended",
+    [
+        pytest.param("", False, "Hello", False, id="positional"),
+        pytest.param("prompt", False, "Hello", True, id="teacher-at-zero"),
+        pytest.param("", True, "😊", True, id="split-character"),
+        pytest.param("", False, "", True, id="eos-only"),
+        pytest.param("bos", True, "Hello", True, id="unmatched-bos"),
+    ],
+)
+def test_bayesian_zero_start_keeps_remaining_targets(llama_tokenizer, student_prefix, teacher_prompt, first, extended):
     tokenizer = llama_tokenizer
-    config = build_config(use_extended_uld=extended, uld_token_merge_strategy="bayesian", uld_crossentropy_weight=0.0)
+    config = GOLDConfig(use_extended_uld=extended, uld_token_merge_strategy="bayesian", uld_crossentropy_weight=0.0)
     loss_fn = ULDLoss(config, student_tokenizer=tokenizer, teacher_tokenizer=tokenizer)
     text = first + " world again" if first else ""
     prompt_ids = tokenizer("Question", add_special_tokens=False)["input_ids"]
-    completion_ids = tokenizer(text, add_special_tokens=False)["input_ids"] + [tokenizer.eos_token_id]
-    student_start = len(prompt_ids) if student_prompt else 0
-    student_ids = torch.tensor([(prompt_ids if student_prompt else []) + completion_ids])
+    # A length-limited generation has no EOS. Its last content token still contributes to the loss.
+    completion_ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else [tokenizer.eos_token_id]
+    student_start = len(prompt_ids) if student_prefix == "prompt" else 0
+    prefix_ids = [tokenizer.bos_token_id] if student_prefix == "bos" else prompt_ids[:student_start]
+    student_ids = torch.tensor([prefix_ids + completion_ids])
     student_labels = student_ids.clone()
     student_labels[:, :student_start] = -100
     teacher_ids, teacher_labels, _, teacher_spans = build_teacher_inputs(
@@ -1155,10 +1161,11 @@ def test_bayesian_zero_start_keeps_remaining_targets(llama_tokenizer, student_pr
         student_logits, teacher_logits, student_labels, teacher_labels, student_ids, teacher_ids, teacher_spans
     )
 
-    drop = len(tokenizer(first, add_special_tokens=False)["input_ids"]) if first and extended else 1
     if first:
-        student_probs = student_logits[0, student_start + drop - 1 : -1].softmax(dim=-1)
-        teacher_probs = teacher_logits[0, teacher_start + drop - 1 : -1].softmax(dim=-1)
+        # A supervised but unpaired BOS can predict the first aligned token. Otherwise skip the unscorable group.
+        drop = 0 if student_prefix == "bos" else len(tokenizer(first, add_special_tokens=False)["input_ids"])
+        student_probs = student_logits[0, len(prefix_ids) + drop - 1 : -1].softmax(dim=-1)
+        teacher_probs = teacher_logits[0, teacher_start + drop - 1 : -2].softmax(dim=-1)
         expected = (
             (student_probs.sort(descending=True).values - teacher_probs.sort(descending=True).values)
             .abs()
@@ -1176,26 +1183,20 @@ def test_bayesian_zero_start_keeps_remaining_targets(llama_tokenizer, student_pr
 
 
 def test_uldloss_positional_mode_does_not_require_tokenizers():
-    config = build_config(use_extended_uld=False)
+    config = build_config(use_extended_uld=False, uld_crossentropy_weight=0.0)
     loss_fn = ULDLoss(config, student_tokenizer=None, teacher_tokenizer=None)
 
-    student_logits = torch.randn(1, 4, 5)
-    teacher_logits = torch.randn(1, 4, 6)
-    student_labels = torch.tensor([[-100, 1, 2, -100]])
-    teacher_labels = torch.tensor([[-100, 3, 4, -100]])
-    student_input_ids = torch.tensor([[0, 1, 2, 0]])
-    teacher_input_ids = torch.tensor([[0, 3, 4, 0]])
+    # Different prompt lengths, right padding and one fully masked row.
+    labels = torch.tensor([[-100, -100, 1, 2], [-100, 3, 4, -100], [-100, -100, -100, -100]])
+    input_ids = labels.masked_fill(labels == -100, 0)
+    student_logits = torch.arange(5, dtype=torch.float32).repeat(3, 4, 1).requires_grad_()
+    teacher_logits = torch.zeros(3, 4, 6)
 
-    loss = loss_fn(
-        student_logits=student_logits,
-        teacher_logits=teacher_logits,
-        student_labels=student_labels,
-        teacher_labels=teacher_labels,
-        student_input_ids=student_input_ids,
-        teacher_input_ids=teacher_input_ids,
-    )
+    loss = loss_fn(student_logits, teacher_logits, labels, labels, input_ids, input_ids)
+    loss.backward()
 
     assert torch.isfinite(loss)
+    assert torch.equal(student_logits.grad.abs().sum(dim=-1) > 0, labels != -100)
 
 
 def test_initialize_vocabulary_mapping_contains_common_tokens(llama_tokenizer, qwen_tokenizer):
@@ -1216,23 +1217,6 @@ def test_initialize_vocabulary_mapping_contains_common_tokens(llama_tokenizer, q
         assert loss._vocab_mapping[teacher_id] == student_id
         assert teacher_id in loss._teacher_matched_ids
         assert student_id in loss._student_matched_ids
-
-
-def test_get_start_and_size_answers_skips_prompt_tokens():
-    loss_fn = ULDLoss(build_config(), student_tokenizer=None, teacher_tokenizer=None)
-
-    answers = torch.tensor(
-        [
-            [-100, -100, -100, 10, 20, 30, -100, -100],
-            [-100, 5, 6, 7, -100, -100, -100, -100],
-            [-100, -100, -100, -100, -100, -100, -100, -100],
-        ]
-    )
-
-    starts, sizes = loss_fn._get_start_and_size_answers(answers)
-
-    assert starts == [3, 1, 0]
-    assert sizes == [3, 3, 0]
 
 
 def _llama_trainer(tmp_path, tokenizer):
