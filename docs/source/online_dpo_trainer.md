@@ -75,7 +75,7 @@ When using a reward model, we may want the model to generate completions within 
 training_args = OnlineDPOConfig(..., max_new_tokens=128, missing_eos_penalty=1.0)
 ```
 
-### Logging Completions
+### Logging completions
 
 To better understand your model's behavior during training, you can log sample completions periodically using the [`LogCompletionsCallback`].
 
@@ -91,7 +91,7 @@ This callback logs the model's generated completions directly to Weights & Biase
 
 ## Logged metrics
 
-While training and evaluating, we record the following metrics. Here is an example [tracked run at Weights and Biases](https://wandb.ai/huggingface/trl/runs/w4apmsi9)
+While training and evaluating, we record the following metrics. Here is an example [tracked run at Weights & Biases](https://wandb.ai/huggingface/trl/runs/w4apmsi9)
 
 * `objective/kl`: The mean Kullback-Leibler (KL) divergence between the current model and reference model.
 * `objective/entropy`: The mean entropy of the model, indicating the randomness of the actions chosen by the model.

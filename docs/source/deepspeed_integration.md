@@ -14,7 +14,7 @@ To use DeepSpeed with TRL, install it using the following command:
 pip install deepspeed
 ```
 
-## Running Training Scripts with DeepSpeed
+## Running training scripts with DeepSpeed
 
 No modifications to your training script are required. DeepSpeed is enabled through the training arguments, like for any [`~transformers.Trainer`]: set `deepspeed` to the path of a DeepSpeed configuration file, and launch with torchrun.
 
@@ -40,6 +40,6 @@ trl sft ... --deepspeed examples/deepspeed_configs/zero2.json
 
 Values set to `"auto"` in these files (batch size, gradient accumulation, precision, …) are filled in from the training arguments.
 
-## Additional Resources
+## Additional resources
 
 Consult the 🤗 Transformers [DeepSpeed documentation](https://huggingface.co/docs/transformers/deepspeed) for more information about the DeepSpeed integration.

@@ -202,8 +202,8 @@ def build_command(script_args: ScriptArguments, extra_args: list[str] | None = N
       [`~generation.vllm_client.VLLMClient`] to push the training weights into the server.
     - `--logprobs-mode processed_logprobs`: so that temperature scaling and logit tweaking are reflected in the
       returned logprobs, which trainers use for importance sampling correction.
-    - `--max-logprobs -1`: lifts the OpenAI-compatible cap of 20 logprobs per token, so that trainers can request the
-      top-k teacher distribution (used for distillation).
+    - `--max-logprobs 100`: covers the top-k teacher distribution requested by server-teacher distillation. Unlike
+      `-1`, this keeps vLLM 0.34's extensible KV cache from reserving memory for full-vocabulary prompt logprobs.
     - `--enable-scale-out` (vLLM 0.30.0 and later): registers `/v1/chat/completions/render` and
       `/inference/v1/generate`, used by [`~generation.vllm_client.VLLMClient`] for multimodal prompts.
 
@@ -219,8 +219,9 @@ def build_command(script_args: ScriptArguments, extra_args: list[str] | None = N
     Examples:
 
     ```python
-    >>> build_command(ScriptArguments(model="Qwen/Qwen3-0.6B", port=8001))[-6:]
-    ['--weight-transfer-config', '{"backend": "nccl"}', '--logprobs-mode', 'processed_logprobs', '--max-logprobs', '-1']
+    >>> args = ScriptArguments(model="Qwen/Qwen3-0.6B", port=8001)
+    >>> build_command(args)[-6:]
+    ['--weight-transfer-config', '{"backend": "nccl"}', '--logprobs-mode', 'processed_logprobs', '--max-logprobs', '100']
     ```
     """
     command = [
@@ -271,7 +272,7 @@ def build_command(script_args: ScriptArguments, extra_args: list[str] | None = N
         "--logprobs-mode",
         "processed_logprobs",
         "--max-logprobs",
-        "-1",
+        "100",
     ]
     return command + list(extra_args or [])
 

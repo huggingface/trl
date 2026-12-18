@@ -21,8 +21,7 @@ First, start a vLLM server by running:
 ```bash
 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 Then, run the training script and pass `use_vllm=True` in the training arguments.
@@ -41,8 +40,7 @@ First, start a vLLM server by running:
 ```bash
 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 Then, run the training script and pass `use_vllm=True` in the training arguments.
@@ -63,8 +61,7 @@ You can customize the server configuration by passing additional arguments. For 
 > ```sh
 > CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
 >     --weight-transfer-config '{"backend": "nccl"}' \
->     --logprobs-mode processed_logprobs \
->     --max-logprobs -1
+>     --logprobs-mode processed_logprobs
 > ```  
 >
 > And GPUs **4-7** for training:
@@ -81,8 +78,7 @@ First, start a vLLM server by running:
 ```bash
 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 Then, run the training script and pass `use_vllm=True` in the training arguments.
@@ -103,8 +99,7 @@ You can customize the server configuration by passing additional arguments. For 
 > ```sh
 > CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
 >     --weight-transfer-config '{"backend": "nccl"}' \
->     --logprobs-mode processed_logprobs \
->     --max-logprobs -1
+>     --logprobs-mode processed_logprobs
 > ```  
 >
 > And GPUs **4-7** for training:
@@ -141,7 +136,7 @@ Optimized attention works across all TRL trainers. For more details, see [Kernel
 > [!WARNING]
 > Manually building optimized attention backends is complex and time-consuming. It's never recommended unless absolutely necessary. Consider using Kernels from the Hub instead, as described in the previous section.
 
-If you have manually installed an optimized attention backend like Flash Attention 2, you can specify it in the training arguments:
+If you have manually installed an optimized attention backend like FlashAttention-2, you can specify it in the training arguments:
 
 ```python
 from trl import SFTConfig

@@ -37,8 +37,7 @@ Usage (server vLLM, single-node 2+2 GPU split):
 CUDA_VISIBLE_DEVICES=2,3 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3-4B --gpu-memory-utilization 0.9 \
     --tensor-parallel-size 2 --port 8000 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 
 # Terminal 2 — training
 CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node 2 examples/grpo_seta/grpo_seta.py \
@@ -61,8 +60,8 @@ def parse_args() -> argparse.Namespace:
         "--target",
         type=str,
         default="Eigent/SETA",
-        help="ORS env target — either a catalog name (e.g. 'Eigent/SETA') or a URL "
-        "(e.g. 'https://you-seta.hf.space').",
+        help="ORS env target — either a catalog name (e.g., 'Eigent/SETA') or a URL "
+        "(e.g., 'https://you-seta.hf.space').",
     )
     parser.add_argument("--split", type=str, default="train")
     parser.add_argument("--num-tasks", type=int, default=64)
@@ -82,7 +81,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--report-to", type=str, default="none")
     parser.add_argument(
-        "--deepspeed", type=str, default=None, help="DeepSpeed config, e.g. examples/deepspeed_configs/zero2.json."
+        "--deepspeed", type=str, default=None, help="DeepSpeed config, e.g., examples/deepspeed_configs/zero2.json."
     )
 
     return parser.parse_args()

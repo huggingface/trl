@@ -91,15 +91,17 @@ class ModelConfig:
     dtype: str | None = field(
         default="float32",
         metadata={
-            "help": "Override the default `torch.dtype` and load the model under this dtype. It defaults to `'float32'`.",
+            "help": "Override the default `torch.dtype` and load the model under this dtype. Possible values are "
+            "`'bfloat16'` (`torch.bfloat16`), `'float16'` (`torch.float16`), `'float32'` (`torch.float32`) and "
+            "`'auto'` (automatically derive the dtype from the model's weights).",
             "choices": ["auto", "bfloat16", "float16", "float32"],
         },
     )
     attn_implementation: str | None = field(
         default=None,
         metadata={
-            "help": "Which attention implementation to use. You can run `--attn_implementation=flash_attention_2`, in "
-            "which case you must install this manually by running `pip install flash-attn --no-build-isolation`."
+            "help": "Which attention implementation to use. More information in the [Kernels Hub Integrations "
+            "Guide](https://huggingface.co/docs/trl/kernels_hub)."
         },
     )
     use_peft: bool = field(
@@ -120,7 +122,10 @@ class ModelConfig:
     )
     lora_target_modules: list[str] | None = field(
         default=None,
-        metadata={"help": "LoRA target modules."},
+        metadata={
+            "help": "LoRA target modules. A single value other than a module name, such as `'all-linear'` or a regex, "
+            "is passed to PEFT as a string."
+        },
     )
     lora_target_parameters: list[str] | None = field(
         default=None,
@@ -161,7 +166,7 @@ class ModelConfig:
     )
     bnb_4bit_quant_type: str = field(
         default="nf4",
-        metadata={"help": "Quantization type.", "choices": ["fp4", "nf4"]},
+        metadata={"help": "Quantization type (`'fp4'` or `'nf4'`).", "choices": ["fp4", "nf4"]},
     )
     use_bnb_nested_quant: bool = field(
         default=False,
@@ -169,7 +174,7 @@ class ModelConfig:
     )
     bnb_4bit_quant_storage: str | None = field(
         default=None,
-        metadata={"help": "Quantization storage dtype"},
+        metadata={"help": "Quantization storage dtype."},
     )
 
     def __post_init__(self):
