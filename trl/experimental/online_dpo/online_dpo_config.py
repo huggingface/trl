@@ -385,6 +385,6 @@ class OnlineDPOConfig(_BaseConfig):
             warnings.warn(
                 f"The configuration has `max_new_tokens` ({self.max_new_tokens}) >= `max_length` ({self.max_length}). "
                 "This will cause prompts to be truncated or completely removed in the forward pass. "
-                "To preserve prompts, ensure  e.g. `max_length > max_new_tokens + 512`. ",
+                "To preserve prompts, ensure  e.g., `max_length > max_new_tokens + 512`. ",
                 stacklevel=3,
             )
