@@ -170,8 +170,11 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         self._rollout_reward_fn = rollout_reward_fn
 
         self._session_pool = ThreadPoolExecutor(
-            max_workers=max(1, self.config.max_concurrent_rollouts), thread_name_prefix="harness-session"
+            max_workers=max(1, self.config.max_concurrent_rollouts),
+            thread_name_prefix="harness-session",
+            initializer=self._bind_session_process if session_processes else None,
         )
+        self._session_thread = threading.local()
         self._live_sessions: dict = {}
         self._max_session_failures_per_slot = max_session_failures_per_slot
         self._max_session_backoff_s = max_session_backoff_s
@@ -181,8 +184,10 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         # OpenEnv sessions are synchronous; metrics stay on the event loop.
         loop = asyncio.get_running_loop()
         if self._session_processes:
+            await self._session_start
+            model_version = self.model_version
             result, metrics = await loop.run_in_executor(
-                self._session_pool, next(self._session_procs).run, prompt, group_id, self.model_version
+                self._session_pool, lambda: self._session_thread.run(prompt, group_id, model_version)
             )
             result = result or self._EMPTY_ROLLOUT
         else:
@@ -225,6 +230,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         async def _close_live_sessions_on_stop() -> None:
             await stop_event.wait()
             if self._session_processes:
+                await self._session_start
                 await asyncio.gather(*(asyncio.to_thread(proc.close) for proc in self._session_proxies))
                 return
 
@@ -238,7 +244,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             await asyncio.gather(*(asyncio.to_thread(_close, session) for session in list(self._live_sessions)))
 
         if self._session_processes:
-            self._start_session_processes()
+            self._session_start = asyncio.create_task(asyncio.to_thread(self._start_session_processes))
         close_task = asyncio.create_task(_close_live_sessions_on_stop())
         try:
             await super()._run_loops(stop_event)
@@ -249,18 +255,22 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 await close_task
             finally:
                 await asyncio.to_thread(self._session_pool.shutdown, wait=True)
-                for manager in self._session_managers:
-                    await asyncio.to_thread(manager.shutdown)
+                await asyncio.gather(*(asyncio.to_thread(manager.shutdown) for manager in self._session_managers))
 
     def _start_session_processes(self) -> None:
         # The rollout process is a daemon, and a daemon can't start processes
         mp.current_process().daemon = False
         state = (self._factory, self._rollout_reward_fn, self._limits, self.model_name, self.lora_name)
         self._session_managers = [_SessionManager(ctx=mp.get_context("spawn")) for _ in range(self._session_processes)]
-        for manager in self._session_managers:
-            manager.start()
-        self._session_proxies = [manager.SessionProcess(*state) for manager in self._session_managers]
+        with ThreadPoolExecutor(self._session_processes) as pool:
+            list(pool.map(lambda manager: manager.start(_start_session_process, state), self._session_managers))
+        self._session_proxies = [manager.SessionProcess() for manager in self._session_managers]
         self._session_procs = itertools.cycle(self._session_proxies)
+
+    def _bind_session_process(self) -> None:
+        """Bind a pool thread to one session process. A proxy opens a connection per thread, so each thread talks to
+        a single process."""
+        self._session_thread.run = next(self._session_procs).run
 
     def _run_session(self, prompt, group_id=0):
         """Return a rollout and its metrics from a pool thread.
@@ -468,11 +478,23 @@ class _SessionProcess:
         os._exit(0)
 
 
+_session_process: _SessionProcess | None = None
+
+
+def _start_session_process(*state) -> None:
+    global _session_process
+    _session_process = _SessionProcess(*state)
+
+
+def _get_session_process() -> _SessionProcess:
+    return _session_process
+
+
 class _SessionManager(BaseManager):
     pass
 
 
-_SessionManager.register("SessionProcess", _SessionProcess)
+_SessionManager.register("SessionProcess", _get_session_process)
 
 
 def _turns_from_training_trace(trace: TrainingTrace) -> list[TurnRecord]:
@@ -575,8 +597,9 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
             Number of processes that run the sessions, each session on a thread of its process, so the sessions' Python
             work is spread over that many cores instead of one. Each process sends back the rollout's training rows as
             one turn each, not its turns, so `rollout/turns_mean` counts rows, and `rollout/fork_frac` and
-            `rollout/drift_tokens_*` count forks between rows. If `0`, the sessions run on threads of the rollout
-            process. Needs an agent-owned loop (no `harness_adapter`).
+            `rollout/drift_tokens_*` count forks between rows. Each process builds its own session factory, so the
+            server's `MAX_CONCURRENT_ENVS` must be at least `max_concurrent_rollouts + session_processes`. If `0`, the
+            sessions run on threads of the rollout process. Needs an agent-owned loop (no `harness_adapter`).
     """
 
     loop_cls = _HarnessRolloutLoop
