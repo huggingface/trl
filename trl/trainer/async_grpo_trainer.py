@@ -45,6 +45,7 @@ from functools import cache
 from itertools import chain, repeat
 from multiprocessing.queues import Queue as MPQueue
 from multiprocessing.sharedctypes import Synchronized as MPValue
+from multiprocessing.sharedctypes import SynchronizedArray as MPArray
 from multiprocessing.synchronize import Event as MPEvent
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
@@ -1033,6 +1034,7 @@ def _child_main(
     failed_event: MPEvent,
     exception_info_queue: MPQueue,
     metrics_queue: MPQueue,
+    reward_totals: MPArray,
 ) -> None:
     _scrub_child_env()
     # `accelerate.logging.get_logger` requires `PartialState()` to have been called.
@@ -1050,6 +1052,7 @@ def _child_main(
         exception_info_queue=exception_info_queue,
         metrics_queue=metrics_queue,
     )
+    rollout_loop._reward_totals = reward_totals
     child_ready_event.set()
     watcher = _spawn_stop_watcher(rollout_loop, stop_event)
     try:
@@ -1140,6 +1143,7 @@ class AsyncRolloutLoop:
         self._failed_event = failed_event  # shared mp.Event
         self._exception_info_queue = exception_info_queue  # shared mp.Queue(maxsize=1)
         self._metrics_queue = metrics_queue  # shared mp.Queue; drained by the trainer in `log()`
+        self._reward_totals: MPArray | None = None
         # Metric accumulators
         self._counters: dict[str, float] = defaultdict(float)
         self._rates: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
@@ -1797,16 +1801,16 @@ class AsyncRolloutLoop:
                 await asyncio.sleep(sleep)
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
-        """Send metrics to the trainer, along with the counters and rates accumulated since the last successful push."""
+        """Send metrics to the trainer, along with the counters and rates accumulated since the last push."""
         payload = dict(values)
         payload.update(self._counters)
         payload.update({key: (num, den) for key, (num, den) in self._rates.items()})
+        self._counters.clear()
+        self._rates.clear()
         try:
             self._metrics_queue.put_nowait(payload)
         except queue.Full:
-            return
-        self._counters.clear()
-        self._rates.clear()
+            pass  # never block generation
 
     def _push_rollout_metrics(
         self,
@@ -2203,8 +2207,14 @@ class AsyncRolloutLoop:
         self._rates["completions/duplicate_frac"][1] += num_completions
         logger.info(f"Rollout metrics: reward_mean={reward_mean:.4f}, reward_std={reward_std:.4f}")
 
-        self._rates["reward"][0] += float(scored.sum())
-        self._rates["reward"][1] += len(scored)
+        reward_sum = float(scored.sum())
+        if self._reward_totals is None:
+            self._rates["reward"][0] += reward_sum
+            self._rates["reward"][1] += len(scored)
+        else:
+            with self._reward_totals.get_lock():
+                self._reward_totals[0] += reward_sum
+                self._reward_totals[1] += len(scored)
         # Each reward function's mean over the rollouts it scored, dropped groups included, like `reward`. A function
         # that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no reward) adds nothing.
         for name, func_rewards in zip(self.reward_func_names, per_func_rewards, strict=True):
@@ -2331,6 +2341,7 @@ class AsyncRolloutWorker:
         # Metrics the child measures, drained by the trainer in `log()`. Bounded and dropped-on-full in the child, so a
         # trainer that stops draining can never block generation.
         self.metrics_queue = ctx.Queue(maxsize=4096)
+        self.reward_totals = ctx.Array("d", 2)
         # Forwarded verbatim to AsyncRolloutLoop in the child.
         loop_kwargs["config"] = config
         loop_kwargs.setdefault("dataset_start_index", 0)
@@ -2383,6 +2394,7 @@ class AsyncRolloutWorker:
                 self._failed_event,
                 self._exception_info_queue,
                 self.metrics_queue,
+                self.reward_totals,
             ),
             name="grpo-rollout-worker-child",
             daemon=True,
@@ -3803,6 +3815,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
         # The metric sink. Values are floats, or `(numerator, denominator)` pairs for rates
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
+        self._last_reward_totals = (0.0, 0.0)
         self._current_train_step_time = 0.0
         self._last_step_end_time = None
         self._rollout_dataset = None
@@ -4254,19 +4267,19 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         if self.accelerator.is_main_process and self.rollout_worker:
-            metrics_queue = self.rollout_worker.metrics_queue
-            deadline = time.monotonic() + 1.0
-            for _ in range(metrics_queue.qsize()):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+            if mode == "train":
+                reward_sum, count = self.rollout_worker.reward_totals[:]
+                last_sum, last_count = self._last_reward_totals
+                if count > last_count:
+                    self._metrics["train"]["reward"].append((reward_sum - last_sum, count - last_count))
+                self._last_reward_totals = (reward_sum, count)
+            while True:
                 try:
-                    payload = metrics_queue.get(timeout=remaining)
+                    for key, value in self.rollout_worker.metrics_queue.get_nowait().items():
+                        # The worker only generates training rollouts, so its metrics always go to the train metrics
+                        self._metrics["train"][key].append(value)
                 except queue.Empty:
                     break
-                # The worker only generates training rollouts, so its metrics always go to the train metrics
-                for key, value in payload.items():
-                    self._metrics["train"][key].append(value)
 
         metrics = {}
         for key, val in self._metrics[mode].items():

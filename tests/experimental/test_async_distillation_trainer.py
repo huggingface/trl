@@ -594,14 +594,10 @@ class TestWorkerMetrics:
         return _rollout_loop(teacher_server_urls=teacher_server_urls, metrics_queue=mp.Queue(maxsize=maxsize))
 
     def test_counters_and_rates_ride_along_and_reset(self):
-        loop = self._loop(maxsize=1)
-        loop._metrics_queue.put_nowait({})
+        loop = self._loop()
         loop._counters["rollout/vllm_retry_count"] += 2
         loop._rates["rollout/score_s"][0] += 3.0
         loop._rates["rollout/score_s"][1] += 2
-        loop._push_metrics({})
-        assert loop._metrics_queue.get(timeout=5) == {}
-
         loop._push_metrics({"rollout/concurrency": 4.0})
 
         assert loop._metrics_queue.get(timeout=5) == {
