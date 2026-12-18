@@ -10,7 +10,7 @@ Plain supervised fine-tuning trains on the demonstration text off-policy, which 
 
 ## Choosing the teacher
 
-`teacher_model_kind` selects which copy of the model acts as teacher. `"base"` (the default) freezes the initial weights as a fixed reference, matching the paper; `"live"` reuses the current student for a zero-lag self-teacher; `"ema"` maintains an exponential moving average, resynced every `teacher_sync_steps` steps at rate `teacher_update_rate`. Under PEFT, `"base"` is obtained by disabling the adapter during the teacher forward to recover the base weights, and `"ema"` with pure-LoRA training holds the moving average in a dedicated `"teacher"` adapter instead of a second model copy. `"ema"` with a non-pure-LoRA PEFT model (e.g. `modules_to_save` or `bias`) is not supported, since a separate EMA copy cannot be parameter-matched to the student.
+`teacher_model_kind` selects which copy of the model acts as teacher. `"base"` (the default) freezes the initial weights as a fixed reference, matching the paper; `"live"` reuses the current student for a zero-lag self-teacher; `"ema"` maintains an exponential moving average, resynced every `teacher_sync_steps` steps at rate `teacher_update_rate`. Under PEFT, `"base"` is obtained by disabling the adapter during the teacher forward to recover the base weights, and `"ema"` with pure-LoRA training holds the moving average in a dedicated `"teacher"` adapter instead of a second model copy. `"ema"` with a non-pure-LoRA PEFT model (e.g., `modules_to_save` or `bias`) is not supported, since a separate EMA copy cannot be parameter-matched to the student.
 
 By default the student generates from the plain prompt; set `generate_from_teacher=True` to sample from the demonstration-conditioned prompt instead, trading on-policy fidelity for higher-quality rollouts. The distillation objective is set by `distillation_mode` (`"topk_logits"` by default, with `"full_logits"` and `"sampled_token"` alternatives), `distillation_alpha`, and `distillation_topk`; `num_loss_tokens_to_skip` drops leading completion tokens from the loss. Training is text-only; generation runs through transformers by default, or vLLM (colocate or server mode) when `use_vllm=True`.
 
@@ -76,6 +76,21 @@ Each example must provide:
 - `privileged_context`: only the extra teacher-only information, such as a demonstration, hint, or privileged feedback
 
 Both standard text prompts and conversational prompts are supported by the trainer prompt handling.
+
+## Logged metrics
+
+While training and evaluating, we record the following metrics:
+
+- `completions/mean_length`: The average length of generated completions.
+- `completions/min_length`: The minimum length of generated completions.
+- `completions/max_length`: The maximum length of generated completions.
+- `completions/mean_terminated_length`: The average length of generated completions that terminate with EOS.
+- `completions/min_terminated_length`: The minimum length of generated completions that terminate with EOS.
+- `completions/max_terminated_length`: The maximum length of generated completions that terminate with EOS.
+- `completions/clipped_ratio`: The ratio of truncated (clipped) completions.
+- `self_distillation/distillation_loss`: The average per-token distillation loss over the completion tokens, excluding the first `num_loss_tokens_to_skip` ones.
+- `sdft/distillation_loss`: The same value as `self_distillation/distillation_loss`.
+- `self_distillation/server_logprob_abs_diff`: The average absolute difference between the log-probabilities of the completion tokens under the local student and under the teacher server. A sudden jump can indicate stale server weights or numerical drift. Logged only when `use_teacher_server=True`.
 
 ## Callbacks
 
