@@ -137,7 +137,7 @@ def accuracy_reward(
 
     Args:
         completions (`list[list[dict[str, str]]]`):
-            List of completions to be evaluated. Each completion must be a list of one message, i.e. a dictionary
+            List of completions to be evaluated. Each completion must be a list of one message, i.e., a dictionary
             containing the key `"content"` with the value being the text of the completion.
         solution (`list[str]`):
             List of the raw-text solutions to the questions/problems/prompts.
@@ -301,7 +301,7 @@ def reasoning_accuracy_reward(
 
     Args:
         completions (`list[list[dict[str, str]]]`):
-            List of completions to be evaluated. Each completion must be a list of one message, i.e. a dictionary
+            List of completions to be evaluated. Each completion must be a list of one message, i.e., a dictionary
             containing the key `"content"` with the value being the text of the completion.
         solution (`list[str]`):
             List of the raw-text solutions to the questions/problems/prompts.

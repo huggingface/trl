@@ -1,0 +1,84 @@
+# Copyright 2020-2026 The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import glob
+import os
+
+import pytest
+import torch
+from accelerate import Accelerator
+from safetensors.torch import load_file
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, is_bitsandbytes_available
+from transformers.testing_utils import torch_device
+from transformers.utils import is_peft_available
+
+from trl.generation.vllm_generation import VLLMGeneration
+
+from .testing_utils import TrlTestCase, require_bitsandbytes, require_peft, require_torch_accelerator, require_vllm
+
+
+if is_bitsandbytes_available():
+    import bitsandbytes as bnb
+
+if is_peft_available():
+    from peft import LoraConfig, get_peft_model
+    from peft.tuners.lora import LoraLayer
+
+
+@require_peft
+@require_torch_accelerator
+@require_vllm
+class TestVLLMGenerationColocate(TrlTestCase):
+    model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+
+    @pytest.mark.parametrize("load_in_4bit", [False, pytest.param(True, marks=require_bitsandbytes)])
+    def test_sync_weights_loads_merged_lora_weights(self, load_in_4bit):
+        quantization_config = (
+            BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16) if load_in_4bit else None
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            self.model_id, dtype=torch.float32, quantization_config=quantization_config, device_map=torch_device
+        )
+        # Non-zero adapters, so that the merged weights differ from the base ones
+        model = get_peft_model(model, LoraConfig(target_modules=["o_proj", "down_proj"], init_lora_weights=False))
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        vllm_generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="colocate")
+
+        # The weights vLLM must hold: the base weights, dequantized if 4-bit, with the LoRA deltas merged in
+        expected = {}
+        with torch.no_grad():
+            for name, module in model.named_modules():
+                if isinstance(module, LoraLayer):
+                    weight = module.get_base_layer().weight
+                    if load_in_4bit:
+                        weight = bnb.functional.dequantize_4bit(weight.data, weight.quant_state)
+                    merged = weight + module.get_delta_weight("default")
+                    expected[name.removeprefix("base_model.model.") + ".weight"] = merged.cpu()
+
+        vllm_generation.sync_weights()
+        # A mixed-precision forward pass between two syncs, as in training: bitsandbytes casts the biases of a 4-bit
+        # layer to the input dtype in place in it
+        with torch.no_grad(), torch.autocast(torch_device, dtype=torch.bfloat16):
+            model(**tokenizer("Hello, AI!", return_tensors="pt").to(torch_device))
+        vllm_generation.sync_weights()
+
+        # Read the weights back from the engine
+        vllm_generation.llm.collective_rpc("save_sharded_state", args=(self.tmp_dir,))
+        received = {}
+        for path in glob.glob(os.path.join(self.tmp_dir, "*.safetensors")):
+            received.update(load_file(path))
+        for name, weight in expected.items():
+            # In vLLM's dtype
+            weight = weight.to(received[name].dtype)
+            assert torch.equal(received[name], weight), f"vLLM holds a {name} that is not the merged weight."
