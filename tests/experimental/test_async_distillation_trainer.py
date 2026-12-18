@@ -500,7 +500,6 @@ def _rollout_loop(**kwargs):
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
-        "metrics_queue": mp.Queue(),
         **kwargs,
     }
     return _AsyncRolloutLoop(**kwargs)
@@ -591,11 +590,6 @@ TWO_TEACHERS = {"math": "http://math:8002", "code": "http://code:8003"}
 
 
 class TestWorkerMetrics:
-    """The worker's payload has the same shape as the trainer's sink, so draining it in `log()` is an append."""
-
-    def _loop(self, teacher_server_urls=ONE_TEACHER, maxsize=0):
-        return _rollout_loop(teacher_server_urls=teacher_server_urls, metrics_queue=mp.Queue(maxsize=maxsize))
-
     def test_worker_reports_each_rollout_once(self, fake_vllm_server):
         PartialState()
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
@@ -625,11 +619,11 @@ class TestWorkerMetrics:
     def test_snapshot_includes_every_update_once(self):
         window = _MetricWindow()
         for _ in range(5000):
-            window.put_nowait({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
-        window.put_nowait({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
-        window.put_nowait({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+            window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
         first = window.snapshot()
-        window.put_nowait({"completions/max_length": 2})
+        window.update({"completions/max_length": 2})
 
         assert first == {
             "rollout/concurrency": (10000.0, 5000),
@@ -641,25 +635,20 @@ class TestWorkerMetrics:
         assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
-        loop = self._loop()
+        loop = _rollout_loop(teacher_server_urls=ONE_TEACHER)
         loop._counters["rollout/vllm_retry_count"] += 2
         loop._rates["rollout/score_s"][0] += 3.0
         loop._rates["rollout/score_s"][1] += 2
         loop._push_metrics({"rollout/concurrency": 4.0})
 
-        assert loop._metrics_queue.get(timeout=5) == {
-            "rollout/concurrency": 4.0,
+        assert loop._metric_window.snapshot() == {
+            "rollout/concurrency": (4.0, 1),
             "rollout/vllm_retry_count": 2.0,
             "rollout/score_s": (3.0, 2.0),
         }
         # Counters and rates carry deltas, so what one push reported must not ride along on the next.
         loop._push_metrics({})
-        assert loop._metrics_queue.get(timeout=5) == {}
-
-    def test_push_never_blocks_when_the_trainer_stops_draining(self):
-        loop = self._loop(maxsize=1)
-        for _ in range(50):
-            loop._push_metrics({"rollout/concurrency": 1.0})  # drops rather than stalling generation
+        assert loop._metric_window.snapshot() == {}
 
     @pytest.mark.parametrize(
         ("teacher_server_urls", "ends_on_eos", "clipped", "per_teacher"),
@@ -671,12 +660,12 @@ class TestWorkerMetrics:
     def test_rollout_push_reports_the_completion_and_the_teacher_call(
         self, teacher_server_urls, ends_on_eos, clipped, per_teacher
     ):
-        loop = self._loop(teacher_server_urls)
+        loop = _rollout_loop(teacher_server_urls=teacher_server_urls)
         completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
         loop._push_rollout_metrics(completion_ids=completion_ids, teacher_id="math", score_s=0.25, duration_s=1.5)
-        payload = loop._metrics_queue.get(timeout=5)
+        payload = loop._metric_window.snapshot()
 
-        assert payload["rollout/duration_s"] == 1.5
+        assert payload["rollout/duration_s"] == (1.5, 1)
         assert payload["completions/mean_length"] == (3.0, 1.0)
         assert payload["completions/max_length"] == 3.0
         assert payload["completions/clipped_ratio"] == (clipped, 1.0)
