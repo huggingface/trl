@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import math
 import os
 from unittest.mock import patch
 
@@ -32,6 +34,7 @@ from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl import RLOOConfig, RLOOTrainer
+from trl.trainer.utils import use_adapter
 
 from .testing_utils import (
     TrlTestCase,
@@ -43,12 +46,14 @@ from .testing_utils import (
     require_torch_accelerator,
     require_vision,
     require_vllm,
+    require_wandb,
 )
 
 
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
 
@@ -67,9 +72,46 @@ class TestRLOOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.18.0"),
+        reason="The cuDNN guard reads the head dims with get_head_shapes, added in transformers-5.18.0",
+    )
+    @require_vision
+    def test_train_grad_norm_is_finite_with_head_dim_256(self):
+        # Left-padded prompts give fully masked attention rows, which cuDNN SDPA mishandles on Blackwell GPUs (#8916)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            logging_steps=1,
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        grad_norms = [log["grad_norm"] for log in trainer.state.log_history if "grad_norm" in log]
+        assert grad_norms and all(math.isfinite(grad_norm) for grad_norm in grad_norms)
+
     @pytest.mark.parametrize(
         "model_id",
         [
+            pytest.param(
+                "trl-internal-testing/tiny-BeamForCausalLM",
+                id="beam",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.1"),
+                    reason="Beam was introduced in transformers-5.20.1",
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Cohere2ForCausalLM",
                 id="cohere2",
@@ -81,6 +123,26 @@ class TestRLOOTrainer(TrlTestCase):
                     strict=True,
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+                id="deepseek-v3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+                id="deepseek-v3-0528",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="FP8 dequantization requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+            pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
             pytest.param(
                 "trl-internal-testing/tiny-Glm4MoeForCausalLM",
                 id="glm4-moe",
@@ -111,6 +173,26 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+                id="lfm2.5",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+                id="lfm2.5-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2-MoE requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
             pytest.param(
                 "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
                 id="minicpm5",
@@ -122,18 +204,17 @@ class TestRLOOTrainer(TrlTestCase):
                     strict=True,
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
+            pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
-            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
-            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
-            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
             pytest.param(
-                "trl-internal-testing/tiny-BeamForCausalLM",
-                id="beam",
+                "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
+                id="nemotron3.5-lightning",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.20.1"),
-                    reason="Beam was introduced in transformers-5.20.1",
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
                 ),
             ),
             pytest.param(
@@ -144,6 +225,49 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-super",
+                id="nemotron3-super",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
+                id="nemotron3-ultra",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.7.0"),
+                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Olmo3ForCausalLM",
+                id="olmo3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Olmo 3 requires transformers>=4.57.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
+            pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
+            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
+            pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
+                id="qwen3-coder-next",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Qwen3-Next was introduced in transformers-4.57.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
         ],
     )
     def test_train(self, model_id):
@@ -155,6 +279,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            num_train_epochs=1,  # one pass over the dataset is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -302,6 +427,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -353,6 +479,7 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             eval_strategy="steps",
             eval_steps=2,
+            max_steps=3,  # training resumes after the evaluation at step 2
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -377,6 +504,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations_eval=1,
             eval_strategy="steps",
             eval_steps=2,
+            max_steps=2,  # stops right after the evaluation at step 2
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -629,6 +757,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -687,6 +816,43 @@ class TestRLOOTrainer(TrlTestCase):
         # The resumed run regenerates the interrupted block first, then matches the uninterrupted run
         assert generations[1:] == uninterrupted[1:]
 
+    def test_resume_from_checkpoint_in_a_later_epoch_trains_the_same_prompts(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        prompts_seen = []
+
+        def recording_reward(prompts, completions, trainer_state, **kwargs):
+            prompts_seen.append((trainer_state.global_step, prompts[0][0]["content"]))
+            return str_length_reward(completions)
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            num_train_epochs=2,
+            save_steps=20,  # 17 prompts in batches of 3 make 17 steps per epoch, so step 20 is in epoch 2
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        uninterrupted = prompts_seen.copy()
+        prompts_seen.clear()
+
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-20"))
+        # The resumed run skips the prompts already trained on and continues with the rest of the epoch
+        assert prompts_seen == uninterrupted[20:]
+
     @require_peft
     def test_peft_init_is_seeded(self):
         # Two trainers with the same seed start from the same adapter weights
@@ -719,6 +885,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -742,6 +909,19 @@ class TestRLOOTrainer(TrlTestCase):
                 torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_quantization_config_with_instantiated_model_raises(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        with pytest.raises(ValueError, match="your model is already instantiated"):
+            RLOOTrainer(
+                model=model,
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            )
 
     @pytest.mark.parametrize(
         ("compute_dtype", "adapter_dtype"),
@@ -808,6 +988,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -889,10 +1070,11 @@ class TestRLOOTrainer(TrlTestCase):
         assert "ref" not in trainer.model.peft_config
 
     @require_peft
-    def test_peft_ref_adapter_is_added_for_a_pissa_adapter(self):
-        # PiSSA moves the top singular directions of the base weights into the adapter, so the base model is no longer
-        # the initial model and a frozen copy of the adapter serves as the reference. Adding that copy must leave the
-        # trained model unchanged. `r=2`, below the rank of the tiny model's layers, so that PiSSA splits them.
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
+    def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
+        # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
+        # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
+        # `r=2`, below the rank of the tiny model's layers, so that the base weights are split.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
         with torch.no_grad():
@@ -902,18 +1084,26 @@ class TestRLOOTrainer(TrlTestCase):
             output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
         )
 
+        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        if init_lora_weights == "corda":
+            sample_ids = torch.randint(0, 1000, (1, 64))
+            preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
+
         trainer = RLOOTrainer(
             model=model,
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
-            peft_config=LoraConfig(r=2, init_lora_weights="pissa"),
+            peft_config=peft_config,
         )
 
         assert "ref" in trainer.model.peft_config
         with torch.no_grad():
             logits = trainer.model(input_ids.to(trainer.model.device)).logits
+            with use_adapter(trainer.model, adapter_name="ref"):
+                ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
+        torch.testing.assert_close(ref_logits.cpu(), expected_logits)
 
     @require_peft
     def test_train_peft_model(self):
@@ -929,6 +1119,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -977,6 +1168,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1019,6 +1211,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         assert training_args.gradient_checkpointing
@@ -1075,6 +1268,58 @@ class TestRLOOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.skipif("TRL_TEST_TP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_train_tensor_parallel_body(self):
+        from transformers.distributed import DistributedConfig
+
+        world_size = int(os.environ["WORLD_SIZE"])
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=os.environ["TRL_TEST_TP_OUTPUT_DIR"],
+            model_init_kwargs={"distributed_config": DistributedConfig(tp_size=world_size)},
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            gradient_accumulation_steps=2,
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=2,
+            save_only_model=True,
+            report_to="none",
+        )
+        generated_prompts = []
+        completions_match = []
+
+        def reward_func(prompts, completions, **kwargs):
+            gathered = [None] * world_size
+            torch.distributed.all_gather_object(gathered, completions)
+            completions_match.append(all(rank_completions == completions for rank_completions in gathered))
+            generated_prompts.extend(str(prompt) for prompt in prompts[:: training_args.num_generations])
+            return str_length_reward(completions)
+
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=reward_func,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+        # The ranks of a tensor parallel group hold one model between them, so they sample the same completions
+        assert all(completions_match)
+        # Each of the 2 generations (2 prompts each) gets new prompts instead of repeating the previous ones
+        assert len(set(generated_prompts)) == len(generated_prompts) == 4
+
     @pytest.mark.parametrize("config_name", ["standard_prompt_only", "conversational_prompt_only"])
     def test_train_with_reward_model(self, config_name):
         dataset = load_dataset("trl-internal-testing/zen", config_name, split="train")
@@ -1093,6 +1338,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1132,6 +1378,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1180,6 +1427,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1218,6 +1466,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
 
@@ -1262,6 +1511,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             reward_weights=[0.7, 0.3],  # weight of reward_func1 and reward_func2 respectively
         )
@@ -1304,6 +1554,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
             reward_weights=[0.7, 0.3],
         )
@@ -1335,6 +1586,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1376,6 +1628,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1429,6 +1682,7 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1462,6 +1716,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1492,6 +1747,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1717,6 +1973,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             top_p=0.9,
             top_k=10,
@@ -1779,14 +2036,14 @@ class TestRLOOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    # Flash Attention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
+    # FlashAttention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.8.0"),
         reason="transformers continuous batching requires transformers>=5.8.0",
     )
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="transformers continuous batching switches attention to Flash Attention, which requires an Ampere or "
+        reason="transformers continuous batching switches attention to FlashAttention, which requires an Ampere or "
         "newer GPU, XPU, or ROCm (see https://github.com/huggingface/transformers/issues/47926)",
     )
     def test_train_with_transformers_continuous_batching(self):
@@ -1831,6 +2088,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             normalize_advantages=True,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1865,6 +2123,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             reward_clip_range=(-1, 1),
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1915,6 +2174,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1953,6 +2213,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -1987,6 +2248,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2012,6 +2274,7 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_generations=6,  # the number of generations is larger than the batch size, but
             gradient_accumulation_steps=2,  # gradient accumulation should allow that
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2053,6 +2316,7 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2084,6 +2348,7 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             # Pass gen kwargs
             generation_kwargs={"do_sample": True, "top_k": 50, "num_beams": 2, "length_penalty": -0.1},
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2119,6 +2384,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2143,6 +2409,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
             log_completions=True,
         )
@@ -2169,6 +2436,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2242,6 +2510,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2273,6 +2542,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2305,6 +2575,7 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
@@ -2497,6 +2768,8 @@ class TestRLOOTrainerVLM(TrlTestCase):
                     reason="Gemma4Unified models were introduced in transformers-5.10.0",
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
@@ -2522,6 +2795,15 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+                id="lfm2.5-vl",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2.5-VL requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param(
                 "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -2541,11 +2823,51 @@ class TestRLOOTrainerVLM(TrlTestCase):
                     "(huggingface/transformers#50103)",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param(
+                "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
+                id="muse-glimmer",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Muse Glimmer was introduced in transformers-5.15.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
+                id="muse-spark",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.0"),
+                    reason="Muse Spark Open was introduced in transformers-5.20.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+                id="qwen3-vl",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+                id="qwen3.8",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
                 id="qwen3.5-nothink",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+                id="qwen3.5-think",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.2.0"),
                     reason="Qwen3.5 models were introduced in transformers-5.2.0",
@@ -2594,7 +2916,17 @@ class TestRLOOTrainerVLM(TrlTestCase):
                     reason="Qwen4 models were introduced in transformers-5.26.0",
                 ),
             ),
-            # "trl-internal-testing/tiny-SmolVLMForConditionalGeneration", seems not to support bf16 properly
+            pytest.param(
+                "trl-internal-testing/tiny-SmolVLMForConditionalGeneration",
+                id="smolvlm",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    raises=RuntimeError,
+                    reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
+                    "transformers-5.18.0 (huggingface/transformers#45783)",
+                    strict=True,
+                ),
+            ),
         ],
     )
     def test_train_vlm(self, model_id):
@@ -2634,6 +2966,9 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+            # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
             # reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
@@ -2656,7 +2991,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self):
         if torch.version.hip:
@@ -2672,7 +3007,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             RLOOTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
                 reward_funcs=str_length_reward,
@@ -2722,6 +3057,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=7,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2788,6 +3124,44 @@ class TestRLOOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    @pytest.mark.parametrize(
+        "dataset_name, dataset_config",
+        [
+            pytest.param("trl-internal-testing/zen-image", "conversational_prompt_only", id="conversational"),
+            pytest.param("trl-internal-testing/zen", "standard_prompt_only", id="standard"),
+        ],
+    )
+    def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
+        # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
+        dataset = load_dataset(dataset_name, dataset_config, split="train")
+        dataset = dataset.select([0, 6])  # two prompts of different token lengths
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with patch.object(RLOOTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss:
+            trainer.train()
+
+        pad_token_id = trainer.processing_class.tokenizer.pad_token_id
+        for call in compute_loss.call_args_list:
+            inputs = call.args[1]
+            assert pad_token_id not in inputs["prompt_ids"][inputs["prompt_mask"].bool()]
+
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -2805,6 +3179,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2844,6 +3219,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2889,6 +3265,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -2930,6 +3307,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -2983,6 +3361,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -3128,6 +3507,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            num_train_epochs=1,  # one pass over the dataset is enough
             report_to="none",
         )
         trainer = RLOOTrainer(
@@ -3158,6 +3538,43 @@ class TestRLOOTrainerVLM(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @require_wandb
+    def test_train_vlm_log_completions_wandb(self, monkeypatch):
+        import wandb
+
+        # Regression test for #8983: logging image prompts to a wandb table must not crash
+        monkeypatch.setenv("WANDB_MODE", "offline")
+        monkeypatch.setenv("WANDB_DIR", self.tmp_dir)
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            logging_steps=1,
+            report_to="wandb",
+            log_completions=True,
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        # The conversations are logged as JSON, with the images stripped
+        with open(os.path.join(wandb.run.dir, wandb.run.summary.completions["path"]), encoding="utf-8") as f:
+            table = json.load(f)
+        assert len(table["data"]) == 2
+        for row in table["data"]:
+            prompt = json.loads(row[table["columns"].index("prompt")])
+            assert [block["type"] for block in prompt[0]["content"]] == ["image", "text"]
+            completion = json.loads(row[table["columns"].index("completion")])
+            assert completion[0]["role"] == "assistant"
+
     def test_train_vlm_log_multimodal_false(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
 
@@ -3166,6 +3583,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
             log_completions=True,
             log_multimodal=False,
@@ -3178,3 +3596,21 @@ class TestRLOOTrainerVLM(TrlTestCase):
         )
         trainer.train()
         assert len(trainer._logs["images"]) == 0
+
+    def test_train_vlm_text_only_conversational(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()

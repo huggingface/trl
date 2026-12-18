@@ -1057,6 +1057,47 @@ class TestRepeatRandomSampler(TrlTestCase):
         assert sampled[12:16] == sampled[16:20] == sampled[20:24]
         assert sampled[24:28] == sampled[28:32] == sampled[32:36]
 
+    def test_set_epoch_makes_the_order_depend_only_on_seed_and_epoch(self):
+        # The Trainer calls `set_epoch` before every epoch. A run resuming into epoch 3 builds a fresh sampler and is
+        # told the epoch directly, so it must produce the same order as a run that got there by iterating.
+        dataset = list(range(8))
+        kwargs = dict(mini_repeat_count=1, batch_size=2, repeat_count=1, seed=42)
+
+        resuming = RepeatSampler(dataset, **kwargs)
+        resuming.set_epoch(2)
+        resumed_order = list(resuming)
+
+        uninterrupted = RepeatSampler(dataset, **kwargs)
+        for epoch in range(3):
+            uninterrupted.set_epoch(epoch)
+            order = list(uninterrupted)
+        assert order == resumed_order
+
+    def test_set_epoch_keeps_the_order_a_run_without_resume_has(self):
+        # `set_epoch(0)` is a no-op for the first epoch, so an uninterrupted run samples exactly what it sampled before.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(0)
+        assert list(sampler) == list(RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42))
+
+    def test_set_epoch_never_rewinds(self):
+        # Accelerate's skip wrapper starts its own counter at 0 and calls set_epoch(0) on a sampler already told the
+        # epoch it resumes into; that late call must not send it back to the first epoch.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(2)
+        sampler.set_epoch(0)  # a late call from the skip wrapper
+        reference = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        reference.set_epoch(2)
+        assert list(sampler) == list(reference)
+
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_set_epoch_without_seed_is_a_no_op(self, shuffle):
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, shuffle=shuffle)
+        sampler.set_epoch(3)
+        assert sorted(set(sampler)) == list(range(8))
+
 
 class TestRepeatIterableDataset(TrlTestCase):
     @staticmethod
@@ -1203,7 +1244,7 @@ class TestPrintPromptCompletionsSample(TrlTestCase):
 
     @patch("sys.stdout", new_callable=StringIO)
     def test_no_advantages(self, mock_stdout):
-        # When `advantages` is None, the Advantage column is omitted (e.g. distillation, which has no advantages).
+        # When `advantages` is None, the Advantage column is omitted (e.g., distillation, which has no advantages).
         prompts = ["The sky is", "The sun is"]
         completions = [" blue.", " in the sky."]
         rewards = {"Correctness": [0.123, 0.456]}
@@ -1880,6 +1921,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -1948,10 +1990,10 @@ _FUSED_LM_HEAD_MODEL_IDS = [
 
 @require_torch_accelerator
 class TestAddFusedLMHead:
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_masked_labels(self, device):
-        """Positions labelled `-100` are zero and the others match an unmasked run."""
+        """Positions labeled `-100` are zero and the others match an unmasked run."""
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
         add_fused_lm_head(model, outputs=("log_probs", "entropy"))
         input_ids = torch.randint(0, model.config.vocab_size, (4, 16), device=device)
@@ -1966,7 +2008,7 @@ class TestAddFusedLMHead:
         assert (out["log_probs"][~mask] == 0).all()
         assert (out["entropy"][~mask] == 0).all()
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_support_ids_masked_labels(self, device):
         """With `support_ids`, valid positions are normalized over their support, and masked ones stay zero."""
@@ -2019,7 +2061,7 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out_shifted["entropy"][:, :-1], out["entropy"])
         assert (out_shifted["log_probs"][:, -1] == 0).all()
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_all_masked_labels_backward(self, device):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
@@ -2234,7 +2276,7 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out["aux_loss"], expected)
 
     def test_aux_loss_without_experts(self):
-        """Hybrid checkpoints without experts (e.g. granite-4.0-h-350m) return no router logits: the aux loss is 0."""
+        """Hybrid checkpoints without experts (e.g., granite-4.0-h-350m) return no router logits: the aux loss is 0."""
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", dtype=torch.float32, device_map=torch_device
         )
@@ -2467,6 +2509,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -2799,7 +2842,9 @@ class TestAddFusedLMHeadLoss:
         torch.testing.assert_close(out.aux_loss, ref_out.aux_loss, atol=1e-5, rtol=1e-5)
 
     @pytest.mark.parametrize("model_id", _FUSED_LM_HEAD_LOSS_MODEL_IDS)
-    def test_backward_matches_reference(self, model_id):
+    def test_backward_matches_reference(self, model_id, monkeypatch):
+        # The fla Hub kernel computes in TF32, too imprecise for the tolerance below (#9067)
+        monkeypatch.setenv("USE_HUB_KERNELS", "NO")
         ref_model, chunked_model, input_ids, labels, num_items = self._setup(model_id)
 
         ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
@@ -2819,7 +2864,7 @@ class TestAddFusedLMHeadLoss:
             ref_grad = ref_param.grad
             assert (chunked_grad is None) == (ref_grad is None), f"grad presence mismatch on model.{name}"
             if ref_grad is not None:
-                # Hub Mamba kernels amplify the rounding difference of the fused loss (#8726)
+                # Linear attention layers amplify the rounding difference of the fused loss (#8726)
                 atol = 1e-3 * ref_grad.abs().max().item()
                 torch.testing.assert_close(
                     chunked_grad, ref_grad, atol=atol, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
@@ -3211,6 +3256,7 @@ class TestComputeFlopsPerToken(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),

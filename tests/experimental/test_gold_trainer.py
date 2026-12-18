@@ -1102,7 +1102,7 @@ def test_encode_with_byte_offsets_drops_batch_padding(gemma4_tokenizer):
 
 def test_merge_probabilities_multiplies_split_tokens_observed():
     config = build_config(uld_token_merge_strategy="observed")
-    # Use simple 3-token vocabulary to validate merging behaviour
+    # Use simple 3-token vocabulary to validate merging behavior
     # probs[0] = marginal P(token | context) at position 0 for all vocab tokens
     # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
@@ -1124,7 +1124,7 @@ def test_merge_probabilities_multiplies_split_tokens_observed():
 
 def test_merge_probabilities_multiplies_split_tokens_bayesian():
     config = build_config(uld_token_merge_strategy="bayesian")
-    # Use simple 3-token vocabulary to validate merging behaviour
+    # Use simple 3-token vocabulary to validate merging behavior
     # probs[0] = P(token | context) at position 0 for all vocab tokens
     # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
@@ -2017,7 +2017,7 @@ def test_vlm_collator_original_text_is_untemplated(smolvlm_processor, vlm_exampl
     """`original_*_text` must be free of the student's chat-template markers.
 
     Cross-tokenizer ULD distillation re-renders the prompt through the teacher's chat template and concatenates the
-    stored completion. If the stored completion still carries the student's special tokens (e.g. ``<|im_end|>``, role
+    stored completion. If the stored completion still carries the student's special tokens (e.g., ``<|im_end|>``, role
     headers), the teacher tokenizer will tokenize them as regular text, producing spurious teacher tokens and incorrect
     teacher logits.
     """
@@ -2466,7 +2466,7 @@ def test_on_policy_vlm_without_vllm_collates_only_consumed_slice(tmp_path, vlm_d
     assert 1 <= len(completion_ids) <= 2
     assert "spatial_shapes" in consumed_slice
     assert consumed_slice["original_prompt_text"] == [vlm_dataset[1]["prompt"][0]["content"]]
-    # Special tokens (e.g. EOS) are kept so the text matches the supervised tokens that `byte_offsets`/ULD align on.
+    # Special tokens (e.g., EOS) are kept so the text matches the supervised tokens that `byte_offsets`/ULD align on.
     assert consumed_slice["original_completion_text"] == [
         trainer.processing_class.decode(completion_ids, skip_special_tokens=False)
     ]
@@ -3195,7 +3195,7 @@ class TestXTokenLoss(TrlTestCase):
         projection_path = Path(self.tmp_dir) / "empty.pt"
         torch.save({}, projection_path)
 
-        with pytest.raises(ValueError, match="Unrecognised projection matrix format"):
+        with pytest.raises(ValueError, match="Unrecognized projection matrix format"):
             _load_sparse_projection_matrix(
                 projection_path,
                 torch.device("cpu"),
@@ -3546,7 +3546,7 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
 @require_kernels
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
     if torch.version.hip:
@@ -3561,7 +3561,7 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
-    with pytest.raises(ValueError, match="Flash Attention"):
+    with pytest.raises(ValueError, match="FlashAttention"):
         GOLDTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3574,7 +3574,7 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
 @require_kernels
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_dataset):
     if torch.version.hip:
@@ -3589,7 +3589,7 @@ def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_datas
         teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
-    with pytest.raises(ValueError, match="Flash Attention"):
+    with pytest.raises(ValueError, match="FlashAttention"):
         GOLDTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",

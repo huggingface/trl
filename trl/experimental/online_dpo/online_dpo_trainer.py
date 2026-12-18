@@ -111,7 +111,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     """
     merged = weight
     for adapter in module.active_adapters:
-        if adapter in module.lora_variant:  # e.g. DoRA
+        if adapter in module.lora_variant:  # e.g., DoRA
             merged = module.lora_variant[adapter].merge_safe(module, adapter, merged)
         elif adapter in module.lora_A or adapter in module.lora_embedding_A:
             merged = merged + module.get_delta_weight(adapter)
@@ -346,7 +346,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
         if peft_config is not None or is_peft_model(model):
@@ -425,7 +425,7 @@ class OnlineDPOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -855,7 +855,7 @@ class OnlineDPOTrainer(_BaseTrainer):
             if is_peft_model(module) and module.prefix in name:
                 continue
             # When module to save, remove its prefix and discard the original module
-            # and the other adapters' copies (e.g. a "ref" adapter)
+            # and the other adapters' copies (e.g., a "ref" adapter)
             if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
                 continue
             name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
@@ -890,8 +890,10 @@ class OnlineDPOTrainer(_BaseTrainer):
         # Reset cache on vLLM
         if self.vllm_mode == "server" and self.accelerator.is_main_process:
             self.vllm_client.reset_prefix_cache()
+            self.vllm_client.reset_encoder_cache()
         elif self.vllm_mode == "colocate":
             self.llm.reset_prefix_cache()
+            self.llm.llm_engine.reset_encoder_cache()
 
     def _iter_named_params(self):
         # For DeepSpeed ZeRO-3 and FSDP, we need to gather all parameters before operations
@@ -935,7 +937,7 @@ class OnlineDPOTrainer(_BaseTrainer):
                         if self.model.prefix in name:
                             continue
                         # When module to save, remove its prefix and discard the original module
-                        # and the other adapters' copies (e.g. a "ref" adapter)
+                        # and the other adapters' copies (e.g., a "ref" adapter)
                         if "original_module" in name or (
                             "modules_to_save." in name and "modules_to_save.default." not in name
                         ):

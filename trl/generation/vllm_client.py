@@ -363,7 +363,7 @@ class VLLMClient:
 
     def get_world_size(self) -> int:
         """
-        Returns the number of workers of the vLLM server, i.e. `tensor_parallel_size * data_parallel_size`.
+        Returns the number of workers of the vLLM server, i.e., `tensor_parallel_size * data_parallel_size`.
         """
         return self._get(f"{self.base_url}/get_world_size")["world_size"]
 
@@ -815,7 +815,7 @@ class VLLMClient:
             init_info["packed"] = True
 
         # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
-        # without an index (e.g. `torch.device("cuda")`) means the current device, which is already the right one.
+        # without an index (e.g., `torch.device("cuda")`) means the current device, which is already the right one.
         device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if device.type != "cuda":
             raise NotImplementedError(
@@ -894,7 +894,7 @@ class VLLMClient:
         Args:
             metadata (`list[tuple[str, str, list[int]]]`):
                 One `(name, dtype, shape)` triplet per tensor, in the order they are streamed. Dtypes are vLLM style,
-                i.e. `"bfloat16"` rather than `"torch.bfloat16"`.
+                i.e., `"bfloat16"` rather than `"torch.bfloat16"`.
             named_params (`Iterator[tuple[str, torch.Tensor]]`):
                 Iterator yielding the `(name, tensor)` pairs described by `metadata`. Each tensor is sent in the dtype
                 `metadata` declares.
@@ -958,6 +958,14 @@ class VLLMClient:
             response = self.session.post(f"{self.base_url}/reset_prefix_cache")
             if response.status_code != 200:
                 raise Exception(f"Request failed: {response.status_code}, {response.text}")
+
+    def reset_encoder_cache(self):
+        """
+        Resets the encoder cache for the model.
+        """
+        response = self.session.post(f"{self.base_url}/reset_encoder_cache")
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
     def close_communicator(self):
         """

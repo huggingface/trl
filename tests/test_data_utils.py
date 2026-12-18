@@ -484,6 +484,7 @@ class TestApplyChatTemplate(TrlTestCase):
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -712,7 +713,7 @@ class TestApplyChatTemplate(TrlTestCase):
         assert result["prompt"] == expected
 
     def test_apply_chat_template_preference_round_trips_with_generation_prompt_insertion(self):
-        # Regression test: when the generation prompt inserts extra tokens (e.g. an opening `<think>` tag, as in
+        # Regression test: when the generation prompt inserts extra tokens (e.g., an opening `<think>` tag, as in
         # DeepSeek-R1-style templates), the prompt is reduced to the common prefix of the rendered prompt+chosen and
         # prompt+rejected strings. The completions must be sliced against the *final* prompt; slicing `chosen` before
         # the prompt shrinks again against `rejected` used to silently drop the leading `<think>` tag from `chosen`.

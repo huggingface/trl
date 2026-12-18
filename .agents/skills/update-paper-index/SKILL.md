@@ -33,4 +33,4 @@ Each entry contains:
 ## Placement
 
 - If the paper belongs to an existing method family, add it under that `##` section.
-- If it introduces a new trainer or family, add a new `##` section with a one-line pointer to the trainer, e.g. `Papers relating to the [`GRPOTrainer`].`
+- If it introduces a new trainer or family, add a new `##` section with a one-line pointer to the trainer, e.g., `Papers relating to the [`GRPOTrainer`].`
