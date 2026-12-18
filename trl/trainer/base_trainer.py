@@ -144,7 +144,7 @@ class _BaseTrainer(Trainer):
         if not isinstance(self.train_dataset, Dataset):
             dataset_source = "other"  # IterableDataset, torch Dataset, or no training dataset
         elif not self.train_dataset.cache_files:
-            dataset_source = "memory"  # e.g. `Dataset.from_dict`
+            dataset_source = "memory"  # e.g., `Dataset.from_dict`
         elif any("___" in part for part in Path(self.train_dataset.cache_files[0]["filename"]).parts):
             dataset_source = "hub"
         else:
