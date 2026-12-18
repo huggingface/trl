@@ -481,16 +481,16 @@ class _AsyncRolloutLoop:
                 await asyncio.sleep(sleep)
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
-        """Send metrics to the trainer, along with the counters and rates accumulated since the last successful push."""
+        """Send metrics to the trainer, along with the counters and rates accumulated since the last push."""
         payload = dict(values)
         payload.update(self._counters)
         payload.update({key: (num, den) for key, (num, den) in self._rates.items()})
+        self._counters.clear()
+        self._rates.clear()
         try:
             self._metrics_queue.put_nowait(payload)
         except queue.Full:
-            return
-        self._counters.clear()
-        self._rates.clear()
+            pass  # never block generation
 
     def _push_rollout_metrics(
         self, *, completion_ids: list[int], teacher_id: str, score_s: float, duration_s: float
