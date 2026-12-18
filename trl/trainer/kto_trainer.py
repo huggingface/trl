@@ -838,11 +838,15 @@ class KTOTrainer(_BaseTrainer):
                     # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
                     ref_config = replace(default_config, init_lora_weights=True)
                 model.add_adapter("ref", ref_config)
-                for name, param in model.named_parameters():
-                    if ".default." in name:
-                        ref_name = name.replace(".default.", ".ref.")
-                        ref_param = model.get_parameter(ref_name)
-                        ref_param.data.copy_(param.data)
+                params = dict(model.named_parameters())
+                for name, param in params.items():
+                    parts = name.split(".")
+                    if "default" in parts:
+                        idx = len(parts) - 1 - parts[::-1].index("default")
+                        parts[idx] = "ref"
+                        ref_name = ".".join(parts)
+                        if ref_name in params:
+                            params[ref_name].data.copy_(param.data)
 
         # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing before DeepSpeed 0.19.3. For more details, see
         # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703 and
