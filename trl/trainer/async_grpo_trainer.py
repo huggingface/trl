@@ -1236,13 +1236,17 @@ class AsyncRolloutLoop:
                 f"temperature={self.config.temperature}, top_p={self.config.top_p}, top_k={self.config.top_k}, min_p={self.config.min_p}"
             )
             await self.setup()
+            tasks = [
+                asyncio.create_task(self._generate_loop(stop_event=stop_event)),
+                asyncio.create_task(self._score_loop(stop_event=stop_event)),
+                asyncio.create_task(self._control_loop(stop_event=stop_event)),
+            ]
             try:
-                await asyncio.gather(
-                    asyncio.create_task(self._generate_loop(stop_event=stop_event)),
-                    asyncio.create_task(self._score_loop(stop_event=stop_event)),
-                    asyncio.create_task(self._control_loop(stop_event=stop_event)),
-                )
+                await asyncio.gather(*tasks)
             finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await self.close()
 
     def _fits_token_allowance(self) -> bool:
