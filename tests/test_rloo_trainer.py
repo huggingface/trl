@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 from unittest.mock import patch
 
@@ -3411,6 +3412,8 @@ class TestRLOOTrainerVLM(TrlTestCase):
 
     @require_wandb
     def test_train_vlm_log_completions_wandb(self, monkeypatch):
+        import wandb
+
         # Regression test for #8983: logging image prompts to a wandb table must not crash
         monkeypatch.setenv("WANDB_MODE", "offline")
         monkeypatch.setenv("WANDB_DIR", self.tmp_dir)
@@ -3433,6 +3436,16 @@ class TestRLOOTrainerVLM(TrlTestCase):
             train_dataset=dataset,
         )
         trainer.train()
+
+        # The conversations are logged as JSON, with the images stripped
+        with open(os.path.join(wandb.run.dir, wandb.run.summary.completions["path"]), encoding="utf-8") as f:
+            table = json.load(f)
+        assert len(table["data"]) == 2
+        for row in table["data"]:
+            prompt = json.loads(row[table["columns"].index("prompt")])
+            assert [block["type"] for block in prompt[0]["content"]] == ["image", "text"]
+            completion = json.loads(row[table["columns"].index("completion")])
+            assert completion[0]["role"] == "assistant"
 
     def test_train_vlm_log_multimodal_false(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
