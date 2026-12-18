@@ -1317,6 +1317,43 @@ class TestGRPOTrainer(TrlTestCase):
         # The resumed run regenerates the interrupted block first, then matches the uninterrupted run
         assert generations[1:] == uninterrupted[1:]
 
+    def test_resume_from_checkpoint_in_a_later_epoch_trains_the_same_prompts(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        prompts_seen = []
+
+        def recording_reward(prompts, completions, trainer_state, **kwargs):
+            prompts_seen.append((trainer_state.global_step, prompts[0][0]["content"]))
+            return str_length_reward(completions)
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            num_train_epochs=2,
+            save_steps=20,  # 17 prompts in batches of 3 make 17 steps per epoch, so step 20 is in epoch 2
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        uninterrupted = prompts_seen.copy()
+        prompts_seen.clear()
+
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-20"))
+        # The resumed run skips the prompts already trained on and continues with the rest of the epoch
+        assert prompts_seen == uninterrupted[20:]
+
     @require_peft
     def test_peft_init_is_seeded(self):
         # Two trainers with the same seed start from the same adapter weights
