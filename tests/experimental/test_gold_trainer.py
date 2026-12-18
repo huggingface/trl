@@ -34,6 +34,7 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoProcessor,
     AutoTokenizer,
+    ByT5Tokenizer,
     GenerationConfig,
     LlamaConfig,
     PreTrainedTokenizerFast,
@@ -154,9 +155,9 @@ def _check_uld_on_batch(batch, student_tokenizer, teacher_tokenizer, assistant_t
 @pytest.mark.parametrize(
     "student, examples",
     [
-        ("llama_tokenizer", "openr1_examples"),
-        ("llama_tokenizer", "countdown_examples"),
-        ("smollm_tokenizer", "openr1_examples"),
+        pytest.param("llama_tokenizer", "openr1_examples", id="llama3.2-openr1"),
+        pytest.param("llama_tokenizer", "countdown_examples", id="llama3.2-countdown"),
+        pytest.param("smollm_tokenizer", "openr1_examples", id="smollm3-openr1"),
     ],
 )
 def test_chatml_collator_preserves_completion(request, qwen_tokenizer, student, examples):
@@ -279,12 +280,6 @@ class RecordingVLLMGeneration:
         return None, [self.completion_ids] * len(prompts), None, None, None
 
 
-def _gold_vllm_trainer(monkeypatch, tmp_path, **config_kwargs):
-    monkeypatch.setattr(gold_trainer_module, "is_vllm_available", lambda: True)
-    monkeypatch.setattr(gold_trainer_module, "VLLMGeneration", RecordingVLLMGeneration)
-    return _gold_trainer(tmp_path, use_vllm=True, **config_kwargs)
-
-
 def test_process_completions_to_buffer_left_pads_prompt_ids(tmp_path):
     trainer = _gold_trainer(tmp_path)
     trainer._buffered_inputs = [None]
@@ -307,87 +302,55 @@ def test_process_completions_to_buffer_left_pads_prompt_ids(tmp_path):
     assert buffered_inputs["labels"].tolist() == [[-100, -100, 31], [-100, -100, 41]]
 
 
-def test_generate_on_policy_for_slices_uses_prompt_attention_mask_for_vllm_prompts(monkeypatch, tmp_path):
-    # The prompt contains the pad token as a real token: the attention mask, not the token id, says what to keep
-    trainer = _gold_vllm_trainer(monkeypatch, tmp_path, max_length=None, max_completion_length=1)
-    trainer._buffered_inputs = [None]
-    trainer._buffered_text_logs = [None]
-    tokenizer = trainer.processing_class
-    pad = tokenizer.pad_token_id
-    a, b = tokenizer.convert_tokens_to_ids(["A", "B"])
-    completion_ids = trainer.vllm_generation.completion_ids
+@pytest.mark.parametrize(
+    "max_length, expected_prompt",
+    [
+        pytest.param(None, "A<|endoftext|>B", id="pad-inside-prompt"),
+        pytest.param(3, "<|endoftext|>B", id="truncate-left"),
+    ],
+)
+def test_vllm_on_policy_prompt(monkeypatch, tmp_path, qwen_tokenizer, max_length, expected_prompt):
+    """The student trains on the same unpadded, budgeted prompts that vLLM received."""
+    monkeypatch.setattr(gold_trainer_module, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(gold_trainer_module, "VLLMGeneration", RecordingVLLMGeneration)
+    # The shorter row needs left padding. The pad token inside the longer prompt is real content.
+    prompts = qwen_tokenizer(["A<|endoftext|>B", "<|im_start|>B"], add_special_tokens=False)["input_ids"]
+    dataset = Dataset.from_dict({"input_ids": prompts, "completion_mask": [[0] * len(ids) for ids in prompts]})
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN2,
+        teacher_model=_TINY_QWEN2,
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            report_to="none",
+            max_length=max_length,
+            max_completion_length=1,
+            max_steps=1,
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=1,
+            num_generations=1,
+            lmbda=1.0,
+            use_vllm=True,
+            save_strategy="no",
+        ),
+        train_dataset=dataset,
+        processing_class=qwen_tokenizer,
+    )
+    student_inputs = []
+    trainer.model.register_forward_pre_hook(
+        lambda module, args, kwargs: student_inputs.append(kwargs), with_kwargs=True
+    )
 
-    slices = [
-        {
-            "prompts": torch.tensor([[pad, pad, a, pad, b]]),
-            "prompt_attention_mask": torch.tensor([[0, 0, 1, 1, 1]]),
-        }
-    ]
+    trainer.train()
 
-    trainer._generate_on_policy_for_slices(slices, [0])
-
-    assert trainer.vllm_generation.prompts == [[a, pad, b]]
+    expected_texts = [expected_prompt, "<|im_start|>B"]
+    assert sorted(trainer._textual_logs["prompt"]) == sorted(expected_texts)
+    expected = qwen_tokenizer(expected_texts, add_special_tokens=False)["input_ids"]
+    assert sorted(trainer.vllm_generation.prompts) == sorted(expected)
     assert trainer.vllm_generation.sync_calls == 1
-    buffered_inputs = trainer._buffered_inputs[0]
-    assert buffered_inputs["input_ids"].tolist() == [[a, pad, b, *completion_ids]]
-
-
-def test_generate_on_policy_for_slices_reconstructs_prompt_with_special_tokens(monkeypatch, tmp_path):
-    trainer = _gold_vllm_trainer(monkeypatch, tmp_path, max_length=None, max_completion_length=1)
-    trainer._buffered_inputs = [None]
-    trainer._buffered_text_logs = [None]
-    tokenizer = trainer.processing_class
-    pad = tokenizer.pad_token_id
-    a, special, b = tokenizer.convert_tokens_to_ids(["A", "<|im_start|>", "B"])
-    completion_ids = trainer.vllm_generation.completion_ids
-
-    slices = [
-        {
-            "slice": "original",
-            "prompts": torch.tensor([[pad, pad, a, special, b]]),
-            "prompt_attention_mask": torch.tensor([[0, 0, 1, 1, 1]]),
-        }
-    ]
-
-    trainer._generate_on_policy_for_slices(slices, [0])
-
-    buffered_inputs = trainer._buffered_inputs[0]
-    assert trainer.vllm_generation.prompts == [[a, special, b]]
-    assert trainer.vllm_generation.sync_calls == 1
-    assert buffered_inputs["input_ids"].tolist() == [[a, special, b, *completion_ids]]
-    assert buffered_inputs["attention_mask"].tolist() == [[1, 1, 1, 1]]
-    assert buffered_inputs["labels"].tolist() == [[-100, -100, -100, *completion_ids]]
-    assert trainer._buffered_text_logs[0] == (["A<|im_start|>B"], ["C"])
-
-
-def test_on_policy_truncates_prompt_keeping_its_end(monkeypatch, tmp_path):
-    """When the prompt overflows max_length - max_completion_length it is truncated before the student sees it."""
-    trainer = _gold_vllm_trainer(monkeypatch, tmp_path, max_length=3, max_completion_length=1)
-    trainer._buffered_inputs = [None]
-    trainer._buffered_text_logs = [None]
-    tokenizer = trainer.processing_class
-    pad = tokenizer.pad_token_id
-    a, special, b = tokenizer.convert_tokens_to_ids(["A", "<|im_start|>", "B"])
-    completion_ids = trainer.vllm_generation.completion_ids
-
-    slices = [
-        {
-            "prompts": torch.tensor([[pad, pad, a, special, b]]),
-            "prompt_attention_mask": torch.tensor([[0, 0, 1, 1, 1]]),
-        }
-    ]
-
-    trainer._generate_on_policy_for_slices(slices, [0])
-
-    # prompt_max_length = max_length - max_new_tokens = 3 - 1 = 2; budgeted BEFORE generation, keeping the
-    # END of the prompt (the generation marker), so [A, <|im_start|>, B] -> [<|im_start|>, B] and the student
-    # generates from it.
-    assert trainer.vllm_generation.prompts == [[special, b]]
-
-    buffered_inputs = trainer._buffered_inputs[0]
-    assert buffered_inputs["input_ids"].tolist() == [[special, b, *completion_ids]]
-    assert buffered_inputs["prompts"].tolist() == [[special, b]]
-    assert buffered_inputs["prompt_attention_mask"].tolist() == [[1, 1]]
+    inputs = student_inputs[0]
+    for row, prompt in enumerate(trainer.vllm_generation.prompts):
+        ids = inputs["input_ids"][row, inputs["attention_mask"][row].bool()]
+        assert ids.tolist() == prompt + trainer.vllm_generation.completion_ids
 
 
 def test_non_vllm_on_policy_budgets_prompt_before_generation(tmp_path):
@@ -677,124 +640,48 @@ def test_prepare_dataset_messages_uses_last_assistant_turn(tmp_path, qwen_tokeni
     assert "Two." in decoded_completion
 
 
-def test_prepare_dataset_keeps_seam_token(tmp_path, qwen_tokenizer):
+@pytest.mark.parametrize(
+    "model_id, use_extended_uld",
+    [
+        pytest.param(_TINY_QWEN2, True, id="qwen2.5"),
+        pytest.param(
+            "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            False,
+            id="gemma4",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.5.0"),
+                reason="Gemma4 requires transformers>=5.5.0",
+            ),
+        ),
+    ],
+)
+def test_prepare_dataset_keeps_seam_token(tmp_path, model_id, use_extended_uld):
+    """The space at the end of the prompt can share a token with the first word of the completion."""
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
     dataset = Dataset.from_dict({"prompt": ["Question: "], "completion": ["Answer."]})
     row = _prepared_row(
-        tmp_path, _TINY_QWEN2, qwen_tokenizer, dataset, max_length=64, max_completion_length=16, use_extended_uld=True
-    )
-
-    completion_ids = [
-        token_id for token_id, mask in zip(row["input_ids"], row["completion_mask"], strict=True) if mask == 1
-    ]
-    assert qwen_tokenizer.decode(completion_ids[:-1]).lstrip() == "Answer."
-    assert completion_ids.count(qwen_tokenizer.eos_token_id) == 1
-
-    teacher_input_ids, teacher_labels, _, _ = build_teacher_inputs(
-        qwen_tokenizer, qwen_tokenizer(["Question: "])["input_ids"], ["Answer."]
-    )
-    teacher_completion_ids = teacher_input_ids[0][teacher_labels[0] != -100].tolist()
-    assert teacher_completion_ids.count(qwen_tokenizer.eos_token_id) == 1
-
-
-@pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.5.0"),
-    reason="Gemma4 models were introduced in transformers-5.5.0",
-)
-def test_prepare_dataset_positional_uld_supports_sentencepiece(tmp_path, gemma4_tokenizer, qwen_tokenizer):
-    dataset = Dataset.from_dict({"text": ["Question: Answer."], "prompt": ["Question: "], "completion": ["Answer."]})
-    row = _prepared_row(
         tmp_path,
-        "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-        gemma4_tokenizer,
+        model_id,
+        tokenizer,
         dataset,
         max_length=64,
         max_completion_length=16,
-        use_extended_uld=False,
+        use_extended_uld=use_extended_uld,
     )
 
-    completion_ids = [
-        token_id for token_id, mask in zip(row["input_ids"], row["completion_mask"], strict=True) if mask == 1
-    ]
-    assert completion_ids[-1] == gemma4_tokenizer.eos_token_id
-    assert gemma4_tokenizer.decode(completion_ids[:-1]).lstrip() == "Answer."
-
-    teacher_input_ids, teacher_labels, _, _ = build_teacher_inputs(
-        qwen_tokenizer, qwen_tokenizer(["Question: "])["input_ids"], ["Answer."]
-    )
-    teacher_completion_ids = teacher_input_ids[0][teacher_labels[0] != -100].tolist()
-    assert qwen_tokenizer.decode(teacher_completion_ids) == "Answer." + qwen_tokenizer.eos_token
+    completion_ids = [t for t, mask in zip(row["input_ids"], row["completion_mask"], strict=True) if mask]
+    assert tokenizer.decode(completion_ids[:-1]).lstrip() == "Answer."
+    assert completion_ids[-1] == tokenizer.eos_token_id
 
 
-def test_build_teacher_inputs_supports_sentencepiece(gemma4_tokenizer):
-    input_ids, labels, _, _ = build_teacher_inputs(
-        gemma4_tokenizer, gemma4_tokenizer(["Question: "])["input_ids"], ["Answer."]
-    )
+def test_positional_uld_with_slow_teacher_tokenizer():
+    """Positional ULD can use ByT5, which has no fast tokenizer or offset mapping."""
+    tokenizer = ByT5Tokenizer()
+    prompts = tokenizer(["Question: "])["input_ids"]
+    input_ids, labels, _, spans = build_teacher_inputs(tokenizer, prompts, ["Answer."], use_extended_uld=False)
 
-    completion_ids = input_ids[0][labels[0] != -100].tolist()
-    assert completion_ids.count(gemma4_tokenizer.eos_token_id) == 1
-    assert gemma4_tokenizer.decode(completion_ids) == "Answer." + gemma4_tokenizer.eos_token
-
-
-class _NoBackendTokenizer:
-    """Wraps a tokenizer but hides `backend_tokenizer`, standing in for a slow tokenizer with no fast backend."""
-
-    def __init__(self, tokenizer):
-        self._tokenizer = tokenizer
-
-    def __getattr__(self, name):
-        if name == "backend_tokenizer":
-            raise AttributeError(name)
-        return getattr(self._tokenizer, name)
-
-    def __call__(self, *args, **kwargs):
-        return self._tokenizer(*args, **kwargs)
-
-
-def test_build_teacher_inputs_works_without_backend_tokenizer(gemma4_tokenizer):
-    slow_tokenizer = _NoBackendTokenizer(gemma4_tokenizer)
-
-    input_ids, labels, _, _ = build_teacher_inputs(
-        slow_tokenizer, slow_tokenizer(["Question: "])["input_ids"], ["Answer."]
-    )
-
-    completion_ids = input_ids[0][labels[0] != -100].tolist()
-    assert gemma4_tokenizer.decode(completion_ids) == "Answer." + gemma4_tokenizer.eos_token
-
-
-@pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.5.0"),
-    reason="Gemma4 models were introduced in transformers-5.5.0",
-)
-def test_prepare_dataset_positional_uld_works_without_backend_tokenizer(tmp_path, gemma4_tokenizer):
-    dataset = Dataset.from_dict({"prompt": ["Question: "], "completion": ["Answer."]})
-    trainer = GOLDTrainer(
-        model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-        teacher_model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-        args=GOLDConfig(
-            output_dir=str(tmp_path),
-            report_to="none",
-            max_length=64,
-            max_completion_length=16,
-            use_extended_uld=False,
-        ),
-        train_dataset=dataset,
-        processing_class=gemma4_tokenizer,
-    )
-
-    # The trainer only accepts real tokenizer classes, so the wrapper goes straight to the dataset preparation
-    row = trainer._prepare_dataset(
-        dataset,
-        _NoBackendTokenizer(gemma4_tokenizer),
-        trainer.args,
-        packing=False,
-        formatting_func=None,
-        dataset_name="train",
-    )[0]
-
-    completion_ids = [
-        token_id for token_id, mask in zip(row["input_ids"], row["completion_mask"], strict=True) if mask == 1
-    ]
-    assert gemma4_tokenizer.decode(completion_ids[:-1]).lstrip() == "Answer."
+    assert spans is None
+    assert tokenizer.decode(input_ids[0][labels[0] != -100]) == "Answer." + tokenizer.eos_token
 
 
 def _paired_texts(loss, student_tokenizer, teacher_tokenizer, student_ids):
@@ -820,17 +707,19 @@ def _paired_texts(loss, student_tokenizer, teacher_tokenizer, student_ids):
 @pytest.mark.parametrize(
     "text", ["hello \u4f60\u597d \U0001f60a \U00013000", "  leading spaces\n\nand\ttabs", "na\u00efve caf\u00e9"]
 )
-@pytest.mark.parametrize("student", ["llama_tokenizer", "gemma4_tokenizer"])
+@pytest.mark.parametrize(
+    "student", [pytest.param("llama_tokenizer", id="llama3.2"), pytest.param("gemma4_tokenizer", id="gemma4")]
+)
 def test_alignment_pairs_every_token_of_clean_text(request, qwen_tokenizer, student, text):
-    llama_tokenizer = request.getfixturevalue(student)
-    loss = ULDLoss(build_config(), student_tokenizer=llama_tokenizer, teacher_tokenizer=qwen_tokenizer)
-    student_ids = llama_tokenizer(text, add_special_tokens=False)["input_ids"] + [llama_tokenizer.eos_token_id]
+    student_tokenizer = request.getfixturevalue(student)
+    loss = ULDLoss(build_config(), student_tokenizer=student_tokenizer, teacher_tokenizer=qwen_tokenizer)
+    student_ids = student_tokenizer(text, add_special_tokens=False)["input_ids"] + [student_tokenizer.eos_token_id]
 
-    paired = _paired_texts(loss, llama_tokenizer, qwen_tokenizer, student_ids)
+    paired = _paired_texts(loss, student_tokenizer, qwen_tokenizer, student_ids)
 
-    assert "".join(student_text for student_text, _ in paired) == text + llama_tokenizer.eos_token
+    assert "".join(student_text for student_text, _ in paired) == text + student_tokenizer.eos_token
     # The two end-of-turn tokens pair with each other, not with text.
-    assert paired[-1] == (llama_tokenizer.eos_token, qwen_tokenizer.eos_token)
+    assert paired[-1] == (student_tokenizer.eos_token, qwen_tokenizer.eos_token)
 
 
 @pytest.mark.parametrize(
@@ -1048,47 +937,21 @@ def test_build_teacher_inputs_drops_batch_padding(gemma4_tokenizer):
         assert len(spans[row]) == len(expected)
 
 
-def test_merge_probabilities_multiplies_split_tokens_observed():
-    config = build_config(uld_token_merge_strategy="observed")
-    # Use simple 3-token vocabulary to validate merging behavior
-    # probs[0] = marginal P(token | context) at position 0 for all vocab tokens
-    # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
+@pytest.mark.parametrize(
+    "strategy, expected",
+    [
+        pytest.param("observed", [0.30, 0.15, 0.05], id="observed"),
+        pytest.param("bayesian", [0.12, 0.30, 0.18], id="bayesian"),
+    ],
+)
+def test_merge_probabilities_multiplies_split_tokens(strategy, expected):
+    loss = ULDLoss(build_config(uld_token_merge_strategy=strategy), student_tokenizer=None, teacher_tokenizer=None)
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
-    loss = ULDLoss(config, student_tokenizer=None, teacher_tokenizer=None)
 
-    # token_ids[1] = 1 means the actual token at position 1 is token ID 1
-    # So we should extract P(token_id=1 | ...) = probs[1, 1] = 0.5
-    token_ids = [0, 1]  # Actual generated tokens
+    # Observed scales the first distribution by P(second token), Bayesian the last by P(first token).
+    merged = loss._merge_probabilities_with_alignment_groups(probs, [[0, 1]], token_ids=[0, 1])
 
-    merged = loss._merge_probabilities_with_alignment_groups(probs, [[0, 1]], token_ids=token_ids)
-
-    # Expected: first position's marginal distribution × scalar conditional prob of actual token at later position
-    # P_merged(y) = probs[0](y) × probs[1, token_ids[1]] = probs[0] × probs[1, 1]
-    expected = probs[0] * probs[1, 1]  # probs[1, 1] = 0.5
-    # Expected unnormalized: [0.6 * 0.5, 0.3 * 0.5, 0.1 * 0.5] = [0.30, 0.15, 0.05]
-
-    torch.testing.assert_close(merged[0], expected)
-
-
-def test_merge_probabilities_multiplies_split_tokens_bayesian():
-    config = build_config(uld_token_merge_strategy="bayesian")
-    # Use simple 3-token vocabulary to validate merging behavior
-    # probs[0] = P(token | context) at position 0 for all vocab tokens
-    # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
-    probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
-    loss = ULDLoss(config, student_tokenizer=None, teacher_tokenizer=None)
-
-    # token_ids[0] = 0 means the actual token at position 0 is token ID 0
-    token_ids = [0, 1]  # Actual generated tokens
-
-    merged = loss._merge_probabilities_with_alignment_groups(probs, [[0, 1]], token_ids=token_ids)
-
-    # Expected: last position's full distribution × scalar prob of actual token at earlier position
-    # P_merged(y) = probs[1](y) × probs[0, token_ids[0]] = probs[1] × probs[0, 0]
-    expected = probs[1] * probs[0, 0]  # probs[0, 0] = 0.6
-    # Expected unnormalized: [0.2 * 0.6, 0.5 * 0.6, 0.3 * 0.6] = [0.12, 0.30, 0.18]
-
-    torch.testing.assert_close(merged[0], expected)
+    torch.testing.assert_close(merged, torch.tensor([expected]))
 
 
 def test_compute_distillation_loss_bayesian_shifts_answer_logits():
@@ -1480,7 +1343,9 @@ def _uld_loss_on_text(loss_fn, student_tokenizer, teacher_tokenizer, prompt, com
     )
 
 
-@pytest.mark.parametrize("student", ["llama_tokenizer", "smollm_tokenizer"])
+@pytest.mark.parametrize(
+    "student", [pytest.param("llama_tokenizer", id="llama3.2"), pytest.param("smollm_tokenizer", id="smollm3")]
+)
 def test_uldloss_handles_cross_tokenizer_sequence(request, qwen_tokenizer, student):
     student_tokenizer = request.getfixturevalue(student)
     config = build_config(uld_use_hybrid_loss=True, uld_hybrid_matched_weight=0.6, uld_hybrid_unmatched_weight=0.4)
@@ -1523,44 +1388,55 @@ def test_uldloss_hybrid_config_beta_zero(llama_tokenizer, qwen_tokenizer):
     torch.testing.assert_close(loss, loss_fn.last_unmatched_loss, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.xfail(
+    condition=Version("5.20.1") <= Version(transformers.__version__) < Version("5.21.0"),
+    reason="SmolVLM forward with images is broken in transformers>=5.20.1,<5.21 (see #7790)",
+    strict=True,
+)
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version("4.57.0"),
     reason="Qwen3-VL series were introduced in transformers-4.57.0",
 )
-def test_build_teacher_vlm_inputs_feeds_images_and_completion(tmp_path, vlm_dataset, vlm_examples):
-    """Cross-architecture VLM ULD must render the teacher prompt through the teacher processor (so it actually sees
-    the image via pixel_values), followed by the teacher's own tokenization of the completion and its EOS."""
+def test_vlm_uld_teacher_receives_images_and_completion(tmp_path, vlm_dataset, vlm_examples):
+    """The teacher sees the image and the full answer in its own tokenization, followed by its EOS."""
     with pytest.warns(UserWarning, match="Cross-architecture VLM distillation"):
         trainer = GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=_TINY_QWEN3_VL,
-            args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=True, use_extended_uld=True),
+            args=GOLDConfig(
+                output_dir=str(tmp_path),
+                report_to="none",
+                max_length=_VLM_SMOKE_MAX_LENGTH,
+                use_uld_loss=True,
+                use_extended_uld=True,
+            ),
             train_dataset=vlm_dataset,
         )
 
-    images, prompts = trainer._extract_images_and_prompts(vlm_examples)
-    completion_texts = _get_assistant_texts(vlm_examples)
-
-    teacher_input_ids, teacher_labels, teacher_attention_mask, _, teacher_forward_kwargs = (
-        trainer._build_teacher_vlm_inputs(completion_texts, images, prompts)
+    teacher_inputs = []
+    trainer.teacher_model.register_forward_pre_hook(
+        lambda module, args, kwargs: teacher_inputs.append(kwargs), with_kwargs=True
     )
+    # Keep both the image and text batches small enough for a full student and teacher forward.
+    for example in vlm_examples:
+        example["image"] = example["image"].resize((64, 64))
+    expected_texts = _get_assistant_texts(vlm_examples)
+    trainer.model.eval()
+    trainer.prediction_step(trainer.model, vlm_examples, prediction_loss_only=True)
 
-    assert teacher_input_ids.shape == teacher_labels.shape == teacher_attention_mask.shape
-    # The teacher actually receives the image, not just text.
-    assert "pixel_values" in teacher_forward_kwargs
-    for key in trainer._SEQUENCE_KEYS:
-        if key in teacher_forward_kwargs:
-            assert teacher_forward_kwargs[key].shape == teacher_input_ids.shape
-            assert (teacher_forward_kwargs[key].cpu()[teacher_labels != -100] == 0).all()
-            assert (teacher_forward_kwargs[key].cpu()[~teacher_attention_mask] == 0).all()
-
-    teacher_tokenizer = trainer._teacher_processor.tokenizer
-    for row, completion_text in enumerate(completion_texts):
-        completion_positions = teacher_labels[row] != -100
-        # The prompt (image placeholders + text) is masked; the completion is supervised.
-        assert not completion_positions[0]
-        expected_ids = teacher_tokenizer(completion_text, add_special_tokens=False)["input_ids"]
-        assert teacher_input_ids[row][completion_positions].tolist() == expected_ids + [teacher_tokenizer.eos_token_id]
+    inputs = teacher_inputs[0]
+    assert "pixel_values" in inputs
+    tokenizer = trainer.teacher_tokenizer
+    for row, text in enumerate(expected_texts):
+        mask = inputs["attention_mask"][row].bool()
+        expected = tokenizer(text, add_special_tokens=False)["input_ids"] + [tokenizer.eos_token_id]
+        # The student template can attach a leading space to the first word of the answer.
+        assert tokenizer.decode(inputs["input_ids"][row, mask]).endswith(text + tokenizer.eos_token)
+        for key in ("token_type_ids", "mm_token_type_ids"):
+            if key in inputs:
+                assert inputs[key].shape == inputs["input_ids"].shape
+                assert (inputs[key][row, mask][-len(expected) :] == 0).all()
+                assert (inputs[key][row, ~mask] == 0).all()
 
 
 def test_gold_trainer_init_rejects_llm_with_vision_dataset(tmp_path, vlm_dataset):
@@ -1587,7 +1463,11 @@ def _get_assistant_texts(examples):
 
 
 @pytest.mark.parametrize(
-    "student, teacher", [("smolvlm_processor", "qwen3_vl_processor"), ("qwen3_vl_processor", "smolvlm_processor")]
+    "student, teacher",
+    [
+        pytest.param("smolvlm_processor", "qwen3_vl_processor", id="smolvlm-qwen3-vl"),
+        pytest.param("qwen3_vl_processor", "smolvlm_processor", id="qwen3-vl-smolvlm"),
+    ],
 )
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version("4.57.0"),
@@ -2897,10 +2777,10 @@ class TestXTokenLoss(TrlTestCase):
         torch.testing.assert_close(accumulated, full)
         torch.testing.assert_close(accumulated_grad, full_grad)
 
-    @require_torch_accelerator
     @pytest.mark.parametrize("loss_type", ["p_kl", "h_kl"])
     @pytest.mark.parametrize("dynamic_scaling", [False, True])
     @pytest.mark.parametrize("use_autocast", [False, True])
+    @require_torch_accelerator
     def test_multitoken_loss_and_gradients_match_dense_loss(self, loss_type, dynamic_scaling, use_autocast):
         projection_path = Path(self.tmp_dir) / "projection.pt"
         projection = torch.tensor([[0.9, 0.1, 0, 0, 0], [0, 0.8, 0.2, 0, 0], [0, 0, 0.5, 0.5, 0], [0, 0, 0, 0.4, 0.6]])
