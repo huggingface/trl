@@ -8,23 +8,24 @@ of the 4 agents' grades, and every agent's whole session is a training sample. T
 
 ## Files
 
-| file | what it is |
-|---|---|
-| `async_grpo_swarm.py` | training script: tasks, team factory, the rollout loop (one process per team) and the trainer |
-| `config.yaml` | the run: team, rollouts, training (2 nodes, 6 trainer GPUs + 10 vLLM engines) |
-| `team/` | Legion's team (`team.yaml`) and the agents' instructions (`team.md`) |
-| `legion_world.py` | OpenEnv sandbox world with Legion's tools and per-team board |
-| `token_turns.py` | the agents' runtime: calls vLLM's `/v1/completions` with token ids and append-only prompts, each agent pinned to one data-parallel engine |
-| `math_image/`, `*_compose.yaml` | the sandbox image (Python with numpy, scipy, sympy) and the compose files that mount the boards |
-| `docker-daemon.json` | Docker runtime without session keyrings (the kernel's 200 keys per user run out at ~500 sandboxes) |
+| file                                  | what it is                                                                                                                                |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `async_grpo_swarm.py`                 | training script: tasks, the team factory (one process per team), the rollout loop and the trainer                                         |
+| `config.yaml`                         | the run: team, rollouts, training (2 nodes, 6 trainer GPUs + 10 vLLM engines)                                                             |
+| `team/`                               | Legion's team (`team.yaml`) and the agents' instructions (`team.md`)                                                                      |
+| `legion_world.py`                     | OpenEnv sandbox world with Legion's tools and per-team board                                                                              |
+| `token_turns.py`                      | the agents' runtime: calls vLLM's `/v1/completions` with token ids and append-only prompts, each agent pinned to one data-parallel engine |
+| `math_image/`, `sandbox_compose.yaml` | the sandbox image (Python with numpy, scipy, sympy) and the compose file that runs it and mounts the boards                               |
+| `docker-daemon.json`                  | Docker runtime without session keyrings (the kernel's 200 keys per user run out at ~500 sandboxes)                                        |
 
 ## Setup
 
-Python 3.12, vLLM 0.35, and these pins (the versions the recipe was run with):
+Python 3.12, vLLM 0.35, and these pins (the versions the recipe was run with). OpenEnv's `openenv.harbor.swarm` is
+openenv/OpenEnv#1829, not yet merged:
 
 ```sh
 pip install -e ".[vllm]" trackio kernels
-pip install "openenv @ git+https://github.com/openenv/OpenEnv.git@a265f60c1c6c509e49f3b08bdb48eca71ed513e3" \
+pip install "openenv @ git+https://github.com/openenv/OpenEnv.git@refs/pull/1829/head" \
     "legion @ git+https://github.com/huggingface/legion.git@c842fc6cc908abd0b9aeb83d5e7528a89a4fcf39" \
     harbor==0.25.0
 ```
@@ -68,8 +69,8 @@ and `roles.agent.params.engines=4`, and lower `max_concurrent_rollouts`.
 ## Throughput notes
 
 - One Python process running every team tops out at ~17-18 model calls/s (prompt rendering, trace building, Docker
-  CLI calls), whatever the number of teams, so the rollout loop runs each team in its own process
-  (`ProcessTeamSession`), up to `max_concurrent_rollouts` processes.
+  CLI calls), whatever the number of teams, so the team factory runs each team in its own process
+  (`ProcessTeamSessionFactory`), up to `max_concurrent_rollouts` processes.
 - The next limit is the trainer node's CPU (sandboxes and their sidecars). 176 teams on one 88-core node made every
   episode ~2x slower than 128.
 - A step at GA 32 on 6 GPUs trains ~400 agent sessions (~13 problems of 8 teams).

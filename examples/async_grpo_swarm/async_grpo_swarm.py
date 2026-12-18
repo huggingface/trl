@@ -19,6 +19,8 @@ board. See README.md for the setup. From this directory, start a vLLM server wit
 accelerate launch --config_file ../../trl/accelerate_configs/fsdp2.yaml async_grpo_swarm.py --config config.yaml
 """
 
+import asyncio
+import gc
 import json
 import multiprocessing
 import os
@@ -72,53 +74,72 @@ class TeamScriptArguments:
     )
 
 
-class ProcessTeamSession(TeamSession):
-    """A team episode run in one of the rollout loop's team processes, so teams don't share one process's Python."""
+POLICY = None
 
-    processes = None
 
-    def wait_for_completion(self, timeout_s=None):
-        code, self.result = self.processes.submit(run_team, self).result()
-        return code
+def set_policy(policy):
+    global POLICY
+    POLICY = policy
 
 
 def run_team(session):
-    return TeamSession.wait_for_completion(session), session.result
+    f = session._f
+    result = asyncio.run(
+        token_turns.run_team(
+            session._task_dir,
+            policy=POLICY,
+            team=f.team,
+            overrides=f.overrides,
+            sandbox=f.sandbox,
+            llm_url=f.llm_url,
+            model=f.model,
+            api_key=f.api_key,
+            capture=f.capture(),
+            sampling=f.sampling,
+            trials_dir=f.trials_dir,
+            environment_kwargs=f.environment_kwargs,
+            team_id=session._episode_id,
+        )
+    )
+    f.log(result)
+    return result
+
+
+class ProcessTeamSession(TeamSession):
+    def wait_for_completion(self, timeout_s=None):
+        self.result = self._f.processes.submit(run_team, self).result()
+        return 0 if self.result.ok else 1
 
 
 class ProcessTeamSessionFactory(TeamSessionFactory):
+    """Team sessions that each run in their own process, so teams don't share one process's Python."""
+
+    processes = None
+
+    def start(self, policy, processes):
+        """Start the team processes, each with the policy its agents sample with."""
+        self.processes = ProcessPoolExecutor(
+            processes, mp_context=multiprocessing.get_context("spawn"), initializer=set_policy, initargs=(policy,)
+        )
+
     def create(self, task, seed=None, episode_id=None):
         session = super().create(task, seed, episode_id)
         return ProcessTeamSession(self, session._task_dir, session._instruction, episode_id)
 
+    def __getstate__(self):
+        return {**super().__getstate__(), "processes": None}
+
 
 class SwarmRolloutLoop(HarnessAsyncGRPOTrainer.loop_cls):
-    """The harness's rollout loop, with each team in its own process and the trained agents' model calls recorded by
-    `token_turns`."""
+    """The harness's rollout loop, with its teams' processes started with the trainer's policy."""
 
     async def setup(self):
-        token_turns.install(self)
-        ProcessTeamSession.processes = ProcessPoolExecutor(
-            self.config.max_concurrent_rollouts,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=token_turns.install,
-            initargs=(self,),
-        )
+        policy = token_turns.Policy(self.config, self.tokenizer, self.eos_token_ids, self._model_version_value)
+        self._factory.start(policy, self.config.max_concurrent_rollouts)
+        gc.freeze()
 
     async def close(self):
-        ProcessTeamSession.processes.shutdown(wait=False)
-
-    def __getstate__(self):
-        # The team processes' copy of the loop: what token_turns reads, and the shared policy version
-        keys = (
-            "config",
-            "tokenizer",
-            "eos_token_ids",
-            "chat_template_kwargs",
-            "num_sampler_logprobs",
-            "vllm_server_url",
-        )
-        return {key: self.__dict__[key] for key in (*keys, "_model_version_value")}
+        self._factory.processes.shutdown(wait=False)
 
 
 class SwarmTrainer(HarnessAsyncGRPOTrainer):

@@ -26,7 +26,7 @@ OpenEnv's `sandbox` world (`bash`, `read_file`, `write_file`) with Legion tools 
   name, the run, its teammates and the tools' documentation).
 
 The proxy sockets are in a directory of the trainer's node (`/tmp/legion-boards-$USER`) that every sandbox mounts
-read-only at `/run/legion-boards`: pass `legion_boards_compose.yaml` to async_grpo_swarm.py as `sandbox_compose`. Legion
+read-only at `/run/legion-boards`: pass `sandbox_compose.yaml` to async_grpo_swarm.py as `sandbox_compose`. Legion
 mounts only the member's own socket in its container; here a member could reach a teammate's socket in the shared mount.
 
 A team uses it as its `sandbox` world, with OpenEnv's board tools left out of the roles' tools. The tools and
@@ -67,7 +67,7 @@ from openenv.harbor.swarm.worlds import SandboxWorld
 
 
 BUILTIN = Path(legion.harbor.__file__).parent / "builtin"
-# The boards' sockets: this node's directory, which legion_boards_compose.yaml mounts in every sandbox.
+# The boards' sockets: this node's directory, which sandbox_compose.yaml mounts in every sandbox.
 BOARDS = Path(f"/tmp/legion-boards-{os.environ.get('USER', 'legion')}")
 BOARDS_TARGET = "/run/legion-boards"
 WAIT_NOTE = "All your teammates have finished this round, so nobody will post until the next one. Finish your round."

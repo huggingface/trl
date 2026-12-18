@@ -362,13 +362,14 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
 
 
 def _turns_from_training_trace(trace: TrainingTrace) -> list[TurnRecord]:
-    """Map OpenEnv's validated full masks to TRL's completion masks."""
+    """Map OpenEnv's validated full masks to TRL's completion masks, and keep the sampler's top log-probs."""
     return [
         TurnRecord(
             list(turn.prompt_token_ids),
             list(turn.completion_token_ids),
             list(turn.per_token_logps),
             list(turn.loss_mask[len(turn.prompt_token_ids) :]),
+            output_sampler_logprobs=turn.per_token_top_logps,
         )
         for turn in trace.turns
     ]

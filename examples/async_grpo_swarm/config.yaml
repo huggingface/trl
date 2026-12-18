@@ -17,7 +17,6 @@ task_manifest: tasks/manifest.json
 team: team/team.yaml
 team_overrides:
   - worlds.sandbox.factory=legion_world:LegionWorld
-  - roles.agent.harness=token_turns:TokenTurnsRuntime
   - roles.agent.params.engines=10
   - worlds.sandbox.kwargs.team=team/team.yaml
   - worlds.sandbox.kwargs.legion_names=true
@@ -31,10 +30,9 @@ team_overrides:
   - roles.agent.context=32768
   - roles.agent.budget.wall_s=3300
   - deadline_s=3600
-# Mounts the boards' sockets in every sandbox, and runs it from the math image.
+# Runs every sandbox from the math image and mounts the boards' sockets in it.
 sandbox_compose:
-  - legion_boards_compose.yaml
-  - math_image_compose.yaml
+  - sandbox_compose.yaml
 
 # Rollouts: 8 teams per problem, 128 teams at once, each in its own process
 num_generations: 8
