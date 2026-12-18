@@ -1963,9 +1963,14 @@ class GRPOTrainer(_BaseTrainer):
                         add_generation_prompt=True,
                         tokenize=True,
                         return_dict=True,
+                        return_tensors=None,  # Pixtral defaults to tensors, which breaks list concat in _tool_call_loop (#9106)
                         **self.chat_template_kwargs,
                     )
-                    prompt_ids.append(tokenized["input_ids"][0])
+                    ids = tokenized["input_ids"][0]
+                    # Pixtral returns tensors even with `return_tensors=None` on transformers < 5.23 (#50103)
+                    if isinstance(ids, torch.Tensor):
+                        ids = ids.tolist()
+                    prompt_ids.append(ids)
                     # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
                     for k, v in tokenized.items():
                         if k not in ("input_ids", "attention_mask"):

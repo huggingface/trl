@@ -15,6 +15,7 @@
 import json
 import os
 from collections import defaultdict
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -2888,6 +2889,47 @@ class TestDistillationTrainer(TrlTestCase):
                     train_dataset=dataset,
                     environment_factory=environment_factory,
                 )
+
+    @pytest.mark.parametrize("ignore_return_tensors_none", [False, True], ids=["honors_none", "ignores_none"])
+    def test_tokenize_prompts_with_environment_factory_returns_lists_for_tensor_default_processor(
+        self, ignore_return_tensors_none
+    ):
+        # Regression for #9106: processors like PixtralProcessor default to return_tensors="pt" (and ignore
+        # return_tensors=None on transformers < 5.23), so _tokenize_prompts with environment_factories must pass
+        # return_tensors=None and normalize any tensor input_ids to Python lists for _tool_call_loop concatenation.
+        calls = []
+
+        class TensorDefaultProcessor:
+            def apply_chat_template(self, conversation, **kwargs):
+                calls.append(kwargs)
+                return_tensors = kwargs.get("return_tensors", "pt")
+                if ignore_return_tensors_none or return_tensors == "pt":
+                    ids = torch.tensor([[4, 5, 6]])
+                else:
+                    ids = [[4, 5, 6]]
+                return {"input_ids": ids, "pixel_values": torch.ones((1, 4))}
+
+        dummy = SimpleNamespace(
+            _is_vlm=True,
+            environment_factories={None: CounterEnvironment},
+            _batch_environments=[None, None],
+            _env_tools={None: []},
+            chat_template=None,
+            chat_template_kwargs={},
+            processing_class=TensorDefaultProcessor(),
+        )
+        prompts = [
+            [{"role": "user", "content": "first"}],
+            [{"role": "user", "content": "second"}],
+        ]
+        prompt_ids, images, multimodal_fields = DistillationTrainer._tokenize_prompts(dummy, prompts)
+
+        assert all("return_tensors" in c and c["return_tensors"] is None for c in calls)
+        assert prompt_ids == [[4, 5, 6], [4, 5, 6]]
+        assert all(isinstance(ids, list) for ids in prompt_ids)
+        assert prompt_ids[0] + [10, 11] + [12] == [4, 5, 6, 10, 11, 12]
+        assert multimodal_fields["pixel_values"].shape == (2, 4)
+        assert images is None
 
 
 @require_vision
