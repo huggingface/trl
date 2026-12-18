@@ -77,6 +77,7 @@ from trl.trainer.async_grpo_trainer import (
     _chain_to_sequences,
     _common_prefix_len,
     _iter_vllm_named_params,
+    _MetricWindow,
     _reduce_metric,
     _spawn_stop_watcher,
     patch_tree_ops,
@@ -439,8 +440,6 @@ class _StubRolloutWorker:
         self.token_allowance = mp.Value("q", 0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
         self._candidate_sets = config.top_k > 0
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
-        self.reward_totals = mp.Array("d", 2)
         self._samples_per_weight_sync = samples_per_weight_sync
         self._model_version = 0
         self._fork_k = fork_k
@@ -532,6 +531,9 @@ class _StubRolloutWorker:
 
     def stop(self):
         pass
+
+    def get_metrics(self, timeout):
+        return {}
 
     def check_health(self, stale_after_s):
         pass
@@ -898,30 +900,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             reward_funcs=str_length_reward,
             train_dataset=dataset,
         )
-
-    @pytest.mark.usefixtures("stub_weight_transfer")
-    def test_reward_between_training_logs(self):
-        trainer = AsyncGRPOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
-            reward_funcs=str_length_reward,
-            train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train"),
-        )
-        trainer.model.train()
-        totals = trainer.rollout_worker.reward_totals
-        totals[:] = [3.0, 4]
-        trainer.log({})
-        assert trainer.state.log_history[-1]["reward"] == 0.75
-
-        totals[:] = [4.0, 6]
-        trainer.model.eval()
-        trainer.log({})
-        trainer.model.train()
-        trainer.log({})
-        assert trainer.state.log_history[-1]["reward"] == 0.5
-
-        trainer.log({})
-        assert "reward" not in trainer.state.log_history[-1]
 
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_init_stops_on_chat_template_end_of_turn_token(self):
@@ -2467,13 +2445,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         )
         trainer.train()
 
-        logs = trainer.state.log_history
-        assert next(log["reward"] for log in logs if "reward" in log) == pytest.approx(1 / 3)
-        key = "rewards/IncrementRewardEnvironment/mean"
-        assert next(log[key] for log in logs if key in log) == pytest.approx(1 / 3)
+        # The environment-owned reward is logged like any reward func, under the env class name. Counters are 1, 0, 0
+        # -> rewards 1.0, 0.0, 0.0. It is the sole reward source, with weight 1. Reward metrics are logged only by the
+        # steps that scored a group. The first one comes before a repeated prompt can shift the scripted turns
+        logged = next(log for log in trainer.state.log_history if "reward" in log)
+        assert logged["rewards/IncrementRewardEnvironment/mean"] == pytest.approx(1 / 3)
+        assert logged["reward"] == pytest.approx(1 / 3)
         # `increment` is a tool, and `get_reward` is not: of the two calls, only the second one fails
-        key = "tools/failure_frequency"
-        assert next(log[key] for log in logs if key in log) == pytest.approx(1 / 2)
+        assert logged["tools/failure_frequency"] == pytest.approx(1 / 2)
 
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
@@ -2557,7 +2536,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         # column is logged after the trainer-owned reward func. It scores only the rollouts bound to
         # `ScoredEnvironment`: an `IncrementEnvironment` rollout is left out instead of raising. Reward metrics are logged
         # only by the steps that scored a group, so the columns are gathered over the whole log
-        logs = trainer.state.log_history
+        logs = [log for log in trainer.state.log_history if "reward" in log]
         reward_columns = {key for log in logs for key in log if key.startswith("rewards/") and key.endswith("/mean")}
         assert reward_columns == {"rewards/str_length_reward/mean", "rewards/ScoredEnvironment/mean"}
         scored = [log["rewards/ScoredEnvironment/mean"] for log in logs if "rewards/ScoredEnvironment/mean" in log]
@@ -5197,6 +5176,24 @@ class TestMetricReduction(TrlTestCase):
 class TestWorkerMetricPush(TrlTestCase):
     """The worker's payload has the same shape as the trainer's sink, so draining it is an append."""
 
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(5000):
+            window.put_nowait({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.put_nowait({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.put_nowait({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.put_nowait({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (10000.0, 5000),
+            "rollout/vllm_retry_count": 5000,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
+
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = _rollout_loop()
         loop._counters["tools/search/call_count"] += 2
@@ -5987,9 +5984,15 @@ class TestCustomRolloutLoop(TrlTestCase):
             ),
             train_dataset=dataset,
         )
+        trainer.rollout_worker.token_allowance.value = 1
         trainer.rollout_worker.start()
         try:
             sample = trainer.rollout_queue.get(timeout=120)
+            trainer.model.train()
+            trainer.log({})
+            assert trainer.state.log_history[-1]["reward"] == 2.0
+            trainer.log({})
+            assert "reward" not in trainer.state.log_history[-1]
         finally:
             trainer.rollout_worker.stop()
         assert sample.completion == [{"role": "assistant", "content": "x"}]
@@ -6224,14 +6227,12 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
         [(constant_reward, (2.0, 2)), (all_none_reward, (0.0, 0)), (one_scored_reward, (1.0, 1))],
     )
     def test_dropped_group_reaches_the_buffer_as_its_group_id(self, reward_func, reward):
-        loop = _rollout_loop()
-        loop._reward_totals = mp.Array("d", 2)
-        items, metrics = self._score(loop, [reward_func, two_reward])
+        items, metrics = self._score(_rollout_loop(), [reward_func, two_reward])
         assert items[0] == 0
         assert [s.group_id for s in items[1:]] == [1, 1]
         assert metrics["frac_zero_std_groups"] == [(1.0, 1), (0.0, 1)]
-        assert loop._reward_totals[:] == [reward[0] + 4.0, reward[1] + 2]
-        assert "reward" not in metrics
+        assert metrics["reward"] == [reward, (4.0, 2)]  # the dropped group still counts in the policy's reward
+        # So does each reward function's mean, except for a group the function didn't score
         assert metrics["rewards/str_length_reward/mean"] == ([reward, (4.0, 2)] if reward[1] else [(4.0, 2)])
         assert metrics["tools/call_frequency"] == [(4, 2), (1, 2)]
         assert metrics["tools/failure_frequency"] == [(4, 4), (0, 1)]

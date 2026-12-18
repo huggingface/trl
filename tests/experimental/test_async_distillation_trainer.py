@@ -56,6 +56,7 @@ from trl.experimental.async_distillation.async_rollout_worker import (
     AsyncRolloutWorker,
     RolloutSample,
     _AsyncRolloutLoop,
+    _MetricWindow,
     _parse_teacher_logprobs_at_position,
     _spawn_stop_watcher,
 )
@@ -102,7 +103,6 @@ class _StubRolloutWorker:
         self.rollout_buffer = queue.Queue()
         self.token_allowance = mp.Value("q", 0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
         self._samples_per_weight_sync = samples_per_weight_sync
         self._model_version = 0
         self._vocab_size = len(processing_class)
@@ -151,6 +151,9 @@ class _StubRolloutWorker:
 
     def stop(self):
         pass
+
+    def get_metrics(self, timeout):
+        return {}
 
     def check_health(self, stale_after_s):
         pass
@@ -592,6 +595,50 @@ class TestWorkerMetrics:
 
     def _loop(self, teacher_server_urls=ONE_TEACHER, maxsize=0):
         return _rollout_loop(teacher_server_urls=teacher_server_urls, metrics_queue=mp.Queue(maxsize=maxsize))
+
+    def test_worker_reports_each_rollout_once(self, fake_vllm_server):
+        PartialState()
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+
+        async def run():
+            async with fake_vllm_server as server:
+                url = str(server.make_url("")).rstrip("/")
+                worker = AsyncRolloutWorker(
+                    model_name="test",
+                    dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "hi"}]]}),
+                    processing_class=tokenizer,
+                    eos_token_ids=[tokenizer.eos_token_id],
+                    vllm_server_url=url,
+                    teacher_server_urls={"default": url},
+                )
+                worker.token_allowance.value = 1
+                try:
+                    worker.start()
+                    await asyncio.to_thread(worker.rollout_buffer.get, timeout=30)
+                    assert worker.get_metrics(timeout=5)["completions/mean_length"] == (2, 1)
+                    assert "completions/mean_length" not in worker.get_metrics(timeout=5)
+                finally:
+                    worker.stop()
+
+        asyncio.run(run())
+
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(5000):
+            window.put_nowait({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.put_nowait({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.put_nowait({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.put_nowait({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (10000.0, 5000),
+            "rollout/vllm_retry_count": 5000,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = self._loop()

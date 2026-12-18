@@ -147,7 +147,7 @@ While training, we record the following metrics:
 - `tools/failure_frequency`: The fraction of tool calls that failed (the tool was not found or raised an exception), over every tool call, including the groups that are then dropped. It is NaN in a logging window with no tool call, where GRPO logs `0.0`. Logged only when the trainer has tools.
 - `rewards/{reward_func_name}/mean`: The average reward from a specific reward function, over every completion it scored, including the groups that are then dropped. When an environment owns the reward via `get_reward`, `{reward_func_name}` is the environment's class name.
 - `rewards/{reward_func_name}/group_std`: The standard deviation of the reward from a specific reward function, computed within each group and averaged over the trained samples.
-- `reward`: The mean total reward of completions scored since the previous training log, including groups later dropped. The trainer reads the reward sum and count from shared memory, so a backlog in the metrics queue cannot delay this value. If no new completions were scored, the trainer omits `reward` for that window.
+- `reward`: The overall average reward after summing rewards across functions, over every scored completion, including the groups that are then dropped. It is the policy's reward, so it is the one to track: `reward_trained` leaves out the groups whose rewards are all equal.
 - `reward_group_std`: The standard deviation of summed rewards across functions, computed within each group and averaged over the trained samples. It is what the advantage is divided by, unlike GRPO's `reward_std`, which is taken over the whole batch.
 - `reward_trained`: The average reward of the samples the trainer trained on. It leaves out the groups whose rewards are all equal and the samples dropped for exceeding `max_staleness`.
 - `reward_zero_std_groups`: The average reward of the groups whose rewards are all equal, which are dropped: the reward they are stuck at. See [Saturation and duplicates](#saturation-and-duplicates) to read it with `frac_zero_std_groups` and `reward`.
@@ -169,7 +169,9 @@ While training, we record the following metrics:
 
 The other metrics describe the asynchronous pipeline.
 
-Metrics are logged once per **logging window**: everything recorded since the previous log, which covers the last `logging_steps` optimizer steps. Over the window:
+Each training log covers one **logging window** of `logging_steps` optimizer steps. The trainer requests a snapshot of the rollout metrics the worker recorded since the previous snapshot. The worker starts a fresh window before sending the snapshot, so it can keep generating. Evaluation logs leave the training window open.
+
+The trainer combines values within each window as follows.
 
 - A mean measured per rollout, sample or call, like `reward`, `rollout/turns_mean` and `tools/latency_s`, is averaged over all the rollouts, samples or calls in the window. A rate like `rollout/generated_tokens_per_s` is the total tokens divided by the total seconds.
 - Otherwise, a name whose last part contains the word `count` is summed: `sample/dropped_stale_count` is the number of samples dropped since the last log, not since the start of training.

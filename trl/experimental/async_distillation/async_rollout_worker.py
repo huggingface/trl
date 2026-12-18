@@ -25,6 +25,7 @@ import traceback
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
+from multiprocessing.connection import Connection
 from multiprocessing.queues import Queue as MPQueue
 from multiprocessing.sharedctypes import Synchronized as MPValue
 from multiprocessing.synchronize import Event as MPEvent
@@ -124,6 +125,62 @@ def _spawn_stop_watcher(rollout_loop: "_AsyncRolloutLoop", stop_event: MPEvent) 
     return watcher
 
 
+def _scalar_reduction(key: str):
+    words = key.split("/")[-1].split("_")
+    if "count" in words:
+        return sum
+    if "max" in words:
+        return max
+    if "min" in words:
+        return min
+    return None
+
+
+class _MetricWindow:
+    """Keep one aggregate per key in the rollout process and send a snapshot on each training log."""
+
+    def __init__(self):
+        self._values: dict[str, float | tuple[float, float]] = {}
+
+    def put_nowait(self, payload: dict[str, float | tuple[float, float]]) -> None:
+        """Record a whole worker update in one window. Means travel as (sum, count) pairs."""
+        for key, value in payload.items():
+            if not isinstance(value, tuple):
+                if math.isnan(value):
+                    self._values.setdefault(key, value)
+                    continue
+                reduce = _scalar_reduction(key)
+                if reduce is not None:
+                    previous = self._values.get(key, math.nan)
+                    self._values[key] = value if math.isnan(previous) else reduce((previous, value))
+                    continue
+                value = (value, 1)
+            previous = self._values.get(key)
+            if isinstance(previous, tuple):
+                value = (previous[0] + value[0], previous[1] + value[1])
+            self._values[key] = value
+
+    def snapshot(self) -> dict[str, float | tuple[float, float]]:
+        snapshot, self._values = self._values, {}
+        return snapshot
+
+    def serve(self, connection: Connection, rollout_loop) -> None:
+        """Flush pending counters and swap windows on the rollout loop. Only this thread waits on the pipe."""
+
+        async def collect():
+            rollout_loop._push_metrics({})
+            return self.snapshot()
+
+        with connection:
+            try:
+                while True:
+                    connection.recv_bytes()
+                    snapshot = asyncio.run_coroutine_threadsafe(collect(), rollout_loop._loop).result()
+                    connection.send(snapshot)
+            except (EOFError, BrokenPipeError, ConnectionResetError):
+                return
+
+
 def _child_main(
     loop_kwargs: dict[str, Any],
     samples_queue: MPQueue,
@@ -134,7 +191,7 @@ def _child_main(
     heartbeat_value: MPValue,
     failed_event: MPEvent,
     exception_info_queue: MPQueue,
-    metrics_queue: MPQueue,
+    metrics_conn: Connection,
 ) -> None:
     _scrub_child_env()
     # `accelerate.logging.get_logger` requires `PartialState()` to have been called.
@@ -142,6 +199,7 @@ def _child_main(
 
     PartialState()
 
+    metrics = _MetricWindow()
     rollout_loop = _AsyncRolloutLoop(
         **loop_kwargs,
         rollout_buffer=samples_queue,
@@ -150,8 +208,11 @@ def _child_main(
         heartbeat_value=heartbeat_value,
         failed_event=failed_event,
         exception_info_queue=exception_info_queue,
-        metrics_queue=metrics_queue,
+        metrics_queue=metrics,
     )
+    threading.Thread(
+        target=metrics.serve, args=(metrics_conn, rollout_loop), name="rollout-metrics", daemon=True
+    ).start()
     child_ready_event.set()
     watcher = _spawn_stop_watcher(rollout_loop, stop_event)
     try:
@@ -221,7 +282,7 @@ class _AsyncRolloutLoop:
         heartbeat_value: MPValue,
         failed_event: MPEvent,
         exception_info_queue: MPQueue,
-        metrics_queue: MPQueue,
+        metrics_queue: MPQueue | _MetricWindow,
         max_concurrent_rollouts: int = 512,
         vllm_server_url: str = "http://localhost:8000",
         lora_name: str | None = None,
@@ -262,7 +323,7 @@ class _AsyncRolloutLoop:
         self._heartbeat_value = heartbeat_value  # shared mp.Value('d'); wall-clock seconds
         self._failed_event = failed_event  # shared mp.Event
         self._exception_info_queue = exception_info_queue  # shared mp.Queue(maxsize=1)
-        self._metrics_queue = metrics_queue  # shared mp.Queue; drained by the trainer in `log()`
+        self._metrics_queue = metrics_queue
         # Metric accumulators
         self._counters: dict[str, float] = defaultdict(float)
         self._rates: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
@@ -481,7 +542,7 @@ class _AsyncRolloutLoop:
                 await asyncio.sleep(sleep)
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
-        """Send metrics to the trainer, along with the counters and rates accumulated since the last push."""
+        """Record a worker update together with the counters and rates accumulated since the last push."""
         payload = dict(values)
         payload.update(self._counters)
         payload.update({key: (num, den) for key, (num, den) in self._rates.items()})
@@ -745,9 +806,7 @@ class AsyncRolloutWorker:
         self._heartbeat_value = ctx.Value("d", 0.0)
         self._failed_event = ctx.Event()
         self._exception_info_queue = ctx.Queue(maxsize=1)
-        # Metrics the child measures, drained by the trainer in `log()`. Bounded and dropped-on-full in the child, so a
-        # trainer that stops draining can never block generation.
-        self.metrics_queue = ctx.Queue(maxsize=4096)
+        self._metrics_conn: Connection | None = None
         # Forwarded verbatim to _AsyncRolloutLoop in the child.
         loop_kwargs.setdefault("dataset_start_index", 0)
         self._loop_kwargs = loop_kwargs
@@ -781,6 +840,7 @@ class AsyncRolloutWorker:
                 "picklable. Lambdas and closures are not: use a module-level function, `functools.partial`, or a "
                 "callable class instance instead."
             ) from e
+        self._metrics_conn, metrics_conn = self._mp_ctx.Pipe()
         self._process = self._mp_ctx.Process(
             target=_child_main,
             args=(
@@ -793,12 +853,13 @@ class AsyncRolloutWorker:
                 self._heartbeat_value,
                 self._failed_event,
                 self._exception_info_queue,
-                self.metrics_queue,
+                metrics_conn,
             ),
             name="distillation-rollout-worker-child",
             daemon=True,
         )
         self._process.start()
+        metrics_conn.close()
         logger.info(
             f"AsyncRolloutWorker spawned child pid={self._process.pid}; "
             f"waiting up to {self._child_ready_timeout}s for the ready signal"
@@ -820,6 +881,20 @@ class AsyncRolloutWorker:
                 )
         logger.info("AsyncRolloutWorker child is ready")
 
+    def get_metrics(self, timeout: float) -> dict[str, float | tuple[float, float]]:
+        """Take one snapshot of the updates recorded since the previous request."""
+        if self._process is None:
+            return {}
+        try:
+            self._metrics_conn.send_bytes(b"")
+            if not self._metrics_conn.poll(timeout):
+                self._metrics_conn.close()
+                raise TimeoutError(f"Rollout worker did not return its metrics within {timeout}s.")
+            return self._metrics_conn.recv()
+        except (EOFError, BrokenPipeError, ConnectionResetError) as error:
+            self.check_health(timeout)
+            raise RuntimeError("Rollout worker exited before returning its metrics.") from error
+
     def check_health(self, stale_after_s: float) -> None:
         """Raise if the child crashed or hasn't ticked the heartbeat within `stale_after_s`."""
         if self._failed_event.is_set():
@@ -837,6 +912,7 @@ class AsyncRolloutWorker:
         if self._process is None:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
+        self._metrics_conn.close()
         self._stop_event_mp.set()
         # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert, skip cleanly.
