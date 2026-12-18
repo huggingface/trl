@@ -2957,7 +2957,13 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             if trainer.accelerator.is_main_process:
                 expected = base_weights[name] + module.get_delta_weight("default")
                 assert torch.equal(sent[name], expected.to(sent[name].dtype)), name
-            assert torch.equal(module.get_base_layer().weight.full_tensor(), base_weights[name]), name
+            torch.testing.assert_close(
+                module.get_base_layer().weight.full_tensor(),
+                base_weights[name],
+                rtol=0,
+                atol=0,
+                msg=f"Parameter {name} has changed.",
+            )
 
     @pytest.mark.parametrize(
         ("temperature", "logprobs_mode", "top_k", "score_centering"),
@@ -6558,7 +6564,13 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
             # vLLM gets the base weight with the adapter merged in, and the training model keeps its base weight
             expected = base_weights[name] + module.get_delta_weight("default")
             assert torch.equal(sent[name], expected.to(sent[name].dtype)), name
-            assert torch.equal(module.get_base_layer().weight, base_weights[name]), name
+            torch.testing.assert_close(
+                module.get_base_layer().weight,
+                base_weights[name],
+                rtol=0,
+                atol=0,
+                msg=f"Parameter {name} has changed.",
+            )
 
 
 def _tensors_handed_to_producer(info, stream):
