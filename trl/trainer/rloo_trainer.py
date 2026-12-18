@@ -651,7 +651,8 @@ class RLOOTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
-        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell (#8916)
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
         if (
             model.config.get_text_config()._attn_implementation == "sdpa"
             and Version(transformers.__version__) >= Version("5.18.0")
