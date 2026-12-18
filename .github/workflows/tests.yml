@@ -38,6 +38,7 @@ env:
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   PYTORCH_ALLOC_CONF: "expandable_segments:True"
+  # The Triton cache restored below only grows: entries are never removed. Bump `triton-1` in its keys to start empty
   TRITON_CACHE_AUTOTUNING: 1  # Store the autotuning results next to the compiled kernels, in the cache restored below
 
 concurrency:
