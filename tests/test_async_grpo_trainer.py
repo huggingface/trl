@@ -5101,22 +5101,24 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
     def test_init_raises_on_short_conv_before_transformers_5_22(self):
         model_id = "trl-internal-testing/tiny-Lfm2ForCausalLM"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
         with patch("transformers.__version__", "5.21.0"), pytest.raises(ValueError, match="transformers>=5.22.0"):
             AsyncGRPOTrainer(
                 model=model_id,
                 reward_funcs=str_length_reward,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=training_args,
                 train_dataset=dataset,
             )
 
     def test_init_raises_on_gated_deltanet_before_transformers_5_15(self):
         model_id = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
         with patch("transformers.__version__", "5.14.0"), pytest.raises(ValueError, match="transformers>=5.15.0"):
             AsyncGRPOTrainer(
                 model=model_id,
                 reward_funcs=str_length_reward,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=training_args,
                 train_dataset=dataset,
             )
 
