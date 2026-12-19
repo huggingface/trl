@@ -243,7 +243,7 @@ Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b
 
 ### `minicpm5.jinja`
 
-Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving.
+Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving. Response parsing uses `minicpm5_template`.
 
 ### `minicpmv4_7.jinja`
 

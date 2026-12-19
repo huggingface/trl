@@ -363,7 +363,8 @@ class GRPOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `GRPOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model and the reward models "
+                    "given as strings, if any."
                 )
             if quantization_config is not None:
                 raise ValueError(
@@ -539,7 +540,7 @@ class GRPOTrainer(_BaseTrainer):
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during GRPO training. Disabling falls
         # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
-        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
@@ -552,7 +553,9 @@ class GRPOTrainer(_BaseTrainer):
                 (peft_config is None and not is_adapter_zero_initialized(model))
                 or (
                     isinstance(peft_config, LoraConfig)
-                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
                 )
             )
         ):
@@ -901,6 +904,20 @@ class GRPOTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode

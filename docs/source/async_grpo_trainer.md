@@ -365,7 +365,7 @@ The samples of a micro-batch are packed into one row per process, without paddin
 
 On two rollouts of one prompt, where `p` is the prompt and `a`, `b` the two completions:
 
-```
+```text
 1. Rollouts         r0:  p1 p2 p3 a1 a2                10 tokens
                     r1:  p1 p2 p3 b1 b2
 
