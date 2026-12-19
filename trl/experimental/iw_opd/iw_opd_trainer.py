@@ -1598,7 +1598,7 @@ class IWOPDTrainer(_BaseTrainer):
             #   topk_token_ids   – (B, T, K) corresponding token IDs
             teacher_result = self._get_teacher_token_logprobs_from_server(inputs, prompt_length)
 
-            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :]
+            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :].float()
             student_log_probs = F.log_softmax(student_logits / self.temperature, dim=-1)
 
             comp_len = teacher_result["actual_logprobs"].shape[1]
@@ -1640,7 +1640,7 @@ class IWOPDTrainer(_BaseTrainer):
         else:
             # Local teacher: exact full-vocabulary loss except for the shared mixed top-1 path.
             teacher_logits = self._get_teacher_logits(inputs)
-            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :]
+            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :].float()
             teacher_logits = teacher_logits[:, prompt_length - 1 : -1, :]
             if self.distillation_objective == "iw_opd":
                 teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)

@@ -499,7 +499,7 @@ class ULDLoss(nn.Module):
                 teacher_answer_logits = teacher_logits[i, teacher_start : teacher_start + teacher_size]
 
             # Convert to probabilities
-            student_probs = F.softmax(student_answer_logits / self.student_temperature, dim=-1)
+            student_probs = F.softmax(student_answer_logits.float() / self.student_temperature, dim=-1)
             teacher_probs = F.softmax(teacher_answer_logits / self.teacher_temperature, dim=-1)
 
             # Pass actual input_ids so split-token groups can multiply conditional probabilities.
@@ -3223,7 +3223,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.generalized_jsd_loss(
                 student_logits=outputs_student.logits[:, :-1, :][student_completion_mask],
-                teacher_logits=outputs_teacher.logits[:, :-1, :][teacher_completion_mask].float(),
+                teacher_logits=outputs_teacher.logits[:, :-1, :][teacher_completion_mask],
                 beta=self.beta,
                 temperature=self.temperature,
                 num_items_in_batch=num_items_in_batch,
@@ -3279,7 +3279,7 @@ class GOLDTrainer(SFTTrainer):
             # completion tokens for samples whose prompt is shorter than the batch maximum, since `labels` is
             # padded to the full-sequence width independently of `prompts`.
             shifted_student_logits = outputs_student.logits[:, :-1, :]
-            shifted_teacher_logits = outputs_teacher.logits[:, :-1, :].float()
+            shifted_teacher_logits = outputs_teacher.logits[:, :-1, :]
             shifted_labels = inputs["labels"][:, 1:]
             loss = self.generalized_jsd_loss(
                 student_logits=shifted_student_logits,

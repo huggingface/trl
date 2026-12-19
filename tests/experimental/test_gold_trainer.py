@@ -1143,6 +1143,20 @@ def test_merge_probabilities_multiplies_split_tokens_bayesian():
     torch.testing.assert_close(merged[0], expected)
 
 
+def test_uld_loss_with_bfloat16_student_logits():
+    loss_fn = ULDLoss(build_config(use_extended_uld=False), student_tokenizer=None, teacher_tokenizer=None)
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 3, 1024, generator=generator).bfloat16().requires_grad_()
+    teacher = torch.randn(1, 3, 1024, generator=generator)
+    labels = torch.tensor([[-100, 1, 2]])
+    input_ids = torch.tensor([[0, 1, 2]])
+    actual = loss_fn._compute_distillation_loss(student, teacher, labels, labels, input_ids, input_ids)
+    expected = loss_fn._compute_distillation_loss(student.float(), teacher, labels, labels, input_ids, input_ids)
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 def test_compute_distillation_loss_bayesian_shifts_answer_logits():
     # The "bayesian" strategy shifts the answer-logit slice one position earlier (probs[k] predicts token_ids[k]).
     # This also applies on the positional path (use_extended_uld=False), so check the loss uses the shifted slice.

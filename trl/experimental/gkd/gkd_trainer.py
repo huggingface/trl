@@ -351,7 +351,7 @@ class GKDTrainer(SFTTrainer):
         # completion tokens for samples whose prompt is shorter than the batch maximum, since `labels` is padded
         # to the full-sequence width independently of `prompts`.
         shifted_student_logits = student_outputs.logits[:, :-1, :]
-        shifted_teacher_logits = teacher_outputs.logits[:, :-1, :].float()
+        shifted_teacher_logits = teacher_outputs.logits[:, :-1, :]
         shifted_labels = inputs["labels"][:, 1:]
 
         # compute loss
