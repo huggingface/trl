@@ -968,6 +968,28 @@ class OnlineDPOTrainer(_BaseTrainer):
                     with gather_if_zero3([param]):
                         yield name, param.data
 
+        # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+        persistent_buffers = (
+            (f"{module_name}.{name}" if module_name else name, buffer)
+            for module_name, module in self.model.named_modules()
+            for name, buffer in module.named_buffers(recurse=False)
+            if name not in module._non_persistent_buffers_set
+        )
+        for name, buffer in persistent_buffers:
+            # When using PEFT, we need to recover the original parameter name
+            name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+            # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+            if is_peft_model(self.model) and self.model.prefix in name:
+                continue
+            # When module to save, remove its prefix and discard the original module
+            # and the other adapters' copies (e.g. a "ref" adapter)
+            if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
+                continue
+            name = self._fix_param_name_to_vllm(
+                name, extra_prefixes=["_fsdp_wrapped_module.", "modules_to_save.default."]
+            )
+            yield name, buffer
+
     def _iter_fsdp1_params(self, module: nn.Module, prefix: str = "", visited: set[str] | None = None):
         """Memory-efficient post-order traversal of FSDP modules to extract full parameters."""
         # For FSDP1, we need to recurse into children and also use summon_full_params
