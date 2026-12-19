@@ -191,10 +191,13 @@ class GKDTrainer(SFTTrainer):
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
-        elif self.is_fsdp_enabled:
+        elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
             self.teacher_model = prepare_fsdp(teacher_model, self.accelerator)
         else:
-            self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
+            # FSDP1 generation bypasses the root wrapper, so keep the teacher as a device-placed replica.
+            self.teacher_model = self.accelerator.prepare_model(
+                teacher_model, evaluation_mode=True, device_placement=True
+            )
 
         self.lmbda = args.lmbda
         self.beta = args.beta
@@ -345,7 +348,7 @@ class GKDTrainer(SFTTrainer):
         # completion tokens for samples whose prompt is shorter than the batch maximum, since `labels` is padded
         # to the full-sequence width independently of `prompts`.
         shifted_student_logits = student_outputs.logits[:, :-1, :]
-        shifted_teacher_logits = teacher_outputs.logits[:, :-1, :]
+        shifted_teacher_logits = teacher_outputs.logits[:, :-1, :].float()
         shifted_labels = inputs["labels"][:, 1:]
 
         # compute loss

@@ -133,6 +133,51 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
         )
 
+    @pytest.mark.parametrize(
+        ("test_file", "test_name"),
+        [
+            ("tests/test_distillation_trainer.py", "test_fsdp1_teacher_body"),
+            ("tests/experimental/test_gkd_trainer.py", "test_fsdp1_teacher_generation_body"),
+        ],
+    )
+    def test_fsdp1_teacher(self, test_file, test_name):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                test_file,
+                "-k",
+                test_name,
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    def test_gkd_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/experimental/test_gkd_trainer.py",
+                "-k",
+                "test_fsdp_teacher_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
     def test_dpo_fsdp2_cpu_ram_efficient_loading(self):
         run_command(
             [

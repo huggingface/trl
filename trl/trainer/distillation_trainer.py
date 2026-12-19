@@ -956,7 +956,9 @@ class DistillationTrainer(_BaseTrainer):
             elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
                 self.teacher_models[teacher_id] = prepare_fsdp(teacher, self.accelerator)
             else:
-                self.teacher_models[teacher_id] = self.accelerator.prepare_model(teacher, evaluation_mode=True)
+                self.teacher_models[teacher_id] = self.accelerator.prepare_model(
+                    teacher, evaluation_mode=True, device_placement=True
+                )
 
         if args.disable_dropout:
             disable_dropout_in_model(self.model)

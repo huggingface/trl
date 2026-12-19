@@ -2696,6 +2696,36 @@ class TestGOLDTrainerLoss(TrlTestCase):
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         self.tokenizer.pad_token = self.tokenizer.eos_token
 
+    def test_loss_with_bfloat16_teacher_logits(self):
+        dataset = Dataset.from_dict(
+            {"messages": [[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there"}]]}
+        )
+        trainer = GOLDTrainer(
+            model=self.model_id,
+            teacher_model=self.model_id,
+            args=GOLDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False, report_to="none"),
+            train_dataset=dataset,
+            processing_class=self.tokenizer,
+        )
+        trainer.model.eval()
+        trainer.teacher_model.to(dtype=torch.bfloat16)
+        batch = trainer.data_collator([trainer.train_dataset[0]])
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, :-1, :],
+                teacher_logits=teacher_logits[:, :-1, :].float(),
+                labels=batch["labels"][:, 1:],
+                beta=trainer.beta,
+                temperature=trainer.temperature,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
+
     def test_loss_normalizes_by_num_items_in_batch(self):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the JSD loss must be reduced as
         # sum / num_items_in_batch rather than the local per-microbatch mean. The batch uses variable-length prompts

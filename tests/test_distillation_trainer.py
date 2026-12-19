@@ -657,6 +657,23 @@ class TestDistillationTrainer(TrlTestCase):
         result = trainer.train()
         assert torch.isfinite(torch.tensor(result.training_loss))
 
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp1_teacher_body(self):
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        args = DistillationConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 1},
+            max_steps=1,
+            max_completion_length=8,
+            per_device_train_batch_size=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert next(trainer.teacher_models[None].parameters()).device == trainer.accelerator.device
+        assert torch.isfinite(torch.tensor(trainer.train().training_loss))
+
     def test_init_minimal(self):
         # Instantiate with only model, teacher_model and train_dataset.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")

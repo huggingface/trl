@@ -3220,7 +3220,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.generalized_jsd_loss(
                 student_logits=outputs_student.logits[:, :-1, :][student_completion_mask],
-                teacher_logits=outputs_teacher.logits[:, :-1, :][teacher_completion_mask],
+                teacher_logits=outputs_teacher.logits[:, :-1, :][teacher_completion_mask].float(),
                 beta=self.beta,
                 temperature=self.temperature,
                 num_items_in_batch=num_items_in_batch,
@@ -3276,7 +3276,7 @@ class GOLDTrainer(SFTTrainer):
             # completion tokens for samples whose prompt is shorter than the batch maximum, since `labels` is
             # padded to the full-sequence width independently of `prompts`.
             shifted_student_logits = outputs_student.logits[:, :-1, :]
-            shifted_teacher_logits = outputs_teacher.logits[:, :-1, :]
+            shifted_teacher_logits = outputs_teacher.logits[:, :-1, :].float()
             shifted_labels = inputs["labels"][:, 1:]
             loss = self.generalized_jsd_loss(
                 student_logits=shifted_student_logits,
@@ -3296,7 +3296,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.uld_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=student_labels,
                 teacher_labels=teacher_labels,
                 student_input_ids=inputs["input_ids"],
@@ -3331,7 +3331,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.xtoken_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=inputs["labels"],
                 teacher_labels=teacher_labels,
                 student_byte_offsets=xtoken_student_byte_offsets,
