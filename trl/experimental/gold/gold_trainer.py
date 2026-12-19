@@ -59,7 +59,7 @@ from ...data_utils import (
 from ...extras.profiling import profiling_decorator
 from ...generation.vllm_generation import VLLMGeneration
 from ...import_utils import is_vllm_available
-from ...models import prepare_deepspeed
+from ...models import prepare_deepspeed, prepare_fsdp
 from ...models.utils import unwrap_model_for_generation
 from ...trainer.sft_trainer import SFTTrainer
 from ...trainer.utils import (
@@ -499,7 +499,7 @@ class ULDLoss(nn.Module):
                 teacher_answer_logits = teacher_logits[i, teacher_start : teacher_start + teacher_size]
 
             # Convert to probabilities
-            student_probs = F.softmax(student_answer_logits / self.student_temperature, dim=-1)
+            student_probs = F.softmax(student_answer_logits.float() / self.student_temperature, dim=-1)
             teacher_probs = F.softmax(teacher_answer_logits / self.teacher_temperature, dim=-1)
 
             # Pass actual input_ids so split-token groups can multiply conditional probabilities.
@@ -1502,6 +1502,8 @@ class GOLDTrainer(SFTTrainer):
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
+        elif self.is_fsdp_enabled:
+            self.teacher_model = prepare_fsdp(teacher_model, self.accelerator)
         else:
             self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
 
@@ -2962,6 +2964,9 @@ class GOLDTrainer(SFTTrainer):
             loss: Scalar tensor with the generalized JSD loss
         """
 
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         if logits_are_probs:
             student_log_probs = torch.log(student_logits.clamp_min(1e-8))
             teacher_log_probs = torch.log(teacher_logits.clamp_min(1e-8))
@@ -3294,7 +3299,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.uld_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=student_labels,
                 teacher_labels=teacher_labels,
                 student_input_ids=inputs["input_ids"],
@@ -3329,7 +3334,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.xtoken_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=inputs["labels"],
                 teacher_labels=teacher_labels,
                 student_byte_offsets=xtoken_student_byte_offsets,

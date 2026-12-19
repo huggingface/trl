@@ -14,16 +14,87 @@
 
 import os
 
+import accelerate
 import pytest
 import torch
 import torch.nn.functional as F
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
+from huggingface_hub import hf_hub_download
+from packaging.version import Version
+from safetensors.torch import load_file
+from torch.distributed.fsdp import FSDPModule
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 from transformers.generation import GenerateDecoderOnlyOutput
 
 from trl.experimental.gkd import GKDConfig, GKDTrainer
 
-from ..testing_utils import TrlTestCase, require_torch_accelerator
+from ..testing_utils import TrlTestCase, is_bf16_supported, require_torch_accelerator
+
+
+@pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+@pytest.mark.skipif(Version(accelerate.__version__) < Version("1.13.0"), reason="requires accelerate >= 1.13")
+def test_fsdp_teacher_body():
+    # Regression test for FSDP2 teacher loading and mixed-precision distillation
+    model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+    dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+    args = GKDConfig(
+        output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+        fsdp="full_shard",
+        fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
+        teacher_model_init_kwargs={"dtype": "bfloat16"},
+        bf16=is_bf16_supported(),
+        lmbda=0.0,
+        seq_kd=True,
+        max_new_tokens=4,
+        max_steps=1,
+        per_device_train_batch_size=1,
+        report_to="none",
+    )
+    trainer = GKDTrainer(
+        model=model_id,
+        teacher_model=model_id,
+        args=args,
+        train_dataset=dataset,
+        processing_class=AutoTokenizer.from_pretrained(model_id),
+    )
+    assert all(isinstance(layer, FSDPModule) for layer in trainer.teacher_model.model.layers)
+    checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
+    for name, param in trainer.teacher_model.named_parameters():
+        torch.testing.assert_close(
+            param.full_tensor().cpu(), checkpoint[name].to(param.dtype), rtol=0, atol=0, msg=name
+        )
+    result = trainer.train()
+    assert torch.isfinite(torch.tensor(result.training_loss))
+    assert result.training_loss >= -1e-6
+
+
+@pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+def test_fsdp1_teacher_generation_body():
+    from torch.distributed.fsdp import FullyShardedDataParallel
+
+    model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+    dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+    args = GKDConfig(
+        output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+        fsdp="full_shard",
+        fsdp_config={"fsdp_version": 1},
+        lmbda=0.0,
+        seq_kd=True,
+        max_new_tokens=4,
+        max_steps=1,
+        per_device_train_batch_size=1,
+        report_to="none",
+    )
+    trainer = GKDTrainer(
+        model=model_id,
+        teacher_model=model_id,
+        args=args,
+        train_dataset=dataset,
+        processing_class=AutoTokenizer.from_pretrained(model_id),
+    )
+    assert not isinstance(trainer.teacher_model, FullyShardedDataParallel)
+    assert next(trainer.teacher_model.parameters()).device == trainer.accelerator.device
+    assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 
 
 class TestGKDTrainerGenerateOnPolicy(TrlTestCase):
@@ -315,6 +386,18 @@ class TestGeneralizedJSDLoss(TrlTestCase):
         assert round(abs(loss.item() - 0), 6) == 0
 
 
+def test_generalized_jsd_loss_with_bfloat16_student_and_teacher():
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 2, 151936, generator=generator).to(torch.bfloat16).requires_grad_()
+    teacher = (student.detach().float() + 0.05 * torch.randn(1, 2, 151936, generator=generator)).to(torch.bfloat16)
+    loss = GKDTrainer.generalized_jsd_loss(student, teacher, beta=0.5)
+    expected = GKDTrainer.generalized_jsd_loss(student.float(), teacher.float(), beta=0.5)
+    assert loss.item() >= 0
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-8)
+    loss.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 class TestGKDTrainer(TrlTestCase):
     def setup_method(self):
         self.model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
@@ -322,6 +405,35 @@ class TestGKDTrainer(TrlTestCase):
         self.teacher_model = AutoModelForCausalLM.from_pretrained(self.model_id)
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         self.tokenizer.pad_token = self.tokenizer.eos_token
+
+    def test_loss_with_bfloat16_teacher_logits(self):
+        dataset = Dataset.from_dict(
+            {"messages": [[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there"}]]}
+        )
+        trainer = GKDTrainer(
+            model=self.model_id,
+            teacher_model=self.model_id,
+            args=GKDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False, report_to="none"),
+            train_dataset=dataset,
+            processing_class=self.tokenizer,
+        )
+        trainer.model.eval()
+        trainer.teacher_model.to(dtype=torch.bfloat16)
+        batch = trainer.data_collator([trainer.train_dataset[0]])
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, :-1, :],
+                teacher_logits=teacher_logits[:, :-1, :].float(),
+                labels=batch["labels"][:, 1:],
+                beta=trainer.beta,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
 
     def test_gkd_trainer(self):
         training_args = GKDConfig(

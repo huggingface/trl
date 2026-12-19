@@ -1143,6 +1143,20 @@ def test_merge_probabilities_multiplies_split_tokens_bayesian():
     torch.testing.assert_close(merged[0], expected)
 
 
+def test_uld_loss_with_bfloat16_student_logits():
+    loss_fn = ULDLoss(build_config(use_extended_uld=False), student_tokenizer=None, teacher_tokenizer=None)
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 3, 1024, generator=generator).bfloat16().requires_grad_()
+    teacher = torch.randn(1, 3, 1024, generator=generator)
+    labels = torch.tensor([[-100, 1, 2]])
+    input_ids = torch.tensor([[0, 1, 2]])
+    actual = loss_fn._compute_distillation_loss(student, teacher, labels, labels, input_ids, input_ids)
+    expected = loss_fn._compute_distillation_loss(student.float(), teacher, labels, labels, input_ids, input_ids)
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 def test_compute_distillation_loss_bayesian_shifts_answer_logits():
     # The "bayesian" strategy shifts the answer-logit slice one position earlier (probs[k] predicts token_ids[k]).
     # This also applies on the positional path (use_extended_uld=False), so check the loss uses the shifted slice.
@@ -2690,11 +2704,53 @@ def test_uld_teacher_tokenizer_drops_the_teacher_revision_across_repos(tmp_path)
     assert trainer.teacher_tokenizer.name_or_path == _TINY_LLAMA
 
 
+def test_generalized_jsd_loss_with_bfloat16_student_and_teacher():
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 2, 151936, generator=generator).to(torch.bfloat16).requires_grad_()
+    teacher = (student.detach().float() + 0.05 * torch.randn(1, 2, 151936, generator=generator)).to(torch.bfloat16)
+    loss = GOLDTrainer.generalized_jsd_loss(student, teacher, beta=0.5)
+    expected = GOLDTrainer.generalized_jsd_loss(student.float(), teacher.float(), beta=0.5)
+    assert loss.item() >= 0
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-8)
+    loss.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 class TestGOLDTrainerLoss(TrlTestCase):
     def setup_method(self):
         self.model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         self.tokenizer.pad_token = self.tokenizer.eos_token
+
+    def test_loss_with_bfloat16_teacher_logits(self):
+        dataset = Dataset.from_dict(
+            {"messages": [[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there"}]]}
+        )
+        trainer = GOLDTrainer(
+            model=self.model_id,
+            teacher_model=self.model_id,
+            args=GOLDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False, report_to="none"),
+            train_dataset=dataset,
+            processing_class=self.tokenizer,
+        )
+        trainer.model.eval()
+        trainer.teacher_model.to(dtype=torch.bfloat16)
+        batch = trainer.data_collator([trainer.train_dataset[0]])
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, :-1, :],
+                teacher_logits=teacher_logits[:, :-1, :].float(),
+                labels=batch["labels"][:, 1:],
+                beta=trainer.beta,
+                temperature=trainer.temperature,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
 
     def test_loss_normalizes_by_num_items_in_batch(self):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the JSD loss must be reduced as
