@@ -99,7 +99,7 @@ class AsyncDistillationConfig(_BaseConfig):
             or the longest completions cannot be scored. A single entry scores every sample (plain single-teacher
             on-policy distillation, the default). Multiple entries enable MOPD (multi-teacher on-policy distillation,
             see [MOPD](https://huggingface.co/papers/2606.30406)): each training row's `teacher_id` column selects
-            which entry scores it, e.g. `{"math": "http://localhost:8002", "code": "http://localhost:8003"}` with a
+            which entry scores it, e.g., `{"math": "http://localhost:8002", "code": "http://localhost:8003"}` with a
             `teacher_id` of `"math"` or `"code"` per row.
 
         > Parameters that control the distillation loss
@@ -398,23 +398,23 @@ class AsyncDistillationConfig(_BaseConfig):
         super().__post_init__()
 
         if self.beta < 0.0 or self.beta > 1.0:
-            raise ValueError(f"beta must be in [0.0, 1.0], got {self.beta}.")
+            raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
 
         if self.parallelism_config is not None and (
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "AsyncDistillationTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
-                "or `parallelism_config.sp_size > 1`) yet. Distillation builds model inputs after generation "
-                "inside the trainer, so Transformers' context-parallel / Ulysses sequence-parallel input "
-                "sharding cannot be applied to the raw generation batch. Set both `cp_size=1` and `sp_size=1`, "
-                "or disable `parallelism_config`."
+                "`AsyncDistillationTrainer` does not support sequence-dim parallelism "
+                "(`parallelism_config.cp_size > 1` or `parallelism_config.sp_size > 1`) yet. Distillation builds "
+                "model inputs after generation inside the trainer, so Transformers' context-parallel / Ulysses "
+                "sequence-parallel input sharding cannot be applied to the raw generation batch. Set both `cp_size=1` "
+                "and `sp_size=1`, or disable `parallelism_config`."
             )
 
         if self.teacher_server_urls is None:
             self.teacher_server_urls = {"default": "http://localhost:8001"}
         if not self.teacher_server_urls:
-            raise ValueError("teacher_server_urls must have at least one entry.")
+            raise ValueError("`teacher_server_urls` must have at least one entry.")
 
         # Accelerator config: required for the async IterableDataset-backed dataloader to work correctly.
         # split_batches=True and dispatch_batches=True ensure that the main process drives the dataloader

@@ -22,7 +22,15 @@ import torch
 from transformers.utils import is_triton_available
 
 from ..trainer.utils import maybe_gather_lm_head_ctx
-from .chunked_logprob import _BLOCK_SIZE, _MM_OUT_DTYPE, _addmm_fp32, _jit, _torch_transform, _transform, _use_triton
+from .chunked_logprob import (
+    _BLOCK_SIZE,
+    _MM_OUT_DTYPE_DEVICES,
+    _addmm_fp32,
+    _jit,
+    _torch_transform,
+    _transform,
+    _use_triton,
+)
 from .utils import device_ctx
 
 
@@ -579,7 +587,7 @@ def _compute_dtype(hidden: torch.Tensor) -> torch.dtype:
 def _project(tile, hidden_chunk, weight, bias, start, end, dtype):
     # FP32 projection output avoids rounding logits before computing the divergence.
     w = weight[start:end].to(dtype).t()
-    if _MM_OUT_DTYPE and tile.device.type == "cuda" and dtype in (torch.float16, torch.bfloat16):
+    if tile.device.type in _MM_OUT_DTYPE_DEVICES and dtype in (torch.float16, torch.bfloat16):
         torch.mm(hidden_chunk, w, out_dtype=torch.float32, out=tile)
     else:
         torch.mm(hidden_chunk.float(), w.float(), out=tile)
@@ -668,7 +676,11 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                    fold = partial(_stats_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _stats_tile
+                    fold = (
+                        torch.compiler.disable(partial(_stats_kernel[(n,)], enable_fp_fusion=False))
+                        if _use_triton(device)
+                        else _stats_tile
+                    )
                     with device_ctx(device):
                         fold(
                             s_tile,
@@ -700,7 +712,11 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                         _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                         _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                    fold = partial(_ratio_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _ratio_tile
+                    fold = (
+                        torch.compiler.disable(partial(_ratio_kernel[(n,)], enable_fp_fusion=False))
+                        if _use_triton(device)
+                        else _ratio_tile
+                    )
                     with device_ctx(device):
                         fold(
                             s_tile,
@@ -735,7 +751,11 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                             _project(s_tile, h_s, student_weight, student_bias, start, end, s_dtype)
                             _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-                        fold = partial(_jsd_kernel[(n,)], enable_fp_fusion=False) if _use_triton(device) else _jsd_tile
+                        fold = (
+                            torch.compiler.disable(partial(_jsd_kernel[(n,)], enable_fp_fusion=False))
+                            if _use_triton(device)
+                            else _jsd_tile
+                        )
                         with device_ctx(device):
                             fold(
                                 s_tile,
@@ -846,7 +866,11 @@ class ChunkedDivergenceFunction(torch.autograd.Function):
                     _project(t_tile, h_t, teacher_weight, teacher_bias, start, end, t_dtype)
                     # Disable FP fusion, as Triton 3.10 does by default (see #8136)
                     fold = (
-                        partial(_backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False)
+                        torch.compiler.disable(
+                            partial(
+                                _backward_kernel[(n, triton.cdiv(end - start, _BLOCK_SIZE))], enable_fp_fusion=False
+                            )
+                        )
                         if _use_triton(student_hidden.device)
                         else _backward_tile
                     )
