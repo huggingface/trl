@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import logging
+import os
 
 import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
+from safetensors.torch import load_file, save_file
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -114,9 +117,16 @@ def _generate_completions(
     return completions
 
 
+SYNC_REF_MODEL_NAME = "sync_ref_model.safetensors"
+
+
 class SyncRefModelCallback(TrainerCallback):
     """
     Callback to synchronize the model with a reference model.
+
+    The synchronized reference model is part of the training state: trainers that use this callback save its parameters
+    with every checkpoint ([`~SyncRefModelCallback.save_ref_model`]) and load them when they resume
+    ([`~SyncRefModelCallback.load_ref_model`]).
     """
 
     def __init__(
@@ -145,6 +155,55 @@ class SyncRefModelCallback(TrainerCallback):
                     SyncRefModelCallback._sync_target_model(model, target_model, alpha)
         else:
             SyncRefModelCallback._sync_target_model(model, target_model, alpha)
+
+    @staticmethod
+    def _gathered_parameters(model):
+        deepspeed_plugin = AcceleratorState().deepspeed_plugin
+        if deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3:
+            import deepspeed
+
+            return deepspeed.zero.GatheredParameters(list(model.parameters()), modifier_rank=0)
+        return contextlib.nullcontext()
+
+    @staticmethod
+    def _is_writer():
+        deepspeed_plugin = AcceleratorState().deepspeed_plugin
+        if deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3:
+            import deepspeed
+
+            return deepspeed.comm.get_rank() == 0
+        return True
+
+    @staticmethod
+    def save_ref_model(ref_model, output_dir: str, should_save: bool):
+        """
+        Save the parameters of the synchronized reference model to `output_dir`, the checkpoint folder. Every process
+        calls it; the process with `should_save` writes the file.
+        """
+        with SyncRefModelCallback._gathered_parameters(ref_model):
+            if should_save:
+                state = {name: param.detach().cpu().contiguous() for name, param in ref_model.named_parameters()}
+                save_file(state, os.path.join(output_dir, SYNC_REF_MODEL_NAME))
+
+    @staticmethod
+    def load_ref_model(ref_model, checkpoint: str) -> bool:
+        """
+        Load the parameters of the synchronized reference model from the checkpoint folder `checkpoint`. Returns `False`
+        when the checkpoint holds no reference model, for example one saved by an earlier version of TRL.
+        """
+        path = os.path.join(checkpoint, SYNC_REF_MODEL_NAME)
+        if not os.path.isfile(path):
+            logger.warning(
+                f"Checkpoint {checkpoint} holds no synchronized reference model ({SYNC_REF_MODEL_NAME}); the resumed "
+                "run starts from the reference model as built."
+            )
+            return False
+        state = load_file(path)
+        with torch.no_grad(), SyncRefModelCallback._gathered_parameters(ref_model):
+            if SyncRefModelCallback._is_writer():
+                for name, param in ref_model.named_parameters():
+                    param.data.copy_(state[name].to(device=param.device, dtype=param.dtype))
+        return True
 
     def on_step_end(self, args, state, control, **kwargs):
         model: PreTrainedModel = kwargs["model"]

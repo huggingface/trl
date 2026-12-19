@@ -907,6 +907,35 @@ class TestDPOTrainer(TrlTestCase):
             new_ref_param = trainer.ref_model.get_parameter(n)
             assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref parameter {n} has not changed."
 
+    def test_resume_restores_synced_ref_model(self):
+        # The synchronized reference model changes during training, so a resumed run must continue from the reference
+        # model of the checkpoint, not from the pretrained one.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+
+        def make_trainer():
+            training_args = DPOConfig(
+                output_dir=self.tmp_dir,
+                learning_rate=0.1,
+                sync_ref_model=True,
+                ref_model_sync_steps=1,
+                max_steps=4,
+                save_steps=2,
+                report_to="none",
+            )
+            return DPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
+            )
+
+        trainer = make_trainer()
+        trainer.train()
+        uninterrupted_ref_params = {n: param.clone() for n, param in trainer.ref_model.named_parameters()}
+
+        resumed = make_trainer()
+        resumed.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-2"))
+        for n, param in uninterrupted_ref_params.items():
+            torch.testing.assert_close(resumed.ref_model.get_parameter(n), param, msg=f"Ref parameter {n} differs.")
+        assert os.path.isfile(os.path.join(self.tmp_dir, "checkpoint-2", "sync_ref_model.safetensors"))
+
     def test_ref_model_like_model_instance(self):
         # A policy passed as an instance has no `model_init_kwargs`: the reference is built with its dtype and attention
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")

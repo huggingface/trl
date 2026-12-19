@@ -17,6 +17,7 @@ import atexit
 import copy
 import json
 import math
+import os
 import textwrap
 import time
 import warnings
@@ -51,6 +52,7 @@ from transformers import (
     is_trackio_available,
     is_wandb_available,
 )
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 from transformers.utils import is_peft_available, is_rich_available
 
 from ..chat_template_utils import get_chat_template_end_of_turn_token_id
@@ -2194,3 +2196,13 @@ class RLOOTrainer(_BaseTrainer):
             model_name = self.args.hub_model_id.split("/")[-1]
         self.create_model_card(model_name=model_name)
         super()._save_checkpoint(model, trial)
+        if self.args.sync_ref_model and self.ref_model is not None:
+            # the synchronized reference model changes during training, so it is part of the checkpoint
+            checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
+            output_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
+            SyncRefModelCallback.save_ref_model(self.ref_model, output_dir, self.args.should_save)
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        super()._load_optimizer_and_scheduler(checkpoint)
+        if self.args.sync_ref_model and self.ref_model is not None and checkpoint is not None:
+            SyncRefModelCallback.load_ref_model(self.ref_model, checkpoint)

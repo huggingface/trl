@@ -45,7 +45,7 @@ from transformers import (
     set_seed,
 )
 from transformers.data.data_collator import DataCollatorMixin
-from transformers.trainer_utils import EvalPrediction, has_length
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, EvalPrediction, has_length
 from transformers.utils import is_peft_available
 
 from ..data_utils import (
@@ -1821,3 +1821,13 @@ class KTOTrainer(_BaseTrainer):
             model_name = self.args.hub_model_id.split("/")[-1]
         self.create_model_card(model_name=model_name)
         super()._save_checkpoint(model, trial)
+        if self.args.sync_ref_model and self.ref_model is not None:
+            # the synchronized reference model changes during training, so it is part of the checkpoint
+            checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
+            output_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
+            SyncRefModelCallback.save_ref_model(self.ref_model, output_dir, self.args.should_save)
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        super()._load_optimizer_and_scheduler(checkpoint)
+        if self.args.sync_ref_model and self.ref_model is not None and checkpoint is not None:
+            SyncRefModelCallback.load_ref_model(self.ref_model, checkpoint)
