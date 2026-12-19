@@ -77,6 +77,7 @@ from trl.trainer.async_grpo_trainer import (
     _chain_to_sequences,
     _common_prefix_len,
     _iter_vllm_named_params,
+    _MetricWindow,
     _reduce_metric,
     _spawn_stop_watcher,
     patch_tree_ops,
@@ -439,7 +440,6 @@ class _StubRolloutWorker:
         self.token_allowance = mp.Value("q", 0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
         self._candidate_sets = config.top_k > 0
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
         self._samples_per_weight_sync = samples_per_weight_sync
         self._model_version = 0
         self._fork_k = fork_k
@@ -531,6 +531,9 @@ class _StubRolloutWorker:
 
     def stop(self):
         pass
+
+    def get_metrics(self, timeout):
+        return {}
 
     def check_health(self, stale_after_s):
         pass
@@ -5177,7 +5180,23 @@ class TestMetricReduction(TrlTestCase):
 
 
 class TestWorkerMetricPush(TrlTestCase):
-    """The worker's payload has the same shape as the trainer's sink, so draining it is an append."""
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(5000):
+            window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.update({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (10000.0, 5000),
+            "rollout/vllm_retry_count": 5000,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = _rollout_loop()
@@ -5196,10 +5215,12 @@ class TestWorkerMetricPush(TrlTestCase):
         loop._push_metrics({})
         assert loop._metrics_queue.get(timeout=5) == {}
 
-    def test_push_never_blocks_when_the_trainer_stops_draining(self):
+    def test_full_queue_does_not_lose_window_updates(self):
         loop = _rollout_loop(metrics_queue=mp.Queue(maxsize=1))
         for _ in range(50):
-            loop._push_metrics({"rollout/score_s": 1.0})  # drops instead of blocking generation
+            loop._push_metrics({"rollout/score_s": 1.0})
+        assert loop._metrics_queue.get(timeout=5) == {"rollout/score_s": 1.0}
+        assert loop._metric_window.snapshot() == {"rollout/score_s": (50.0, 50)}
 
     @pytest.mark.parametrize(
         ("ends_on_eos", "clipped"),
@@ -5969,9 +5990,15 @@ class TestCustomRolloutLoop(TrlTestCase):
             ),
             train_dataset=dataset,
         )
+        trainer.rollout_worker.token_allowance.value = 1
         trainer.rollout_worker.start()
         try:
             sample = trainer.rollout_queue.get(timeout=120)
+            trainer.model.train()
+            trainer.log({})
+            assert trainer.state.log_history[-1]["reward"] == 2.0
+            trainer.log({})
+            assert "reward" not in trainer.state.log_history[-1]
         finally:
             trainer.rollout_worker.stop()
         assert sample.completion == [{"role": "assistant", "content": "x"}]

@@ -64,7 +64,7 @@ from ...trainer.utils import (
     pad,
 )
 from .async_distillation_config import AsyncDistillationConfig
-from .async_rollout_worker import AsyncRolloutWorker, RolloutSample
+from .async_rollout_worker import AsyncRolloutWorker, RolloutSample, _scalar_reduction
 from .vllm_client import VLLMClient
 from .weight_transfer import WeightTransferClient
 
@@ -101,14 +101,8 @@ def _reduce_metric(key: str, values: list[MetricValue]) -> float:
     if isinstance(values[0], tuple):
         numerator, denominator = (sum(v) for v in zip(*values, strict=True))
         return numerator / denominator if denominator else float("nan")
-    words = key.split("/")[-1].split("_")
-    if "count" in words:
-        return sum(values)
-    if "max" in words:
-        return max(values)
-    if "min" in words:
-        return min(values)
-    return sum(values) / len(values)
+    reduce = _scalar_reduction(key)
+    return reduce(values) if reduce is not None else sum(values) / len(values)
 
 
 def _add_tail_bucket(log_probs, valid_mask):
@@ -2029,14 +2023,9 @@ class AsyncDistillationTrainer(_BaseTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
-        if self.accelerator.is_main_process and self.rollout_worker:
-            while True:
-                try:
-                    for key, value in self.rollout_worker.metrics_queue.get_nowait().items():
-                        # The worker only generates training rollouts, so its metrics always go to the train metrics
-                        self._metrics["train"][key].append(value)
-                except queue.Empty:
-                    break
+        if mode == "train" and self.accelerator.is_main_process and self.rollout_worker:
+            for key, value in self.rollout_worker.get_metrics(self.args.rollout_worker_timeout).items():
+                self._metrics["train"][key].append(value)
 
         metrics = {}
         for key, val in self._metrics[mode].items():

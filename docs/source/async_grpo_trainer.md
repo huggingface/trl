@@ -169,7 +169,9 @@ While training, we record the following metrics:
 
 The other metrics describe the asynchronous pipeline.
 
-Metrics are logged once per **logging window**: everything recorded since the previous log, which covers the last `logging_steps` optimizer steps. Over the window:
+Each training log covers one **logging window** of `logging_steps` optimizer steps. The trainer requests a snapshot of the rollout metrics the worker recorded since the previous snapshot. The worker starts a fresh window before sending the snapshot, so it can keep generating. Evaluation logs leave the training window open.
+
+The trainer combines values within each window as follows.
 
 - A mean measured per rollout, sample or call, like `reward`, `rollout/turns_mean` and `tools/latency_s`, is averaged over all the rollouts, samples or calls in the window. A rate like `rollout/generated_tokens_per_s` is the total tokens divided by the total seconds.
 - Otherwise, a name whose last part contains the word `count` is summed: `sample/dropped_stale_count` is the number of samples dropped since the last log, not since the start of training.
