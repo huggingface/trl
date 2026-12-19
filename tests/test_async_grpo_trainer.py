@@ -1888,6 +1888,28 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         torch.testing.assert_close(loss_double, loss_mean / 2, rtol=1e-4, atol=1e-6)
 
     @pytest.mark.usefixtures("stub_weight_transfer")
+    @pytest.mark.parametrize("advantage", [1.0, -1.0])
+    def test_loss_masked_overflow_has_finite_gradients(self, advantage):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16", report_to="none"),
+            train_dataset=dataset,
+        )
+        trainer.current_gradient_accumulation_steps = 1
+        sample = _tree_sample(list(range(1, 13)), n_prompt=8, advantage=advantage)
+        sample["old_log_probs"][8:] = -12.0
+        sample["old_log_probs"][8] = -1000.0
+        batch = DataCollatorForRollout(pad_token_id=0)([[_tree_row([sample])]])
+        batch = {key: value.to(trainer.accelerator.device) for key, value in batch.items()}
+        loss = trainer.compute_loss(trainer.model, batch)
+        assert torch.isfinite(loss)
+        loss.backward()
+        grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
+        assert grads and all(torch.isfinite(grad).all() for grad in grads)
+
+    @pytest.mark.usefixtures("stub_weight_transfer")
     def test_loss_weighs_every_token_of_the_step_equally(self):
         # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
         # holding them all, rather than each micro-batch's mean weighing the same
@@ -4894,15 +4916,9 @@ class TestTreeIndexedAttention(TrlTestCase):
             "trl-internal-testing/tiny-Gemma2ForCausalLM",
             {"sliding_window": 16},
             id="gemma2",
-            marks=[
-                pytest.mark.skipif(
-                    torch.version.hip is not None, reason="The AITER kernel used on ROCm has no softcap"
-                ),
-                pytest.mark.skipif(
-                    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10,
-                    reason="The FlashAttention-4 kernel used on Blackwell fails with softcap",
-                ),
-            ],
+            marks=pytest.mark.skipif(
+                torch.version.hip is not None, reason="The AITER kernel used on ROCm has no softcap"
+            ),
         ),
         pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", {}, id="gemma3"),
         pytest.param(
@@ -6897,10 +6913,15 @@ class TestStopWatcher:
         assert not watcher.is_alive()
 
 
-def test_importance_sampling_ratio_masked_overflow_has_finite_gradients():
-    log_ratio = torch.tensor([0.0, 1000.0, -1000.0], requires_grad=True)
-    ratio, masked, _ = async_grpo_trainer_module._importance_sampling_ratio(log_ratio, 0.5, 5.0)
-    loss = (torch.minimum(ratio, ratio.clamp(0.8, 1.2)) * ~masked).sum()
-    loss.backward()
-    torch.testing.assert_close(loss, torch.tensor(1.0))
-    torch.testing.assert_close(log_ratio.grad, torch.tensor([1.0, 0.0, 0.0]))
+class TestImportanceSamplingRatio:
+    @pytest.mark.parametrize("advantage", [1.0, -1.0])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    def test_masked_overflow_has_finite_gradients(self, advantage, dtype):
+        log_ratio = torch.tensor([0.0, 1000.0, -1000.0], dtype=dtype, requires_grad=True)
+        coef_1, is_masked, metric_ratio = async_grpo_trainer_module._importance_sampling_ratio(log_ratio, 0.5, 5.0)
+        coef_2 = coef_1.clamp(0.8, 1.2)
+        loss = (-torch.minimum(coef_1 * advantage, coef_2 * advantage) * ~is_masked).sum()
+        loss.backward()
+        torch.testing.assert_close(loss, torch.tensor(-advantage, dtype=dtype))
+        torch.testing.assert_close(log_ratio.grad, torch.tensor([-advantage, 0.0, 0.0], dtype=dtype))
+        assert torch.isfinite(metric_ratio).all()

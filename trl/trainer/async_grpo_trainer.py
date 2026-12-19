@@ -391,7 +391,8 @@ def _flash_attn():
 
     if torch.version.hip:
         return get_kernel("kernels-community/aiter-flash-attn", version=2)
-    # FA4 v1 corrupts attention and gradients on B300; v2 requires a newer kernels API. FA2 v1 supports tree masks.
+    # FlashAttention-4 v1 produced corrupted attention and non-finite gradients on Blackwell B300.
+    # FlashAttention-2 v1 supports varlen bottom-right causal attention over gathered K/V on Blackwell.
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
         return get_kernel("kernels-community/flash-attn2", version=1)
     return get_kernel("kernels-community/flash-attn3", version=1)
@@ -3164,11 +3165,14 @@ def select_adapter_sync(server_info: dict, model: "PeftModel", args: AsyncGRPOCo
     return True
 
 
-def _importance_sampling_ratio(log_ratio: torch.Tensor, low: float, high: float):
+def _importance_sampling_ratio(
+    log_ratio: torch.Tensor, low: float, high: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the loss ratio, outlier mask, and detached metric ratio."""
     # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
     # Leave headroom for summing diagnostic ratios across tokens and ranks.
-    max_log = math.log(torch.finfo(log_ratio.dtype).max) - 20
-    metric_ratio = torch.exp(log_ratio.detach().clamp(max=max_log))
+    max_log = math.log(torch.finfo(torch.float32).max) - 20
+    metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
     is_masked = (metric_ratio < low) | (metric_ratio > high)
     ratio = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
     return ratio, is_masked, metric_ratio
