@@ -217,6 +217,16 @@ trainer = GRPOTrainer(
 )
 ```
 
+### GRPO-LEAD: A Difficulty-Aware Reinforcement Learning Approach for Concise Mathematical Reasoning in Language Models
+
+**📜 Paper**: https://huggingface.co/papers/2504.09696
+
+GRPO-LEAD rewards shorter correct completions relative to the other correct completions of the same prompt: their lengths are standardized to a z-score \\( z \\) within the group, a correct completion gets \\( \exp(-\alpha z) \\) and an incorrect one gets \\( -1 \\). Unlike [`~rewards.get_cosine_scaled_reward`], it needs no fixed length budget. The [`grpo_lead_math`](https://github.com/huggingface/trl/tree/main/examples/grpo_lead_math) example implements this reward inline (the paper's difficulty-aware advantage reweighting is not included). Under the default `scale_rewards="group"`, the rewards are re-standardized within each group, so \\( \alpha \\) mostly matters in groups that mix correct and incorrect completions, or with `scale_rewards="none"`.
+
+```bash
+python examples/grpo_lead_math/grpo_lead_math.py --model_name_or_path Qwen/Qwen3-0.6B --scale_rewards none --alpha 0.5
+```
+
 ### INTELLECT-2: A Reasoning Model Trained Through Globally Decentralized Reinforcement Learning
 
 **📜 Paper**: https://huggingface.co/papers/2505.07291
