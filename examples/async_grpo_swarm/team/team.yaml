@@ -1,0 +1,21 @@
+# A team of 4 agents on one AoPS problem, sharing Legion's message board: Legion's experiments/aops-math/team.yaml at
+# huggingface/legion@f20d9fa5, with only the keys OpenEnv and legion_world.py read. The minimum gap between an agent's
+# posts is 1 s instead of 5 s: agents sleep to respect it, 14% of command time in a profiled run. OpenEnv reads a
+# Legion file only when it has no `roles`, so config.yaml sets the roles through `team_overrides`.
+name: team-4
+agents:
+  count: 4
+team_file: team.md
+resources:
+  message_board:
+    channels: [general]
+    wake: ["mention", "thread", "channel"]
+    rules:
+      max_len: 4000
+      min_post_gap: 1s
+      max_posts: 40
+      max_channels: 1
+tools: [message_board.post, message_board.read, message_board.wait]
+loop:
+  final:
+    prompt: "Wrap up now: make sure /app/answer.txt holds just your final answer (the value only), then stop."
