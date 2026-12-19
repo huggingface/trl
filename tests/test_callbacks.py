@@ -156,6 +156,36 @@ class TestBEMACallback(TrlTestCase):
         assert os.path.isdir(bema_path), "BEMA directory was not created"
         AutoModelForCausalLM.from_pretrained(bema_path)
 
+    def test_resume_restores_bema_state(self):
+        """A resumed run continues from the BEMA state of its checkpoint, so its BEMA model matches the uninterrupted
+        run's."""
+
+        def make_trainer(model):
+            training_args = TrainingArguments(output_dir=self.tmp_dir, max_steps=4, save_steps=2, report_to="none")
+            bema_callback = BEMACallback(update_freq=1, update_after=1)
+            trainer = Trainer(
+                model=model,
+                args=training_args,
+                train_dataset=self.dataset["train"],
+                processing_class=self.tokenizer,
+                callbacks=[bema_callback],
+            )
+            return trainer, bema_callback
+
+        trainer, bema_callback = make_trainer(self.model)
+        trainer.train()
+        uninterrupted = {n: param.clone() for n, param in bema_callback.running_model.named_parameters()}
+
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model.config.pad_token_id = self.tokenizer.pad_token_id
+        resumed_trainer, resumed_callback = make_trainer(model)
+        resumed_trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-2"))
+        for n, param in uninterrupted.items():
+            torch.testing.assert_close(
+                resumed_callback.running_model.get_parameter(n), param, msg=f"BEMA parameter {n} differs."
+            )
+        assert os.path.isfile(os.path.join(self.tmp_dir, "checkpoint-2", "bema_state.safetensors"))
+
     def test_update_frequency_0(self):
         """Test that BEMA callback respects the update frequency."""
         training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")

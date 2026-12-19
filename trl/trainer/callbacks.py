@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import logging
+import os
 
 import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
+from safetensors.torch import load_file, save_file
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -30,7 +32,7 @@ from transformers import (
     TrainingArguments,
     is_wandb_available,
 )
-from transformers.trainer_utils import has_length
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, has_length
 from transformers.utils import is_rich_available
 
 from ..data_utils import maybe_apply_chat_template
@@ -588,6 +590,9 @@ class WeaveCallback(TrainerCallback):
         self._last_logged_step = state.global_step
 
 
+BEMA_STATE_NAME = "bema_state.safetensors"
+
+
 class BEMACallback(TrainerCallback):
     # docstyle-ignore
     r"""
@@ -724,6 +729,25 @@ class BEMACallback(TrainerCallback):
             self.theta0_params.append(theta0)
             self.ema_params.append(theta0.clone())  # initialize EMA with θ₀
 
+        # A resumed run continues from the BEMA state that its checkpoint holds: θ₀, the EMA and the BEMA model
+        if state.global_step > 0:
+            self._load_state(os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"))
+
+    def _load_state(self, checkpoint: str):
+        path = os.path.join(checkpoint, BEMA_STATE_NAME)
+        if not os.path.isfile(path):
+            logger.warning(
+                f"Checkpoint {checkpoint} holds no BEMA state ({BEMA_STATE_NAME}); BEMA restarts from the resumed "
+                "weights."
+            )
+            return
+        tensors = load_file(path, device=str(self.device))
+        for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
+            theta0.copy_(tensors[f"theta0.{name}"])
+            ema.copy_(tensors[f"ema.{name}"])
+        running = {k[len("running.") :]: v for k, v in tensors.items() if k.startswith("running.")}
+        self.running_model.load_state_dict(running)
+
     def _ema_beta(self, step: int) -> float:
         """Compute the EMA decay factor βₜ = (ρ + γ·t)⁻ᵏᵃᵖᵖᵃ."""
         beta = (self.lag + self.multiplier * step) ** (-self.ema_power)
@@ -768,6 +792,20 @@ class BEMACallback(TrainerCallback):
         elif (step - self.update_after) % self.update_freq == 0:
             self._update_bema_weights(step)
             logger.info(f"Updated BEMA weights at step {step}")
+
+    @torch.no_grad()
+    def on_save(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        # θ₀, the EMA and the BEMA model change during training, so they go into the checkpoint
+        if self.running_model is None or not state.is_world_process_zero:
+            return
+        tensors = {}
+        for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
+            tensors[f"theta0.{name}"] = theta0.detach().cpu().contiguous()
+            tensors[f"ema.{name}"] = ema.detach().cpu().contiguous()
+        for key, value in self.running_model.state_dict().items():
+            tensors[f"running.{key}"] = value.detach().cpu().clone().contiguous()  # tied weights share storage
+        output_dir = os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}")
+        save_file(tensors, os.path.join(output_dir, BEMA_STATE_NAME))
 
     @torch.no_grad()
     def on_train_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
