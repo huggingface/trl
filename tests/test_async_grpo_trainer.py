@@ -1889,12 +1889,15 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
     @pytest.mark.usefixtures("stub_weight_transfer")
     @pytest.mark.parametrize("advantage", [1.0, -1.0])
-    def test_loss_masked_overflow_has_finite_gradients(self, advantage):
+    @pytest.mark.parametrize("score_centering", [False, True])
+    def test_loss_masked_overflow_has_finite_gradients(self, advantage, score_centering):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
-            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16", report_to="none"),
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir, dtype="bfloat16", report_to="none", score_centering=score_centering
+            ),
             train_dataset=dataset,
         )
         trainer.current_gradient_accumulation_steps = 1
