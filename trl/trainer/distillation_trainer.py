@@ -65,7 +65,7 @@ from ..generation.vllm_generation import VLLMGeneration
 from ..import_utils import is_jmespath_available, is_vllm_available
 from ..kernels.chunked_divergence import ChunkedDivergenceFunction
 from ..kernels.chunked_logprob import _use_triton
-from ..models import prepare_deepspeed
+from ..models import prepare_deepspeed, prepare_fsdp
 from ..models.utils import _ForwardRedirection, unwrap_model_for_generation
 from .base_trainer import _BaseTrainer
 from .distillation_config import DistillationConfig
@@ -951,6 +951,8 @@ class DistillationTrainer(_BaseTrainer):
                 )
             if self.is_deepspeed_enabled:
                 self.teacher_models[teacher_id] = prepare_deepspeed(teacher, self.accelerator)
+            elif self.is_fsdp_enabled:
+                self.teacher_models[teacher_id] = prepare_fsdp(teacher, self.accelerator)
             else:
                 self.teacher_models[teacher_id] = self.accelerator.prepare_model(teacher, evaluation_mode=True)
 

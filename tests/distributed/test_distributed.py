@@ -114,6 +114,25 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_DISTILLATION_CONFIG": json.dumps(config_kwargs)},
         )
 
+    def test_distillation_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_distillation_trainer.py",
+                "-k",
+                "test_fsdp_teacher_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_DISTILL_OUTPUT_DIR": self.tmp_dir},
+        )
+
     def test_dpo_fsdp2_cpu_ram_efficient_loading(self):
         run_command(
             [

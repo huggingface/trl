@@ -25,7 +25,9 @@ import transformers
 from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
+from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -628,6 +630,32 @@ class TestChunkedDivergenceLoss(TrlTestCase):
 
 
 class TestDistillationTrainer(TrlTestCase):
+    @pytest.mark.skipif("TRL_TEST_FSDP_DISTILL_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp_teacher_body(self):
+        from torch.distributed.fsdp import FSDPModule
+
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        args = DistillationConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_DISTILL_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
+            max_steps=1,
+            max_completion_length=8,
+            per_device_train_batch_size=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert all(isinstance(layer, FSDPModule) for layer in trainer.teacher_models[None].model.layers)
+        checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
+        for name, param in trainer.teacher_models[None].named_parameters():
+            if name in checkpoint:
+                torch.testing.assert_close(
+                    param.full_tensor().cpu(), checkpoint[name].to(param.dtype), rtol=0, atol=0, msg=name
+                )
+        result = trainer.train()
+        assert torch.isfinite(torch.tensor(result.training_loss))
+
     def test_init_minimal(self):
         # Instantiate with only model, teacher_model and train_dataset.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
