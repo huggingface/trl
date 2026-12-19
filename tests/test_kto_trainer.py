@@ -35,6 +35,7 @@ from trl.trainer.kto_trainer import (
     DataCollatorForUnpairedPreference,
     DataCollatorForVisionUnpairedPreference,
 )
+from trl.trainer.utils import use_adapter
 
 from .testing_utils import (
     TrlTestCase,
@@ -52,6 +53,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
 
@@ -334,6 +336,7 @@ class TestKTOTrainer(TrlTestCase):
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
             pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
@@ -409,15 +412,15 @@ class TestKTOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
             elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
@@ -521,7 +524,7 @@ class TestKTOTrainer(TrlTestCase):
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -895,7 +898,7 @@ class TestKTOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if param.sum() != 0:  # ignore 0 biases
-                assert not torch.equal(param, new_param)
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
     def test_train_without_providing_ref_model_with_lora(self):
@@ -941,7 +944,7 @@ class TestKTOTrainer(TrlTestCase):
             if "lora" in n:
                 new_param = trainer.model.get_parameter(n)
                 if param.sum() != 0:  # ignore 0 biases
-                    assert not torch.equal(param, new_param)
+                    assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_compute_metrics(self):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
@@ -1010,7 +1013,7 @@ class TestKTOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             new_ref_param = trainer.ref_model.get_parameter(n)
-            torch.testing.assert_close(param, new_ref_param, msg=f"Reference model parameter {n} has changed.")
+            torch.testing.assert_close(param, new_ref_param, rtol=0, atol=0, msg=f"Ref parameter {n} has changed.")
 
     def test_train_with_sync_ref_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
@@ -1039,7 +1042,7 @@ class TestKTOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             new_ref_param = trainer.ref_model.get_parameter(n)
-            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref Parameter {n} has not changed."
+            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref parameter {n} has not changed."
 
     def test_ref_model_like_model_instance(self):
         # A policy passed as an instance has no `model_init_kwargs`: the reference is built with its dtype and attention
@@ -1115,11 +1118,12 @@ class TestKTOTrainer(TrlTestCase):
 
         assert "ref" not in trainer.model.peft_config
 
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
     @require_peft
-    def test_peft_ref_adapter_is_added_for_a_pissa_adapter(self):
-        # PiSSA moves the top singular directions of the base weights into the adapter, so the base model is no longer
-        # the initial model and a frozen copy of the adapter serves as the reference. Adding that copy must leave the
-        # trained model unchanged. `r=2`, below the rank of the tiny model's layers, so that PiSSA splits them.
+    def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
+        # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
+        # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
+        # `r=2`, below the rank of the tiny model's layers, so that the base weights are split.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
         with torch.no_grad():
@@ -1127,17 +1131,25 @@ class TestKTOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
 
+        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        if init_lora_weights == "corda":
+            sample_ids = torch.randint(0, 1000, (1, 64))
+            preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
+
         trainer = KTOTrainer(
             model=model,
             args=training_args,
             train_dataset=dataset,
-            peft_config=LoraConfig(r=2, init_lora_weights="pissa"),
+            peft_config=peft_config,
         )
 
         assert "ref" in trainer.model.peft_config
         with torch.no_grad():
             logits = trainer.model(input_ids.to(trainer.model.device)).logits
+            with use_adapter(trainer.model, adapter_name="ref"):
+                ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
+        torch.testing.assert_close(ref_logits.cpu(), expected_logits)
 
     @require_peft
     def test_train_peft_model(self):
@@ -1168,7 +1180,7 @@ class TestKTOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1216,7 +1228,7 @@ class TestKTOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1255,7 +1267,7 @@ class TestKTOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -2019,10 +2031,10 @@ class TestKTOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
             # reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
@@ -2034,12 +2046,12 @@ class TestKTOTrainerVLM(TrlTestCase):
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_vision
     @require_kernels
@@ -2106,7 +2118,7 @@ class TestKTOTrainerVLM(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Param {n} is not updated"
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_vlm_apo_zero_unpaired(self):
         # apo_zero_unpaired does not need the KL term: verify that calculate_kl=False path works end-to-end.
@@ -2158,9 +2170,9 @@ class TestKTOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n.startswith("model.visual"):
-                torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("4.57.0"),
@@ -2264,7 +2276,7 @@ class TestKTOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -2305,7 +2317,7 @@ class TestKTOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
