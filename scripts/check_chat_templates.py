@@ -175,6 +175,8 @@ REPOS = [
     "Qwen/Qwen3.6-35B-A3B",
     "Qwen/Qwen3.8-27B",
     "thinkingmachines/Inkling",
+    "TinyLlama/TinyLlama-1.1B-Chat-v0.6",
+    "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
     "zai-org/GLM-4.5",
     "zai-org/GLM-4.5-Air",
     "zai-org/GLM-4.7",
