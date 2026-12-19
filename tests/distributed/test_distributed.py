@@ -130,7 +130,7 @@ class TestDistributed(TrlTestCase):
                 "-p",
                 "no:cacheprovider",
             ],
-            {**os.environ, "TRL_TEST_FSDP_DISTILL_OUTPUT_DIR": self.tmp_dir},
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
         )
 
     def test_dpo_fsdp2_cpu_ram_efficient_loading(self):
