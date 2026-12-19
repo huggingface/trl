@@ -1707,8 +1707,8 @@ class IWOPDTrainer(_BaseTrainer):
             # Log fraction of completions that hit max_completion_length (truncated)
             max_comp_len = getattr(self.generation_config, "max_new_tokens", None)
             if is_on_policy and max_comp_len is not None:
-                truncated_frac = (gathered_lengths >= max_comp_len).float().mean().item()
-                self._metrics[mode]["completions/truncated_fraction"].append(truncated_frac)
+                clipped_ratio = (gathered_lengths >= max_comp_len).float().mean().item()
+                self._metrics[mode]["completions/clipped_ratio"].append(clipped_ratio)
 
         # Track loss per policy type
         loss_scalar = float(loss.detach())
