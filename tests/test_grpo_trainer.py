@@ -5150,6 +5150,72 @@ class TestGRPOTrainer(TrlTestCase):
             assert [message["role"] for message in completion] == ["assistant", "tool", "assistant"]
             assert completion[-1]["tool_calls"]  # the last turn's tool call was not executed
 
+    @pytest.mark.skipif(Version(transformers.__version__) < Version("5.2.0"), reason="Requires transformers >= 5.2")
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    @pytest.mark.parametrize("with_environment", [True, False])
+    def test_first_turn_vllm_server_prompts(self, with_environment):
+        targets = iter("abcd")
+
+        class Environment:
+            def reset(self, **kwargs):
+                return f"Reply with {next(targets)}"
+
+        def reward(prompts, completion_ids, **kwargs):
+            replies = trainer.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+            assert replies == [prompt[-1]["content"][-1] for prompt in prompts]
+            return [0.0, 2.0, 4.0, 10.0]
+
+        dataset = None
+        if not with_environment:
+            dataset = Dataset.from_list([{"prompt": [{"role": "user", "content": f"Reply with {c}"}]} for c in "ab"])
+
+        args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,
+            num_generations=2,
+            scale_rewards="none",
+            shuffle_dataset=False,
+            max_steps=1,
+            max_completion_length=2,
+            use_vllm=True,
+            vllm_mode="server",
+            vllm_importance_sampling_correction=False,
+            report_to="none",
+        )
+        with (
+            patch("trl.generation.vllm_generation.is_vllm_available", return_value=True),
+            patch("trl.generation.vllm_generation.VLLMGeneration.sync_weights"),
+            patch("trl.generation.vllm_generation.VLLMClient") as client,
+        ):
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=args,
+                reward_funcs=reward,
+                train_dataset=dataset,
+                environment_factory=Environment if with_environment else None,
+            )
+
+            def generate(prompts, n, **kwargs):
+                # Echo the requested letter for each prompt that actually reaches the server.
+                tokenizer = trainer.processing_class
+                texts = tokenizer.batch_decode(prompts)
+                letters = [next(c for c in "abcd" if f"Reply with {c}" in text) for text in texts]
+                expected = ("abcd", 1) if with_environment else ("ab", 2)
+                assert ("".join(letters), n) == expected
+                replies = [tokenizer.encode(c, add_special_tokens=False) + [tokenizer.eos_token_id] for c in letters]
+                return {
+                    "prompt_ids": prompts,
+                    "completion_ids": [ids for ids in replies for _ in range(n)],
+                    "logprobs": [[[-0.1]] * len(ids) for ids in replies for _ in range(n)],
+                }
+
+            client.return_value.generate.side_effect = generate
+            trainer.train()
+
+        # Server sampling must not change the two groups used to center the rewards.
+        assert list(trainer._logs["advantages"]) == [-1.0, 1.0, -3.0, 3.0]
+
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
         reason="Tool parsing is not supported in transformers versions below 5.0.0",

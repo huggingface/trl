@@ -2558,6 +2558,10 @@ class GRPOTrainer(_BaseTrainer):
         else:
             prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
             num_generations = self.num_generations if mode == "train" else self.num_generations_eval
+            # Each environment's reset() can produce a different prompt even within the same reward group.
+            # Send every rollout to the server instead of sampling the group's first prompt multiple times.
+            if self.use_vllm and self.vllm_mode == "server" and self.environment_factories is not None:
+                num_generations = 1
             completion_ids, logprobs, sampling_mask = self._generate_single_turn(
                 prompt_ids, images, multimodal_fields, num_generations
             )
