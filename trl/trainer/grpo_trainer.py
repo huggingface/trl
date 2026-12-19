@@ -3781,7 +3781,6 @@ class GRPOTrainer(_BaseTrainer):
                     df = pd.concat(
                         [df_base, pd.Series(images, name="image")],
                         axis=1,
-                        copy=False,
                     )
                 else:
                     df = df_base
