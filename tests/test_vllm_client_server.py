@@ -606,6 +606,21 @@ class TestVLLMClientServerPreservedWeights(TrlTestCase):
 
         assert self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"] == before
 
+    def test_sync_weights_does_not_send_preserved_weights(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        prompt_ids = tokenizer(["Hello, AI!"])["input_ids"]
+        before = self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"]
+        self.client.close_communicator()  # the server holds one weight update group at a time
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, device_map=torch_device)
+        # A zero final norm zeroes every logit, so the greedy completion would change if the norm were sent
+        model.model.norm.weight.data.zero_()
+        vllm_generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="server", server_host="localhost")
+
+        vllm_generation.sync_weights()
+        vllm_generation.vllm_client.close_communicator()
+
+        assert self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"] == before
+
     @classmethod
     def teardown_class(cls):
         cls.client.close_communicator()
