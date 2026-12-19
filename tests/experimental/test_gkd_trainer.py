@@ -48,7 +48,13 @@ def test_fsdp_teacher_body():
         per_device_train_batch_size=1,
         report_to="none",
     )
-    trainer = GKDTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+    trainer = GKDTrainer(
+        model=model_id,
+        teacher_model=model_id,
+        args=args,
+        train_dataset=dataset,
+        processing_class=AutoTokenizer.from_pretrained(model_id),
+    )
     assert all(isinstance(layer, FSDPModule) for layer in trainer.teacher_model.model.layers)
     checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
     for name, param in trainer.teacher_model.named_parameters():
@@ -77,7 +83,13 @@ def test_fsdp1_teacher_generation_body():
         per_device_train_batch_size=1,
         report_to="none",
     )
-    trainer = GKDTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+    trainer = GKDTrainer(
+        model=model_id,
+        teacher_model=model_id,
+        args=args,
+        train_dataset=dataset,
+        processing_class=AutoTokenizer.from_pretrained(model_id),
+    )
     assert not isinstance(trainer.teacher_model, FullyShardedDataParallel)
     assert next(trainer.teacher_model.parameters()).device == trainer.accelerator.device
     assert torch.isfinite(torch.tensor(trainer.train().training_loss))
