@@ -2501,6 +2501,37 @@ class TestRLOOTrainer(TrlTestCase):
             for i in range(8, 16):
                 assert mock_prepare.call_args_list[i].args[1] == expected_second_generation_batch
 
+    def test_train_does_not_count_a_stop_string_completion_as_truncated(self):
+        # A completion the model chose to end still ends on a non-EOS token, because vLLM keeps the token that completed
+        # the stop string in the token IDs and only trims the text. Only reaching a length limit means it was cut.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        def fake_generate(input_ids, **kwargs):
+            # '\n' is not an EOS token, so a real run only produces this completion with
+            # `generation_kwargs={"stop": ["\n"]}`: vLLM stops on the decoded text ' bot?\n' and keeps the newline token
+            # in the token IDs
+            completion_ids = torch.tensor([[10924, 30, 198]] * input_ids.shape[0], device=input_ids.device)
+            return torch.cat([input_ids, completion_ids], dim=-1)
+
+        with patch.object(trainer.model, "generate", side_effect=fake_generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
+
     def test_train_stops_on_every_eos_token_id(self):
         # Phi-3.5 ends a turn with `<|end|>`, which only its generation config declares as eos, not its tokenizer
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
