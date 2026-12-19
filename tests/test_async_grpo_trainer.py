@@ -5044,7 +5044,7 @@ class TestTreePackingParity(TrlTestCase):
         elif torch.version.hip:
             reference = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-            reference = "kernels-community/flash-attn4"
+            reference = "kernels-community/flash-attn2@v1"
         else:
             reference = "kernels-community/flash-attn3"
         packed = collator([[_tree_row(samples)]])
@@ -6895,3 +6895,12 @@ class TestStopWatcher:
         stop_event.set()
         watcher.join(timeout=5)
         assert not watcher.is_alive()
+
+
+def test_importance_sampling_ratio_masked_overflow_has_finite_gradients():
+    log_ratio = torch.tensor([0.0, 1000.0, -1000.0], requires_grad=True)
+    ratio, masked, _ = async_grpo_trainer_module._importance_sampling_ratio(log_ratio, 0.5, 5.0)
+    loss = (torch.minimum(ratio, ratio.clamp(0.8, 1.2)) * ~masked).sum()
+    loss.backward()
+    torch.testing.assert_close(loss, torch.tensor(1.0))
+    torch.testing.assert_close(log_ratio.grad, torch.tensor([1.0, 0.0, 0.0]))
