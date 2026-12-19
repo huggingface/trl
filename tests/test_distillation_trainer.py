@@ -3194,6 +3194,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            pad_to_multiple_of=None,
             max_steps=1,
             report_to="none",
         )

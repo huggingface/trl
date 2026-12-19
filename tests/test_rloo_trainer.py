@@ -2976,6 +2976,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            pad_to_multiple_of=None,
             max_steps=1,
             report_to="none",
         )
