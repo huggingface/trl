@@ -2964,6 +2964,9 @@ class GOLDTrainer(SFTTrainer):
             loss: Scalar tensor with the generalized JSD loss
         """
 
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         if logits_are_probs:
             student_log_probs = torch.log(student_logits.clamp_min(1e-8))
             teacher_log_probs = torch.log(teacher_logits.clamp_min(1e-8))

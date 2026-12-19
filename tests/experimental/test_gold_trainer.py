@@ -2690,6 +2690,18 @@ def test_uld_teacher_tokenizer_drops_the_teacher_revision_across_repos(tmp_path)
     assert trainer.teacher_tokenizer.name_or_path == _TINY_LLAMA
 
 
+def test_generalized_jsd_loss_with_bfloat16_student_and_teacher():
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 2, 151936, generator=generator).to(torch.bfloat16).requires_grad_()
+    teacher = (student.detach().float() + 0.05 * torch.randn(1, 2, 151936, generator=generator)).to(torch.bfloat16)
+    loss = GOLDTrainer.generalized_jsd_loss(student, teacher, beta=0.5)
+    expected = GOLDTrainer.generalized_jsd_loss(student.float(), teacher.float(), beta=0.5)
+    assert loss.item() >= 0
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-8)
+    loss.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 class TestGOLDTrainerLoss(TrlTestCase):
     def setup_method(self):
         self.model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"

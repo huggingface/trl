@@ -1153,6 +1153,9 @@ class IWOPDTrainer(_BaseTrainer):
         Returns:
             Scalar loss tensor.
         """
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         student_logits = student_logits / temperature
         teacher_logits = teacher_logits / temperature
 
