@@ -43,6 +43,7 @@ from transformers import PreTrainedModel, PreTrainedTokenizerBase, TrainerCallba
 from ...chat_template_utils import add_response_schema, parse_response
 from ...trainer.async_grpo_config import AsyncGRPOConfig
 from ...trainer.async_grpo_trainer import AsyncGRPOTrainer, AsyncRolloutLoop, Rollout, TurnRecord
+from ...trainer.utils import get_config_model_id
 
 
 if TYPE_CHECKING:
@@ -120,6 +121,11 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             raise ValueError(
                 "`top_p < 1.0` or `top_k > 0` needs the candidate set of every sampled token, which an agent-owned "
                 "loop does not record. Pass a `harness_adapter` so TRL samples each turn, or sample the full vocabulary."
+            )
+        if harness_adapter is None and self.config.score_centering:
+            raise ValueError(
+                "`score_centering=True` needs per-token top sampler log-probabilities, which an agent-owned loop does "
+                "not record. Set `score_centering=False` or pass a `harness_adapter`."
             )
         if harness_adapter is None:
             sampling_kwargs = {
@@ -475,6 +481,16 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
         optimizers: tuple = (None, None),
         peft_config: PeftConfig | None = None,
     ):
+        if harness_adapter is None:
+            if args is None:
+                model_name = model if isinstance(model, str) else get_config_model_id(model.config)
+                args = AsyncGRPOConfig(f"{model_name.split('/')[-1]}-AsyncGRPO", score_centering=False)
+            elif args.score_centering:
+                logger.warning(
+                    "`score_centering=True` needs per-token top sampler log-probabilities, which an agent-owned loop "
+                    "does not record. Forcing `score_centering=False` to use the clipped objective instead."
+                )
+                args.score_centering = False
         self._rollout_loop_kwargs = {
             "harness_session_factory": harness_session_factory,
             "harness_adapter": harness_adapter,
