@@ -3655,6 +3655,70 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("scale_rewards", ["group", "batch", "none"])
+    def test_train_sum_then_normalize_constant_rewards(self, scale_rewards):
+        # The two rewards vary, but their weighted sum is always 1.2. Its float32 mean can differ by one ULP.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        def reward_a(completions, **kwargs):
+            return [float(i % 2) for i in range(len(completions))]
+
+        def reward_b(completions, **kwargs):
+            return [float(1 - i % 2) for i in range(len(completions))]
+
+        args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            use_cpu=True,
+            bf16=False,
+            per_device_train_batch_size=8,
+            num_generations=8,
+            max_completion_length=2,
+            max_steps=1,
+            logging_steps=1,
+            reward_weights=[1.2, 1.2],
+            scale_rewards=scale_rewards,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=[reward_a, reward_b],
+            args=args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert list(trainer._logs["advantages"]) == [0.0] * 8
+        assert trainer.state.log_history[0]["grad_norm"] == 0.0
+
+    def test_train_sum_then_normalize_small_reward_difference(self):
+        # Consecutive float32 values differ by less than 1e-8 here. A tolerance-based guard would erase the signal.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        def reward(completions, **kwargs):
+            low = torch.tensor(0.03125, dtype=torch.float32)
+            high = torch.nextafter(low, torch.ones_like(low))
+            return [low.item(), high.item()] * (len(completions) // 2)
+
+        args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            use_cpu=True,
+            bf16=False,
+            per_device_train_batch_size=8,
+            num_generations=8,
+            max_completion_length=2,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=reward,
+            args=args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert trainer._logs["advantages"][0] < trainer._logs["advantages"][1]
+
     @pytest.mark.parametrize("num_generations", [6, 12])
     def test_train_normalize_then_sum_constant_rewards(self, num_generations):
         """A reward that is constant within its group must not leak a residue into the advantages.
