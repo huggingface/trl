@@ -567,6 +567,31 @@ class TestIWOPDTrainer(TrlTestCase):
         else:
             assert trainer.eval_dataset is eval_dataset
 
+    def test_loss_with_bfloat16_teacher_logits(self):
+        trainer = self._make_local_trainer(
+            beta=0.5, loss_top_k=0, teacher_model_init_kwargs={"dtype": "bfloat16", "device_map": None}
+        )
+        batch = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(batch)
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, prompt_length - 1 : -1, :],
+                teacher_logits=teacher_logits[:, prompt_length - 1 : -1, :].float(),
+                labels=batch["labels"][:, prompt_length:],
+                beta=trainer.beta,
+                temperature=trainer.temperature,
+                top_k=trainer.loss_top_k,
+                add_tail=trainer.loss_add_tail,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
+
     @pytest.mark.parametrize("loss_top_k", [0, 1])
     def test_loss_normalizes_by_num_items_in_batch(self, loss_top_k):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the divergence loss must be reduced as

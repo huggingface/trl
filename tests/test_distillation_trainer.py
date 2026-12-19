@@ -29,7 +29,7 @@ from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from huggingface_hub import hf_hub_download
 from packaging.version import Version
 from safetensors.torch import load_file
-from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp import FSDPModule, FullyShardedDataParallel
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -671,6 +671,7 @@ class TestDistillationTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert not isinstance(trainer.teacher_models[None], FullyShardedDataParallel)
         assert next(trainer.teacher_models[None].parameters()).device == trainer.accelerator.device
         assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 

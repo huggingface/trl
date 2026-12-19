@@ -44,6 +44,8 @@ def test_fsdp_teacher_body():
         teacher_model_init_kwargs={"dtype": "bfloat16"},
         bf16=is_bf16_supported(),
         lmbda=0.0,
+        seq_kd=True,
+        max_new_tokens=4,
         max_steps=1,
         per_device_train_batch_size=1,
         report_to="none",

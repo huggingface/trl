@@ -1364,7 +1364,7 @@ class IWOPDTrainer(_BaseTrainer):
                 return self.teacher_model(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
-                ).logits
+                ).logits.float()
         elif self.use_teacher_server:
             raise NotImplementedError(
                 "Fetching full teacher logits with `use_teacher_server=True` is not supported. "
