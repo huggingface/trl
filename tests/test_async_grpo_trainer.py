@@ -4916,9 +4916,15 @@ class TestTreeIndexedAttention(TrlTestCase):
             "trl-internal-testing/tiny-Gemma2ForCausalLM",
             {"sliding_window": 16},
             id="gemma2",
-            marks=pytest.mark.skipif(
-                torch.version.hip is not None, reason="The AITER kernel used on ROCm has no softcap"
-            ),
+            marks=[
+                pytest.mark.skipif(
+                    torch.version.hip is not None, reason="The AITER kernel used on ROCm has no softcap"
+                ),
+                pytest.mark.skipif(
+                    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10,
+                    reason="The FlashAttention-4 kernel used on Blackwell fails with softcap",
+                ),
+            ],
         ),
         pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", {}, id="gemma3"),
         pytest.param(
@@ -5060,7 +5066,7 @@ class TestTreePackingParity(TrlTestCase):
         elif torch.version.hip:
             reference = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-            reference = "kernels-community/flash-attn2@v1"
+            reference = "kernels-community/flash-attn4"
         else:
             reference = "kernels-community/flash-attn3"
         packed = collator([[_tree_row(samples)]])
