@@ -211,7 +211,7 @@ Later revision of the LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-230M`
 
 ### `lfm2_2_5_v3.jinja`
 
-Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` before [its PR 17](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/discussions/17) and `LiquidAI/LFM2.5-2.6B` before [its PR 22](https://huggingface.co/LiquidAI/LFM2.5-2.6B/discussions/22)). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` before [4d5edc9](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/commit/4d5edc994e9146ba9c02985c126b1c5c10be758e) and `LiquidAI/LFM2.5-2.6B` before [3048f29](https://huggingface.co/LiquidAI/LFM2.5-2.6B/commit/3048f2902ed66200b45e63a9610e026785fc3607)). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_v4.jinja`
 
@@ -219,7 +219,7 @@ LFM2.5 chat template shipped by `LiquidAI/LFM2.5-1.2B-Instruct` (since [df58c17]
 
 ### `lfm2_2_5_v5.jinja`
 
-Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` since [its PR 17](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/discussions/17) and `LiquidAI/LFM2.5-2.6B` since [its PR 22](https://huggingface.co/LiquidAI/LFM2.5-2.6B/discussions/22)). Same as `lfm2_2_5_v3_training.jinja` without its header comment: the Hub repos adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `lfm2_2_5_v3_training.jinja`. Response parsing reuses `lfm2_2_5_v3_template`.
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` since [4d5edc9](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/commit/4d5edc994e9146ba9c02985c126b1c5c10be758e) and `LiquidAI/LFM2.5-2.6B` since [3048f29](https://huggingface.co/LiquidAI/LFM2.5-2.6B/commit/3048f2902ed66200b45e63a9610e026785fc3607)). Same as `lfm2_2_5_v3_training.jinja` without its header comment: the Hub repos adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `lfm2_2_5_v3_training.jinja`. Response parsing reuses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_vl.jinja`
 
