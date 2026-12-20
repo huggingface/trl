@@ -285,6 +285,13 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
     return model
 
 
+def prepare_fsdp_teacher(model, accelerator: Accelerator, **prepare_model_kwargs):
+    """Keep quantized teachers on the evaluation preparation path used without FSDP."""
+    if getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False):
+        return accelerator.prepare_model(model, evaluation_mode=True, **prepare_model_kwargs)
+    return prepare_fsdp(model, accelerator)
+
+
 def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
     # Check if the model is already an FSDP model due to `Manual Wrapping` and if so, don't wrap it again
     if not isinstance(model, (FSDP, FSDPModule)):

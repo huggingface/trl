@@ -65,8 +65,8 @@ from ..generation.vllm_generation import VLLMGeneration
 from ..import_utils import is_jmespath_available, is_vllm_available
 from ..kernels.chunked_divergence import ChunkedDivergenceFunction
 from ..kernels.chunked_logprob import _use_triton
-from ..models import prepare_deepspeed, prepare_fsdp
-from ..models.utils import _ForwardRedirection, unwrap_model_for_generation
+from ..models import prepare_deepspeed
+from ..models.utils import _ForwardRedirection, prepare_fsdp_teacher, unwrap_model_for_generation
 from .base_trainer import _BaseTrainer
 from .distillation_config import DistillationConfig
 from .utils import (
@@ -954,7 +954,9 @@ class DistillationTrainer(_BaseTrainer):
             # The head is read outside the redirected forward: FSDP2 can gather its DTensor, while FSDP1
             # exposes a flat shard there.
             elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
-                self.teacher_models[teacher_id] = prepare_fsdp(teacher, self.accelerator)
+                self.teacher_models[teacher_id] = prepare_fsdp_teacher(
+                    teacher, self.accelerator, device_placement=True
+                )
             else:
                 self.teacher_models[teacher_id] = self.accelerator.prepare_model(
                     teacher, evaluation_mode=True, device_placement=True

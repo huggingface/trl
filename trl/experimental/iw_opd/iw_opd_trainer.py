@@ -41,8 +41,8 @@ from transformers.utils import is_peft_available, is_rich_available
 from ...extras.profiling import profiling_decorator
 from ...generation.vllm_generation import VLLMGeneration
 from ...import_utils import is_vllm_available
-from ...models import prepare_deepspeed, prepare_fsdp
-from ...models.utils import unwrap_model_for_generation
+from ...models import prepare_deepspeed
+from ...models.utils import prepare_fsdp_teacher, unwrap_model_for_generation
 from ...trainer.base_trainer import _BaseTrainer
 from ...trainer.utils import (
     RepeatSampler,
@@ -577,7 +577,7 @@ class IWOPDTrainer(_BaseTrainer):
             if self.is_deepspeed_enabled:
                 self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
             elif self.is_fsdp_enabled:
-                self.teacher_model = prepare_fsdp(teacher_model, self.accelerator)
+                self.teacher_model = prepare_fsdp_teacher(teacher_model, self.accelerator)
             else:
                 self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
         else:
