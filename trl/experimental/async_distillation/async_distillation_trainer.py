@@ -1548,6 +1548,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
 
             self.rollout_worker = AsyncRolloutWorker(
+                enable_metrics_queue=False,
                 model_name=get_config_model_id(model.config),
                 lora_name=self._lora_name if self._lora_sync else None,
                 dataset=train_dataset,
@@ -2024,7 +2025,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         if mode == "train" and self.accelerator.is_main_process and self.rollout_worker:
-            for key, value in self.rollout_worker.get_metrics(self.args.rollout_worker_timeout).items():
+            for key, value in self.rollout_worker.get_metrics(timeout=0.1).items():
                 self._metrics["train"][key].append(value)
 
         metrics = {}

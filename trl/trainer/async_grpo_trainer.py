@@ -96,6 +96,7 @@ from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
 from ..kernels.tree_indexed_attention import TreePaths
+from ._async_metrics import MetricsClient, register_metrics_reader
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
@@ -1037,7 +1038,7 @@ def _child_main(
     heartbeat_value: MPValue,
     failed_event: MPEvent,
     exception_info_queue: MPQueue,
-    metrics_queue: MPQueue,
+    metrics_queue: MPQueue | None,
     metrics_conn: Connection,
 ) -> None:
     _scrub_child_env()
@@ -1046,7 +1047,8 @@ def _child_main(
 
     PartialState()
 
-    metrics_queue.cancel_join_thread()
+    if metrics_queue is not None:
+        metrics_queue.cancel_join_thread()
     rollout_loop = loop_cls(
         **loop_kwargs,
         rollout_buffer=samples_queue,
@@ -1057,9 +1059,7 @@ def _child_main(
         exception_info_queue=exception_info_queue,
         metrics_queue=metrics_queue,
     )
-    threading.Thread(
-        target=rollout_loop._serve_metrics, args=(metrics_conn,), name="rollout-metrics", daemon=True
-    ).start()
+    register_metrics_reader(rollout_loop._loop, metrics_conn, rollout_loop._collect_metrics)
     child_ready_event.set()
     watcher = _spawn_stop_watcher(rollout_loop, stop_event)
     try:
@@ -1068,6 +1068,7 @@ def _child_main(
         traceback.print_exc()
         raise
     finally:
+        metrics_conn.close()
         # The worker is stopping either way: release the watcher so it does not outlive `run()`
         stop_event.set()
         watcher.join(timeout=1.0)
@@ -1109,7 +1110,7 @@ class AsyncRolloutLoop:
         heartbeat_value: MPValue,
         failed_event: MPEvent,
         exception_info_queue: MPQueue,
-        metrics_queue: MPQueue,
+        metrics_queue: MPQueue | None,
         tools: list[Callable] | None = None,
         environment_factory: Callable[[], object] | dict[str, Callable[[], object]] | None = None,
         score_queue_maxsize: int = 16,
@@ -1782,22 +1783,11 @@ class AsyncRolloutLoop:
                 )
                 await asyncio.sleep(sleep)
 
-    def _serve_metrics(self, connection: Connection) -> None:
-        """Flush pending counters and swap windows on the rollout loop. Only this thread waits on the pipe."""
-
-        async def collect():
-            if self._counters or self._rates:
-                self._push_metrics({})
-            return self._metric_window.snapshot()
-
-        with connection:
-            try:
-                while True:
-                    connection.recv_bytes()
-                    snapshot = asyncio.run_coroutine_threadsafe(collect(), self._loop).result()
-                    connection.send(snapshot)
-            except (EOFError, BrokenPipeError, ConnectionResetError):
-                return
+    def _collect_metrics(self) -> dict[str, float | tuple[float, float]]:
+        """Include pending counters before starting a fresh window on the rollout loop."""
+        if self._counters or self._rates:
+            self._push_metrics({})
+        return self._metric_window.snapshot()
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
         """Record a worker update together with the counters and rates accumulated since the last push."""
@@ -1807,10 +1797,11 @@ class AsyncRolloutLoop:
         self._metric_window.update(payload)
         self._counters.clear()
         self._rates.clear()
-        try:
-            self._metrics_queue.put_nowait(payload)
-        except queue.Full:
-            pass
+        if self._metrics_queue is not None:
+            try:
+                self._metrics_queue.put_nowait(payload)
+            except queue.Full:
+                pass
 
     def _push_rollout_metrics(
         self,
@@ -2299,11 +2290,12 @@ class AsyncRolloutWorker:
     reads/writes.
 
     Constructor kwargs are forwarded as-is to `loop_cls` (an [`~trainer.async_grpo_trainer.AsyncRolloutLoop`] subclass)
-    when the child spawns; only `loop_cls` and `child_ready_timeout` are consumed here. Because the child is spawned,
-    every forwarded kwarg is pickled: `reward_funcs`, `tools`, and `environment_factory` (and anything they close over)
-    must be picklable — module-level functions, `functools.partial`, or callable instances, never lambdas or closures.
-    `start()` validates this up front and raises a `TypeError` otherwise. The child also runs with
-    `CUDA_VISIBLE_DEVICES=""`, so GPU reward models execute on CPU.
+    when the child spawns. The worker consumes `loop_cls`, `child_ready_timeout` and `enable_metrics_queue`. The
+    optional queue mirrors individual updates for existing readers. Because the child is spawned, every forwarded kwarg
+    is pickled: `reward_funcs`, `tools`, and `environment_factory` (and anything they close over) must be picklable —
+    module-level functions, `functools.partial`, or callable instances, never lambdas or closures. `start()` validates
+    this up front and raises a `TypeError` otherwise. The child also runs with `CUDA_VISIBLE_DEVICES=""`, so GPU reward
+    models execute on CPU.
     """
 
     def __init__(
@@ -2311,6 +2303,7 @@ class AsyncRolloutWorker:
         config: AsyncGRPOConfig,
         loop_cls: type[AsyncRolloutLoop] = AsyncRolloutLoop,
         child_ready_timeout: int = 300,
+        enable_metrics_queue: bool = True,
         **loop_kwargs: Any,
     ):
         if not is_aiohttp_available():
@@ -2326,8 +2319,8 @@ class AsyncRolloutWorker:
         self._heartbeat_value = ctx.Value("d", 0.0)
         self._failed_event = ctx.Event()
         self._exception_info_queue = ctx.Queue(maxsize=1)
-        self.metrics_queue = ctx.Queue(maxsize=4096)
-        self._metrics_conn: Connection | None = None
+        self.metrics_queue = ctx.Queue(maxsize=4096) if enable_metrics_queue else None
+        self._metrics_client: MetricsClient | None = None
         # Forwarded verbatim to AsyncRolloutLoop in the child.
         loop_kwargs["config"] = config
         loop_kwargs.setdefault("dataset_start_index", 0)
@@ -2366,7 +2359,8 @@ class AsyncRolloutWorker:
                 "instance instead (tools are registered under their `__name__`, so they must be module-level "
                 "functions)."
             ) from e
-        self._metrics_conn, metrics_conn = self._mp_ctx.Pipe()
+        parent_conn, metrics_conn = self._mp_ctx.Pipe()
+        self._metrics_client = MetricsClient(parent_conn)
         self._process = self._mp_ctx.Process(
             target=_child_main,
             args=(
@@ -2386,8 +2380,10 @@ class AsyncRolloutWorker:
             name="grpo-rollout-worker-child",
             daemon=True,
         )
-        self._process.start()
-        metrics_conn.close()
+        try:
+            self._process.start()
+        finally:
+            metrics_conn.close()
         logger.info(
             f"AsyncRolloutWorker spawned child pid={self._process.pid}; "
             f"waiting up to {self._child_ready_timeout}s for the ready signal"
@@ -2398,6 +2394,7 @@ class AsyncRolloutWorker:
         while not self._child_ready_event.wait(timeout=1.0):
             if not self._process.is_alive():
                 exit_code = self._process.exitcode
+                self._metrics_client.connection.close()
                 self._process = None
                 raise RuntimeError(
                     f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
@@ -2410,18 +2407,15 @@ class AsyncRolloutWorker:
         logger.info("AsyncRolloutWorker child is ready")
 
     def get_metrics(self, timeout: float) -> dict[str, float | tuple[float, float]]:
-        """Take one snapshot of the updates recorded since the previous request."""
+        """Wait up to timeout seconds for a reply to start. Retry a delayed snapshot on the next call."""
         if self._process is None:
             return {}
         try:
-            self._metrics_conn.send_bytes(b"")
-            if not self._metrics_conn.poll(timeout):
-                self._metrics_conn.close()
-                raise TimeoutError(f"Rollout worker did not return its metrics within {timeout}s.")
-            return self._metrics_conn.recv()
-        except (EOFError, BrokenPipeError, ConnectionResetError) as error:
-            self.check_health(timeout)
-            raise RuntimeError("Rollout worker exited before returning its metrics.") from error
+            return self._metrics_client.get(timeout)
+        except (EOFError, OSError) as error:
+            if self._failed_event.is_set():
+                self.check_health(timeout)
+            raise RuntimeError("Rollout worker metrics connection closed before the reply.") from error
 
     def check_health(self, stale_after_s: float) -> None:
         """Raise if the child crashed or hasn't ticked the heartbeat within `stale_after_s`."""
@@ -2440,7 +2434,7 @@ class AsyncRolloutWorker:
         if self._process is None:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
-        self._metrics_conn.close()
+        self._metrics_client.connection.close()
         self._stop_event_mp.set()
         # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert — skip cleanly.
@@ -3891,6 +3885,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             self.rollout_worker = AsyncRolloutWorker(
                 self.args,
                 loop_cls=self.loop_cls,
+                enable_metrics_queue=self.loop_cls is not AsyncRolloutLoop,
                 model_name=get_config_model_id(model.config),
                 lora_name=self._lora_name if self._lora_sync else None,
                 dataset=train_dataset,
@@ -4254,7 +4249,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         if mode == "train" and self.accelerator.is_main_process and self.rollout_worker:
-            for key, value in self.rollout_worker.get_metrics(self.args.rollout_worker_timeout).items():
+            for key, value in self.rollout_worker.get_metrics(timeout=0.1).items():
                 self._metrics["train"][key].append(value)
 
         metrics = {}

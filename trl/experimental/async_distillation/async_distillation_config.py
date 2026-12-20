@@ -159,7 +159,7 @@ class AsyncDistillationConfig(_BaseConfig):
         weight_sync_steps (`int`, *optional*, defaults to `1`):
             Number of training steps between weight synchronizations to the student's vLLM server.
         rollout_worker_timeout (`float`, *optional*, defaults to `300.0`):
-            Maximum time in seconds since the worker's last heartbeat or to start receiving a metrics snapshot.
+            Seconds since the rollout worker's last heartbeat after which the trainer treats it as hung and aborts.
 
         > Parameters that control the logging
 
@@ -373,7 +373,8 @@ class AsyncDistillationConfig(_BaseConfig):
     rollout_worker_timeout: float = field(
         default=300.0,
         metadata={
-            "help": "Maximum time in seconds since the worker's last heartbeat or to start receiving a metrics snapshot."
+            "help": "Seconds since the rollout worker's last heartbeat after which the trainer treats it as hung "
+            "and aborts."
         },
     )
 

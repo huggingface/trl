@@ -5989,7 +5989,11 @@ class TestCustomRolloutLoop(TrlTestCase):
         try:
             sample = trainer.rollout_queue.get(timeout=120)
             trainer.model.train()
-            trainer.log({})
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                trainer.log({})
+                if "reward" in trainer.state.log_history[-1]:
+                    break
             assert trainer.state.log_history[-1]["reward"] == 2.0
             trainer.log({})
             assert "reward" not in trainer.state.log_history[-1]
