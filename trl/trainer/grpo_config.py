@@ -39,8 +39,9 @@ class GRPOConfig(_BaseConfig):
 
         model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
             Keyword arguments for [`~transformers.AutoModelForCausalLM.from_pretrained`], used when the `model`
-            argument of the [`GRPOTrainer`] is provided as a string. The `revision` value is also used when loading the
-            processing class.
+            argument of the [`GRPOTrainer`] is provided as a string, and to load the reference model and the reward
+            models given as strings (without `revision`). The `revision` value is also used when loading the processing
+            class.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             Whether to allow loading models and tokenizers that ship custom Python code from the Hub. Forwarded to
             [`~transformers.AutoModelForCausalLM.from_pretrained`] and [`~transformers.AutoProcessor.from_pretrained`].
@@ -55,7 +56,7 @@ class GRPOConfig(_BaseConfig):
         cast_lm_head_to_fp32 (`bool`, *optional*, defaults to `False`):
             Whether to cast the language modeling head of the policy and reference models to float32. As recommended by
             the [ScaleRL](https://huggingface.co/papers/2510.13786) recipe. This flag is only supported when the model
-            has untied word embedding and language modeling head layers i.e. `tie_word_embeddings` in the model config
+            has untied word embedding and language modeling head layers i.e., `tie_word_embeddings` in the model config
             is False.
 
         > Parameters that control the data preprocessing
@@ -337,7 +338,7 @@ class GRPOConfig(_BaseConfig):
             the candidate set each token was sampled from, which requires vLLM 0.28 or later and, in server mode, a
             server started with `--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30); otherwise, the IS
             ratios are biased. vLLM bounds that candidate set with `top_k`, so `top_p < 1`, `min_p > 0` and structured
-            outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` (e.g. `top_k=512`).
+            outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` (e.g., `top_k=512`).
             Structured outputs, which would otherwise stall training, also require that candidate set. vLLM also
             applies `repetition_penalty` to the logprobs it returns, so `repetition_penalty != 1.0` requires
             `vllm_importance_sampling_correction=False`.
@@ -477,7 +478,7 @@ class GRPOConfig(_BaseConfig):
         metadata={
             "help": "Whether to cast the language modeling head of the policy and reference models to float32. "
             "As recommended by the [ScaleRL](https://huggingface.co/papers/2510.13786) recipe. This flag is only "
-            "supported when the model has untied word embedding and language modeling head layers i.e. "
+            "supported when the model has untied word embedding and language modeling head layers i.e., "
             "`tie_word_embeddings` in the model config is False."
         },
     )
@@ -967,7 +968,7 @@ class GRPOConfig(_BaseConfig):
             "server mode, a server started with `--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30); "
             "otherwise, the IS ratios are biased. vLLM bounds that candidate set with `top_k`, so `top_p < 1`, `min_p "
             "> 0` and structured outputs, which restrict it to the tokens the grammar allows, require `top_k > 0` "
-            "(e.g. `top_k=512`). Structured outputs, which would otherwise stall training, also require that "
+            "(e.g., `top_k=512`). Structured outputs, which would otherwise stall training, also require that "
             "candidate set. vLLM also applies `repetition_penalty` to the logprobs it returns, so `repetition_penalty "
             "!= 1.0` requires `vllm_importance_sampling_correction=False`."
         },
@@ -1131,7 +1132,7 @@ class GRPOConfig(_BaseConfig):
         ):
             raise ValueError(
                 "`top_p < 1.0`, `min_p > 0.0` or structured outputs need `top_k > 0`: vLLM bounds the candidate set "
-                "it returns for each sampled token with `top_k` (e.g. `top_k=512`). Alternatively, set "
+                "it returns for each sampled token with `top_k` (e.g., `top_k=512`). Alternatively, set "
                 "`vllm_importance_sampling_correction=False`."
             )
 

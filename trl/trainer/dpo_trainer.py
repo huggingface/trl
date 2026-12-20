@@ -315,7 +315,12 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
                 example["prompt"] = prepare_multimodal_messages(example["prompt"], images=example["images"])
                 example["chosen"] = prepare_multimodal_messages(example["chosen"])
                 example["rejected"] = prepare_multimodal_messages(example["rejected"])
-            examples = [apply_chat_template(example, self.processor) for example in examples]
+            rendered = []
+            for example in examples:
+                tools = example.get("tools")
+                tools = json.loads(tools) if isinstance(tools, str) else tools
+                rendered.append(apply_chat_template(example, self.processor, tools=tools))
+            examples = rendered
 
         prompts = [example["prompt"] for example in examples] * 2  # repeat for chosen and rejected
         chosens = [example["chosen"] for example in examples]
@@ -475,8 +480,8 @@ class DPOTrainer(_BaseTrainer):
             Reference model used to compute the reference log probabilities.
 
             - If provided, this model is used directly as the reference policy. It cannot be a [`~peft.PeftModel`].
-            - If `None`, the trainer will automatically use the initial policy corresponding to `model`, i.e. the model
-              state before DPO training starts.
+            - If `None`, the trainer will automatically use the initial policy corresponding to `model`, i.e., the
+              model state before DPO training starts.
         args ([`DPOConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         data_collator ([`~transformers.DataCollator`], *optional*):
@@ -492,16 +497,15 @@ class DPOTrainer(_BaseTrainer):
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
         processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
-            Processing class used to process the data. The padding side must be set to "left". If `None`, the
-            processing class is loaded from the model's name with [`~transformers.AutoProcessor.from_pretrained`]. A
-            padding token, `tokenizer.pad_token`, must be set. If the processing class has not set a padding token,
-            `tokenizer.eos_token` will be used as the default.
+            Processing class used to process the data. If `None`, the processing class is loaded from the model's name
+            with [`~transformers.AutoProcessor.from_pretrained`]. A padding token, `tokenizer.pad_token`, must be set.
+            If the processing class has not set a padding token, `tokenizer.eos_token` will be used as the default.
         compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
             The function that will be used to compute metrics at evaluation. Must take a
             [`~transformers.EvalPrediction`] and return a dictionary string to metric values. When passing
@@ -612,7 +616,7 @@ class DPOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `DPOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model, if one is needed."
                 )
             if quantization_config is not None:
                 raise ValueError(
@@ -667,7 +671,7 @@ class DPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -711,7 +715,7 @@ class DPOTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -745,12 +749,12 @@ class DPOTrainer(_BaseTrainer):
 
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during DPO training. Disabling falls
-        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g. pretrained), and for an
-        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-        # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
+        # probs with adapters disabled, i.e., with the base model. The fix only allows adapters targeting the same
         # parameters, which holds here since the "ref" adapter reuses the "default" config.
         if (
             is_peft_model(model)
@@ -759,7 +763,9 @@ class DPOTrainer(_BaseTrainer):
                 (peft_config is None and not is_adapter_zero_initialized(model))
                 or (
                     isinstance(peft_config, LoraConfig)
-                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
                 )
             )
         ):
@@ -868,10 +874,10 @@ class DPOTrainer(_BaseTrainer):
             args.ddp_find_unused_parameters = True
         if self._is_vision_dataset and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision datasets. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision datasets. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `'keep_end'` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
         if self._is_vision_dataset and args.precompute_ref_log_probs:
             raise ValueError(
@@ -880,7 +886,7 @@ class DPOTrainer(_BaseTrainer):
                 "forward pass of the reference model over the entire dataset is not supported for large "
                 "multimodal models. Set `precompute_ref_log_probs=False`."
             )
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -893,7 +899,7 @@ class DPOTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
                 "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
@@ -1781,7 +1787,7 @@ class DPOTrainer(_BaseTrainer):
         ignore_keys: list[str] | None = None,
         metric_key_prefix: str = "eval",
     ) -> dict[str, float]:
-        # When a dataset is passed directly to `evaluate` (e.g. a held-out test set), preprocess it the same way
+        # When a dataset is passed directly to `evaluate` (e.g., a held-out test set), preprocess it the same way
         # `__init__` does, so that `evaluate` accepts the same dataset types as the trainer. `_prepare_dataset` is
         # idempotent: it skips datasets that are already tokenized. A `str` selects a dataset that was already prepared
         # at init time, so it's left untouched.
