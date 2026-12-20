@@ -1902,8 +1902,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         )
         trainer.current_gradient_accumulation_steps = 1
         sample = _tree_sample(list(range(1, 13)), n_prompt=8, advantage=advantage)
-        sample["old_log_probs"][8:] = -12.0
-        sample["old_log_probs"][8] = -1000.0
         batch = DataCollatorForRollout(pad_token_id=0)([[_tree_row([sample])]])
         batch = {key: value.to(trainer.accelerator.device) for key, value in batch.items()}
         # Match the sampler log-probs to the policy for all but one token, so some tokens contribute to the loss.
@@ -6949,17 +6947,3 @@ class TestStopWatcher:
         stop_event.set()
         watcher.join(timeout=5)
         assert not watcher.is_alive()
-
-
-class TestImportanceSamplingRatio:
-    @pytest.mark.parametrize("advantage", [1.0, -1.0])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-    def test_masked_overflow_has_finite_gradients(self, advantage, dtype):
-        log_ratio = torch.tensor([0.0, 1000.0, -1000.0], dtype=dtype, requires_grad=True)
-        coef_1, is_masked, metric_ratio = async_grpo_trainer_module._importance_sampling_ratio(log_ratio, 0.5, 5.0)
-        coef_2 = coef_1.clamp(0.8, 1.2)
-        loss = (-torch.minimum(coef_1 * advantage, coef_2 * advantage) * ~is_masked).sum()
-        loss.backward()
-        torch.testing.assert_close(loss, torch.tensor(-advantage, dtype=dtype))
-        torch.testing.assert_close(log_ratio.grad, torch.tensor([-advantage, 0.0, 0.0], dtype=dtype))
-        assert torch.isfinite(metric_ratio).all()

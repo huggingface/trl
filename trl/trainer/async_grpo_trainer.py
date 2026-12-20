@@ -3164,19 +3164,6 @@ def select_adapter_sync(server_info: dict, model: "PeftModel", args: AsyncGRPOCo
     return True
 
 
-def _importance_sampling_ratio(
-    log_ratio: torch.Tensor, low: float, high: float
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return the loss ratio, outlier mask, and detached metric ratio."""
-    # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
-    # Leave headroom for summing diagnostic ratios across tokens and ranks.
-    max_log = math.log(torch.finfo(torch.float32).max) - 20
-    metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
-    is_masked = (metric_ratio < low) | (metric_ratio > high)
-    ratio = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
-    return ratio, is_masked, metric_ratio
-
-
 class AsyncGRPOTrainer(_BaseTrainer):
     """
     Trainer for the Group Relative Policy Optimization (GRPO) method. This algorithm was initially proposed in the
@@ -3971,7 +3958,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
         log_ratio = log_probs - old_log_probs
         low, high = self.args.vllm_importance_sampling_clip_min, self.args.vllm_importance_sampling_clip_max
-        coef_1, is_masked, metric_ratio = _importance_sampling_ratio(log_ratio, low, high)
+        # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
+        # Leave headroom for summing diagnostic ratios across tokens and ranks.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
+        is_masked = (metric_ratio < low) | (metric_ratio > high)
+        coef_1 = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
         if self.args.score_centering:
             # Score centering: https://huggingface.co/papers/2609.20807, Appendix A.2
             score_log_probs = outputs.score_log_probs[0][token_index]
