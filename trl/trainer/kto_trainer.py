@@ -13,13 +13,14 @@
 # limitations under the License.
 
 import contextlib
+import copy
 import json
 import os
 import textwrap
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -835,8 +836,10 @@ class KTOTrainer(_BaseTrainer):
             else:
                 ref_config = default_config
                 if isinstance(default_config, LoraConfig):
-                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
-                    ref_config = replace(default_config, init_lora_weights=True)
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again.
+                    # Set the attribute rather than `replace`, whose checks warn that the init's config is ignored (#9167)
+                    ref_config = copy.copy(default_config)
+                    ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
