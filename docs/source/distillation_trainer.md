@@ -105,7 +105,7 @@ While training and evaluating, we record the following metrics:
 
 Generation is often the main bottleneck when training with on-policy methods. To accelerate generation, you can use [vLLM](https://github.com/vllm-project/vllm), a high-throughput, low-latency inference engine for LLMs. To enable it, first install the package with
 
-```shell
+```bash
 pip install trl[vllm]
 ```
 

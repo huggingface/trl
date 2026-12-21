@@ -190,6 +190,14 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="LFM2-MoE requires transformers>=5.0.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
@@ -305,15 +313,15 @@ class TestRLOOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
             elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -906,7 +914,7 @@ class TestRLOOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1069,8 +1077,8 @@ class TestRLOOTrainer(TrlTestCase):
 
         assert "ref" not in trainer.model.peft_config
 
-    @require_peft
     @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
+    @require_peft
     def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
         # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
         # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
@@ -1139,7 +1147,7 @@ class TestRLOOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1193,7 +1201,7 @@ class TestRLOOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1233,7 +1241,7 @@ class TestRLOOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1705,7 +1713,7 @@ class TestRLOOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             new_ref_param = trainer.ref_model.get_parameter(n)
-            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref Parameter {n} has not changed."
+            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref parameter {n} has not changed."
 
     def test_train_beta_zero(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -1817,8 +1825,8 @@ class TestRLOOTrainer(TrlTestCase):
                 peft_config=lora_config,
             )
 
-    @require_peft
     @pytest.mark.parametrize("peft_config_name", ["prompt_tuning", "lora_bias"])
+    @require_peft
     def test_vllm_and_peft_without_lora_merge_raises(self, peft_config_name):
         # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which can't express the virtual
         # tokens of prompt tuning or a LoRA bias
@@ -1928,7 +1936,7 @@ class TestRLOOTrainer(TrlTestCase):
             if new_param.requires_grad:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             else:
-                assert torch.equal(param, new_param), f"Parameter {n} has changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
 
     @require_vllm
     def test_train_vllm_structured_outputs(self):
@@ -2232,7 +2240,7 @@ class TestRLOOTrainer(TrlTestCase):
         # Check that the params have not changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert torch.equal(param, new_param), f"Parameter {n} has changed."
+            torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
 
     def test_warning_raised_all_rewards_none(self, caplog):
         """Test that a proper warning is raised when all rewards are None."""
@@ -2771,6 +2779,22 @@ class TestRLOOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
             pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="transformers < 5.24 cannot train the dequantized FP8 checkpoint "
+                        "(huggingface/transformers#50595, huggingface/transformers#50271)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -2965,25 +2989,26 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
-            # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
-            # reads, so the loss sends it no gradient. Assert it stays frozen.
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            # Qwen4-Exp, Qwen4, Mistral Large 4 and GLM-5.3-Flash: the sparse attention indexer only picks which tokens
+            # attention reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
                 model_id
                 in (
                     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                     "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                    "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -3078,6 +3103,49 @@ class TestRLOOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("bos_in_template", [True, False])
+    def test_train_vlm_token_type_ids_match_image_tokens(self, bos_in_template):
+        # Gemma 3's chat template starts the prompt with the BOS token. If the processor adds a second one when the
+        # prompts are tokenized again for the forward pass, token_type_ids are one token longer than the prompt and
+        # shifted by one position, which moves the bidirectional attention block off the image tokens. With a template
+        # that has no BOS token, the processor has to add it, or token_type_ids are one token short.
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            pad_to_multiple_of=None,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        if not bos_in_template:
+            chat_template = trainer.processing_class.chat_template
+            assert chat_template.startswith("{{ bos_token }}")
+            trainer.processing_class.chat_template = chat_template.removeprefix("{{ bos_token }}")
+        image_token_id = trainer.model.config.image_token_id
+        recorded = []
+
+        def record_scoring_inputs(_module, _args, kwargs):
+            if kwargs.get("fused_lm_head"):  # scoring passes, not generation
+                recorded.append((kwargs["input_ids"], kwargs["token_type_ids"]))
+
+        with trainer.model.register_forward_pre_hook(record_scoring_inputs, with_kwargs=True):
+            trainer.train()
+
+        assert recorded  # the hook fired at all
+        for input_ids, token_type_ids in recorded:
+            assert token_type_ids.shape == input_ids.shape
+            assert torch.equal(token_type_ids.bool(), input_ids == image_token_id)
+
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [
@@ -3124,16 +3192,16 @@ class TestRLOOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.5.0"),
-        reason="Gemma4 models were introduced in transformers-5.5.0",
-    )
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [
             pytest.param("trl-internal-testing/zen-image", "conversational_prompt_only", id="conversational"),
             pytest.param("trl-internal-testing/zen", "standard_prompt_only", id="standard"),
         ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
         # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
@@ -3240,7 +3308,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -3285,7 +3353,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -3528,7 +3596,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 

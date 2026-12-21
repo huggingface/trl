@@ -211,11 +211,15 @@ Later revision of the LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-230M`
 
 ### `lfm2_2_5_v3.jinja`
 
-Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` and `LiquidAI/LFM2.5-2.6B`). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` before [4d5edc9](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/commit/4d5edc994e9146ba9c02985c126b1c5c10be758e) and `LiquidAI/LFM2.5-2.6B` before [3048f29](https://huggingface.co/LiquidAI/LFM2.5-2.6B/commit/3048f2902ed66200b45e63a9610e026785fc3607)). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_v4.jinja`
 
 LFM2.5 chat template shipped by `LiquidAI/LFM2.5-1.2B-Instruct` (since [df58c17](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct/commit/df58c174f05ff733f83f8cae10ea9298224c8006)), `LiquidAI/LFM2.5-350M`, `LiquidAI/LFM2.5-1.2B-Thinking` and `LiquidAI/LFM2-24B-A2B`. Differs from `lfm2_2_5_v3.jinja` in two ways: the generation prompt does not pre-fill `<think>`, and only the last assistant turn keeps its reasoning, instead of every turn after the last user message. Already carries `{% generation %}` markers, so no training patch is needed. Response parsing reuses `lfm2_2_5_v3_template`.
+
+### `lfm2_2_5_v5.jinja`
+
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` since [4d5edc9](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/commit/4d5edc994e9146ba9c02985c126b1c5c10be758e) and `LiquidAI/LFM2.5-2.6B` since [3048f29](https://huggingface.co/LiquidAI/LFM2.5-2.6B/commit/3048f2902ed66200b45e63a9610e026785fc3607)). Same as `lfm2_2_5_v3_training.jinja` without its header comment: the Hub repos adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `lfm2_2_5_v3_training.jinja`. Response parsing reuses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_vl.jinja`
 
@@ -666,7 +670,7 @@ Patched LFM2-24B-A2B template, earlier revision. Same diff as `lfm2_training.jin
 
 ### `lfm2_2_5_v3_training.jinja`
 
-Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged.
+Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged. Also used for `lfm2_2_5_v5.jinja`, which the Hub repos ship since they adopted this template.
 
 ### `llama3_training.jinja`
 

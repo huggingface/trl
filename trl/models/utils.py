@@ -18,10 +18,12 @@ from contextlib import contextmanager
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+import accelerate
 import torch
 import torch.nn as nn
 import transformers
 from accelerate import Accelerator
+from accelerate.utils import fsdp2_prepare_model
 from accelerate.utils.fsdp_utils import get_parameters_from_modules
 from packaging.version import Version
 from torch.distributed.fsdp import FSDPModule
@@ -305,22 +307,35 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
             }
             model = FSDP(model, **kwargs)
         elif fsdp_plugin.fsdp_version == 2:
-            from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+            # From accelerate 1.13.0, `fsdp2_prepare_model` keeps frozen parameters in their dtype and supports
+            # torch < 2.7. Remove the else branch once the accelerate floor reaches 1.13.0.
+            if Version(accelerate.__version__) >= Version("1.13.0"):
+                # Frozen, otherwise accelerate upcasts the parameters to fp32 as it does for a trained model
+                model.requires_grad_(False)
+                # `fsdp2_prepare_model` writes this model's layer classes into the shared plugin, restored for the
+                # models prepared after it
+                auto_wrap_policy = fsdp_plugin.auto_wrap_policy
+                transformer_cls_names_to_wrap = fsdp_plugin.transformer_cls_names_to_wrap
+                model = fsdp2_prepare_model(accelerator, model)
+                fsdp_plugin.auto_wrap_policy = auto_wrap_policy
+                fsdp_plugin.transformer_cls_names_to_wrap = transformer_cls_names_to_wrap
+            else:
+                from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-            ignored_params = get_parameters_from_modules(fsdp_plugin.ignored_modules, model, accelerator.device)
-            fsdp2_kwargs = {
-                "reshard_after_forward": fsdp_plugin.reshard_after_forward,
-                "offload_policy": fsdp_plugin.cpu_offload,
-                # `fully_shard` doesn't accept `None` in case of `MixedPrecisionPolicy`
-                "mp_policy": fsdp_plugin.mixed_precision_policy or MixedPrecisionPolicy(),
-                "mesh": accelerator.torch_device_mesh[tuple(accelerator.parallelism_config.fsdp_dim_names)]
-                if accelerator.torch_device_mesh is not None
-                else None,
-            }
-            # `ignored_params` is only supported in torch >= 2.7.0
-            if Version(torch.__version__) >= Version("2.7.0"):
-                fsdp2_kwargs["ignored_params"] = ignored_params
-            fully_shard(model, **fsdp2_kwargs)
+                ignored_params = get_parameters_from_modules(fsdp_plugin.ignored_modules, model, accelerator.device)
+                fsdp2_kwargs = {
+                    "reshard_after_forward": fsdp_plugin.reshard_after_forward,
+                    "offload_policy": fsdp_plugin.cpu_offload,
+                    # `fully_shard` doesn't accept `None` in case of `MixedPrecisionPolicy`
+                    "mp_policy": fsdp_plugin.mixed_precision_policy or MixedPrecisionPolicy(),
+                    "mesh": accelerator.torch_device_mesh[tuple(accelerator.parallelism_config.fsdp_dim_names)]
+                    if accelerator.torch_device_mesh is not None
+                    else None,
+                }
+                # `ignored_params` is only supported in torch >= 2.7.0
+                if Version(torch.__version__) >= Version("2.7.0"):
+                    fsdp2_kwargs["ignored_params"] = ignored_params
+                fully_shard(model, **fsdp2_kwargs)
         else:
             raise ValueError(f"FSDP version {fsdp_plugin.fsdp_version} is not supported.")
     model.eval()
