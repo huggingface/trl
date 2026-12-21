@@ -101,7 +101,7 @@ class AsyncDistillationConfig(_BaseConfig):
             or the longest completions cannot be scored. A single entry scores every sample (plain single-teacher
             on-policy distillation, the default). Multiple entries enable MOPD (multi-teacher on-policy distillation,
             see [MOPD](https://huggingface.co/papers/2606.30406)): each training row's `teacher_id` column selects
-            which entry scores it, e.g. `{"math": "http://localhost:8002", "code": "http://localhost:8003"}` with a
+            which entry scores it, e.g., `{"math": "http://localhost:8002", "code": "http://localhost:8003"}` with a
             `teacher_id` of `"math"` or `"code"` per row.
 
         > Parameters that control the distillation loss
