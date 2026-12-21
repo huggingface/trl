@@ -393,11 +393,12 @@ def _tokenize(
     if isinstance(input, list):  # conversational: list of message dicts
         if is_vlm:
             input = prepare_multimodal_messages(input)
+        # Pixtral defaults to tensors, which the collators add instead of concatenating (#9105)
         result = processing_class.apply_chat_template(
-            input, tokenize=True, return_dict=True, **apply_chat_template_kwargs
+            input, tokenize=True, return_dict=True, return_tensors=None, **apply_chat_template_kwargs
         )
     else:  # non-conversational: plain text string
-        result = processing_class(text=input)
+        result = processing_class(text=input, return_tensors=None)  # same as above
     # VLMs emit a batch dimension even for single examples; unwrap it
     if is_vlm:
         return {k: v[0] for k, v in result.items()}
