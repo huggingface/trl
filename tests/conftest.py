@@ -22,6 +22,8 @@ from functools import wraps
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 from transformers.utils import is_peft_available, is_torch_xpu_available
 
 from trl.import_utils import is_vllm_available
@@ -43,6 +45,21 @@ class _DropLoadReport(logging.Filter):
 
 for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layers", "transformers.integrations.peft"):
     logging.getLogger(_logger_name).addFilter(_DropLoadReport())
+
+
+# transformers 5.20 to 5.27 log RoPE warnings for Qwen2-VL and Qwen2.5-VL configs saved with v4 (#9063)
+class _DropQwenVLRootRopeKeys(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        return not (
+            message.startswith(("Qwen2VLConfig got `key=rope_scaling`", "Qwen2_5_VLConfig got `key=rope_scaling`"))
+            or message.endswith("{'mrope_section'}")
+        )
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    for _logger_name in ("transformers.configuration_utils", "transformers.modeling_rope_utils"):
+        logging.getLogger(_logger_name).addFilter(_DropQwenVLRootRopeKeys())
 
 
 @pytest.hookimpl(hookwrapper=True)
