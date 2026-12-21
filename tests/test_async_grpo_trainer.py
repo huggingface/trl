@@ -14,6 +14,7 @@
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import functools
 import itertools
@@ -41,6 +42,7 @@ import transformers
 from accelerate import PartialState
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, load_dataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, PreTrainedModel
@@ -828,7 +830,8 @@ class InProcessWeightTransferClient:
     which streams them to vLLM over NCCL and so needs vLLM installed and one device per rank.
 
     It takes the arguments of [`WeightTransferClient`], so the trainer builds it the same way, and checks each weight
-    it receives against the manifest the trainer declared.
+    it receives against the manifest the trainer declared. Like vLLM, it takes the weights under their checkpoint names
+    and layout, and loads them as transformers loads a checkpoint.
     """
 
     def __init__(self, server: TransformersVLLMServer, *, vllm_client, weight_update_info, compute_dtype=None):
@@ -844,9 +847,19 @@ class InProcessWeightTransferClient:
         pass  # `send_weights` holds the generation lock instead
 
     def send_weights(self, iterator):
+        received = {}
+        for name, tensor in iterator:
+            assert list(tensor.shape) == self.shapes[name], f"{name} does not match the manifest"
+            received[name] = tensor.clone()
+        model = self.server.model
+        config = copy.deepcopy(model.config)
+        config.quantization_config = None  # the trainer sends quantized models dequantized
+        loaded, loading_info = type(model).from_pretrained(
+            None, config=config, state_dict=received, dtype=model.dtype, output_loading_info=True
+        )
+        assert not loading_info["missing_keys"] and not loading_info["unexpected_keys"], loading_info
         with self.server.generate_lock, torch.no_grad():
-            for name, tensor in iterator:
-                assert list(tensor.shape) == self.shapes[name], f"{name} does not match the manifest"
+            for name, tensor in loaded.state_dict().items():
                 self.weights[name].copy_(tensor)
 
     def resume(self):
@@ -3759,17 +3772,14 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_weight_sync_streams_every_weight(self, model_id):
         # The whole point of loading the full VLM: parameter names must match the vLLM server, which serves the
-        # `*ForConditionalGeneration` architecture (`model.language_model.*`), not the text tower alone
-        # (`model.*`). The frozen vision weights are streamed too: vLLM's direct reload rejects an update that doesn't
-        # resend every weight it loaded.
+        # `*ForConditionalGeneration` checkpoint, not the text tower alone. The frozen vision weights and the
+        # persistent buffers (#8786) are streamed too: vLLM's direct reload rejects an update that doesn't resend
+        # every weight it loaded.
         trainer = self._trainer(model_id)
         streamed = dict(trainer._streaming_iter())
 
-        # Persistent buffers are checkpoint weights too, such as Gemma 4's `layer_scalar` (#8786)
-        persistent_buffers = {n for n, _ in trainer.model.named_buffers()} & trainer.model.state_dict().keys()
-        assert streamed.keys() == {n for n, _ in trainer.model.named_parameters()} | persistent_buffers
-        assert any(name.startswith("model.language_model.") for name in streamed)
-        assert _vision_parameter_names(trainer.model) <= streamed.keys()
+        with safe_open(hf_hub_download(model_id, "model.safetensors"), "pt") as f:
+            assert streamed.keys() == set(f.keys())
 
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
