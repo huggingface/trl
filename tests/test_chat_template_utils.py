@@ -2915,7 +2915,10 @@ class TestGetTrainingChatTemplate:
 
     def test_behavior_unchanged_with_response_format(self, tokenizer_name):
         tokenizer = self._load(tokenizer_name)
-        if "response_format" not in tokenizer.chat_template:
+        chat_template = tokenizer.chat_template
+        if isinstance(chat_template, dict):
+            chat_template = chat_template["default"]
+        if "response_format" not in chat_template:
             pytest.skip("This chat template doesn't use response_format.")
         messages = [
             {"role": "user", "content": "What color is the sky?"},
