@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import logging
+import os
 
 import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
+from safetensors.torch import load_file, save_file
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -146,6 +148,10 @@ class SyncRefModelCallback(TrainerCallback):
         else:
             SyncRefModelCallback._sync_target_model(model, target_model, alpha)
 
+    @staticmethod
+    def _ref_model_path(args, state):
+        return os.path.join(args.output_dir, f"checkpoint-{state.global_step}", "ref_model.safetensors")
+
     def on_step_end(self, args, state, control, **kwargs):
         model: PreTrainedModel = kwargs["model"]
 
@@ -153,6 +159,27 @@ class SyncRefModelCallback(TrainerCallback):
             if self.accelerator:
                 model = self.accelerator.unwrap_model(model)
             self.sync_target_model(model, self.ref_model, args.ref_model_mixup_alpha)
+
+    def on_save(self, args, state, control, **kwargs):
+        if self.ref_model is None or not state.is_world_process_zero:
+            return
+        path = self._ref_model_path(args, state)
+        if not os.path.isdir(os.path.dirname(path)):
+            return
+        state_dict = {name: param.detach().cpu().contiguous() for name, param in self.ref_model.state_dict().items()}
+        save_file(state_dict, path)
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if self.ref_model is None or state.global_step == 0:
+            return
+        path = self._ref_model_path(args, state)
+        if not os.path.isfile(path):
+            logger.warning(
+                f"Resuming from step {state.global_step} but {path} was not found. The reference model will not "
+                "match the interrupted run."
+            )
+            return
+        self.ref_model.load_state_dict(load_file(path, device="cpu"))
 
 
 class RichProgressCallback(TrainerCallback):

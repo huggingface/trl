@@ -915,6 +915,31 @@ class TestDPOTrainer(TrlTestCase):
             new_ref_param = trainer.ref_model.get_parameter(n)
             assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref parameter {n} has not changed."
 
+    def test_resume_with_sync_ref_model(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+
+        def make_trainer():
+            args = DPOConfig(
+                output_dir=self.tmp_dir,
+                learning_rate=0.1,
+                sync_ref_model=True,
+                ref_model_sync_steps=1,
+                max_steps=4,
+                save_steps=2,
+                report_to="none",
+                bf16=False,
+            )
+            return DPOTrainer(model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=args, train_dataset=dataset)
+
+        trainer = make_trainer()
+        trainer.train()
+        uninterrupted = {name: param.clone() for name, param in trainer.ref_model.named_parameters()}
+
+        resumed = make_trainer()
+        resumed.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-2"))
+        for name, param in uninterrupted.items():
+            torch.testing.assert_close(resumed.ref_model.get_parameter(name), param, rtol=0, atol=0)
+
     def test_ref_model_like_model_instance(self):
         # A policy passed as an instance has no `model_init_kwargs`: the reference is built with its dtype and attention
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
