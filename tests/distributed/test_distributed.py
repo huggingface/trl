@@ -24,7 +24,7 @@ from datasets import load_dataset
 from huggingface_hub import snapshot_download
 from packaging.version import Version
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification
+from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, BitsAndBytesConfig
 
 from trl import (
     DistillationConfig,
@@ -42,9 +42,16 @@ from trl import (
     SFTConfig,
     SFTTrainer,
 )
+from trl.experimental.gold import GOLDConfig, GOLDTrainer
 from trl.trainer.utils import add_fused_lm_head
 
-from ..testing_utils import MODEL_REVISIONS, TrlTestCase, require_peft, require_torch_multi_accelerator
+from ..testing_utils import (
+    MODEL_REVISIONS,
+    TrlTestCase,
+    require_bitsandbytes,
+    require_peft,
+    require_torch_multi_accelerator,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +72,36 @@ def get_launch_args(lazy_shared_datadir):
         return ["--deepspeed", str(lazy_shared_datadir / f"{config_name}.json")]
 
     return _get_launch_args
+
+
+@require_bitsandbytes
+@pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+def test_gold_fsdp1_quantized_body():
+    model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+    revision = MODEL_REVISIONS[model_id]
+    args = GOLDConfig(
+        output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+        fsdp="full_shard",
+        fsdp_config={"fsdp_version": 1, "cpu_ram_efficient_loading": False},
+        model_init_kwargs={"revision": revision},
+        lmbda=0.0,
+        use_uld_loss=False,
+        max_steps=1,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        report_to="none",
+    )
+    teacher = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        revision=revision,
+        quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+        device_map={"": args.device},
+    )
+    assert teacher.is_loaded_in_4bit
+    dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+    trainer = GOLDTrainer(model=model_id, teacher_model=teacher, args=args, train_dataset=dataset)
+    assert trainer.is_fsdp_enabled
+    assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 
 
 @require_torch_multi_accelerator
@@ -151,6 +188,26 @@ class TestDistributed(TrlTestCase):
                 test_file,
                 "-k",
                 test_name,
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    @require_bitsandbytes
+    def test_gold_fsdp1_quantized_teacher(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/distributed/test_distributed.py",
+                "-k",
+                "test_gold_fsdp1_quantized_body",
                 "-x",
                 "-q",
                 "-p",

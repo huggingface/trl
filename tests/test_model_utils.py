@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import types
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -27,29 +27,8 @@ from trl.import_utils import is_deepspeed_available
 from trl.models.utils import (
     disable_gradient_checkpointing,
     prepare_deepspeed,
-    prepare_fsdp_teacher,
     unwrap_model_for_generation,
 )
-
-
-@pytest.mark.parametrize("quantization", ["is_loaded_in_4bit", "is_loaded_in_8bit", None])
-@pytest.mark.parametrize("kwargs", [{}, {"device_placement": True}])
-def test_prepare_fsdp_teacher_quantization(quantization, kwargs):
-    teacher = torch.nn.Linear(2, 2)
-    if quantization:
-        setattr(teacher, quantization, True)
-    accelerator = Mock()
-    with patch("trl.models.utils.prepare_fsdp") as prepare_fsdp:
-        result = prepare_fsdp_teacher(teacher, accelerator, **kwargs)
-
-    if quantization:
-        prepare_fsdp.assert_not_called()
-        accelerator.prepare_model.assert_called_once_with(teacher, evaluation_mode=True, **kwargs)
-        assert result is accelerator.prepare_model.return_value
-    else:
-        prepare_fsdp.assert_called_once_with(teacher, accelerator)
-        accelerator.prepare_model.assert_not_called()
-        assert result is prepare_fsdp.return_value
 
 
 @pytest.mark.parametrize("stage", [1, 2, 3])
