@@ -2451,42 +2451,6 @@ class TestDistillationTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.23.0"),
-        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
-    )
-    @require_response_parsing
-    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
-    def test_train_vlm_with_environment_factory(self):
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-
-        training_args = DistillationConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            max_completion_length=128,
-            max_steps=1,
-            report_to="none",
-        )
-        trainer = DistillationTrainer(
-            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
-            args=training_args,
-            train_dataset=dataset,
-            environment_factory=IncrementEnvironment,
-        )
-
-        script = ScriptedTurns(
-            trainer.processing_class.tokenizer,
-            first_turns=['[TOOL_CALLS]increment[ARGS]{"step": 1}</s>'],
-            after_tool="Done!</s>",
-            tool_response_marker="[TOOL_RESULTS]",
-        )
-        with patch.object(trainer.model, "generate", script.generate):
-            trainer.train()
-
-        assert trainer.state.log_history[-1]["train_loss"] is not None
-        assert script.turns_after_tool == 2  # both rollouts continue after their tool call
-
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.2.0"),
         reason="Environment factory support is not available in transformers versions below 5.2.0",
@@ -3900,3 +3864,39 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert torch.isfinite(torch.tensor(train_loss))
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            max_completion_length=128,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=['[TOOL_CALLS]increment[ARGS]{"step": 1}</s>'],
+            after_tool="Done!</s>",
+            tool_response_marker="[TOOL_RESULTS]",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 2  # both rollouts continue after their tool call
