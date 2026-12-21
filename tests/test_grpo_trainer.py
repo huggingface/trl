@@ -14,6 +14,7 @@
 
 import asyncio
 import json
+import math
 import os
 from collections import defaultdict
 from collections.abc import Callable
@@ -54,7 +55,7 @@ from trl.chat_template_utils import (
 )
 from trl.generation.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
-from trl.trainer.utils import shuffle_sequence_dict
+from trl.trainer.utils import shuffle_sequence_dict, use_adapter
 
 from .testing_utils import (
     TrlTestCase,
@@ -75,6 +76,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
 
@@ -539,6 +541,35 @@ class TestGRPOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.18.0"),
+        reason="The cuDNN guard reads the head dims with get_head_shapes, added in transformers-5.18.0",
+    )
+    @require_vision
+    def test_train_grad_norm_is_finite_with_head_dim_256(self):
+        # Left-padded prompts give fully masked attention rows, which cuDNN SDPA mishandles on Blackwell GPUs (#8916)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            logging_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        grad_norms = [log["grad_norm"] for log in trainer.state.log_history if "grad_norm" in log]
+        assert grad_norms and all(math.isfinite(grad_norm) for grad_norm in grad_norms)
+
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -642,6 +673,7 @@ class TestGRPOTrainer(TrlTestCase):
                     strict=True,
                 ),
             ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -716,6 +748,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            num_train_epochs=1,  # one pass over the dataset is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -741,15 +774,15 @@ class TestGRPOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
             elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -801,6 +834,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -854,6 +888,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=32,  # reduce the completion length to reduce memory usage
             gradient_accumulation_steps=2,  # set to 2 to test than DAPO can operate with accumulated batch
             loss_type=loss_type,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -923,6 +958,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -956,6 +992,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             eval_strategy="steps",
             eval_steps=2,
+            max_steps=3,  # training resumes after the evaluation at step 2
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -980,6 +1017,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations_eval=1,
             eval_strategy="steps",
             eval_steps=2,
+            max_steps=2,  # stops right after the evaluation at step 2
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1238,6 +1276,7 @@ class TestGRPOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             eval_on_start=True,
+            max_steps=2,  # stops right after the evaluation at step 2
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1259,6 +1298,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1317,6 +1357,43 @@ class TestGRPOTrainer(TrlTestCase):
         # The resumed run regenerates the interrupted block first, then matches the uninterrupted run
         assert generations[1:] == uninterrupted[1:]
 
+    def test_resume_from_checkpoint_in_a_later_epoch_trains_the_same_prompts(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        prompts_seen = []
+
+        def recording_reward(prompts, completions, trainer_state, **kwargs):
+            prompts_seen.append((trainer_state.global_step, prompts[0][0]["content"]))
+            return str_length_reward(completions)
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            num_train_epochs=2,
+            save_steps=20,  # 17 prompts in batches of 3 make 17 steps per epoch, so step 20 is in epoch 2
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        uninterrupted = prompts_seen.copy()
+        prompts_seen.clear()
+
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=recording_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-20"))
+        # The resumed run skips the prompts already trained on and continues with the rest of the epoch
+        assert prompts_seen == uninterrupted[20:]
+
     @require_peft
     def test_peft_init_is_seeded(self):
         # Two trainers with the same seed start from the same adapter weights
@@ -1349,6 +1426,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1369,7 +1447,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1405,6 +1483,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=compute_dtype == torch.float16,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -1451,6 +1530,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -1553,6 +1633,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1588,6 +1669,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1607,7 +1689,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1652,11 +1734,12 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert "ref" not in trainer.model.peft_config
 
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
     @require_peft
-    def test_peft_ref_adapter_is_added_for_a_pissa_adapter(self):
-        # PiSSA moves the top singular directions of the base weights into the adapter, so the base model is no longer
-        # the initial model and a frozen copy of the adapter serves as the reference. Adding that copy must leave the
-        # trained model unchanged. `r=2`, below the rank of the tiny model's layers, so that PiSSA splits them.
+    def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
+        # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
+        # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
+        # `r=2`, below the rank of the tiny model's layers, so that the base weights are split.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
         with torch.no_grad():
@@ -1671,18 +1754,26 @@ class TestGRPOTrainer(TrlTestCase):
             report_to="none",
         )
 
+        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        if init_lora_weights == "corda":
+            sample_ids = torch.randint(0, 1000, (1, 64))
+            preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
+
         trainer = GRPOTrainer(
             model=model,
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
-            peft_config=LoraConfig(r=2, init_lora_weights="pissa"),
+            peft_config=peft_config,
         )
 
         assert "ref" in trainer.model.peft_config
         with torch.no_grad():
             logits = trainer.model(input_ids.to(trainer.model.device)).logits
+            with use_adapter(trainer.model, adapter_name="ref"):
+                ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
+        torch.testing.assert_close(ref_logits.cpu(), expected_logits)
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
@@ -1710,6 +1801,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             beta=0.1,  # set beta to a non-zero value so that the trainer needs a reference model
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1734,7 +1826,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1752,6 +1844,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         assert training_args.gradient_checkpointing
@@ -1773,7 +1866,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1788,6 +1881,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1878,6 +1972,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1917,6 +2012,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -1965,6 +2061,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2003,6 +2100,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
 
@@ -2047,6 +2145,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             reward_weights=[0.7, 0.3],  # weight of reward_func1 and reward_func2 respectively
         )
@@ -2090,6 +2189,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
             reward_weights=[0.7, 0.3],
             multi_objective_aggregation=multi_objective_aggregation,
@@ -2122,6 +2222,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2163,6 +2264,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2195,6 +2297,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2217,7 +2320,7 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             new_ref_param = trainer.ref_model.get_parameter(n)
-            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref Parameter {n} has not changed."
+            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref parameter {n} has not changed."
 
     def test_train_beta_non_zero(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -2228,6 +2331,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2258,6 +2362,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2497,6 +2602,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
 
@@ -2529,6 +2635,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -2589,6 +2696,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             cast_lm_head_to_fp32=True,
         )
@@ -2618,6 +2726,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             entropy_coef=0.1,
         )
@@ -2649,6 +2758,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             entropy_coef=0.01,
             use_adaptive_entropy=True,
@@ -2708,6 +2818,7 @@ class TestGRPOTrainer(TrlTestCase):
                 loss_type=loss_type,
                 top_entropy_quantile=top_entropy_quantile,
                 logging_steps=1,
+                max_steps=8,  # the ratio is the same at every step
                 report_to="none",
                 entropy_coef=entropy_coef,
             )
@@ -2831,6 +2942,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             gradient_accumulation_steps=2,  # exercise the accumulation window
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             entropy_coef=0.01,
             use_adaptive_entropy=True,
@@ -2890,6 +3002,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             top_entropy_quantile=0.2,
         )
@@ -2996,7 +3109,6 @@ class TestGRPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="top_k"):
             GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, report_to="none", **sampling_kwargs)
 
-    @require_vllm
     @pytest.mark.parametrize(
         "server_returns_sampling_mask",
         [
@@ -3010,6 +3122,7 @@ class TestGRPOTrainer(TrlTestCase):
             ),
         ],
     )
+    @require_vllm
     def test_vllm_server_structured_outputs_needs_sampling_mask(self, server_returns_sampling_mask):
         # Without the candidate sets the grammar leaves, the importance ratio would be ~0
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -3097,8 +3210,8 @@ class TestGRPOTrainer(TrlTestCase):
                 peft_config=lora_config,
             )
 
-    @require_peft
     @pytest.mark.parametrize("peft_config_name", ["prompt_tuning", "lora_bias"])
+    @require_peft
     def test_vllm_and_peft_without_lora_merge_raises(self, peft_config_name):
         # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which can't express the virtual
         # tokens of prompt tuning or a LoRA bias
@@ -3177,7 +3290,7 @@ class TestGRPOTrainer(TrlTestCase):
             if new_param.requires_grad:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             else:
-                assert torch.equal(param, new_param), f"Parameter {n} has changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
 
     @pytest.mark.skipif(
         not is_vllm_available(min_version="0.28.0"),
@@ -3220,7 +3333,6 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_vllm
     @pytest.mark.parametrize(
         "vllm_importance_sampling_clip_min, vllm_importance_sampling_clip_max",
         [
@@ -3229,6 +3341,7 @@ class TestGRPOTrainer(TrlTestCase):
             (0.5, 5.0),  # both (IcePop)
         ],
     )
+    @require_vllm
     def test_train_vllm_importance_sampling_correction(
         self, vllm_importance_sampling_clip_min, vllm_importance_sampling_clip_max
     ):
@@ -3275,6 +3388,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             top_p=0.9,
             top_k=10,
@@ -3398,6 +3512,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             multi_objective_aggregation="normalize_then_sum",
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3471,6 +3586,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             scale_rewards=scale_rewards,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3522,6 +3638,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
             loss_type="dapo",  # we test specifically dapo because it normalizes by num_items_in_batch
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3564,6 +3681,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
             loss_type="dapo",  # we test specifically dapo because it normalizes by num_items_in_batch
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3582,7 +3700,7 @@ class TestGRPOTrainer(TrlTestCase):
         # Check that the params have not changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert torch.equal(param, new_param), f"Parameter {n} has changed."
+            torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
 
     def test_warning_raised_all_rewards_none(self, caplog):
         """Test that a proper warning is raised when all rewards are None."""
@@ -3598,6 +3716,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3649,6 +3768,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_generations=6,  # the number of generations is larger than the batch size, but
             gradient_accumulation_steps=2,  # gradient accumulation should allow that
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3679,6 +3799,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             delta=2.0,  # set delta to a non-None value
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3720,6 +3841,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3751,6 +3873,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             # Pass gen kwargs
             generation_kwargs={"do_sample": True, "top_k": 50, "num_beams": 2, "length_penalty": -0.1},
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3786,6 +3909,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -3810,6 +3934,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
             log_completions=True,
         )
@@ -3836,6 +3961,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4073,6 +4199,7 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,  # the importance sampling weights won't be 0 in this case
             importance_sampling_level="sequence",
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4102,6 +4229,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4133,6 +4261,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4165,6 +4294,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
@@ -4186,13 +4316,13 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("tools", [[multiply_tool], [async_multiply_tool]])
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
         reason="Tool parsing is not supported in transformers versions below 5.0.0",
         strict=True,
     )
     @require_response_parsing
-    @pytest.mark.parametrize("tools", [[multiply_tool], [async_multiply_tool]])
     def test_train_with_tools(self, tools: list[Callable]):
         # In this test, we define a simple tool that multiplies two integers. Regardless of the input prompt,
         # the model will generate 3 completions, 2 of which will be valid tool calls. Among the 2 tool calls, one will
@@ -4206,6 +4336,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4273,6 +4404,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4312,6 +4444,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4351,6 +4484,53 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.skipif(
+        not _SUPPORTS_RESPONSE_TEMPLATE,
+        reason="MiniCPM5 only gets a new-style response template, which requires transformers>=5.13",
+    )
+    @require_response_parsing
+    def test_train_with_tools_minicpm5(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                '<think>\n\n</think>\n\n<function name="multiply_tool"><param name="a">3</param><param name="b">4</param>'
+                "</function><|im_end|>",
+                "<think>\n\n</think>\n\nI don't know any tool<|im_end|>",
+            ],
+            after_tool="<think>\n\n</think>\n\nDone!<|im_end|>",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
     @pytest.mark.parametrize(
         "chat_template",
         [
@@ -4378,6 +4558,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4418,7 +4599,7 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient
             if ".indexer." in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -4447,6 +4628,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -4627,6 +4809,7 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             vllm_mode="server",
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5288,6 +5471,7 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5727,10 +5911,10 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Qwen4-Exp, Qwen4, Mistral Large 4 and GLM-5.3-Flash: the sparse attention indexer only picks which tokens
             # attention reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
@@ -5743,10 +5927,10 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -5820,6 +6004,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=7,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5839,6 +6024,49 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize("bos_in_template", [True, False])
+    def test_train_vlm_token_type_ids_match_image_tokens(self, bos_in_template):
+        # Gemma 3's chat template starts the prompt with the BOS token. If the processor adds a second one when the
+        # prompts are tokenized again for the forward pass, token_type_ids are one token longer than the prompt and
+        # shifted by one position, which moves the bidirectional attention block off the image tokens. With a template
+        # that has no BOS token, the processor has to add it, or token_type_ids are one token short.
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            pad_to_multiple_of=None,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        if not bos_in_template:
+            chat_template = trainer.processing_class.chat_template
+            assert chat_template.startswith("{{ bos_token }}")
+            trainer.processing_class.chat_template = chat_template.removeprefix("{{ bos_token }}")
+        image_token_id = trainer.model.config.image_token_id
+        recorded = []
+
+        def record_scoring_inputs(_module, _args, kwargs):
+            if kwargs.get("fused_lm_head"):  # scoring passes, not generation
+                recorded.append((kwargs["input_ids"], kwargs["token_type_ids"]))
+
+        with trainer.model.register_forward_pre_hook(record_scoring_inputs, with_kwargs=True):
+            trainer.train()
+
+        assert recorded  # the hook fired at all
+        for input_ids, token_type_ids in recorded:
+            assert token_type_ids.shape == input_ids.shape
+            assert torch.equal(token_type_ids.bool(), input_ids == image_token_id)
 
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
@@ -5886,16 +6114,16 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.5.0"),
-        reason="Gemma4 models were introduced in transformers-5.5.0",
-    )
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [
             pytest.param("trl-internal-testing/zen-image", "conversational_prompt_only", id="conversational"),
             pytest.param("trl-internal-testing/zen", "standard_prompt_only", id="standard"),
         ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
         # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
@@ -5941,6 +6169,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -5980,6 +6209,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6000,7 +6230,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -6025,6 +6255,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6044,7 +6275,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -6066,6 +6297,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -6119,6 +6351,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
@@ -6176,6 +6409,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             steps_per_generation=2,  # increase the steps per generation to trigger IS
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6329,6 +6563,30 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         trainer.train()
 
+    @require_vllm
+    @require_torch_accelerator
+    def test_vllm_generation_same_image_after_weight_sync(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0] * 4)  # the same image at every step
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="colocate",
+            max_steps=2,  # the second step generates after a weight sync
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=8,
+        )
+        trainer = GRPOTrainer(
+            model="HuggingFaceTB/SmolVLM-256M-Instruct",  # tiny models are too small for vLLM
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -6348,6 +6606,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            num_train_epochs=1,  # one pass over the dataset is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6374,12 +6633,14 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_wandb
     def test_train_vlm_log_completions_wandb(self, monkeypatch):
+        import wandb
+
         # Regression test for #8983: logging image prompts to a wandb table must not crash
         monkeypatch.setenv("WANDB_MODE", "offline")
         monkeypatch.setenv("WANDB_DIR", self.tmp_dir)
@@ -6403,6 +6664,16 @@ class TestGRPOTrainerVLM(TrlTestCase):
         )
         trainer.train()
 
+        # The conversations are logged as JSON, with the images stripped
+        with open(os.path.join(wandb.run.dir, wandb.run.summary.completions["path"]), encoding="utf-8") as f:
+            table = json.load(f)
+        assert len(table["data"]) == 2
+        for row in table["data"]:
+            prompt = json.loads(row[table["columns"].index("prompt")])
+            assert [block["type"] for block in prompt[0]["content"]] == ["image", "text"]
+            completion = json.loads(row[table["columns"].index("completion")])
+            assert completion[0]["role"] == "assistant"
+
     def test_train_vlm_log_multimodal_false(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
 
@@ -6411,6 +6682,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
             log_completions=True,
             log_multimodal=False,
@@ -6442,6 +6714,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6497,6 +6770,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,
             num_generations=2,
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6549,6 +6823,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,
             num_generations=2,
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6588,12 +6863,12 @@ class TestGRPOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("eos_token", ["<eos>", "<turn|>"])
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="Gemma 4 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
     )
     @require_response_parsing
-    @pytest.mark.parametrize("eos_token", ["<eos>", "<turn|>"])
     def test_train_with_tools_gemma4(self, eos_token):
         # Gemma 4 ends a tool call with `<|tool_response>` and a turn with `<turn|>`, not with its tokenizer's eos
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
@@ -6604,6 +6879,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=512,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
@@ -6664,6 +6940,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6713,6 +6990,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6777,6 +7055,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_steps=8,  # a few steps are enough for every parameter to change
             report_to="none",
         )
         trainer = GRPOTrainer(

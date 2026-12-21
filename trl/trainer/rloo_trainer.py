@@ -15,6 +15,7 @@
 import asyncio
 import atexit
 import copy
+import json
 import math
 import textwrap
 import time
@@ -296,7 +297,8 @@ class RLOOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `RLOOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model and the reward models "
+                    "given as strings, if any."
                 )
             if quantization_config is not None:
                 raise ValueError(
@@ -458,7 +460,7 @@ class RLOOTrainer(_BaseTrainer):
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during RLOO training. Disabling falls
         # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
-        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
@@ -471,7 +473,9 @@ class RLOOTrainer(_BaseTrainer):
                 (peft_config is None and not is_adapter_zero_initialized(model))
                 or (
                     isinstance(peft_config, LoraConfig)
-                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
                 )
             )
         ):
@@ -651,6 +655,20 @@ class RLOOTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
@@ -1439,6 +1457,10 @@ class RLOOTrainer(_BaseTrainer):
     def _tokenize_prompts(self, prompts: list):
         """Tokenize prompts and extract images/multimodal fields for generation."""
         if is_conversational({"prompt": prompts[0]}):
+            # Normalize string content to content blocks for VLM processors that don't handle plain strings.
+            if self._is_vlm:
+                prompts = [prepare_multimodal_messages(prompt) for prompt in prompts]
+
             # Extract images from messages for VLM support
             images = []
             has_images = False
@@ -1734,7 +1756,18 @@ class RLOOTrainer(_BaseTrainer):
                 apply_chat_template({"prompt": prompt}, self.processing_class, **self.chat_template_kwargs)["prompt"]
                 for prompt in prompts
             ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
+            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
+            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
+            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
+            prompt_inputs = self.processing_class(
+                images=images,
+                text=prompts_text,
+                padding=True,
+                return_tensors="pt",
+                add_special_tokens=add_special_tokens,
+            )
             prompt_inputs = super()._prepare_inputs(prompt_inputs)
             forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
         else:
@@ -2151,7 +2184,12 @@ class RLOOTrainer(_BaseTrainer):
 
                 if logging_backend.__name__ == "wandb":
                     # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
-                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
+                    df = df.copy()
+                    for column in ["prompt", "completion"]:
+                        df[column] = [
+                            messages if isinstance(messages, str) else json.dumps(messages, ensure_ascii=False)
+                            for messages in df[column]
+                        ]
 
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text
