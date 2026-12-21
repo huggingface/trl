@@ -32,7 +32,7 @@ import torch
 import transformers
 from accelerate.logging import get_logger
 from accelerate.utils import align_module_device, gather_object, is_peft_model, set_seed
-from datasets import Dataset, IterableDataset
+from datasets import Dataset, DatasetDict, IterableDataset, IterableDatasetDict
 from packaging.version import Version
 from torch.utils.data import DataLoader, Sampler
 from transformers import (
@@ -363,8 +363,13 @@ class DistillationTrainer(_BaseTrainer):
         model: "str | PreTrainedModel | PeftModel",
         teacher_model: str | PreTrainedModel | dict[str, str | PreTrainedModel] | None = None,
         args: DistillationConfig | None = None,
-        train_dataset: Dataset | None = None,
-        eval_dataset: Dataset | dict[str, Dataset] | None = None,
+        train_dataset: Dataset | IterableDataset | None = None,
+        eval_dataset: Dataset
+        | IterableDataset
+        | DatasetDict
+        | IterableDatasetDict
+        | dict[str, Dataset | IterableDataset]
+        | None = None,
         processing_class: PreTrainedTokenizerBase | ProcessorMixin | None = None,
         callbacks: list[TrainerCallback] | None = None,
         optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (None, None),
@@ -449,7 +454,7 @@ class DistillationTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -462,7 +467,7 @@ class DistillationTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
                 "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
@@ -926,7 +931,7 @@ class DistillationTrainer(_BaseTrainer):
                     f"Distillation compares the teacher's full next-token distribution, which requires a shared "
                     f"vocabulary. Use a teacher with the same `vocab_size`, or GOLD for cross-tokenizer distillation."
                 )
-            # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+            # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
             if (
                 self._is_vlm
                 and "flash" in teacher.config.get_text_config()._attn_implementation
@@ -939,7 +944,7 @@ class DistillationTrainer(_BaseTrainer):
                 )
             ):
                 raise ValueError(
-                    "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                    "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
                     f"{teacher.__class__.__name__}, so the teacher would score image tokens with causal attention. "
                     "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                     "`teacher_model_init_kwargs` instead."
@@ -968,6 +973,20 @@ class DistillationTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.shuffle_dataset = args.shuffle_dataset
 
         # Tracks the number of iterations (forward + backward passes), including those within a grad accum cycle
@@ -976,9 +995,17 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_train_sampler` and `_prepare_inputs`.
         self._buffered_inputs = None
 
-        # Ensure each process receives a unique seed so different processes generate different completions when
-        # generating with transformers. We could skip it if we use vLLM, but it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+
+        # Ensure each data-parallel group receives a unique seed so different groups generate different completions
+        # when generating with transformers, while the ranks of a tensor parallel group share one so they sample the same
+        # completions. We could skip it if we use vLLM, but it's safer to set it in all cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         # Generation config
         generation_kwargs = {
@@ -1110,7 +1137,8 @@ class DistillationTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=1,
-                batch_size=generation_batch_size,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=generation_batch_size // self._tp_size,
                 repeat_count=self.args.gradient_accumulation_steps,
             )
         return self._get_dataloader(
@@ -1137,7 +1165,8 @@ class DistillationTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=1,
-            batch_size=generation_batch_size,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=generation_batch_size // self._tp_size,
             repeat_count=self.args.gradient_accumulation_steps,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -1267,6 +1296,7 @@ class DistillationTrainer(_BaseTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
@@ -1281,7 +1311,8 @@ class DistillationTrainer(_BaseTrainer):
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -2023,7 +2054,18 @@ class DistillationTrainer(_BaseTrainer):
                 )["prompt"]
                 for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
             ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
+            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
+            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
+            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
+            prompt_inputs = self.processing_class(
+                images=images,
+                text=prompts_text,
+                padding=True,
+                return_tensors="pt",
+                add_special_tokens=add_special_tokens,
+            )
             prompt_inputs = super()._prepare_inputs(prompt_inputs)
             forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
         else:

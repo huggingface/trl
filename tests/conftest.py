@@ -241,6 +241,19 @@ def restore_mixed_precision_env(monkeypatch):
     monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", os.environ.get("ACCELERATE_MIXED_PRECISION", "no"))
 
 
+def pytest_collection_finish(session):
+    # `cleanup_gpu` runs a full garbage collection after each test, and its cost grows with the number of tracked
+    # objects: ~0.25 s with the ~650k that importing the test modules leaves behind. The collector skips frozen
+    # objects, so freezing them here leaves each collection with what the tests themselves allocate.
+    gc.freeze()
+
+
+def pytest_unconfigure(config):
+    # Left running, the NCCL watchdog can query CUDA events while the driver shuts down, which crashes the process
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+
+
 @pytest.fixture(autouse=True)
 def cleanup_gpu():
     """

@@ -989,6 +989,14 @@ def test_alignment_groups_cover_all_tokens(llama_tokenizer, qwen_tokenizer):
                 reason="LFM2-MoE requires transformers>=5.0.0",
             ),
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
@@ -3546,7 +3554,7 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
 @require_kernels
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
     if torch.version.hip:
@@ -3561,7 +3569,7 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
-    with pytest.raises(ValueError, match="Flash Attention"):
+    with pytest.raises(ValueError, match="FlashAttention"):
         GOLDTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3574,7 +3582,7 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
 @require_kernels
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_dataset):
     if torch.version.hip:
@@ -3589,7 +3597,7 @@ def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_datas
         teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
         report_to="none",
     )
-    with pytest.raises(ValueError, match="Flash Attention"):
+    with pytest.raises(ValueError, match="FlashAttention"):
         GOLDTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
