@@ -1029,7 +1029,7 @@ class TestPerTeacherStats:
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncDistillationTrainer(TrlTestCase):
     def test_init_minimal(self):
@@ -1055,7 +1055,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_init_vlm_refusing_flash_attention_over_images(self):
-        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        # FlashAttention can't represent its image mask, which text-only training never builds (#8763)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
@@ -1072,6 +1072,17 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
             AsyncDistillationTrainer(
                 model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                train_dataset=dataset,
+            )
+
+    def test_init_rejects_device_map_in_model_init_kwargs(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="device_map"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=AsyncDistillationConfig(
+                    output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}, report_to="none"
+                ),
                 train_dataset=dataset,
             )
 
@@ -1157,7 +1168,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 id="granite-moe",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GraniteMoe passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    reason="GraniteMoe passes a 4D attention mask to FlashAttention kernels from the Hub before "
                     "transformers-5.0.0 (see transformers#40132)",
                 ),
             ),
@@ -1206,9 +1217,19 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Short convolution packing requires transformers>=5.22.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                False,
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", False, id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", False, id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", False, id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", False, id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", False, id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", False, id="mistral0.3"),
@@ -1250,7 +1271,16 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             ),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", False, id="phi3.5"),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", False, id="phimoe"),
+            pytest.param(
+                "trl-internal-testing/tiny-PhimoeForCausalLM",
+                False,
+                id="phimoe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Phimoe can't use FlashAttention kernels from the Hub before transformers-5.0.0 (see "
+                    "transformers#40132)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", False, id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
             # an already instantiated model
@@ -1576,15 +1606,21 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 "5.14.0",
                 "transformers>=5.15.0",
                 id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.13.0"),
+                    reason="GraniteMoeHybrid has no `linear_attention` layer type before transformers-5.13.0 (see "
+                    "transformers#46738)",
+                ),
             ),
         ],
     )
     def test_packed_recurrent_layers_require_min_transformers(self, model_id, fake_version, match):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none")
         with patch("transformers.__version__", fake_version), pytest.raises(ValueError, match=match):
             AsyncDistillationTrainer(
                 model=model_id,
-                args=AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=training_args,
                 train_dataset=dataset,
             )
 
@@ -1690,7 +1726,7 @@ def _checkpoint_trainer(output_dir, dataset_start_index=0):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestEpochStop(TrlTestCase):
     """`num_train_epochs` stops after N full passes over the PROMPTS, counted as distinct prompt ids.
@@ -1732,7 +1768,7 @@ class TestRolloutStartIndex(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestRolloutStateCheckpoint(TrlTestCase):
     """Prompt-index checkpoint/resume logic, on a real trainer whose rollout worker is stood in (it needs vLLM)."""
@@ -1880,7 +1916,7 @@ SERVER_LORA_CONFIG = {"max_lora_rank": 32, "max_loras": 3}
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @require_peft
 class TestAsyncDistillationTrainerPeft(TrlTestCase):

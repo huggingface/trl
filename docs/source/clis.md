@@ -84,6 +84,16 @@ trl kto \
 ```
 
 </hfoption>
+<hfoption id="Distillation">
+
+```bash
+trl distillation \
+  --model_name_or_path Qwen/Qwen2.5-0.5B \
+  --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
+  --dataset_name trl-lib/ultrafeedback-prompt
+```
+
+</hfoption>
 </hfoptions>
 
 ### Using configuration files
@@ -182,6 +192,22 @@ Launch with:
 
 ```bash
 trl kto --config kto_config.yaml
+```
+
+</hfoption>
+<hfoption id="Distillation">
+
+```yaml
+# distillation_config.yaml
+model_name_or_path: Qwen/Qwen2.5-0.5B
+teacher_model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+dataset_name: trl-lib/ultrafeedback-prompt
+```
+
+Launch with:
+
+```bash
+trl distillation --config distillation_config.yaml
 ```
 
 </hfoption>
@@ -345,6 +371,33 @@ Launch with:
 
 ```bash
 trl kto --config kto_config.yaml
+```
+
+</hfoption>
+<hfoption id="Distillation">
+
+```bash
+trl distillation \
+  --model_name_or_path Qwen/Qwen2.5-0.5B \
+  --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
+  --dataset_name trl-lib/ultrafeedback-prompt \
+  --nproc_per_node 4
+```
+
+or, with a config file:
+
+```yaml
+# distillation_config.yaml
+model_name_or_path: Qwen/Qwen2.5-0.5B
+teacher_model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+dataset_name: trl-lib/ultrafeedback-prompt
+nproc_per_node: 4
+```
+
+Launch with:
+
+```bash
+trl distillation --config distillation_config.yaml
 ```
 
 </hfoption>
@@ -525,6 +578,33 @@ trl kto --config kto_config.yaml
 ```
 
 </hfoption>
+<hfoption id="Distillation">
+
+```bash
+trl distillation \
+  --model_name_or_path Qwen/Qwen2.5-0.5B \
+  --teacher_model_name_or_path Qwen/Qwen2.5-1.5B-Instruct \
+  --dataset_name trl-lib/ultrafeedback-prompt \
+  --deepspeed examples/deepspeed_configs/zero2.json  # or --fsdp
+```
+
+or, with a config file:
+
+```yaml
+# distillation_config.yaml
+model_name_or_path: Qwen/Qwen2.5-0.5B
+teacher_model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+dataset_name: trl-lib/ultrafeedback-prompt
+deepspeed: examples/deepspeed_configs/zero2.json  # or fsdp: true
+```
+
+Launch with:
+
+```bash
+trl distillation --config distillation_config.yaml
+```
+
+</hfoption>
 </hfoptions>
 
 > [!NOTE]
@@ -638,6 +718,24 @@ Launch with:
 
 ```bash
 trl kto --config kto_config.yaml
+```
+
+</hfoption>
+<hfoption id="Distillation">
+
+```yaml
+# distillation_config.yaml
+model_name_or_path: Qwen/Qwen2.5-0.5B
+teacher_model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+datasets:
+  - path: trl-lib/ultrafeedback-prompt
+  - path: trl-lib/DeepMath-103K
+```
+
+Launch with:
+
+```bash
+trl distillation --config distillation_config.yaml
 ```
 
 </hfoption>
