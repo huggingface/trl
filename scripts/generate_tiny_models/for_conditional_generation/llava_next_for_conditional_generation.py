@@ -45,7 +45,6 @@ text_config = {
     "num_attention_heads": 4,
     "head_dim": 8,  # a multiple of 8, as Flash Attention requires
     "num_key_value_heads": 2,
-    "layer_types": None,
     "dtype": None,  # hotfix for upstream text_config.dtype = "bfloat16"
 }
 vision_config = {

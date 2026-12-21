@@ -114,6 +114,25 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_DISTILLATION_CONFIG": json.dumps(config_kwargs)},
         )
 
+    def test_dpo_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_dpo_trainer.py",
+                "-k",
+                "test_fsdp_ref_model_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
     @pytest.mark.parametrize(
         "test_file", ["test_async_grpo_trainer.py", "experimental/test_async_distillation_trainer.py"]
     )
@@ -211,6 +230,26 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_EP_OUTPUT_DIR": self.tmp_dir},
         )
 
+    @pytest.mark.parametrize("test_file", ["test_grpo_trainer.py", "test_rloo_trainer.py"])
+    def test_train_tensor_parallel(self, test_file):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                f"tests/{test_file}",
+                "-k",
+                "test_train_tensor_parallel_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_TP_OUTPUT_DIR": self.tmp_dir},
+        )
+
     @pytest.mark.parametrize(
         "config",
         [
@@ -273,8 +312,8 @@ class TestDistributed(TrlTestCase):
         )
         # fmt: on
 
-    @require_peft
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    @require_peft
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
         deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
         # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank, and the teacher sync
@@ -657,17 +696,17 @@ class TestDistributed(TrlTestCase):
 
 @require_torch_multi_accelerator
 class TestModelParallel:
-    def test_fused_lm_head(self):
+    @pytest.mark.parametrize("lm_head_device", [0, 1])
+    def test_fused_lm_head(self, lm_head_device):
         """With the model split across two devices, the fused LM head matches the model on a single device."""
         model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
-        # The layout documented for naive pipeline parallelism: layers split across devices, `lm_head` on device 0
         device_map = {
             "model.embed_tokens": 0,
             "model.layers.0": 0,
             "model.layers.1": 1,
             "model.norm": 1,
             "model.rotary_emb": 1,
-            "lm_head": 0,
+            "lm_head": lm_head_device,
         }
         model = AutoModelForCausalLM.from_pretrained(model_id, device_map={"": 0})
         model_split = AutoModelForCausalLM.from_pretrained(model_id, device_map=device_map)
@@ -679,10 +718,11 @@ class TestModelParallel:
         out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
         out_split = model_split(input_ids=input_ids, labels=labels, fused_lm_head=True)
 
-        torch.testing.assert_close(out_split["log_probs"], out["log_probs"])
-        torch.testing.assert_close(out_split["entropy"], out["entropy"])
+        assert out_split["log_probs"].device == model_split.lm_head.weight.device
+        torch.testing.assert_close(out_split["log_probs"].to(out["log_probs"].device), out["log_probs"])
+        torch.testing.assert_close(out_split["entropy"].to(out["entropy"].device), out["entropy"])
         out_split["loss"].backward()
-        assert all(param.grad is not None for param in model_split.parameters())
+        assert all(param.grad is not None and torch.isfinite(param.grad).all() for param in model_split.parameters())
 
     def test_train_sft(self, tmp_path):
         """A model split across two devices trains, since `Trainer` doesn't wrap it in `nn.DataParallel`."""

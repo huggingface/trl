@@ -15,17 +15,21 @@
 from functools import cached_property
 
 import torch
+from torch.nn.attention.flex_attention import and_masks, create_block_mask
 
-from .tree_paths import tree_path_sources
+from .tree_paths import tree_path_sources, tree_reach
+
+
+_compiled_create_block_mask = torch.compile(create_block_mask)
 
 
 class TreePaths:
     """A tree-packed row's paths, built once per forward when a layer first needs them, and shared by every layer."""
 
-    def __init__(self, cu_q, parents, kv_index, cu_k):
-        self.cu_q, self.parents, self.kv_index, self.cu_k = cu_q.long(), parents, kv_index, cu_k
+    def __init__(self, cu_q, parents, depths, cu_k):
+        self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
         self.n_tokens = int(self.cu_q[-1])
-        self._sources, self._groups = {}, {}
+        self._sources, self._groups, self._block_masks = {}, {}, {}
 
     def sources(self, width):
         """`(n_tokens, width)`: column `k` is the token `k` steps back on each token's own path, or `-1` past its root."""
@@ -33,20 +37,44 @@ class TreePaths:
             self._sources[width] = tree_path_sources(self.cu_q, self.parents, self.n_tokens, width)
         return self._sources[width]
 
+    def block_mask(self, sliding_window):
+        """
+        FlexAttention's block mask of the tree, built once per window and shared by every layer with it: the queries
+        that see a key run from it to its reach.
+        """
+        if sliding_window not in self._block_masks:
+            position, reach = self.depth, self.reach
+
+            def tree(b, h, q_idx, kv_idx):
+                return (kv_idx <= q_idx) & (q_idx < reach[kv_idx])
+
+            def window(b, h, q_idx, kv_idx):
+                return position[q_idx] - position[kv_idx] < sliding_window
+
+            mask_mod = tree if sliding_window is None else and_masks(tree, window)
+            self._block_masks[sliding_window] = _compiled_create_block_mask(
+                mask_mod, None, None, self.n_tokens, self.n_tokens, device=self.cu_q.device
+            )
+        return self._block_masks[sliding_window]
+
     @cached_property
-    def visible(self):
-        """`visible[i, j]`: whether `j` is on the path of `i`, at or before `i`."""
-        visible = torch.zeros(self.n_tokens, self.n_tokens, dtype=torch.bool, device=self.cu_q.device)
-        paths = self.kv_index.long().split(self.cu_k.diff().tolist())
-        for start, end, path in zip(self.cu_q[:-1].tolist(), self.cu_q[1:].tolist(), paths, strict=True):
-            positions = torch.arange(start, end, device=visible.device)
-            visible[start:end, path] = path <= positions[:, None]
-        return visible
+    def reach(self):
+        """Each token's reach: the queries `i` that see the key `j` are `j <= i < reach[j]` (see [`tree_reach`])."""
+        return tree_reach(self.cu_q, self.depths, self.n_tokens)
+
+    def sees(self, queries, keys):
+        """`(len(queries), len(keys))`: whether each key is on each query's path, at or before it."""
+        queries, keys = queries.unsqueeze(1), keys.unsqueeze(0)
+        return (keys <= queries) & (queries < self.reach[keys])
 
     @cached_property
     def depth(self):
         """Each token's position in its own sample."""
-        return self.visible.sum(dim=1) - 1
+        tokens = torch.arange(self.n_tokens, device=self.cu_q.device)
+        segment = torch.arange(len(self.parents), device=tokens.device).repeat_interleave(
+            self.cu_q.diff(), output_size=self.n_tokens
+        )
+        return self.cu_k.long().diff()[segment] - (self.cu_q[segment + 1] - tokens)
 
     def groups(self, group_size):
         """
@@ -88,22 +116,48 @@ def tree_prepare_compression_groups(op, states, attention_mask, group_size, tail
     return states[:, members], states.new_zeros(states.shape[0], group_size, states.shape[-1])
 
 
-def tree_select_compression_indices(op, scores, attention_mask, budget, group_size, include_tail=True, **tree):
+def tree_select_compression_indices(
+    op, scores, attention_mask, budget, group_size, include_tail=True, tree_queries=None, **tree
+):
     """
     Tree version of transformers' `select_compression_indices` (`op`, unused): each query keeps the `budget //
-    group_size` best groups on its path, scored `(1, n_tokens, groups)`, and the tail after its last full group, as key
-    positions `(1, n_tokens, selected)`, `-1` for none.
+    group_size` best groups on its path, scored `(1, queries, groups)`, and the tail after its last full group, as key
+    positions `(1, queries, selected)`, `-1` for none. The queries are the tokens at `tree_queries`, all of them by
+    default.
     """
     paths = tree["tree_paths"]
     last, members = paths.groups(group_size)
-    scores = scores.masked_fill(~paths.visible[:, last], float("-inf"))  # only complete groups on its path
+    queries = torch.arange(paths.n_tokens, device=scores.device) if tree_queries is None else tree_queries
+    scores = scores.masked_fill(~paths.sees(queries, last), float("-inf"))  # only complete groups on its path
     top = scores.topk(min(budget // group_size, len(last)), dim=-1)
     # A query that sees fewer groups gets -inf picks: they select nothing
     indices = members[top.indices].masked_fill(top.values.unsqueeze(-1) == float("-inf"), -1).flatten(-2)
     if include_tail:
         # The tokens after the last full group, up to the query itself (column k: k steps back)
-        tail = paths.sources(group_size)[:, : group_size - 1]
-        tail_length = (paths.depth + 1) % group_size
+        tail = paths.sources(group_size)[queries, : group_size - 1]
+        tail_length = (paths.depth[queries] + 1) % group_size
         tail = tail.masked_fill(torch.arange(group_size - 1, device=tail.device) >= tail_length.unsqueeze(1), -1)
         indices = torch.cat((indices, tail.unsqueeze(0)), dim=-1)
     return indices
+
+
+_SCORES_PER_CHUNK = 2**26  # 256 MiB of fp32 scores
+
+
+@torch.no_grad()  # the selection is an index: no gradient flows through the scores
+def tree_indexer_selector(op, module, q, k, *args, **tree):
+    """
+    Tree version of calling transformers' indexer selector layers (`op`, unused), which score the queries `(1,
+    n_tokens, heads, head_dim)` against the groups' keys `(1, groups, head_dim)` and select through
+    [`tree_select_compression_indices`]. A chunk of queries goes through the layer at a time, so the `(n_tokens, heads,
+    groups)` scores never exist whole. `args` are the hidden states the scores are weighted with, in the families that
+    have them, and the attention mask.
+    """
+    *hidden_states, attention_mask = args
+    forward = type(module).forward  # `module.forward` can be a Hub kernel, which selects without the tree
+    chunk_size = max(1, _SCORES_PER_CHUNK // max(1, q.shape[2] * k.shape[1]))
+    indices = []
+    for chunk in torch.arange(q.shape[1], device=q.device).split(chunk_size):
+        weighted = [states[:, chunk] for states in hidden_states]
+        indices.append(forward(module, q[:, chunk], k, *weighted, attention_mask, tree_queries=chunk, **tree))
+    return torch.cat(indices, dim=1)
