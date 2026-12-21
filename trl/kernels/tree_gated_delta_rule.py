@@ -57,6 +57,9 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
+from .tree_paths import tree_path_sources
+from .utils import device_ctx
+
 
 def tree_plan(tree):
     """
@@ -93,40 +96,52 @@ def tree_chunk_gated_delta_rule(chunk, query, key, value, g, beta, use_qk_l2norm
     return TreeGatedDeltaRule.apply(query, key, value, g, beta, plan, scale, use_qk_l2norm_in_kernel), None
 
 
-def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, **tree):
+def tree_causal_conv1d(conv, hidden_states, weight, bias=None, activation=None, dilation=1, **tree):
     """
     Tree version of transformers' `causal_conv1d_fn` (`conv`, unused): depthwise causal convolution over a packed tree
-    `(1, channels, tokens)`. The window of a token runs back along its own root path, into its parent segments.
+    `(1, channels, tokens)`. The window of a token runs back along its own root path, into its parent segments, its
+    taps `dilation` steps apart.
     """
-    cu_seqlens, parents = tree["tree_cu_seqlens_q"], tree["tree_segment_parents"].long()
-    n_tokens, width = hidden_states.shape[-1], weight.shape[-1]
-    tokens = torch.arange(n_tokens, device=hidden_states.device)
-    segment = torch.arange(parents.numel(), device=tokens.device).repeat_interleave(
-        cu_seqlens[1:] - cu_seqlens[:-1], output_size=n_tokens
+    cu_seqlens, width = tree["tree_cu_seqlens_q"], weight.shape[-1]
+    sources = tree_path_sources(
+        cu_seqlens, tree["tree_segment_parents"], hidden_states.shape[-1], (width - 1) * dilation + 1
+    )[:, ::dilation]
+    return TreeConv1d.apply(
+        hidden_states, weight, bias, sources.int().contiguous(), cu_seqlens, activation in ("silu", "swish"), dilation
     )
-    previous = torch.where(tokens == cu_seqlens[segment], cu_seqlens[parents + 1][segment] - 1, tokens - 1)
-    sources = [tokens]
-    for _ in range(width - 1):
-        sources.append(torch.where(sources[-1] >= 0, previous[sources[-1].clamp(min=0)], -1))
-    sources = torch.stack(sources, dim=1).int()
-    return TreeConv1d.apply(hidden_states, weight, bias, sources, cu_seqlens, activation in ("silu", "swish"))
+
+
+def tree_dynamic_causal_conv1d(conv, hidden_states, static_weight, dynamic_weights, tree_paths, **tree):
+    """
+    Tree version of Inkling 2's `dynamic_causal_conv1d_fn` (`conv`, unused): causal convolution over a packed tree `(1,
+    channels, tokens)` whose taps are the static per-channel weights plus each token's own weights, shared within each
+    head. The window of a token runs back along its own root path, into its parent segments.
+    """
+    _, tokens, num_heads, width = dynamic_weights.shape
+    channels = hidden_states.shape[1]
+    # Past the root, the window reads the zero row appended at index -1
+    x = torch.cat((hidden_states[0].T, hidden_states.new_zeros(1, channels)))
+    windows = x[tree_paths.sources(width)].view(tokens, width, num_heads, -1).permute(0, 2, 3, 1)
+    weights = static_weight.float().T.view(num_heads, -1, width) + dynamic_weights[0].float().unsqueeze(-2)
+    return (windows.float() * weights).sum(-1).reshape(1, tokens, channels)
 
 
 class TreeConv1d(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, sources, cu_seqlens, silu):
+    def forward(ctx, x, weight, bias, sources, cu_seqlens, silu, dilation):
         x = x.transpose(1, 2)
         x = x if x.stride(-1) == 1 else x.contiguous()
         tokens, channels = x.shape[1], x.shape[2]
         out = x.new_empty(1, tokens, channels)
         grid = (triton.cdiv(tokens, 64), triton.cdiv(channels, 64))
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        tree_conv_fwd_kernel[grid](
-            x, weight, bias, sources, out, tokens, x.stride(1), C=channels, W=weight.shape[-1], BT=64, BC=64,
-            HAS_BIAS=bias is not None, SILU=silu, enable_fp_fusion=False,
-        )  # fmt: skip
+        with device_ctx(x.device):
+            tree_conv_fwd_kernel[grid](
+                x, weight, bias, sources, out, tokens, x.stride(1), C=channels, W=weight.shape[-1], BT=64, BC=64,
+                HAS_BIAS=bias is not None, SILU=silu, enable_fp_fusion=False,
+            )  # fmt: skip
         ctx.save_for_backward(x, weight, bias, sources, cu_seqlens)
-        ctx.silu = silu
+        ctx.silu, ctx.dilation = silu, dilation
         return out.transpose(1, 2)
 
     @staticmethod
@@ -145,19 +160,22 @@ class TreeConv1d(torch.autograd.Function):
         )  # fmt: skip
         dx = torch.empty_like(dout)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
+        dilation = ctx.dilation
         tree_conv_bwd_dx_kernel[grid](
-            dpre, weight, sources, dx, tokens, C=channels, W=width, BT=64, BC=64, enable_fp_fusion=False
+            dpre, weight, sources, dx, tokens, C=channels, W=width, DIL=dilation, BT=64, BC=64, enable_fp_fusion=False
         )
-        rows = (cu_seqlens[:-1, None] + torch.arange(width - 1, device=dx.device)).flatten().long()
-        valid = rows < cu_seqlens[1:].repeat_interleave(width - 1)
+        # The first taps of each segment read along the path, into its parents, not `k * dilation` rows back
+        span = (width - 1) * dilation
+        rows = (cu_seqlens[:-1, None] + torch.arange(span, device=dx.device)).flatten().long()
+        valid = rows < cu_seqlens[1:].repeat_interleave(span)
         rows = rows.clamp(max=tokens - 1)
         for k in range(1, width):
             target = sources[rows, k].long()
-            cross = valid & (target >= 0) & (target != rows - k)
+            cross = valid & (target >= 0) & (target != rows - k * dilation)
             contribution = dpre[0, rows] * weight[:, width - 1 - k] * cross[:, None]
             dx[0].index_add_(0, target.clamp(min=0), contribution.to(dx.dtype))
         d_bias = db.sum(0).to(bias.dtype) if bias is not None else None
-        return dx.transpose(1, 2), dw.sum(0).to(weight.dtype), d_bias, None, None, None
+        return dx.transpose(1, 2), dw.sum(0).to(weight.dtype), d_bias, None, None, None, None
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -217,14 +235,16 @@ def tree_conv_bwd_kernel(
 
 
 @triton.jit(do_not_specialize=["T"])
-def tree_conv_bwd_dx_kernel(dpre, w, src, dx, T, C: tl.constexpr, W: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr):
+def tree_conv_bwd_dx_kernel(
+    dpre, w, src, dx, T, C: tl.constexpr, W: tl.constexpr, DIL: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr
+):
     i_t, i_c = tl.program_id(0), tl.program_id(1)
     o_t = i_t * BT + tl.arange(0, BT)
     o_c = i_c * BC + tl.arange(0, BC)
     m_t, m_c = o_t < T, o_c < C
     acc = tl.zeros([BT, BC], dtype=tl.float32)
     for k in tl.static_range(W):
-        t = o_t + k
+        t = o_t + k * DIL
         reads = tl.load(src + t.to(tl.int64) * W + k, mask=t < T, other=-1) == o_t
         m = reads[:, None] & m_c[None, :]
         b_d = tl.load(dpre + t.to(tl.int64)[:, None] * C + o_c[None, :], mask=m, other=0.0).to(tl.float32)
@@ -340,31 +360,32 @@ class TreeGatedDeltaRule(torch.autograd.Function):
     def forward(ctx, q, k, v, g, beta, tree, scale, normalize):
         q, k, v, g, beta = [x.contiguous() for x in (q, k, v, g, beta)]
         q_rstd, k_rstd = None, None
-        if normalize:
-            q, q_rstd = l2norm_fwd(q)
-            k, k_rstd = l2norm_fwd(k)
         layout = dict(cu_seqlens=tree["tree_cu_seqlens_q"], chunk_indices=tree["tree_chunk_indices"])
-        g = chunk_local_cumsum_scalar(g, scale=1.4426950408889634, **layout)
-        # Retain upstream's fused 64-token KKT + triangular solve, and low-precision WY representation.
-        a = k.new_zeros(1, k.shape[1], v.shape[2], 64)
-        # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        chunk_gated_delta_rule_fwd_kkt_solve_kernel[(len(tree["tree_chunk_indices"]), v.shape[2])](
-            k=k,
-            g=g,
-            beta=beta,
-            A=a,
-            T=k.shape[1],
-            H=k.shape[2],
-            HV=v.shape[2],
-            K=k.shape[3],
-            BT=64,
-            BC=16,
-            **layout,
-            enable_fp_fusion=False,
-        )
-        w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
-        h, v_new = forward_states(k, w, u, g, tree)
-        out = chunk_fwd_o(q, k, v_new, h, g=g, scale=scale, **layout)
+        with device_ctx(q.device):
+            if normalize:
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
+            g = chunk_local_cumsum_scalar(g, scale=1.4426950408889634, **layout)
+            # Retain upstream's fused 64-token KKT + triangular solve, and low-precision WY representation.
+            a = k.new_zeros(1, k.shape[1], v.shape[2], 64)
+            # Disable FP fusion, as Triton 3.10 does by default (see #8136)
+            chunk_gated_delta_rule_fwd_kkt_solve_kernel[(len(tree["tree_chunk_indices"]), v.shape[2])](
+                k=k,
+                g=g,
+                beta=beta,
+                A=a,
+                T=k.shape[1],
+                H=k.shape[2],
+                HV=v.shape[2],
+                K=k.shape[3],
+                BT=64,
+                BC=16,
+                **layout,
+                enable_fp_fusion=False,
+            )
+            w, u = recompute_w_u_fwd(k, v, beta, a, g, **layout)
+            h, v_new = forward_states(k, w, u, g, tree)
+            out = chunk_fwd_o(q, k, v_new, h, g=g, scale=scale, **layout)
         ctx.save_for_backward(q, q_rstd, k, k_rstd, v, g, beta, a)
         ctx.tree, ctx.scale, ctx.normalize = tree, scale, normalize
         return out
@@ -404,6 +425,12 @@ GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 4096 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
@@ -587,6 +614,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         for BV in ([32, 64] if check_shared_mem("ada") else [32])
     ],
     key=["H", "HV", "K", "V", "BT", "BV"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["K"] * c.kwargs["BV"] <= 2048 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
@@ -1089,7 +1122,8 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 # --- Chunk-local WY representation and its gradients ---
 
 
-PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
+# 2 warps can spill registers (#8832) and are slower, but are the only ones fla validated on Blackwell (fla issue 913)
+PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [4]
 PREPARE_WY_REPR_BWD_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else [2, 3, 4]
 
 
@@ -1478,6 +1512,12 @@ def chunk_fwd_kernel_o(
         for num_stages in [2, 3, 4]
     ],
     key=["H", "HV", "K", "V", "BT", "BK", "BV"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if kwargs["BK"] < 64 or c.num_warps >= 4
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_bwd_kernel_dqkwg(
@@ -1783,7 +1823,7 @@ def chunk_bwd_dqkwg(
     if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_4_0 and not TRITON_ABOVE_3_7_1:
         raise RuntimeError(
             "Triton >= 3.4.0 and < 3.7.1 on Hopper GPUs produces incorrect results for "
-            "gated chunk_bwd_dqkwg (see #640). Please upgrade Triton to >= 3.7.1 or "
+            "gated `chunk_bwd_dqkwg` (see #640). Please upgrade Triton to >= 3.7.1 or "
             "use a supported Triton version (this vendored path has no TileLang backend)."
         )
 
@@ -1928,6 +1968,12 @@ BT_LIST = [32, 64, 128]
 @triton.autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
     key=["D", "NB"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if c.kwargs["BT"] * kwargs["BD"] <= 8192 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def l2norm_fwd_kernel(
@@ -1961,6 +2007,12 @@ def l2norm_fwd_kernel(
 @triton.autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
     key=["D", "NB"],
+    # Larger tiles spill registers past the CUDA stack limit, which the driver then raises for the whole process (#8832)
+    prune_configs_by={
+        "early_config_prune": lambda configs, nargs, **kwargs: [
+            c for c in configs if c.kwargs["BT"] * kwargs["BD"] <= 8192 * c.num_warps
+        ]
+    },
 )
 @triton.jit(do_not_specialize=["T"])
 def l2norm_bwd_kernel(

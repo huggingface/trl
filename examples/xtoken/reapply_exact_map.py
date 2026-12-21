@@ -19,7 +19,7 @@ teacher token is encoded as a one-hot assignment (likelihood 1.0 at the matching
 everywhere else).
 
 Running this between Steps 1 and 3 improves H-KL results by ensuring exact matches are never lost to Sinkhorn
-normalisation or the top-k trim.
+normalization or the top-k trim.
 
 Usage:
 

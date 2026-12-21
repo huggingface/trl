@@ -43,8 +43,8 @@ config = GraniteMoeHybridConfig(
     intermediate_size=32,
     shared_intermediate_size=32,
     layer_types=["mamba", "attention"],  # one of each layer type
-    mamba_n_heads=4,
-    mamba_d_head=16,  # mamba_expand * hidden_size // mamba_n_heads
+    mamba_n_heads=8,  # in_proj width 168, a multiple of 8 as causal_conv1d requires (#8658)
+    mamba_d_head=8,  # mamba_expand * hidden_size // mamba_n_heads
     mamba_d_state=16,
     mamba_conv_bias=True,
     # The reference is dense: no experts, but it declares a router aux loss coefficient

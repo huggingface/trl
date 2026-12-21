@@ -102,6 +102,10 @@ def main():
     empty = args.pattern == "all_empty" or args.pattern == f"empty{rank}"
     callback = MaskCaptureCallback(args.trainer, empty)
     dataset = Dataset.from_dict({"prompt": ["Solve 2+2."] * 4, "privileged_context": ["The answer is 4."] * 4})
+    deepspeed_config = args.deepspeed
+    if args.deepspeed and args.precision == "float16":
+        deepspeed_config = json.loads(Path(args.deepspeed).read_text())
+        deepspeed_config["fp16"] = {"enabled": "auto", "initial_scale_power": 16}
     config_kwargs = {
         "output_dir": args.output_dir,
         "per_device_train_batch_size": 1 if int(os.environ.get("WORLD_SIZE", "1")) > 1 else 2,
@@ -125,7 +129,7 @@ def main():
         "report_to": "none",
         "disable_tqdm": True,
         "use_cpu": args.cpu,
-        "deepspeed": args.deepspeed,
+        "deepspeed": deepspeed_config,
         "bf16": args.precision == "bfloat16",
         "fp16": args.precision == "float16",
         "ddp_timeout": 60,

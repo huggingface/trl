@@ -142,7 +142,7 @@ class OnlineDPOConfig(_BaseConfig):
             with vLLM generation.
         model_init_kwargs (`dict[str, Any]`, *optional*):
             Keyword arguments to pass to `AutoModelForCausalLM.from_pretrained` when instantiating the model from a
-            string. The `revision` value is also used when loading reward processing classes.
+            string.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             Whether to allow loading models that ship custom Python code from the Hub. Forwarded to
             [`~transformers.AutoModelForCausalLM.from_pretrained`]. Also applied to reward-model and reward-tokenizer
@@ -357,7 +357,7 @@ class OnlineDPOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Keyword arguments to pass to `AutoModelForCausalLM.from_pretrained` when instantiating the model "
-            "from a string. The `revision` value is also used when loading reward processing classes."
+            "from a string."
         },
     )
     trust_remote_code: bool = field(
@@ -385,6 +385,6 @@ class OnlineDPOConfig(_BaseConfig):
             warnings.warn(
                 f"The configuration has `max_new_tokens` ({self.max_new_tokens}) >= `max_length` ({self.max_length}). "
                 "This will cause prompts to be truncated or completely removed in the forward pass. "
-                "To preserve prompts, ensure  e.g. `max_length > max_new_tokens + 512`. ",
+                "To preserve prompts, ensure  e.g., `max_length > max_new_tokens + 512`. ",
                 stacklevel=3,
             )

@@ -27,7 +27,7 @@ GRPO training with OpenEnv's Wordle environment and vLLM.
 The model starts from an SFT warmup of Qwen3-1.7B on solver-played games
 ([`openenv/Qwen3-1.7B-Wordle-SFT`](https://huggingface.co/openenv/Qwen3-1.7B-Wordle-SFT)): the base model
 almost never wins, which leaves GRPO little to learn from. The OpenEnv Wordle tutorial covers the whole pipeline (data,
-SFT, GRPO and evaluation): https://huggingface.co/docs/openenv/tutorials/wordle-grpo
+SFT, GRPO and evaluation): https://openenv.github.io/OpenEnv/main/tutorials/wordle-grpo
 
 Each step plays 64 games, one environment session each. Duplicate the `openenv/wordle` Space, set the
 `MAX_CONCURRENT_ENVS=96` variable on your copy (64 games plus the sessions still being closed between games) and
@@ -44,8 +44,7 @@ python examples/grpo_wordle/grpo_wordle.py --vllm-mode colocate --env-url https:
 ```sh
 CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve openenv/Qwen3-1.7B-Wordle-SFT --gpu-memory-utilization 0.9 --host 0.0.0.0 --port 8000 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 ```
 
 # Run training (Terminal 2)

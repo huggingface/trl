@@ -38,6 +38,8 @@ env:
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   PYTORCH_ALLOC_CONF: "expandable_segments:True"
+  # The Triton cache restored below only grows: entries are never removed. Bump `triton-1` in its keys to start empty
+  TRITON_CACHE_AUTOTUNING: 1  # Store the autotuning results next to the compiled kernels, in the cache restored below
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -70,10 +72,11 @@ jobs:
 
       - name: Install Make and Git
         run: |
+          rm /etc/apt/sources.list.d/cuda-ubuntu2204-x86_64.list  # Only Ubuntu packages are installed: skip NVIDIA's flaky mirror (#8621)
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -85,6 +88,13 @@ jobs:
           source .venv/bin/activate
           uv pip install ".[dev]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -94,6 +104,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -127,10 +144,11 @@ jobs:
 
       - name: Install Make and Git
         run: |
+          rm /etc/apt/sources.list.d/cuda-ubuntu2204-x86_64.list  # Only Ubuntu packages are installed: skip NVIDIA's flaky mirror (#8621)
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -147,6 +165,13 @@ jobs:
             "transformers @ git+https://github.com/huggingface/transformers.git" \
             "peft @ git+https://github.com/huggingface/peft.git"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -156,6 +181,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -189,10 +221,11 @@ jobs:
 
       - name: Install Make and Git
         run: |
+          rm /etc/apt/sources.list.d/cuda-ubuntu2204-x86_64.list  # Only Ubuntu packages are installed: skip NVIDIA's flaky mirror (#8621)
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -204,6 +237,13 @@ jobs:
           source .venv/bin/activate
           uv pip install ".[test]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -213,6 +253,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -246,10 +293,11 @@ jobs:
 
       - name: Install Make and Git
         run: |
+          rm /etc/apt/sources.list.d/cuda-ubuntu2204-x86_64.list  # Only Ubuntu packages are installed: skip NVIDIA's flaky mirror (#8621)
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -260,9 +308,10 @@ jobs:
         run: |
           source .venv/bin/activate
           # Oldest supported Python, so every pin is exactly the pyproject floor
+          # sentencepiece: only for transformers<5.0.0, where Llama fast tokenizers can convert from tokenizer.model
           uv pip install \
             ".[dev]" \
-            "accelerate==1.11.0" \
+            "accelerate==1.12.0" \
             "bitsandbytes==0.45.2" \
             "datasets==4.7.0" \
             "deepspeed==0.18.6" \
@@ -274,8 +323,16 @@ jobs:
             "psutil==5.9.4" \
             "pyarrow==21.0.0" \
             "pyyaml==6.0.1" \
+            "sentencepiece" \
             "torch==2.6.0" \
             "transformers==4.56.2"
+
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
 
       - name: Test with pytest
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
@@ -286,6 +343,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -321,10 +385,11 @@ jobs:
 
       - name: Install Make and Git
         run: |
+          rm /etc/apt/sources.list.d/cuda-ubuntu2204-x86_64.list  # Only Ubuntu packages are installed: skip NVIDIA's flaky mirror (#8621)
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -336,6 +401,13 @@ jobs:
           source .venv/bin/activate
           uv pip install ".[dev]"
 
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
+
       - name: Run distributed tests
         timeout-minutes: 60  # A hung test otherwise holds the runner for 4 hours: #8420
         run: |
@@ -345,6 +417,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
@@ -369,9 +448,10 @@ jobs:
         shell: bash
     if: github.event.pull_request.draft == false
     env:
-      # The pod sees 160 CPUs but its quota is 19 (`cpu.max`): one worker per CPU of the quota, one thread per worker
-      PYTEST_XDIST_AUTO_NUM_WORKERS: 19
+      # The pod sees 160 CPUs but its quota is 19 (`cpu.max`), and 19 workers exceed its 190 GiB of memory (#8581)
+      PYTEST_XDIST_AUTO_NUM_WORKERS: 15
       OMP_NUM_THREADS: 1
+      UV_CACHE_DIR: .uv-cache  # Same filesystem as .venv, so uv hardlinks ROCm torch instead of copying it (#8581)
     steps:
       - name: Git checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -386,7 +466,7 @@ jobs:
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -398,6 +478,13 @@ jobs:
           source .venv/bin/activate
           uv pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.2
           uv pip install ".[dev]"
+
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
 
       - name: Check the ROCm build of torch
         run: |
@@ -424,6 +511,13 @@ jobs:
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
 
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
         uses: ./.github/actions/post-slack
@@ -446,6 +540,8 @@ jobs:
       run:
         shell: bash
     if: github.event.pull_request.draft == false
+    env:
+      UV_CACHE_DIR: .uv-cache  # Same filesystem as .venv, so uv hardlinks ROCm torch instead of copying it (#8581)
     steps:
       - name: Git checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -460,7 +556,7 @@ jobs:
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -472,6 +568,13 @@ jobs:
           source .venv/bin/activate
           uv pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.2
           uv pip install ".[dev]"
+
+      - name: Restore the Triton kernel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
+          restore-keys: triton-1|${{ github.job }}|
 
       - name: Check the ROCm build of torch
         run: |
@@ -497,6 +600,13 @@ jobs:
 
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
+
+      - name: Save the Triton kernel cache
+        if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.triton/cache
+          key: triton-1|${{ github.job }}|${{ github.sha }}
 
       - name: Post to Slack
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main

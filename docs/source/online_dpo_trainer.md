@@ -75,7 +75,7 @@ When using a reward model, we may want the model to generate completions within 
 training_args = OnlineDPOConfig(..., max_new_tokens=128, missing_eos_penalty=1.0)
 ```
 
-### Logging Completions
+### Logging completions
 
 To better understand your model's behavior during training, you can log sample completions periodically using the [`LogCompletionsCallback`].
 
@@ -91,7 +91,7 @@ This callback logs the model's generated completions directly to Weights & Biase
 
 ## Logged metrics
 
-While training and evaluating, we record the following metrics. Here is an example [tracked run at Weights and Biases](https://wandb.ai/huggingface/trl/runs/w4apmsi9)
+While training and evaluating, we record the following metrics. Here is an example [tracked run at Weights & Biases](https://wandb.ai/huggingface/trl/runs/w4apmsi9)
 
 * `objective/kl`: The mean Kullback-Leibler (KL) divergence between the current model and reference model.
 * `objective/entropy`: The mean entropy of the model, indicating the randomness of the actions chosen by the model.
@@ -112,7 +112,7 @@ While training and evaluating, we record the following metrics. Here is an examp
 
 To validate the online DPO implementation works, we ran experiments with the Pythia 1B, 2.8B, and 6.9B models on a single node of 8 x H100s. Here are the commands we used to run the experiments, with the online DPO example script as it existed at the time ([`examples/scripts/online_dpo.py`](https://github.com/huggingface/trl/blob/v1.10.0/examples/scripts/online_dpo.py), since removed) — to reproduce them, run from a v1.10.0 checkout (`git checkout v1.10.0`). We take the SFT / RM models directly from [The N+ Implementation Details of RLHF with PPO: A Case Study on TL;DR Summarization](https://huggingface.co/papers/2403.17031).
 
-```shell
+```bash
 # 1B Online DPO experiment
 accelerate launch --config_file examples/accelerate_configs/multi_gpu.yaml \
     examples/scripts/online_dpo.py \
