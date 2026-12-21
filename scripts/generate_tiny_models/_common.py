@@ -28,6 +28,7 @@ from huggingface_hub.errors import NotASafetensorsRepoError
 from packaging.requirements import Requirement
 from packaging.version import Version
 from safetensors import safe_open
+from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig, ProcessorMixin
 from transformers import set_seed as _set_seed
@@ -149,22 +150,6 @@ def _flatten(d, prefix=""):
 _DIFF_IGNORE = {"_name_or_path", "transformers_version", "architectures", "model_type", "torch_dtype", "dtype"}
 
 
-_TORCH_TO_SAFETENSORS_DTYPE = {
-    torch.float32: "F32",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float64: "F64",
-    torch.float8_e4m3fn: "F8_E4M3",
-    torch.float8_e5m2: "F8_E5M2",
-    torch.int8: "I8",
-    torch.int16: "I16",
-    torch.int32: "I32",
-    torch.int64: "I64",
-    torch.uint8: "U8",
-    torch.bool: "BOOL",
-}
-
-
 def check_dtype_pattern(reference_id, model):
     """Flag tensors whose dtype diverges from the reference checkpoint.
 
@@ -186,15 +171,15 @@ def check_dtype_pattern(reference_id, model):
         files_metadata = [api.parse_safetensors_file_metadata(reference_id, name) for name in filenames]
     ref_dtypes = {name: info.dtype for fm in files_metadata for name, info in fm.tensors.items()}
 
-    if isinstance(model, nn.Module):
-        tiny_dtypes = {}
-        with tempfile.TemporaryDirectory() as tmp_dir:
+    tiny_dtypes = {}
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        if isinstance(model, nn.Module):
             model.save_pretrained(tmp_dir)
-            for path in Path(tmp_dir).glob("*.safetensors"):
-                with safe_open(path, "pt") as f:
-                    tiny_dtypes.update({name: f.get_slice(name).get_dtype() for name in f.keys()})
-    else:
-        tiny_dtypes = {name: _TORCH_TO_SAFETENSORS_DTYPE.get(tensor.dtype) for name, tensor in model.items()}
+        else:
+            save_file(model, os.path.join(tmp_dir, "model.safetensors"))
+        for path in Path(tmp_dir).glob("*.safetensors"):
+            with safe_open(path, "pt") as f:
+                tiny_dtypes.update({name: f.get_slice(name).get_dtype() for name in f.keys()})
 
     unmatched = [name for name in tiny_dtypes if name not in ref_dtypes]
     if unmatched:

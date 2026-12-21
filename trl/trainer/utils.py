@@ -184,7 +184,7 @@ def pad(
         elif padding_side == "right":
             seq_start = 0
         else:
-            raise ValueError("padding_side must be 'left' or 'right'")
+            raise ValueError("`padding_side` must be `'left'` or `'right'`")
 
         # Define the slices
         seq_slice = slice(seq_start, seq_start + t.shape[0])
@@ -204,13 +204,13 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
     """
     Context manager that allgathers ZeRO-3 partitioned `lm_head` weight/bias for a fused loss.
 
-    Fused losses (e.g. Liger) read `lm_head.weight` directly and hand it to the kernel without ever calling the
+    Fused losses (e.g., Liger) read `lm_head.weight` directly and hand it to the kernel without ever calling the
     `lm_head` module. Under DeepSpeed ZeRO-3 every parameter is sharded to `numel 0` and only re-materialized inside
     its owning module's forward hook, so the head's gather hook never fires and the kernel receives an empty weight.
     This gathers the given parameters for the duration of a direct access, so the matmul sees the full weight. Fused
     losses compute and stash their gradients during the forward; custom autograd functions that recompute during the
     backward must enter this context again. The backward's gradient reduction relies on the ZeRO-3 pre-forward hooks
-    being armed, so the caller must run the loss inside the model's forward (e.g. via `_ForwardRedirection`).
+    being armed, so the caller must run the loss inside the model's forward (e.g., via `_ForwardRedirection`).
 
     Returns a null context when ZeRO-3 is not enabled, or when the parameters are already gathered — with tied
     embeddings `embed_tokens` keeps the weight `AVAILABLE`, and re-partitioning it on exit would collide with
@@ -218,7 +218,7 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
 
     Args:
         *params (`torch.nn.Parameter`):
-            Parameters to gather (e.g. `lm_head.weight` and `lm_head.bias`). `None` values are ignored.
+            Parameters to gather (e.g., `lm_head.weight` and `lm_head.bias`). `None` values are ignored.
     """
     from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 
@@ -228,7 +228,7 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
     import deepspeed
     from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 
-    # Deduplicate by identity: with a shared reference (e.g. PEFT with no separate `ref_model`, or tied embeddings)
+    # Deduplicate by identity: with a shared reference (e.g., PEFT with no separate `ref_model`, or tied embeddings)
     # the same parameter is passed more than once, and ZeRO-3 mishandles duplicate entries in the gather list.
     to_gather = {id(p): p for p in params if p is not None and p.ds_status != ZeroParamStatus.AVAILABLE}
     if not to_gather:
@@ -353,7 +353,7 @@ def generate_model_card(
         comet_url (`str`, *optional*):
             Comet experiment URL.
         hf_jobs_flavor (`str`, *optional*):
-            Hugging Face Jobs hardware flavor (e.g. `a10g-small`) the model was trained on.
+            Hugging Face Jobs hardware flavor (e.g., `a10g-small`) the model was trained on.
 
     Returns:
         [`~huggingface_hub.ModelCard`]:
@@ -363,7 +363,6 @@ def generate_model_card(
         base_model=base_model,
         datasets=dataset_name,
         library_name="transformers",
-        licence="license",
         model_name=model_name,
         tags=["generated_from_trainer", *tags],
     )
@@ -437,7 +436,7 @@ def log_table_to_comet_experiment(name: str, table: pd.DataFrame) -> None:
             The Pandas DataFrame containing the table to log.
     """
     if not is_comet_available():
-        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: pip install comet-ml")
+        raise ModuleNotFoundError("The comet-ml is not installed. Please install it first: `pip install comet-ml`")
 
     experiment = comet_ml.get_running_experiment()
     if experiment is not None:
@@ -559,7 +558,7 @@ def selective_log_softmax(
             Logits tensor of shape `(..., num_classes)`.
         index (`torch.Tensor`):
             Index tensor of shape `(..., K)` or `(...)`, specifying the positions to gather from the log-softmax
-            output. When the last case is used, `K` log-probabilities are gathered per position (e.g. for top-K)
+            output. When the last case is used, `K` log-probabilities are gathered per position (e.g., for top-K)
         temperature (`float`, *optional*, defaults to `1.0`):
             Temperature used to scale the logits.
         row_mask (`torch.Tensor`, *optional*):
@@ -570,7 +569,7 @@ def selective_log_softmax(
             Gathered log probabilities with the same shape as `index`.
     """
     if temperature <= 0:
-        raise ValueError("temperature must be positive")
+        raise ValueError("`temperature` must be positive")
     if is_triton_available() and _supports_trl_loss_kernel(logits, index, row_mask):
         logprobs, _ = _fused_logprob_entropy(logits, index, temperature=temperature, row_mask=row_mask)
         return logprobs
@@ -697,7 +696,7 @@ def selective_log_softmax_and_entropy(
             The selected log-probabilities and per-row entropies.
     """
     if temperature <= 0:
-        raise ValueError("temperature must be positive")
+        raise ValueError("`temperature` must be positive")
     if is_triton_available() and _supports_trl_loss_kernel(logits, index, row_mask):
         logprobs, entropy = _fused_logprob_entropy(logits, index, temperature=temperature, row_mask=row_mask)
         return logprobs, entropy if entropy_requires_grad else entropy.detach()
@@ -799,7 +798,7 @@ def print_prompt_completions_sample(
             Dictionary where keys are reward names and values are lists of rewards.
         advantages (`list[float]` or `None`):
             List of advantages corresponding to the prompts and completions. If `None`, the advantage column is omitted
-            (e.g. for distillation, which has no advantages).
+            (e.g., for distillation, which has no advantages).
         step (`int`):
             Current training step number, used in the output title.
         num_samples (`int`, *optional*):
@@ -864,7 +863,7 @@ def print_prompt_completions_sample(
                 if "content" in msg:
                     content = msg["content"]
                     if isinstance(content, list):
-                        # VLM format: content is a list of typed blocks, e.g.
+                        # VLM format: content is a list of typed blocks, e.g.,
                         # [{"type": "image", ...}, {"type": "text", "text": "..."}]
                         for block in content:
                             if block.get("type") == "text":
@@ -984,11 +983,23 @@ class RepeatSampler(Sampler):
         self.num_samples = len(data_source)
         self.shuffle = shuffle
         self.seed = seed
+        self.epoch = -1
 
         if shuffle:
             self.generator = torch.Generator()  # Create a local random generator
             if seed is not None:
                 self.generator.manual_seed(seed)
+
+    def set_epoch(self, epoch: int):
+        # Replay the permutations up to `epoch` so that the order of an epoch depends only on `seed` and `epoch`. A run
+        # resuming mid-epoch rebuilds its sampler, but the `Trainer` still tells it which epoch it resumes into, so it
+        # replays the same order and skipping the batches already trained on lands on the right prompts.
+        # Never rewind: the dataloader built to skip the trained batches starts its own epoch counter at 0 (accelerate).
+        if self.shuffle and self.seed is not None and epoch > self.epoch:
+            self.generator.manual_seed(self.seed)
+            for _ in range(epoch):
+                torch.randperm(self.num_samples, generator=self.generator)
+            self.epoch = epoch
 
     def __iter__(self):
         if self.shuffle:
@@ -1246,13 +1257,13 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
     """
     Splits `batch["pixel_values"]` into a list of tensors, one per sample, based on `batch["num_images"]`.
 
-    For models with `image_grid_thw` (e.g. Qwen), the grid dimensions determine how many rows of `pixel_values` belong
-    to each image. For models with `image_position_ids` instead (e.g. Gemma), `pixel_values` is indexed directly by
-    image count. For models with `spatial_shapes` (e.g. LFM2-VL) or with `num_tiles` alone (e.g. InternVL, Inkling),
-    tile-indexed tensors are split using `num_tiles`. For models with `target_sizes` (e.g. MiniCPM-V), `pixel_values`
+    For models with `image_grid_thw` (e.g., Qwen), the grid dimensions determine how many rows of `pixel_values` belong
+    to each image. For models with `image_position_ids` instead (e.g., Gemma), `pixel_values` is indexed directly by
+    image count. For models with `spatial_shapes` (e.g., LFM2-VL) or with `num_tiles` alone (e.g., InternVL, Inkling),
+    tile-indexed tensors are split using `num_tiles`. For models with `target_sizes` (e.g., MiniCPM-V), `pixel_values`
     packs every slice along its last dim and is split there, using `num_tiles` slices per sample. Models with none of
-    these store `pixel_values` either flat, one row per image (e.g. LLaVA), in which case it is split by image count,
-    or already padded to one row per sample (e.g. Idefics), in which case it is left as is.
+    these store `pixel_values` either flat, one row per image (e.g., LLaVA), in which case it is split by image count,
+    or already padded to one row per sample (e.g., Idefics), in which case it is left as is.
     """
     if "pixel_values" not in batch or "num_images" not in batch:
         return batch
@@ -1264,7 +1275,7 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
         lengths = batch["image_grid_thw"].prod(-1).tolist()  # [num_images]
         if sum(lengths) != pixel_values.size(0):
             raise ValueError(
-                f"Mismatch: sum(lengths) = {sum(lengths)} != pixel_values.size(0) = {pixel_values.size(0)}"
+                f"Mismatch: `sum(lengths)` = {sum(lengths)} != `pixel_values.size(0)` = {pixel_values.size(0)}"
             )
 
         boundaries = [0, *accumulate(num_images)]
@@ -1307,8 +1318,8 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
         num_tiles = batch["num_tiles"]
         return {**batch, "pixel_values": list(torch.split(pixel_values, num_tiles, dim=0))}
 
-    # Models without extra metadata store pixel_values either flat, one row per image (e.g. LLaVA), or already
-    # padded to one row per sample (e.g. Idefics, SmolVLM). Only the flat layout needs splitting.
+    # Models without extra metadata store pixel_values either flat, one row per image (e.g., LLaVA), or already
+    # padded to one row per sample (e.g., Idefics, SmolVLM). Only the flat layout needs splitting.
     if pixel_values.size(0) != sum(num_images):
         return batch
 
@@ -1447,8 +1458,8 @@ def create_model_from_path(
         kwargs["dtype"] = getattr(torch, dtype)
     else:
         raise ValueError(
-            "Invalid `dtype` passed to the config. Expected either 'auto' or a string representing "
-            f"a valid `torch.dtype` (e.g., 'float32'), but got {dtype}."
+            "Invalid `dtype` passed to the config. Expected either `'auto'` or a string representing "
+            f"a valid `torch.dtype` (e.g., `'float32'`), but got {dtype}."
         )
     # transformers 5.2/5.3 pin a kernels<0.11 that fails to load the Hub kernels (fixed in 5.4.0, transformers#44887)
     if kwargs.get("use_kernels") and Version("5.2.0") <= Version(transformers.__version__) < Version("5.4.0"):
@@ -1456,7 +1467,7 @@ def create_model_from_path(
             "`use_kernels=True` requires transformers>=5.4.0: 5.2.0 and 5.3.0 fail to load the Hub kernels."
         )
     # Respect CPU-only execution: device_map="auto" dispatches the model to the GPU even when the user requested
-    # use_cpu=True, which later splits models across devices (e.g. a teacher placed on CPU vs. a student on GPU).
+    # use_cpu=True, which later splits models across devices (e.g., a teacher placed on CPU vs. a student on GPU).
     # On MPS, "auto" segfaults when casting bf16 weights to float32 (huggingface/transformers#48029).
     if "device_map" not in kwargs:
         kwargs["device_map"] = None if PartialState().device.type in ("cpu", "mps") else "auto"
@@ -1510,7 +1521,7 @@ def model_accepts_images(model: PreTrainedModel) -> bool:
     """
     Whether a model takes images as input, so that its processing class is a processor rather than a tokenizer.
 
-    A multimodal checkpoint loaded as a language model alone (e.g. Qwen3.5 with `AutoModelForCausalLM`) does not.
+    A multimodal checkpoint loaded as a language model alone (e.g., Qwen3.5 with `AutoModelForCausalLM`) does not.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -1520,7 +1531,7 @@ def model_accepts_images(model: PreTrainedModel) -> bool:
         `bool`:
             Whether the model takes images as input.
     """
-    # Before transformers 5.21, several VLMs (e.g. Qwen3.5) report `input_modalities == "text"`, see
+    # Before transformers 5.21, several VLMs (e.g., Qwen3.5) report `input_modalities == "text"`, see
     # huggingface/transformers#49677
     if Version(transformers.__version__) < Version("5.21.0"):
         return "vision_config" in model.config.sub_configs
@@ -1541,6 +1552,39 @@ def global_then_local_main_first():
     state = PartialState()
     with state.main_process_first(), state.local_main_process_first():
         yield
+
+
+def is_adapter_zero_initialized(model: "PeftModel", adapter_name: str = "default") -> bool:
+    """
+    Whether an adapter still carries its initialization, i.e., every `lora_B`-style matrix is zero, so that the adapter
+    computes `base + 0` and the model's output equals the base model's.
+
+    This is what lets an adapter-based trainer use the base model as its reference instead of keeping a frozen copy of
+    an untrained adapter.
+
+    Args:
+        model ([`~peft.PeftModel`]):
+            PEFT model to inspect.
+        adapter_name (`str`, *optional*, defaults to `"default"`):
+            Name of the adapter to inspect.
+
+    Returns:
+        `bool`: whether the adapter is zero-initialized.
+    """
+    for name, param in model.named_parameters():
+        # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or last
+        # (`lora_embedding_B.default`)
+        if adapter_name not in name.split("."):
+            continue
+        # One matrix of each pair starts at zero, so their product is zero: `lora_B` for linear layers,
+        # `lora_embedding_A` for embeddings. Anything else in the adapter (DoRA magnitudes, trainable tokens,
+        # `modules_to_save`) changes the output, so it counts as initialized.
+        if "lora_B" in name or "lora_embedding_A" in name:
+            if param.abs().max() != 0:
+                return False
+        elif "lora_A" not in name and "lora_embedding_B" not in name:
+            return False
+    return True
 
 
 @contextmanager
@@ -1722,7 +1766,7 @@ def add_fused_lm_head(
     original_forward = model.forward
     text_config = model.config.get_text_config()
     final_logit_softcapping = getattr(text_config, "final_logit_softcapping", None)
-    # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real 0.0 is kept
+    # `logit_scale` is None on models that don't scale (e.g., MPT); read that as unscaled (1.0). A real 0.0 is kept
     # as-is. Muse Glimmer applies the same pre-softcap multiplier as `output_multiplier`.
     logit_scale = getattr(text_config, "logit_scale", None)
     if logit_scale is None:
@@ -1804,7 +1848,7 @@ def add_fused_lm_head(
                 weight = weight.full_tensor()
                 if bias is not None:
                     bias = bias.full_tensor()
-            # On Triton devices, only the valid positions are scored. Elsewhere (e.g. Neuron), the number of valid positions
+            # On Triton devices, only the valid positions are scored. Elsewhere (e.g., Neuron), the number of valid positions
             # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
             compact = _use_triton(hidden_states.device)
             if support_ids is not None:
@@ -1870,7 +1914,7 @@ def add_fused_lm_head(
                     router_logits, num_experts, num_experts_per_tok, kwargs.get("attention_mask")
                 )
             else:
-                # Some models return no router logits, e.g. granite-4.0-h-350m, which has no experts
+                # Some models return no router logits, e.g., granite-4.0-h-350m, which has no experts
                 aux_loss = loss.new_zeros(())
             if router_aux_loss_coef is None:
                 router_aux_loss_coef = getattr(text_config, "router_aux_loss_coef", 0.0)
@@ -2077,7 +2121,7 @@ def compute_mfu(
     Compute Model FLOPs Utilization (MFU) as a percentage.
 
     The caller is responsible for correcting `tokens_per_second` for any parallelism dimension that causes the
-    trainer's token counter to over-count (e.g. context parallelism, sequence parallelism, tensor parallelism — every
+    trainer's token counter to over-count (e.g., context parallelism, sequence parallelism, tensor parallelism — every
     rank in those dims sees the same input tokens).
 
     Args:
