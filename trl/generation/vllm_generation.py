@@ -29,6 +29,7 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.tensor import DTensor
 from transformers import (
     AutoConfig,
     PreTrainedModel,
@@ -605,7 +606,6 @@ class VLLMGeneration:
                     # For PEFT with FSDP we need to use the memory efficient post-order traversal
                     yield from self._iter_fsdp_params(model, lora_layers)
                 else:
-                    # DeepSpeed ZeRO-3 with PEFT
                     for name, param in model.named_parameters():
                         # When using PEFT, we need to recover the original parameter name
                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
@@ -624,6 +624,9 @@ class VLLMGeneration:
                         # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
                         if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
                             weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
+                        # Models sharded at load time can have DTensor base weights and plain LoRA adapters.
+                        if isinstance(weight, DTensor):
+                            weight = weight.full_tensor()
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
                         yield name, weight
@@ -636,7 +639,8 @@ class VLLMGeneration:
                 for name, param in model.named_parameters():
                     name = self._fix_param_name_to_vllm(name)
                     with self._dist.gather_params([param]):
-                        yield name, param.data
+                        weight = param.data
+                        yield name, weight.full_tensor() if isinstance(weight, DTensor) else weight
 
     def _init_weight_transfer_engine(self):
         """Create vLLM's trainer-side weight transfer engine. Every process must call it."""
