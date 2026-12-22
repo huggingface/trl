@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import traceback
+import types
 from functools import wraps
 
 import pytest
@@ -74,6 +75,10 @@ def pytest_runtest_makereport(item, call):
                 exc.__traceback__ = None
             stack.append(exc.__context__)
             stack.append(exc.__cause__)
+        # torch<2.13 keeps the hooks of a failed checkpoint active until its generator is closed (#8302)
+        for obj in gc.get_objects():
+            if type(obj) is types.GeneratorType and obj.__name__ == "_checkpoint_without_reentrant_generator":
+                obj.close()
 
 
 # ============================================================================
