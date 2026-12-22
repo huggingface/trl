@@ -60,7 +60,11 @@ class TestVLLMGenerationDTensor(TrlTestCase):
 
             received = {}
             with (
-                patch("trl.generation.vllm_generation.is_vllm_available", return_value=True),
+                # vLLM < 0.33: the weights go through `update_named_params`, which the mocked client records
+                patch(
+                    "trl.generation.vllm_generation.is_vllm_available",
+                    side_effect=lambda min_version=None: min_version is None,
+                ),
                 patch("trl.generation.vllm_generation.VLLMClient") as client,
             ):
                 client.return_value.update_named_params.side_effect = lambda metadata, params: received.update(params)
