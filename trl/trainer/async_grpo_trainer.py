@@ -779,6 +779,8 @@ class _SampleBuilder:
             raise ValueError("logprobs must contain one entry per token")
         if sampling_mask is not None and len(sampling_mask) != len(ids):
             raise ValueError("sampling mask must contain one entry per token")
+        if np.shape(sampler_ids) != np.shape(sampler_logprobs):
+            raise ValueError("sampler ids and sampler logprobs must have the same shape")
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
