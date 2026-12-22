@@ -897,6 +897,10 @@ lfm2_2_5_vl_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl.jinja").read_tex
 
 lfm2_2_5_vl_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl_v2.jinja").read_text(encoding="utf-8")
 
+lfm3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3.jinja").read_text(encoding="utf-8")
+
+lfm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_v2.jinja").read_text(encoding="utf-8")
+
 llama3_chat_template = (_CHAT_TEMPLATES_DIR / "llama3.jinja").read_text(encoding="utf-8")
 
 llama3_1_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1.jinja").read_text(encoding="utf-8")
@@ -1631,6 +1635,8 @@ lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja"
 
 lfm2_2_5_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3_training.jinja").read_text(encoding="utf-8")
 
+lfm3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_training.jinja").read_text(encoding="utf-8")
+
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
@@ -2007,6 +2013,13 @@ def get_training_chat_template(
     # The Hub revision adopted `lfm2_2_5_v3_training.jinja` as is (#9009)
     if chat_template == lfm2_2_5_v5_chat_template:
         return lfm2_2_5_v3_training_chat_template
+
+    if chat_template == lfm3_chat_template:
+        return lfm3_training_chat_template
+
+    # The Hub revision adopted `lfm3_training.jinja` as is (#9011)
+    if chat_template == lfm3_v2_chat_template:
+        return lfm3_training_chat_template
 
     if chat_template == llama3_chat_template:
         return llama3_training_chat_template
