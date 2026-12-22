@@ -794,6 +794,9 @@ class TestRLOOTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_entropy" in metrics
+            assert "eval_data2_entropy" in metrics
 
     def test_train_multiple_iterations(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")

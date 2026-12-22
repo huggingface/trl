@@ -2606,6 +2606,9 @@ class TestSFTTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_entropy" in metrics
+            assert "eval_data2_entropy" in metrics
 
     def test_evaluate_dict_with_packing(self):
         # Each split of a dict passed to `evaluate` is prepared once: preparing a packed split again would re-pack it
