@@ -2287,6 +2287,18 @@ class TestDistillationTrainer(TrlTestCase):
             torch.testing.assert_close(two_ids.model.get_parameter(n), param, rtol=1e-5, atol=1e-6)
         assert eval_losses[1] == pytest.approx(eval_losses[0], rel=1e-5)
 
+    def test_same_teacher_under_two_ids_is_loaded_once(self):
+        # One model ID under two teacher IDs with the same init kwargs is one model in memory
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model={"a": teacher, "b": teacher},
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert trainer.teacher_models["a"] is trainer.teacher_models["b"]
+
     def test_config_mapping(self):
         args = DistillationConfig(
             output_dir=self.tmp_dir,
