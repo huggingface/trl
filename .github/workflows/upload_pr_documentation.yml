@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@9fc8a41d7729c424fdb2192f2f85ff63102ec9a3  # main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@c49e3adebffc6db303a92fd90ff7158106a1a23f  # main
     with:
       package_name: trl
     secrets:

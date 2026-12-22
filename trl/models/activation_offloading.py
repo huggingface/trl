@@ -75,6 +75,12 @@ def _get_unique_tensor_key(tensor: torch.Tensor) -> tuple:
     return (storage_ptr, actual_tensor.dtype)
 
 
+def _is_dense(tensor: torch.Tensor) -> bool:
+    """Whether `tensor` covers its memory without gaps or overlaps in some dimension order, e.g., a transposed tensor."""
+    order = sorted(range(tensor.dim()), key=tensor.stride, reverse=True)
+    return tensor.permute(order).is_contiguous()
+
+
 class OffloadActivations(saved_tensors_hooks):
     """
     Context manager under which activation tensors created in the forward pass will be offloaded.
@@ -151,7 +157,7 @@ class OffloadActivations(saved_tensors_hooks):
             self.s1 = self.device_module.Stream()  # comms stream
             self.fwd_stash = {}  # tensor_id => (activation, ev1)
             if max_fwd_stash_size < 1:
-                raise ValueError(f"max_fwd_stash_size should be at least 1 but is {max_fwd_stash_size}")
+                raise ValueError(f"`max_fwd_stash_size` should be at least 1 but is {max_fwd_stash_size}")
             self.max_fwd_stash_size = max_fwd_stash_size
             self.bwd_tensor_stash = {}  # tensor_id => activation
             self.bwd_ev_stash = {}  # tensor_id => ev0
@@ -254,16 +260,12 @@ class OffloadActivations(saved_tensors_hooks):
             # If so, copy the underlying storage directly instead of materializing the broadcast
             has_broadcast = 0 in activation.stride()
 
-            # No broadcast - use normal contiguous copy
-            # .contiguous() can be a no-op for contiguous views with
-            # non-zero storage_offset. Force a clone for those views
-            # so later as_strided reconstruction stays in bounds.
+            # No broadcast - copy views with a storage offset or gaps into their own storage, so the later as_strided
+            # reconstruction stays in bounds. `clone()` keeps the strides of a dense tensor, e.g., a transposed one:
+            # backward kernels such as SDPA's memory-efficient attention depend on the layout of what they saved.
             # Done on the compute stream, before `wait_stream` below, so that wait also covers this clone.
-            if not has_broadcast and (not activation.is_contiguous() or activation.storage_offset() != 0):
-                if activation.storage_offset() != 0:
-                    activation = activation.clone(memory_format=torch.contiguous_format)
-                else:
-                    activation = activation.contiguous()
+            if not has_broadcast and (activation.storage_offset() != 0 or not _is_dense(activation)):
+                activation = activation.clone()
 
             if self.use_streams:
                 # First, sync back and dereference previously offloaded tensors
@@ -701,7 +703,7 @@ def get_act_offloading_ctx_manager(
             unwrapped_model.output.linear.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
             output_head_detected = True
 
-    # Check for HuggingFace model output heads
+    # Check for Hugging Face model output heads
     elif hasattr(unwrapped_model, "lm_head"):
         unwrapped_model.lm_head.register_forward_pre_hook(lambda *args: noop_ctx.__enter__())
         unwrapped_model.lm_head.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
@@ -737,8 +739,8 @@ def get_act_offloading_ctx_manager(
         logger.warning(
             "During activation offloading, no output head was detected. If your model has an output head, it will be "
             "offloaded. This usually greatly slows training, given the large vocabulary size. To change this "
-            "behavior, set your output head as model.output and make it an nn.Module. You can disable this warning by "
-            "passing `warn_if_no_head=False`."
+            "behavior, set your output head as `model.output` and make it an `nn.Module`. You can disable this "
+            "warning by passing `warn_if_no_head=False`."
         )
 
     # Disable offloading for any Liger modules

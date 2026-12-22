@@ -15,8 +15,10 @@
     title: Dataset Formats
   - local: paper_index
     title: Paper Index
-  title: Conceptual Guides
+  title: Conceptual guides
 - sections: # Sorted alphabetically
+  - local: async_grpo_trainer
+    title: Asynchronous GRPO
   - local: distillation_trainer
     title: Distillation
   - local: dpo_trainer
@@ -47,6 +49,8 @@
     title: Distributing Training
   - local: aws_trainium
     title: Training on AWS Trainium
+  - local: amd_gpus
+    title: Training on AMD GPUs
   - local: long_context_training
     title: Training Beyond 1M Tokens
   - local: use_model
@@ -55,8 +59,6 @@
 - sections:
   - local: deepspeed_integration
     title: DeepSpeed
-  - local: harbor
-    title: Harbor
   - local: kernels_hub
     title: Kernels Hub
   - local: openenv
@@ -99,12 +101,8 @@
 - sections:
   - local: experimental_overview
     title: Experimental Overview
-  - local: a2po_trainer # Sorted alphabetically
-    title: A2PO
-  - local: async_distillation_trainer
+  - local: async_distillation_trainer # Sorted alphabetically
     title: Async Distillation
-  - local: async_grpo_trainer
-    title: Asynchronous GRPO
   - local: bema_for_reference_model
     title: BEMA for Reference Model
   - local: cpo_trainer
@@ -127,7 +125,5 @@
     title: SDFT
   - local: sdpo_trainer
     title: SDPO
-  - local: tpo_trainer
-    title: TPO
   title: Experimental
   isExpanded: false

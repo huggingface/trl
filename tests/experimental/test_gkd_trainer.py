@@ -13,15 +13,17 @@
 # limitations under the License.
 
 import os
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+from transformers.generation import GenerateDecoderOnlyOutput
+from transformers.testing_utils import torch_device
 
 from trl.experimental.gkd import GKDConfig, GKDTrainer
+from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from ..testing_utils import TrlTestCase, require_torch_accelerator
 
@@ -165,7 +167,7 @@ class TestGKDTrainerGenerateOnPolicy(TrlTestCase):
 
         class DummyModel:
             def generate(self, input_ids, attention_mask, generation_config, return_dict_in_generate):
-                return SimpleNamespace(sequences=generated_sequence)
+                return GenerateDecoderOnlyOutput(sequences=generated_sequence)
 
         inputs = {"prompts": prompts, "prompt_attention_mask": prompt_mask}
         _, new_attention_mask, new_labels = GKDTrainer.generate_on_policy_outputs(
@@ -197,7 +199,7 @@ class TestGKDTrainerGenerateOnPolicy(TrlTestCase):
 
         class DummyModel:
             def generate(self, input_ids, attention_mask, generation_config, return_dict_in_generate):
-                return SimpleNamespace(sequences=generated_sequence)
+                return GenerateDecoderOnlyOutput(sequences=generated_sequence)
 
         generation_config = GenerationConfig()
         inputs = {"prompts": prompts, "prompt_attention_mask": prompt_mask}
@@ -221,7 +223,7 @@ class TestGKDTrainerGenerateOnPolicy(TrlTestCase):
 
         class DummyModel:
             def generate(self, input_ids, attention_mask, generation_config, return_dict_in_generate):
-                return SimpleNamespace(sequences=generated_sequence)
+                return GenerateDecoderOnlyOutput(sequences=generated_sequence)
 
         generation_config = GenerationConfig(eos_token_id=[7, 9])
         inputs = {"prompts": prompts, "prompt_attention_mask": prompt_mask}
@@ -313,6 +315,26 @@ class TestGeneralizedJSDLoss(TrlTestCase):
         identical_logits = torch.randn(self.batch_size, self.seq_length, self.vocab_size)
         loss = GKDTrainer.generalized_jsd_loss(identical_logits, identical_logits)
         assert round(abs(loss.item() - 0), 6) == 0
+
+    @require_torch_accelerator
+    @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+    def test_parity_with_distillation(self, beta):
+        # Identity lm_head so hidden states are the logits, then compare against GKD's full-vocab JSD (sum reduction).
+        B, K, V = 2, 5, 11
+        g = torch.Generator(torch_device).manual_seed(1)
+        student_logits = torch.randn(B, K, V, generator=g, device=torch_device)
+        teacher_logits = torch.randn(B, K, V, generator=g, device=torch_device)
+        eye = torch.eye(V, device=torch_device)
+        mask = torch.ones(B, K, device=torch_device)
+        mask[0, -1] = 0
+        labels = torch.where(mask.bool(), torch.ones_like(mask, dtype=torch.long), torch.full_like(mask, -100).long())
+        loss, _, _ = _chunked_divergence_loss(
+            student_logits, teacher_logits, eye, eye, mask, beta, num_items_in_batch=1
+        )
+        gkd = GKDTrainer.generalized_jsd_loss(
+            student_logits, teacher_logits, labels=labels, beta=beta, reduction="sum"
+        )
+        torch.testing.assert_close(loss, gkd)
 
 
 class TestGKDTrainer(TrlTestCase):
@@ -564,3 +586,30 @@ class TestGKDTrainer(TrlTestCase):
         # If the loss covers every valid completion token, the global-count reduction (sum / num_valid) equals the
         # local mean. The old prompt-width slice summed FEWER tokens than num_valid, so loss_global != loss_mean.
         torch.testing.assert_close(loss_global, loss_mean, rtol=1e-4, atol=1e-6)
+
+    def test_num_items_in_batch_counts_generated_tokens(self):
+        # On-policy generation replaces the dataset labels, so the label tokens that normalize the loss must be counted
+        # on the generated completions, not on the dataset ones. See issue #7924.
+        training_args = GKDConfig(
+            output_dir=self.tmp_dir,
+            lmbda=1.0,
+            max_new_tokens=2,
+            per_device_train_batch_size=2,
+            report_to="none",
+        )
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        trainer = GKDTrainer(
+            model=self.model_id,
+            teacher_model=self.model_id,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=self.tokenizer,
+        )
+
+        epoch_iterator = iter(trainer.get_train_dataloader())
+        batch_samples, num_items_in_batch = trainer.get_batch_samples(epoch_iterator, 2, trainer.args.device)
+
+        # Every completion is generated, so it has at most `max_new_tokens` label tokens
+        for batch in batch_samples:
+            assert ((batch["labels"] != -100).sum(dim=1) <= 2).all()
+        assert num_items_in_batch == sum((batch["labels"] != -100).sum() for batch in batch_samples)

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
+import torch
 import transformers
 from jinja2 import TemplateError
 from packaging.version import Version
@@ -30,9 +31,8 @@ _CHAT_TEMPLATES_DIR = Path(__file__).parent / "chat_templates"
 
 # New-style `response_template` parsing (streamable chat parsing, with the `prefix=` argument to `parse_response`)
 # landed in transformers 5.13.0 (huggingface/transformers#45847). Earlier versions (>= 5.0.0) only ship the legacy
-# `response_schema` parser. We gate on `5.13.0.dev0` so the feature is also active on transformers `main` (which
-# reports a dev version) ahead of the 5.13.0 release.
-_SUPPORTS_RESPONSE_TEMPLATE = Version(transformers.__version__) >= Version("5.13.0.dev0")
+# `response_schema` parser.
+_SUPPORTS_RESPONSE_TEMPLATE = Version(transformers.__version__) >= Version("5.13.0")
 
 # `parse_response(..., tools=...)`, which types the tool-call arguments with the calling tool's JSON schema, landed in
 # transformers 5.15.0 (huggingface/transformers#47529).
@@ -111,7 +111,7 @@ def clone_chat_template(
     # Set the EOS token from the source tokenizer (important for generation)
     tokenizer.eos_token = tokenizer_source.eos_token
     model.config.get_text_config().eos_token_id = tokenizer.eos_token_id
-    if model.can_generate():  # Non-generative models (e.g. SequenceClassification) may not have a generation_config
+    if model.can_generate():  # Non-generative models (e.g., SequenceClassification) may not have a generation_config
         model.generation_config.eos_token_id = tokenizer.eos_token_id
 
     # Resize model embeddings to include any new tokens, optionally rounding up to a multiple
@@ -145,7 +145,7 @@ def clone_chat_template(
 
 
 glm4moe_schema = {
-    "x-regex": r"^(?:\n?<think>\n?(?:(?P<reasoning_content>.*?\S.*?)\n?|[\s]*)</think>\s*)?(?P<content>(?:(?!<tool_call>)[\s\S])*?)(?:\n(?=<tool_call>))?(?=(?:<tool_call>|$))(?P<tool_calls>(?:<tool_call>(?:(?!</tool_call>)[\s\S])+</tool_call>\s*)+)?$",
+    "x-regex": r"^(?:\n?<think>\n?(?:(?P<reasoning_content>.*?\S.*?)\n?|[\s]*)</think>\s*)?(?P<content>(?:(?!<tool_call>)[\s\S])*?)(?:\n(?=<tool_call>))?(?=(?:<tool_call>|<\|(?:user|observation|endoftext)\|>|$))(?P<tool_calls>(?:<tool_call>(?:(?!</tool_call>)[\s\S])+</tool_call>\s*)+)?(?:<\|(?:user|observation|endoftext)\|>)?$",
     "type": "object",
     "properties": {
         "role": {"const": "assistant"},
@@ -345,7 +345,7 @@ qwen3_template = {
             "content": "text",
         },
         "tool_calls": {
-            "open": "<tool_call>",
+            "open_pattern": r"\n?<tool_call>",
             "close_pattern": r"</tool_call>\s*",
             "repeats": True,
             "content": "json",
@@ -354,6 +354,7 @@ qwen3_template = {
         "content": {
             "close_pattern": r"<\|im_end\|>\s*",
             "content": "text",
+            "content_args": {"strip": False},
         },
     },
 }
@@ -393,27 +394,60 @@ qwen3_5_template = {
 }
 
 glm4moe_template = {
+    # Later GLM templates pre-fill `<think>`: the anchor consumes it, and reasoning opens only if a `</think>` follows
     "defaults": {"role": "assistant"},
-    "start_anchor": "<|assistant|>",
+    "start_anchor_pattern": r"<\|assistant\|>(?:<think>(?:</think>)?)?",
     "fields": {
         "reasoning_content": {
-            "open": "<think>",
+            "open_pattern": r"\s*(?:<think>)?(?=[\s\S]*?</think>)",
             "close_pattern": r"</think>\s*",
             "content": "text",
         },
         "tool_calls": {
-            "open_pattern": r"<tool_call>(?P<name>\S+)\n?",
+            # GLM-4.5 puts a newline after the name and between key and value; later GLM templates put none
+            "open_pattern": r"<tool_call>(?P<name>[^<\s]+)\s*",
             "close_pattern": r"</tool_call>\s*",
             "repeats": True,
             "content": "xml-inline",
             "content_args": {
-                "tag_pattern": r"<arg_key>(?P<key>[^<]+)</arg_key>\s*\n<arg_value>(?P<value>.*?)</arg_value>",
+                "tag_pattern": r"<arg_key>(?P<key>[^<]+)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>",
                 "value_parser": _XML_INLINE_VALUE_PARSER,
             },
             "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
         },
         "content": {
-            "close_pattern": r"<\|user\|>\s*|$",
+            "close_pattern": r"(?:<\|user\|>|<\|observation\|>)\s*|$",
+            "content": "text",
+        },
+    },
+}
+
+laguna_template = {
+    # Same tool-call format as `glm4moe_template`. The generation prompt pre-fills `<think>` (thinking) or `</think>`:
+    # the anchor consumes it, and reasoning opens only if a `</think>` follows
+    "defaults": {"role": "assistant"},
+    "start_anchor_pattern": r"<assistant>\n?(?:<think>|</think>\n?)?",
+    "fields": {
+        "reasoning_content": {
+            "open_pattern": r"\s*(?:<think>)?\n?(?=[\s\S]*?</think>)",
+            "close_pattern": r"\n?</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            # Laguna-XS.2 and Laguna-M.1 put a newline after the name and between key and value; the 2.1 templates
+            # put none
+            "open_pattern": r"<tool_call>(?P<name>[^<\s]+)\s*",
+            "close_pattern": r"</tool_call>\s*",
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": r"<arg_key>(?P<key>[^<]+)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>",
+                "value_parser": _XML_INLINE_VALUE_PARSER,
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"\s*</assistant>\s*|$",
             "content": "text",
         },
     },
@@ -461,21 +495,21 @@ gptoss_template = {
     },
 }
 
-# An LFM2.5 argument value is either a single-quoted string, a JSON list/mapping, or a bare literal running up to the
-# next `,` or `)`. Lists and mappings contain those very separators, so the pattern has to consume balanced brackets,
-# which a regex can only do up to a fixed nesting depth. Three levels covers realistic tool arguments; deeper values
-# truncate.
+# An LFM2.5 argument value is either a single-quoted string (double-quoted for LFM2.5-VL-450M), a JSON list/mapping, or
+# a bare literal running up to the next `,` or `)`. Lists and mappings contain those very separators, so the pattern has
+# to consume balanced brackets, which a regex can only do up to a fixed nesting depth. Three levels covers realistic
+# tool arguments; deeper values truncate.
 _LFM2_2_5_ATOM = r"[^\[\]{}'\"]|'[^']*'|\"[^\"]*\""
 _LFM2_2_5_NESTED = _LFM2_2_5_ATOM
 for _ in range(3):
     _LFM2_2_5_NESTED = rf"{_LFM2_2_5_ATOM}|[\[{{](?:{_LFM2_2_5_NESTED})*[\]}}]"
-_LFM2_2_5_ARG_VALUE = rf"'[^']*'|[\[{{](?:{_LFM2_2_5_NESTED})*[\]}}]|[^,)]*"
+_LFM2_2_5_ARG_VALUE = rf"'[^']*'|\"[^\"]*\"|[\[{{](?:{_LFM2_2_5_NESTED})*[\]}}]|[^,)]*"
 
 lfm2_2_5_template = {
     # LFM2.5 renders every tool call of a turn into a single `<|tool_call_start|>[...]<|tool_call_end|>` block, as a
     # comma-separated list of Python-style calls: `[get_weather(city='Paris', days=3), ping()]`. The `open_pattern`
     # therefore matches either the opening bracket or the comma separating two calls, and `close_pattern` matches the
-    # closing paren plus, for the last call, the trailing `]<|tool_call_end|>`.
+    # closing paren followed by the next call or, for the last call, by the trailing `]<|tool_call_end|>`.
     #
     # Argument values are rendered by the template's `format_arg_value` macro: strings single-quoted, mappings as JSON,
     # everything else via Jinja's `string` filter. `string_delims` turns the single-quoted strings back into JSON
@@ -495,7 +529,7 @@ lfm2_2_5_template = {
         },
         "tool_calls": {
             "open_pattern": r"(?:<\|tool_call_start\|>\[|,\s*)(?P<name>\w+)\(",
-            "close_pattern": r"\)(?:\]<\|tool_call_end\|>)?\s*",
+            "close_pattern": r"\)(?:\]<\|tool_call_end\|>|(?=,\s*\w+\())\s*",
             "repeats": True,
             "content": "xml-inline",
             "content_args": {
@@ -537,7 +571,7 @@ lfm2_2_5_v3_template = {
         },
         "tool_calls": {
             "open_pattern": r"(?:<\|tool_call_start\|>\[|,\s*)(?P<name>\w+)\(",
-            "close_pattern": r"\)(?:\]<\|tool_call_end\|>)?\s*",
+            "close_pattern": r"\)(?:\]<\|tool_call_end\|>|(?=,\s*\w+\())\s*",
             "repeats": True,
             "content": "xml-inline",
             "content_args": {
@@ -585,6 +619,71 @@ nemotron_3_template = {
     },
 }
 
+# OLMo 3 Instruct renders the argument values with `tojson`, so a string runs up to the first unescaped `"`
+_OLMO3_STR = r'"(?:[^"\\]|\\.)*"'
+_OLMO3_ATOM = rf"[^\[\]{{}}\"]|{_OLMO3_STR}"
+_OLMO3_NESTED = _OLMO3_ATOM
+for _ in range(3):
+    _OLMO3_NESTED = rf"{_OLMO3_ATOM}|[\[{{](?:{_OLMO3_NESTED})*[\]}}]"
+_OLMO3_ARG_VALUE = rf"{_OLMO3_STR}|[\[{{](?:{_OLMO3_NESTED})*[\]}}]|[^,)]*"
+
+olmo3_template = {
+    # One Python-style call per line in `<function_calls>`: `multiply(a=3, b=4)\nget_weather(city="Paris")`
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "tool_calls": {
+            "open_pattern": r"(?:<function_calls>\s*|(?<=\))\s*\n\s*)(?P<name>[\w.-]+)\(",
+            "close_pattern": r"\)(?:\s*</function_calls>\s*|(?=\s*\n\s*[\w.-]+\())",
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": rf"(?P<key>\w+)=(?P<value>{_OLMO3_ARG_VALUE})",
+                "value_parser": {"name": "json"},
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"(?:<\|im_end\|>|<\|endoftext\|>)\s*|$",
+            "content": "text",
+        },
+    },
+}
+
+minicpm5_template = {
+    # One `<function>` block per call; strings with `<`, `&` or newlines are wrapped in CDATA, which may hold any tag:
+    # `<function name="write"><param name="path">a.html</param><param name="text"><![CDATA[<b>]]></param></function>`
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "reasoning_content": {
+            "open": "<think>",
+            "close_pattern": r"</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            "open_pattern": r'<function name="(?P<name>[^"]+)">',
+            "close_pattern": r'</function>(?!(?:(?!"><!\[CDATA\[).)*\]\]></param>)\s*',  # not inside CDATA
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": r'<param name="(?P<key>[^"]+)">(?:<!\[CDATA\[)?'
+                r"(?P<value>(?<=<!\[CDATA\[).*?(?=\]\]></param>)|(?<!<!\[CDATA\[).*?(?=</param>))(?:\]\]>)?</param>",
+                # Lists and dicts are Python literals (`['a', 'b']`), and the whitespace of a string is part of it
+                "value_parser": {
+                    "name": "json",
+                    "args": {"string_delims": [["'", "'"]], "allow_non_json": True, "strip": False},
+                },
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"<\|im_end\|>\s*|</s>$",
+            "content": "text",
+        },
+    },
+}
+
 # Gemma 4 frames each field with its own sentinels (`<|channel>thought\n...<channel|>`, one
 # `<|tool_call>call:<name>{...}<tool_call|>` block per call, content up to `<turn|>`/`<|tool_response>`/`<eos>`). Tool
 # arguments are JSON with unquoted keys and `<|"|>`-delimited strings, hence the `json` parser config. Mirrors the
@@ -608,6 +707,59 @@ gemma4_template = {
         },
         "content": {
             "close_pattern": r"(?:<turn\|>|<\|tool_response>|<eos>)\s*|$",
+            "content": "text",
+        },
+    },
+}
+
+deepseekv3_template = {
+    # DeepSeek-R1's generation prompt pre-fills `<think>\n` (R1-0528 and V3-0324's don't), and after tool outputs the
+    # model continues without a new `<｜Assistant｜>` and opens `<think>` itself, so the anchor accepts either opener and
+    # the reasoning field the tag.
+    "defaults": {"role": "assistant"},
+    "start_anchor_pattern": r"(?:<｜Assistant｜>|<｜tool▁outputs▁end｜>)(?:<think>\n)?",
+    "fields": {
+        "reasoning_content": {
+            "open_pattern": r"(?:<think>\n?)?(?=[\s\S]*?</think>)",
+            "close_pattern": r"</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            "open_pattern": r"(?:<｜tool▁calls▁begin｜>)?<｜tool▁call▁begin｜>function<｜tool▁sep｜>(?P<name>[^\n]+)\n```json\n",
+            "close_pattern": r"\n```<｜tool▁call▁end｜>\s*(?:<｜tool▁calls▁end｜>)?",
+            "repeats": True,
+            "content": "json",
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"<｜end▁of▁sentence｜>\s*|$",
+            "content": "text",
+        },
+    },
+}
+
+deepseekv3_v5_template = {
+    # DeepSeek-V3.1 and V3.2-Exp's generation prompt pre-fills `</think>`, or `<think>` with `thinking=True`, and after
+    # tool outputs the model continues without a new `<｜Assistant｜>`, so the anchor accepts either and the reasoning
+    # field opens only when a closing `</think>` is present. Tool calls carry their name and raw JSON arguments, with no
+    # type or fence.
+    "defaults": {"role": "assistant"},
+    "start_anchor_pattern": r"<｜Assistant｜>(?:</think>|<think>)?|<｜tool▁output▁end｜>",
+    "fields": {
+        "reasoning_content": {
+            "open_pattern": r"(?=[\s\S]*?</think>)",
+            "close_pattern": r"</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            "open_pattern": r"(?:<｜tool▁calls▁begin｜>)?<｜tool▁call▁begin｜>(?P<name>[^<]+)<｜tool▁sep｜>",
+            "close_pattern": r"<｜tool▁call▁end｜>\s*(?:<｜tool▁calls▁end｜>)?",
+            "repeats": True,
+            "content": "json",
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"<｜end▁of▁sentence｜>\s*|$",
             "content": "text",
         },
     },
@@ -641,7 +793,27 @@ cohere2_chat_template = (_CHAT_TEMPLATES_DIR / "cohere2.jinja").read_text(encodi
 
 deepseek_r1_distill_chat_template = (_CHAT_TEMPLATES_DIR / "deepseek_r1_distill.jinja").read_text(encoding="utf-8")
 
+deepseek_r1_distill_v2_chat_template = (_CHAT_TEMPLATES_DIR / "deepseek_r1_distill_v2.jinja").read_text(
+    encoding="utf-8"
+)
+
 deepseekv3_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3.jinja").read_text(encoding="utf-8")
+
+deepseekv3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v2.jinja").read_text(encoding="utf-8")
+
+deepseekv3_v3_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v3.jinja").read_text(encoding="utf-8")
+
+deepseekv3_v4_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v4.jinja").read_text(encoding="utf-8")
+
+deepseekv3_v5_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v5.jinja").read_text(encoding="utf-8")
+
+deepseekv3_v6_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v6.jinja").read_text(encoding="utf-8")
+
+deepseekv4_1_flash_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv4_1_flash.jinja").read_text(encoding="utf-8")
+
+deepseekv4_1_flash_1017_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv4_1_flash_1017.jinja").read_text(
+    encoding="utf-8"
+)
 
 diffusion_gemma_chat_template = (_CHAT_TEMPLATES_DIR / "diffusion_gemma.jinja").read_text(encoding="utf-8")
 
@@ -659,15 +831,57 @@ gemma4_v4_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v4.jinja").read_text(en
 
 gemma4_v5_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v5.jinja").read_text(encoding="utf-8")
 
+gemma4_v6_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v6.jinja").read_text(encoding="utf-8")
+
+gemma4_v7_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v7.jinja").read_text(encoding="utf-8")
+
+gemma4_v8_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v8.jinja").read_text(encoding="utf-8")
+
+gemma4_v9_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v9.jinja").read_text(encoding="utf-8")
+
+gemma4_v10_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v10.jinja").read_text(encoding="utf-8")
+
+glm4_7_chat_template = (_CHAT_TEMPLATES_DIR / "glm4_7.jinja").read_text(encoding="utf-8")
+
 glm4moe_chat_template = (_CHAT_TEMPLATES_DIR / "glm4moe.jinja").read_text(encoding="utf-8")
+
+glm5_chat_template = (_CHAT_TEMPLATES_DIR / "glm5.jinja").read_text(encoding="utf-8")
+
+glm5_1_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_1.jinja").read_text(encoding="utf-8")
+
+glm5_2_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_2.jinja").read_text(encoding="utf-8")
+
+glm5_3_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3.jinja").read_text(encoding="utf-8")
+
+glm5_3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_v2.jinja").read_text(encoding="utf-8")
+
+glm5_3_flash_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash.jinja").read_text(encoding="utf-8")
+
+glm5_3_flash_v2_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v2.jinja").read_text(encoding="utf-8")
+
+glm5_3_flash_v3_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v3.jinja").read_text(encoding="utf-8")
 
 gptoss_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss.jinja").read_text(encoding="utf-8")
 
+idefics2_chat_template = (_CHAT_TEMPLATES_DIR / "idefics2.jinja").read_text(encoding="utf-8")
+
 idefics3_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3.jinja").read_text(encoding="utf-8")
+
+inkling_chat_template = (_CHAT_TEMPLATES_DIR / "inkling.jinja").read_text(encoding="utf-8")
+
+laguna_chat_template = (_CHAT_TEMPLATES_DIR / "laguna.jinja").read_text(encoding="utf-8")
+
+laguna_v2_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v2.jinja").read_text(encoding="utf-8")
+
+laguna_v3_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v3.jinja").read_text(encoding="utf-8")
+
+laguna_v4_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v4.jinja").read_text(encoding="utf-8")
 
 lfm2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2.jinja").read_text(encoding="utf-8")
 
 lfm2_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v2.jinja").read_text(encoding="utf-8")
+
+lfm2_v3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3.jinja").read_text(encoding="utf-8")
 
 lfm2_2_5_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5.jinja").read_text(encoding="utf-8")
 
@@ -675,17 +889,59 @@ lfm2_2_5_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v2.jinja").read_tex
 
 lfm2_2_5_v3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3.jinja").read_text(encoding="utf-8")
 
+lfm2_2_5_v4_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v4.jinja").read_text(encoding="utf-8")
+
+lfm2_2_5_v5_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v5.jinja").read_text(encoding="utf-8")
+
 lfm2_2_5_vl_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl.jinja").read_text(encoding="utf-8")
+
+lfm2_2_5_vl_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl_v2.jinja").read_text(encoding="utf-8")
+
+lfm3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3.jinja").read_text(encoding="utf-8")
+
+lfm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_v2.jinja").read_text(encoding="utf-8")
 
 llama3_chat_template = (_CHAT_TEMPLATES_DIR / "llama3.jinja").read_text(encoding="utf-8")
 
 llama3_1_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1.jinja").read_text(encoding="utf-8")
 
+llama3_1_v2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2.jinja").read_text(encoding="utf-8")
+
 llama3_2_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2.jinja").read_text(encoding="utf-8")
 
 llava_next_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next.jinja").read_text(encoding="utf-8")
 
+minicpm5_chat_template = (_CHAT_TEMPLATES_DIR / "minicpm5.jinja").read_text(encoding="utf-8")
+
+minicpmv4_7_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7.jinja").read_text(encoding="utf-8")
+
+mistral_chat_template = (_CHAT_TEMPLATES_DIR / "mistral.jinja").read_text(encoding="utf-8")
+
+mistral_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v2.jinja").read_text(encoding="utf-8")
+
+mistral_v3_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3.jinja").read_text(encoding="utf-8")
+
+mistral_7b_v0_3_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_7b_v0_3.jinja").read_text(encoding="utf-8")
+
+mistral_nemo_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_nemo.jinja").read_text(encoding="utf-8")
+
+mistral_large_4_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4.jinja").read_text(encoding="utf-8")
+
+mistral_large_4_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4_v2.jinja").read_text(encoding="utf-8")
+
+mistral_medium_3_5_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_medium_3_5.jinja").read_text(encoding="utf-8")
+
+mistral_medium_3_5_v2_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_medium_3_5_v2.jinja").read_text(encoding="utf-8")
+
 muse_glimmer_chat_template = (_CHAT_TEMPLATES_DIR / "muse_glimmer.jinja").read_text(encoding="utf-8")
+
+muse_glimmer_v2_chat_template = (_CHAT_TEMPLATES_DIR / "muse_glimmer_v2.jinja").read_text(encoding="utf-8")
+
+muse_spark_chat_template = (_CHAT_TEMPLATES_DIR / "muse_spark.jinja").read_text(encoding="utf-8")
+
+muse_spark_v2_chat_template = (_CHAT_TEMPLATES_DIR / "muse_spark_v2.jinja").read_text(encoding="utf-8")
+
+muse_spark_v3_chat_template = (_CHAT_TEMPLATES_DIR / "muse_spark_v3.jinja").read_text(encoding="utf-8")
 
 nemotron_3_nano_chat_template = (_CHAT_TEMPLATES_DIR / "nemotron_3_nano.jinja").read_text(encoding="utf-8")
 
@@ -697,18 +953,52 @@ nemotron_3_5_lightning_chat_template = (_CHAT_TEMPLATES_DIR / "nemotron_3_5_ligh
     encoding="utf-8"
 )
 
+olmo3_instruct_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct.jinja").read_text(encoding="utf-8")
+
+olmo3_instruct_v2_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v2.jinja").read_text(encoding="utf-8")
+
+olmo3_instruct_v3_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v3.jinja").read_text(encoding="utf-8")
+
+olmo3_think_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think.jinja").read_text(encoding="utf-8")
+
+olmo3_think_v2_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think_v2.jinja").read_text(encoding="utf-8")
+
+olmo3_think_v3_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think_v3.jinja").read_text(encoding="utf-8")
+
 phi3_chat_template = (_CHAT_TEMPLATES_DIR / "phi3.jinja").read_text(encoding="utf-8")
 
 phi3_5_chat_template = (_CHAT_TEMPLATES_DIR / "phi3_5.jinja").read_text(encoding="utf-8")
 
+phi4_chat_template = (_CHAT_TEMPLATES_DIR / "phi4.jinja").read_text(encoding="utf-8")
+
+phi4_mini_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini.jinja").read_text(encoding="utf-8")
+
+phi4_mini_reasoning_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini_reasoning.jinja").read_text(encoding="utf-8")
+
+qwen2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2.jinja").read_text(encoding="utf-8")
+
+qwen2_base_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_base.jinja").read_text(encoding="utf-8")
+
 qwen2_5_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5.jinja").read_text(encoding="utf-8")
+
+qwen2_5_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_v2.jinja").read_text(encoding="utf-8")
+
+qwen2_5_base_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_base.jinja").read_text(encoding="utf-8")
 
 # Also matches Qwen2-VL, which ships a byte-identical chat template.
 qwen2_5_vl_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_vl.jinja").read_text(encoding="utf-8")
 
 qwen3_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3.jinja").read_text(encoding="utf-8")
 
+qwen3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_v2.jinja").read_text(encoding="utf-8")
+
 qwen3_instruct_2507_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_instruct_2507.jinja").read_text(encoding="utf-8")
+
+qwen3_instruct_2507_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_instruct_2507_v2.jinja").read_text(
+    encoding="utf-8"
+)
+
+qwen3_thinking_2507_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_thinking_2507.jinja").read_text(encoding="utf-8")
 
 qwen3_vl_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_vl.jinja").read_text(encoding="utf-8")
 
@@ -718,10 +1008,36 @@ qwen3_5_think_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_5_think.jinja").read
 
 qwen3_6_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_6.jinja").read_text(encoding="utf-8")
 
+qwen3_6_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_6_v2.jinja").read_text(encoding="utf-8")
+
 qwen3_8_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_8.jinja").read_text(encoding="utf-8")
 
-# Also matches SmolVLM2, which ships a byte-identical chat template.
+qwen3_8_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_8_v2.jinja").read_text(encoding="utf-8")
+
+qwen3_coder_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder.jinja").read_text(encoding="utf-8")
+
+qwen3_coder_v2_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_v2.jinja").read_text(encoding="utf-8")
+
+qwen3_coder_next_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_next.jinja").read_text(encoding="utf-8")
+
+smollm2_chat_template = (_CHAT_TEMPLATES_DIR / "smollm2.jinja").read_text(encoding="utf-8")
+
+smollm3_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3.jinja").read_text(encoding="utf-8")
+
+smollm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3_v2.jinja").read_text(encoding="utf-8")
+
+# Also matches SmolVLM2-2.2B-Instruct before 2026-11-11 and SmolVLM2-500M-Video-Instruct before 2026-11-13.
 smolvlm_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm.jinja").read_text(encoding="utf-8")
+
+smolvlm_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_v2.jinja").read_text(encoding="utf-8")
+
+tinyllama_chat_template = (_CHAT_TEMPLATES_DIR / "tinyllama.jinja").read_text(encoding="utf-8")
+
+# Stored chat templates, keyed without the single trailing newline that Jinja drops when rendering (#8502)
+_STORED_CHAT_TEMPLATES = {
+    template.removesuffix("\n"): template
+    for template in (path.read_text(encoding="utf-8") for path in _CHAT_TEMPLATES_DIR.glob("*.jinja"))
+}
 
 
 ProcessingClassT = TypeVar("ProcessingClassT", PreTrainedTokenizerBase, ProcessorMixin)
@@ -768,57 +1084,187 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         tokenizer = processing_class.tokenizer
     else:
         tokenizer = processing_class
-    if chat_template == glm4moe_chat_template:
+    # Match a copy that only adds or drops the trailing newline (#8502)
+    if isinstance(chat_template, str):
+        chat_template = _STORED_CHAT_TEMPLATES.get(chat_template.removesuffix("\n"), chat_template)
+    if chat_template in [
+        deepseekv3_chat_template,
+        deepseekv3_training_chat_template,
+        deepseekv3_v2_chat_template,
+        deepseekv3_v2_training_chat_template,
+        deepseekv3_v4_chat_template,
+        deepseekv3_v4_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, deepseekv3_template
+    elif chat_template in [
+        deepseekv3_v5_chat_template,
+        deepseekv3_v5_training_chat_template,
+        deepseekv3_v6_chat_template,
+        deepseekv3_v6_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, deepseekv3_v5_template
+    elif chat_template in [glm4moe_chat_template, glm4moe_training_chat_template]:
         schema, template = glm4moe_schema, glm4moe_template
-    elif chat_template == gptoss_chat_template:
+    elif chat_template in [
+        glm4_7_chat_template,
+        glm4_7_training_chat_template,
+        glm5_chat_template,
+        glm5_training_chat_template,
+        glm5_1_chat_template,
+        glm5_1_training_chat_template,
+        glm5_2_chat_template,
+        glm5_2_training_chat_template,
+        glm5_3_chat_template,
+        glm5_3_v2_chat_template,
+        glm5_3_training_chat_template,
+        glm5_3_v2_training_chat_template,
+        glm5_3_flash_chat_template,
+        glm5_3_flash_v2_chat_template,
+        glm5_3_flash_v3_chat_template,
+        glm5_3_flash_training_chat_template,
+        glm5_3_flash_v2_training_chat_template,
+        glm5_3_flash_v3_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, glm4moe_template
+    elif chat_template in [gptoss_chat_template, gptoss_training_chat_template]:
         schema, template = gptoss_schema, gptoss_template
-    elif chat_template in [llama3_1_chat_template, llama3_2_chat_template]:
+    elif chat_template in [
+        laguna_chat_template,
+        laguna_training_chat_template,
+        laguna_v2_chat_template,
+        laguna_v2_training_chat_template,
+        laguna_v3_chat_template,
+        laguna_v3_training_chat_template,
+        laguna_v4_chat_template,
+        laguna_v4_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, laguna_template
+    elif chat_template in [
+        llama3_1_chat_template,
+        llama3_1_training_chat_template,
+        llama3_2_chat_template,
+        llama3_2_training_chat_template,
+    ]:
         schema, template = llama3_schema, llama3_template
     elif chat_template in [
         qwen2_5_chat_template,
+        qwen2_5_training_chat_template,
+        qwen2_5_v2_chat_template,
+        qwen2_5_v2_training_chat_template,
+        qwen2_5_base_chat_template,
+        qwen2_5_base_training_chat_template,
         qwen3_chat_template,
+        qwen3_training_chat_template,
+        qwen3_v2_chat_template,
+        qwen3_v2_training_chat_template,
         qwen3_instruct_2507_chat_template,
+        qwen3_instruct_2507_training_chat_template,
+        qwen3_instruct_2507_v2_chat_template,
+        qwen3_instruct_2507_v2_training_chat_template,
         qwen3_vl_chat_template,
+        qwen3_vl_training_chat_template,
     ]:
         schema, template = qwen3_schema, qwen3_template
+    elif chat_template in [qwen3_thinking_2507_chat_template, qwen3_thinking_2507_training_chat_template]:
+        # Only the new-style template: the legacy `qwen3_schema` does not handle the `<think>` pre-fill
+        schema, template = None, qwen3_template
     elif chat_template in [
         qwen3_5_nothink_chat_template,
+        qwen3_5_nothink_training_chat_template,
         qwen3_5_think_chat_template,
+        qwen3_5_think_training_chat_template,
         qwen3_6_chat_template,
+        qwen3_6_v2_chat_template,
+        qwen3_6_training_chat_template,
         qwen3_8_chat_template,
+        qwen3_8_v2_chat_template,
+        qwen3_8_training_chat_template,
+        qwen3_coder_chat_template,
+        qwen3_coder_v2_chat_template,
+        qwen3_coder_training_chat_template,
+        qwen3_coder_v2_training_chat_template,
+        qwen3_coder_next_chat_template,
+        qwen3_coder_next_training_chat_template,
     ]:
         schema, template = qwen3_5_schema, qwen3_5_template
     elif chat_template in [
         nemotron_3_nano_chat_template,
+        nemotron_3_nano_training_chat_template,
         nemotron_3_super_chat_template,
+        nemotron_3_super_training_chat_template,
         nemotron_3_ultra_chat_template,
+        nemotron_3_ultra_training_chat_template,
         nemotron_3_5_lightning_chat_template,
+        nemotron_3_5_lightning_training_chat_template,
     ]:
         schema, template = qwen3_5_schema, nemotron_3_template
     elif chat_template in [
         lfm2_v2_chat_template,
+        lfm2_v2_training_chat_template,
         lfm2_2_5_chat_template,
         lfm2_2_5_v2_chat_template,
-        lfm2_2_5_vl_chat_template,
+        lfm2_2_5_vl_v2_chat_template,
     ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_template
-    elif chat_template == lfm2_2_5_v3_chat_template:
+    elif chat_template in [
+        lfm2_2_5_v3_chat_template,
+        lfm2_2_5_v3_training_chat_template,
+        lfm2_2_5_v4_chat_template,
+        lfm2_2_5_v5_chat_template,
+        lfm2_2_5_vl_chat_template,
+    ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, lfm2_2_5_v3_template
+    elif chat_template in [
+        olmo3_instruct_chat_template,
+        olmo3_instruct_training_chat_template,
+        olmo3_instruct_v2_chat_template,
+        olmo3_instruct_v2_training_chat_template,
+        olmo3_instruct_v3_chat_template,
+        olmo3_instruct_v3_training_chat_template,
+    ]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, olmo3_template
+    elif chat_template in [minicpm5_chat_template, minicpm5_training_chat_template]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, minicpm5_template
     elif chat_template in [
         gemma4_chat_template,
         gemma4_v2_chat_template,
         gemma4_v3_chat_template,
         gemma4_v4_chat_template,
         gemma4_v5_chat_template,
+        gemma4_v6_chat_template,
+        gemma4_v7_chat_template,
+        gemma4_v8_chat_template,
+        gemma4_v9_chat_template,
+        gemma4_v10_chat_template,
+        gemma4_training_chat_template,
+        gemma4_v3_training_chat_template,
+        gemma4_v4_training_chat_template,
+        gemma4_v5_training_chat_template,
+        gemma4_v7_training_chat_template,
+        gemma4_v8_training_chat_template,
+        gemma4_v9_training_chat_template,
+        gemma4_v10_training_chat_template,
     ]:
         # Only the new-style template; recent Gemma 4 repos ship a `response_template` natively, and the legacy
         # `response_schema` is being removed upstream (huggingface/transformers#47320).
         schema, template = None, gemma4_template
-    elif chat_template == deepseek_r1_distill_chat_template:
+    elif chat_template in [deepseek_r1_distill_chat_template, deepseek_r1_distill_training_chat_template]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, deepseek_r1_distill_template
@@ -852,7 +1298,7 @@ def supports_tool_calling(processing_class) -> bool:
     This tests that (1) the template doesn't error when rendering a conversation with ``user → assistant (with
     tool_calls) → tool`` roles, and (2) every part of the tool-calling exchange — the assistant's tool call name, its
     arguments, and the tool message content — actually appears in the rendered output. Some templates silently swallow
-    `tool_calls` (e.g. the basic Llama 3 template, which only reads `message['content']`) or tool messages (e.g.
+    `tool_calls` (e.g., the basic Llama 3 template, which only reads `message['content']`) or tool messages (e.g.,
     Cohere2, Phi3); both cases must be rejected.
 
     For VLMs (processors), the messages are converted to multimodal format via
@@ -898,7 +1344,7 @@ def supports_tool_calling(processing_class) -> bool:
         #   (Idefics2, Idefics3, LlavaNext, SmolVLM)
         return False
     except TypeError:
-        # Best-effort fallback for templates that reject dict args (e.g. DeepSeek-V3). This is a chat template
+        # Best-effort fallback for templates that reject dict args (e.g., DeepSeek-V3). This is a chat template
         # bug (see transformers#45419), and the training chat template fixes it to avoid blocking users.
         tool_calls[0]["function"]["arguments"] = f'{{"{_arg_key_sentinel}": "{_arg_val_sentinel}"}}'
         try:
@@ -954,20 +1400,18 @@ def is_chat_template_prefix_preserving(processing_class: PreTrainedTokenizerBase
             messages2, tokenize=True, return_dict=False, add_generation_prompt=True
         )
     except TypeError:
-        # Best-effort fallback for templates that reject dict args (e.g. DeepSeek-V3). This is a chat template
-        # bug (see transformers#45419), and the training chat template fixes it to avoid blocking users.
-        dummy_tool_calls = [{"type": "function", "function": {"name": "dummy", "arguments": "{}"}}]
-        messages1[1]["tool_calls"] = dummy_tool_calls
-        messages2[1]["tool_calls"] = dummy_tool_calls
-        ids1 = processing_class.apply_chat_template(messages1, tokenize=True, return_dict=False)
-        ids2 = processing_class.apply_chat_template(
-            messages2, tokenize=True, return_dict=False, add_generation_prompt=True
-        )
+        # The template rejects dict arguments (transformers#45419), so trainers must swap in the training template
+        return False
 
     # VLM processors return batched output (list of lists), unbatch for single conversation
     if is_vlm:
         ids1 = ids1[0]
         ids2 = ids2[0]
+        # Special case for Mistral: its processor (Pixtral) returns tensors even with `return_tensors=None`
+        # (huggingface/transformers#50094)
+        if isinstance(ids1, torch.Tensor):
+            ids1 = ids1.tolist()
+            ids2 = ids2.tolist()
 
     return ids2[: len(ids1)] == ids1
 
@@ -1027,6 +1471,10 @@ def is_chat_template_stop_token_trained(
     if is_vlm:
         input_ids = input_ids[0]
         assistant_masks = assistant_masks[0]
+        # Special case for Mistral: its processor (Pixtral) returns tensors even with `return_tensors=None`
+        # (huggingface/transformers#50094)
+        if isinstance(input_ids, torch.Tensor):
+            input_ids = input_ids.tolist()
 
     # The model stops by emitting an end-of-turn token, which is part of the added vocabulary rather than produced by
     # the base tokenizer's merges. Ignoring trailing whitespace, the last masked token must be that terminator; if it
@@ -1041,6 +1489,40 @@ def is_chat_template_stop_token_trained(
     return False
 
 
+def get_chat_template_end_of_turn_token_id(
+    processing_class: PreTrainedTokenizerBase | ProcessorMixin, chat_template: str | None = None
+) -> int | None:
+    """
+    Get the token the chat template ends a final assistant turn with.
+
+    A model trained on a chat template learns to end its turn with this token, which the model's generation config does
+    not always list among its stop tokens.
+
+    Args:
+        processing_class (`PreTrainedTokenizerBase` or `ProcessorMixin`):
+            Tokenizer or processor instance to check.
+        chat_template (`str`, *optional*):
+            Chat template to check. Defaults to the one attached to `processing_class`.
+
+    Returns:
+        `int` or `None`:
+            ID of the last special token rendered after the final assistant turn, or `None` if there is none.
+    """
+    messages = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
+    is_vlm = isinstance(processing_class, ProcessorMixin)
+    if is_vlm:
+        for message in messages:
+            message["content"] = [{"type": "text", "text": message["content"]}]
+    text = processing_class.apply_chat_template(messages, tokenize=False, chat_template=chat_template)
+    index = text.rfind("dummy reply")
+    suffix = text[index + len("dummy reply") :] if index != -1 else ""
+    tokenizer = processing_class.tokenizer if is_vlm else processing_class
+    suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"]
+    # The last token after the final turn, e.g., gpt-oss's <|return|>, not its <|end|> (#8564)
+    token_id = next((t for t in reversed(suffix_ids) if tokenizer.decode([t]).strip() != ""), None)
+    return token_id if token_id in tokenizer.get_added_vocab().values() else None
+
+
 cohere_training_chat_template = (_CHAT_TEMPLATES_DIR / "cohere_training.jinja").read_text(encoding="utf-8")
 
 cohere2_training_chat_template = (_CHAT_TEMPLATES_DIR / "cohere2_training.jinja").read_text(encoding="utf-8")
@@ -1049,7 +1531,39 @@ deepseek_r1_distill_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseek_r1
     encoding="utf-8"
 )
 
+deepseek_r1_distill_v2_training_chat_template = (
+    _CHAT_TEMPLATES_DIR / "deepseek_r1_distill_v2_training.jinja"
+).read_text(encoding="utf-8")
+
 deepseekv3_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_training.jinja").read_text(encoding="utf-8")
+
+deepseekv3_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv3_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv3_v4_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v4_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv3_v5_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v5_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv3_v6_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv3_v6_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv4_1_flash_training_chat_template = (_CHAT_TEMPLATES_DIR / "deepseekv4_1_flash_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+deepseekv4_1_flash_1017_training_chat_template = (
+    _CHAT_TEMPLATES_DIR / "deepseekv4_1_flash_1017_training.jinja"
+).read_text(encoding="utf-8")
 
 diffusion_gemma_training_chat_template = (_CHAT_TEMPLATES_DIR / "diffusion_gemma_training.jinja").read_text(
     encoding="utf-8"
@@ -1059,21 +1573,115 @@ gemma_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma_training.jinja").re
 
 gemma3_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma3_training.jinja").read_text(encoding="utf-8")
 
+gemma4_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v3_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v4_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v4_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v5_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v5_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v7_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v7_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v8_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v8_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v9_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v9_training.jinja").read_text(encoding="utf-8")
+
+gemma4_v10_training_chat_template = (_CHAT_TEMPLATES_DIR / "gemma4_v10_training.jinja").read_text(encoding="utf-8")
+
 glm4moe_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm4moe_training.jinja").read_text(encoding="utf-8")
+
+glm4_7_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm4_7_training.jinja").read_text(encoding="utf-8")
+
+glm5_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_training.jinja").read_text(encoding="utf-8")
+
+glm5_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_1_training.jinja").read_text(encoding="utf-8")
+
+glm5_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_2_training.jinja").read_text(encoding="utf-8")
+
+glm5_3_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_training.jinja").read_text(encoding="utf-8")
+
+glm5_3_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_v2_training.jinja").read_text(encoding="utf-8")
+
+glm5_3_flash_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_training.jinja").read_text(encoding="utf-8")
+
+glm5_3_flash_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+glm5_3_flash_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "glm5_3_flash_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
 
 gptoss_training_chat_template = (_CHAT_TEMPLATES_DIR / "gptoss_training.jinja").read_text(encoding="utf-8")
 
+idefics2_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics2_training.jinja").read_text(encoding="utf-8")
+
 idefics3_training_chat_template = (_CHAT_TEMPLATES_DIR / "idefics3_training.jinja").read_text(encoding="utf-8")
+
+inkling_training_chat_template = (_CHAT_TEMPLATES_DIR / "inkling_training.jinja").read_text(encoding="utf-8")
+
+laguna_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_training.jinja").read_text(encoding="utf-8")
+
+laguna_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v2_training.jinja").read_text(encoding="utf-8")
+
+laguna_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v3_training.jinja").read_text(encoding="utf-8")
+
+laguna_v4_training_chat_template = (_CHAT_TEMPLATES_DIR / "laguna_v4_training.jinja").read_text(encoding="utf-8")
 
 lfm2_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_training.jinja").read_text(encoding="utf-8")
 
 lfm2_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v2_training.jinja").read_text(encoding="utf-8")
 
+lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja").read_text(encoding="utf-8")
+
+lfm2_2_5_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3_training.jinja").read_text(encoding="utf-8")
+
+lfm3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_training.jinja").read_text(encoding="utf-8")
+
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
+
+llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
+
+llama3_1_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_v2_training.jinja").read_text(encoding="utf-8")
+
+llama3_2_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_2_training.jinja").read_text(encoding="utf-8")
 
 llava_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "llava_next_training.jinja").read_text(encoding="utf-8")
 
+minicpm5_training_chat_template = (_CHAT_TEMPLATES_DIR / "minicpm5_training.jinja").read_text(encoding="utf-8")
+
+minicpmv4_7_training_chat_template = (_CHAT_TEMPLATES_DIR / "minicpmv4_7_training.jinja").read_text(encoding="utf-8")
+
+mistral_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_training.jinja").read_text(encoding="utf-8")
+
+mistral_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_v3_training.jinja").read_text(encoding="utf-8")
+
+mistral_7b_v0_3_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_7b_v0_3_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+mistral_nemo_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_nemo_training.jinja").read_text(encoding="utf-8")
+
+mistral_large_4_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_large_4_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+mistral_medium_3_5_training_chat_template = (_CHAT_TEMPLATES_DIR / "mistral_medium_3_5_training.jinja").read_text(
+    encoding="utf-8"
+)
+
 muse_glimmer_training_chat_template = (_CHAT_TEMPLATES_DIR / "muse_glimmer_training.jinja").read_text(encoding="utf-8")
+
+muse_glimmer_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "muse_glimmer_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+muse_spark_training_chat_template = (_CHAT_TEMPLATES_DIR / "muse_spark_training.jinja").read_text(encoding="utf-8")
+
+muse_spark_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "muse_spark_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
 
 nemotron_3_nano_training_chat_template = (_CHAT_TEMPLATES_DIR / "nemotron_3_nano_training.jinja").read_text(
     encoding="utf-8"
@@ -1091,17 +1699,65 @@ nemotron_3_5_lightning_training_chat_template = (
     _CHAT_TEMPLATES_DIR / "nemotron_3_5_lightning_training.jinja"
 ).read_text(encoding="utf-8")
 
+olmo3_instruct_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+olmo3_instruct_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+olmo3_instruct_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_instruct_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+olmo3_think_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think_training.jinja").read_text(encoding="utf-8")
+
+olmo3_think_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+olmo3_think_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "olmo3_think_v3_training.jinja").read_text(
+    encoding="utf-8"
+)
+
 phi3_training_chat_template = (_CHAT_TEMPLATES_DIR / "phi3_training.jinja").read_text(encoding="utf-8")
 
 phi3_5_training_chat_template = (_CHAT_TEMPLATES_DIR / "phi3_5_training.jinja").read_text(encoding="utf-8")
 
+phi4_training_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_training.jinja").read_text(encoding="utf-8")
+
+phi4_mini_training_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini_training.jinja").read_text(encoding="utf-8")
+
+phi4_mini_reasoning_training_chat_template = (_CHAT_TEMPLATES_DIR / "phi4_mini_reasoning_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+qwen2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_training.jinja").read_text(encoding="utf-8")
+
+qwen2_base_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_base_training.jinja").read_text(encoding="utf-8")
+
 qwen2_5_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_training.jinja").read_text(encoding="utf-8")
+
+qwen2_5_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_v2_training.jinja").read_text(encoding="utf-8")
+
+qwen2_5_base_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_base_training.jinja").read_text(encoding="utf-8")
 
 qwen2_5_vl_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen2_5_vl_training.jinja").read_text(encoding="utf-8")
 
 qwen3_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_training.jinja").read_text(encoding="utf-8")
 
+qwen3_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_v2_training.jinja").read_text(encoding="utf-8")
+
 qwen3_instruct_2507_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_instruct_2507_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+qwen3_instruct_2507_v2_training_chat_template = (
+    _CHAT_TEMPLATES_DIR / "qwen3_instruct_2507_v2_training.jinja"
+).read_text(encoding="utf-8")
+
+qwen3_thinking_2507_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_thinking_2507_training.jinja").read_text(
     encoding="utf-8"
 )
 
@@ -1119,23 +1775,46 @@ qwen3_6_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_6_training.jinja"
 
 qwen3_8_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_8_training.jinja").read_text(encoding="utf-8")
 
+qwen3_coder_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_training.jinja").read_text(encoding="utf-8")
+
+qwen3_coder_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_v2_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+qwen3_coder_next_training_chat_template = (_CHAT_TEMPLATES_DIR / "qwen3_coder_next_training.jinja").read_text(
+    encoding="utf-8"
+)
+
+smollm2_training_chat_template = (_CHAT_TEMPLATES_DIR / "smollm2_training.jinja").read_text(encoding="utf-8")
+
+smollm3_training_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3_training.jinja").read_text(encoding="utf-8")
+
 smolvlm_training_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_training.jinja").read_text(encoding="utf-8")
+
+smolvlm_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_v2_training.jinja").read_text(encoding="utf-8")
+
+tinyllama_training_chat_template = (_CHAT_TEMPLATES_DIR / "tinyllama_training.jinja").read_text(encoding="utf-8")
 
 
 def get_training_chat_template(
     processing_class: PreTrainedTokenizerBase | ProcessorMixin | None = None,
     tokenizer: PreTrainedTokenizerBase | None = None,
+    require_prefix_preservation: bool = True,
 ) -> str | None:
     r"""
     Get a training-compatible chat template, if needed.
 
     Returns a patched chat template that is prefix-preserving and includes `{%% generation %%}` / `{%% endgeneration
-    %%}` markers for assistant-only loss masking. Returns `None` if the template already satisfies both requirements.
-    The supported templates are listed in [Training templates](chat_templates#training-templates).
+    %%}` markers for assistant-only loss masking. A template with a stored training template always gets it, even when
+    it has markers of its own. Returns `None` if any other template already satisfies the requirements. The supported
+    templates are listed in [Training templates](chat_templates#training-templates).
 
     Args:
         processing_class (`PreTrainedTokenizerBase` or `ProcessorMixin`):
             Tokenizer or processor instance to check.
+        require_prefix_preservation (`bool`, *optional*, defaults to `True`):
+            Whether a template without a stored training template must also be prefix-preserving to be returned as is.
+            Assistant-only loss only needs the markers, so `SFTTrainer` sets it to `False`.
 
     Returns:
         `str` or `None`:
@@ -1182,26 +1861,24 @@ def get_training_chat_template(
                 "Pass only `processing_class`; `tokenizer` is a deprecated alias for backward compatibility."
             )
         warnings.warn(
-            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in TRL 2.0. "
+            "The `tokenizer` argument of `get_training_chat_template` is deprecated and will be removed in v2.0.0. "
             "Use `processing_class` instead.",
             FutureWarning,
             stacklevel=2,
         )
         processing_class = tokenizer
     if processing_class is None:
-        raise TypeError("get_training_chat_template() missing required argument: 'processing_class'")
+        raise TypeError("`get_training_chat_template()` missing required argument: `processing_class`")
 
     # A chat template shipped as named variants loads as a dict, whose `default` variant is the one stored here
     chat_template = processing_class.chat_template
     if isinstance(chat_template, dict):
         chat_template = chat_template["default"]
+    # Match a copy that only adds or drops the trailing newline (#8502)
+    if isinstance(chat_template, str):
+        chat_template = _STORED_CHAT_TEMPLATES.get(chat_template.removesuffix("\n"), chat_template)
 
-    # First check if patching is needed. Prefix-preservation only matters when the template actually supports tools
-    # (the check itself renders a tool message), so skip it otherwise.
-    prefix_ok = not supports_tool_calling(processing_class) or is_chat_template_prefix_preserving(processing_class)
-    if prefix_ok and has_generation_markers(chat_template):
-        return None  # No patching needed
-
+    # A stored template gets its training template, even when it has markers of its own (#8182)
     if chat_template == cohere_chat_template:
         return cohere_training_chat_template
 
@@ -1211,8 +1888,32 @@ def get_training_chat_template(
     if chat_template == deepseek_r1_distill_chat_template:
         return deepseek_r1_distill_training_chat_template
 
+    if chat_template == deepseek_r1_distill_v2_chat_template:
+        return deepseek_r1_distill_v2_training_chat_template
+
     if chat_template == deepseekv3_chat_template:
         return deepseekv3_training_chat_template
+
+    if chat_template == deepseekv3_v2_chat_template:
+        return deepseekv3_v2_training_chat_template
+
+    if chat_template == deepseekv3_v3_chat_template:
+        return deepseekv3_v3_training_chat_template
+
+    if chat_template == deepseekv3_v4_chat_template:
+        return deepseekv3_v4_training_chat_template
+
+    if chat_template == deepseekv3_v5_chat_template:
+        return deepseekv3_v5_training_chat_template
+
+    if chat_template == deepseekv3_v6_chat_template:
+        return deepseekv3_v6_training_chat_template
+
+    if chat_template == deepseekv4_1_flash_chat_template:
+        return deepseekv4_1_flash_training_chat_template
+
+    if chat_template == deepseekv4_1_flash_1017_chat_template:
+        return deepseekv4_1_flash_1017_training_chat_template
 
     if chat_template == diffusion_gemma_chat_template:
         return diffusion_gemma_training_chat_template
@@ -1223,14 +1924,83 @@ def get_training_chat_template(
     if chat_template == gemma3_chat_template:
         return gemma3_training_chat_template
 
+    if chat_template == gemma4_chat_template:
+        return gemma4_training_chat_template
+
+    if chat_template == gemma4_v3_chat_template:
+        return gemma4_v3_training_chat_template
+
+    if chat_template == gemma4_v4_chat_template:
+        return gemma4_v4_training_chat_template
+
+    if chat_template == gemma4_v5_chat_template:
+        return gemma4_v5_training_chat_template
+
+    if chat_template == gemma4_v7_chat_template:
+        return gemma4_v7_training_chat_template
+
+    if chat_template == gemma4_v8_chat_template:
+        return gemma4_v8_training_chat_template
+
+    if chat_template == gemma4_v9_chat_template:
+        return gemma4_v9_training_chat_template
+
+    if chat_template == gemma4_v10_chat_template:
+        return gemma4_v10_training_chat_template
+
     if chat_template == glm4moe_chat_template:
         return glm4moe_training_chat_template
+
+    if chat_template == glm4_7_chat_template:
+        return glm4_7_training_chat_template
+
+    if chat_template == glm5_chat_template:
+        return glm5_training_chat_template
+
+    if chat_template == glm5_1_chat_template:
+        return glm5_1_training_chat_template
+
+    if chat_template == glm5_2_chat_template:
+        return glm5_2_training_chat_template
+
+    if chat_template == glm5_3_chat_template:
+        return glm5_3_training_chat_template
+
+    if chat_template == glm5_3_v2_chat_template:
+        return glm5_3_v2_training_chat_template
+
+    if chat_template == glm5_3_flash_chat_template:
+        return glm5_3_flash_training_chat_template
+
+    if chat_template == glm5_3_flash_v2_chat_template:
+        return glm5_3_flash_v2_training_chat_template
+
+    if chat_template == glm5_3_flash_v3_chat_template:
+        return glm5_3_flash_v3_training_chat_template
 
     if chat_template == gptoss_chat_template:
         return gptoss_training_chat_template
 
+    if chat_template == idefics2_chat_template:
+        return idefics2_training_chat_template
+
     if chat_template == idefics3_chat_template:
         return idefics3_training_chat_template
+
+    if chat_template == inkling_chat_template:
+        return inkling_training_chat_template
+
+    if chat_template == laguna_chat_template:
+        return laguna_training_chat_template
+
+    if chat_template == laguna_v2_chat_template:
+        return laguna_v2_training_chat_template
+
+    if chat_template == laguna_v3_chat_template:
+        return laguna_v3_training_chat_template
+
+    if chat_template == laguna_v4_chat_template:
+        return laguna_v4_training_chat_template
 
     if chat_template == lfm2_chat_template:
         return lfm2_training_chat_template
@@ -1238,14 +2008,77 @@ def get_training_chat_template(
     if chat_template == lfm2_v2_chat_template:
         return lfm2_v2_training_chat_template
 
+    if chat_template == lfm2_v3_chat_template:
+        return lfm2_v3_training_chat_template
+
+    if chat_template == lfm2_2_5_v3_chat_template:
+        return lfm2_2_5_v3_training_chat_template
+
+    # The Hub revision adopted `lfm2_2_5_v3_training.jinja` as is (#9009)
+    if chat_template == lfm2_2_5_v5_chat_template:
+        return lfm2_2_5_v3_training_chat_template
+
+    if chat_template == lfm3_chat_template:
+        return lfm3_training_chat_template
+
+    # The Hub revision adopted `lfm3_training.jinja` as is (#9011)
+    if chat_template == lfm3_v2_chat_template:
+        return lfm3_training_chat_template
+
     if chat_template == llama3_chat_template:
         return llama3_training_chat_template
+
+    if chat_template == llama3_1_chat_template:
+        return llama3_1_training_chat_template
+
+    if chat_template == llama3_1_v2_chat_template:
+        return llama3_1_v2_training_chat_template
+
+    if chat_template == llama3_2_chat_template:
+        return llama3_2_training_chat_template
 
     if chat_template == llava_next_chat_template:
         return llava_next_training_chat_template
 
+    if chat_template == minicpm5_chat_template:
+        return minicpm5_training_chat_template
+
+    if chat_template == minicpmv4_7_chat_template:
+        return minicpmv4_7_training_chat_template
+
+    if chat_template == mistral_chat_template:
+        return mistral_training_chat_template
+
+    if chat_template == mistral_v3_chat_template:
+        return mistral_v3_training_chat_template
+
+    if chat_template == mistral_7b_v0_3_chat_template:
+        return mistral_7b_v0_3_training_chat_template
+
+    if chat_template == mistral_nemo_chat_template:
+        return mistral_nemo_training_chat_template
+
+    if chat_template == mistral_large_4_chat_template:
+        return mistral_large_4_training_chat_template
+
+    if chat_template == mistral_medium_3_5_chat_template:
+        return mistral_medium_3_5_training_chat_template
+
     if chat_template == muse_glimmer_chat_template:
         return muse_glimmer_training_chat_template
+
+    if chat_template == muse_glimmer_v2_chat_template:
+        return muse_glimmer_v2_training_chat_template
+
+    if chat_template == muse_spark_chat_template:
+        return muse_spark_training_chat_template
+
+    # The Hub revision adopted `muse_spark_training.jinja` as is (#8273)
+    if chat_template == muse_spark_v2_chat_template:
+        return muse_spark_training_chat_template
+
+    if chat_template == muse_spark_v3_chat_template:
+        return muse_spark_v3_training_chat_template
 
     if chat_template == nemotron_3_nano_chat_template:
         return nemotron_3_nano_training_chat_template
@@ -1259,14 +2092,53 @@ def get_training_chat_template(
     if chat_template == nemotron_3_5_lightning_chat_template:
         return nemotron_3_5_lightning_training_chat_template
 
+    if chat_template == olmo3_instruct_chat_template:
+        return olmo3_instruct_training_chat_template
+
+    if chat_template == olmo3_instruct_v2_chat_template:
+        return olmo3_instruct_v2_training_chat_template
+
+    if chat_template == olmo3_instruct_v3_chat_template:
+        return olmo3_instruct_v3_training_chat_template
+
+    if chat_template == olmo3_think_chat_template:
+        return olmo3_think_training_chat_template
+
+    if chat_template == olmo3_think_v2_chat_template:
+        return olmo3_think_v2_training_chat_template
+
+    if chat_template == olmo3_think_v3_chat_template:
+        return olmo3_think_v3_training_chat_template
+
     if chat_template == phi3_chat_template:
         return phi3_training_chat_template
 
     if chat_template == phi3_5_chat_template:
         return phi3_5_training_chat_template
 
+    if chat_template == phi4_chat_template:
+        return phi4_training_chat_template
+
+    if chat_template == phi4_mini_chat_template:
+        return phi4_mini_training_chat_template
+
+    if chat_template == phi4_mini_reasoning_chat_template:
+        return phi4_mini_reasoning_training_chat_template
+
+    if chat_template == qwen2_chat_template:
+        return qwen2_training_chat_template
+
+    if chat_template == qwen2_base_chat_template:
+        return qwen2_base_training_chat_template
+
     if chat_template == qwen2_5_chat_template:
         return qwen2_5_training_chat_template
+
+    if chat_template == qwen2_5_v2_chat_template:
+        return qwen2_5_v2_training_chat_template
+
+    if chat_template == qwen2_5_base_chat_template:
+        return qwen2_5_base_training_chat_template
 
     if chat_template == qwen2_5_vl_chat_template:
         return qwen2_5_vl_training_chat_template
@@ -1274,8 +2146,17 @@ def get_training_chat_template(
     if chat_template == qwen3_chat_template:
         return qwen3_training_chat_template
 
+    if chat_template == qwen3_v2_chat_template:
+        return qwen3_v2_training_chat_template
+
     if chat_template == qwen3_instruct_2507_chat_template:
         return qwen3_instruct_2507_training_chat_template
+
+    if chat_template == qwen3_instruct_2507_v2_chat_template:
+        return qwen3_instruct_2507_v2_training_chat_template
+
+    if chat_template == qwen3_thinking_2507_chat_template:
+        return qwen3_thinking_2507_training_chat_template
 
     if chat_template == qwen3_vl_chat_template:
         return qwen3_vl_training_chat_template
@@ -1289,11 +2170,52 @@ def get_training_chat_template(
     if chat_template == qwen3_6_chat_template:
         return qwen3_6_training_chat_template
 
+    if chat_template == qwen3_6_v2_chat_template:
+        return qwen3_6_training_chat_template
+
     if chat_template == qwen3_8_chat_template:
         return qwen3_8_training_chat_template
 
+    if chat_template == qwen3_8_v2_chat_template:
+        return qwen3_8_training_chat_template
+
+    if chat_template == qwen3_coder_chat_template:
+        return qwen3_coder_training_chat_template
+
+    if chat_template == qwen3_coder_v2_chat_template:
+        return qwen3_coder_v2_training_chat_template
+
+    if chat_template == qwen3_coder_next_chat_template:
+        return qwen3_coder_next_training_chat_template
+
+    if chat_template == smollm2_chat_template:
+        return smollm2_training_chat_template
+
+    if chat_template == smollm3_chat_template:
+        return smollm3_training_chat_template
+
+    # The Hub revision adopted `smollm3_training.jinja` as is (#9008)
+    if chat_template == smollm3_v2_chat_template:
+        return smollm3_training_chat_template
+
     if chat_template == smolvlm_chat_template:
         return smolvlm_training_chat_template
+
+    if chat_template == smolvlm_v2_chat_template:
+        return smolvlm_v2_training_chat_template
+
+    if chat_template == tinyllama_chat_template:
+        return tinyllama_training_chat_template
+
+    # Otherwise, check if patching is needed. Prefix-preservation only matters when the template actually supports
+    # tools (the check itself renders a tool message), so skip it otherwise.
+    prefix_ok = (
+        not require_prefix_preservation
+        or not supports_tool_calling(processing_class)
+        or is_chat_template_prefix_preserving(processing_class)
+    )
+    if prefix_ok and has_generation_markers(chat_template):
+        return None  # No patching needed
 
     raise ValueError(
         "The chat template is not training-compatible (missing prefix-preservation or `{% generation %}` markers) "
@@ -1314,27 +2236,27 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
     if tool_calls is None:
         return None
     if not isinstance(tool_calls, list):
-        raise ValueError("tool_calls must be a list or None.")
+        raise ValueError("`tool_calls` must be a list or `None`.")
 
     for idx, tool_call in enumerate(tool_calls):
         if not isinstance(tool_call, dict):
-            raise ValueError(f"tool_calls[{idx}] must be a dict.")
+            raise ValueError(f"`tool_calls[{idx}]` must be a dict.")
 
         # Handle nested function structure: {"type": "function", "function": {"name": ..., "arguments": ...}}
         if "function" in tool_call:
             func = tool_call["function"]
             if not isinstance(func, dict):
-                raise ValueError(f"tool_calls[{idx}]['function'] must be a dict.")
+                raise ValueError(f"`tool_calls[{idx}]['function']` must be a dict.")
             if not isinstance(func.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['function']['name'] must be a string.")
-            # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
+                raise ValueError(f"`tool_calls[{idx}]['function']['name']` must be a string.")
+            # Some templates (e.g., Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in func or func["arguments"] is None:
                 func["arguments"] = {}
         else:
             # Handle flat structure: {"name": ..., "arguments": ...}
             if not isinstance(tool_call.get("name"), str):
-                raise ValueError(f"tool_calls[{idx}]['name'] must be a string.")
-            # Some templates (e.g. Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
+                raise ValueError(f"`tool_calls[{idx}]['name']` must be a string.")
+            # Some templates (e.g., Qwen3.5) omit arguments for valid no-arg calls; normalize to {}.
             if "arguments" not in tool_call or tool_call["arguments"] is None:
                 tool_call["arguments"] = {}
 
@@ -1342,7 +2264,7 @@ def _validate_tool_calls(tool_calls: list | None) -> None:
 def parse_response(
     tokenizer: PreTrainedTokenizerBase,
     ids: list[int],
-    prefix: list[int] | None = None,
+    prefix: list[int],
     tools: list[dict | Callable] | None = None,
 ) -> dict:
     r"""
@@ -1359,8 +2281,8 @@ def parse_response(
             Tokenizer with a `parse_response()` method.
         ids (`list[int]`):
             List of token sequences.
-        prefix (`list[int]`, *optional*):
-            Token IDs of the chat-prompt context that came before `ids` (e.g. the rendered chat template up to and
+        prefix (`list[int]`):
+            Token IDs of the chat-prompt context that came before `ids` (e.g., the rendered chat template up to and
             including the assistant header / any template-emitted thinking opener). Only used when the tokenizer has a
             new-style `response_template` set and the installed transformers supports it (>= 5.13); ignored for legacy
             `response_schema`.
@@ -1382,8 +2304,10 @@ def parse_response(
     >>> tokenizer = add_response_schema(tokenizer)  # temporary until built-in support
     >>> text = '<tool_call>\n{"name": "multiply", "arguments": {"a": 3, "b": 4}}\n</tool_call><|im_end|>'
     >>> ids = tokenizer(text)["input_ids"]
-    >>> parse_response(tokenizer, ids)
-    {'role': 'assistant', 'content': '', 'tool_calls': [{'type': 'function', 'function': {'name': 'multiply', 'arguments': {'a': 3, 'b': 4}}}]}
+    >>> messages = [{"role": "user", "content": "What is 3 * 4?"}]
+    >>> prefix = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_dict=True)["input_ids"]
+    >>> parse_response(tokenizer, ids, prefix=prefix)
+    {'role': 'assistant', 'tool_calls': [{'type': 'function', 'function': {'name': 'multiply', 'arguments': {'a': 3, 'b': 4}}}], 'content': ''}
     ```
     """
     try:
@@ -1391,11 +2315,7 @@ def parse_response(
         # Older transformers only ship the legacy `response_schema` parser, whose `parse_response` rejects the kwarg, so
         # we gate on `_SUPPORTS_RESPONSE_TEMPLATE` (matching `add_response_schema`, which only sets `response_template`
         # on those versions) and omit `prefix=` everywhere else, including the legacy `response_schema` path.
-        if (
-            prefix is not None
-            and _SUPPORTS_RESPONSE_TEMPLATE
-            and getattr(tokenizer, "response_template", None) is not None
-        ):
+        if _SUPPORTS_RESPONSE_TEMPLATE and getattr(tokenizer, "response_template", None) is not None:
             # `tools=` is only supported from transformers 5.15
             if _SUPPORTS_PARSE_RESPONSE_TOOLS:
                 parsed = tokenizer.parse_response(ids, prefix=prefix, tools=tools)
@@ -1404,7 +2324,7 @@ def parse_response(
         else:
             parsed = tokenizer.parse_response(ids)
         if parsed is None:  # this can happen if the response is heavily truncated and even the content is lost
-            raise ValueError("parse_response returned None")
+            raise ValueError("`parse_response` returned `None`")
         # Hotfix: remove incorrectly appended EOS token from tool calls
         # See https://github.com/huggingface/transformers/issues/42249
         if isinstance(parsed.get("content"), str):

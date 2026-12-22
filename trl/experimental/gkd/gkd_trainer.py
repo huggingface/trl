@@ -160,7 +160,8 @@ class GKDTrainer(SFTTrainer):
             teacher_model_init_kwargs = {}
         elif not isinstance(teacher_model, str):
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GKDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GKDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         else:
             teacher_model_init_kwargs = args.teacher_model_init_kwargs
@@ -178,9 +179,9 @@ class GKDTrainer(SFTTrainer):
         teacher_vocab_size = teacher_model.config.get_text_config().vocab_size
         if student_vocab_size != teacher_vocab_size:
             raise ValueError(
-                f"The student model has vocab_size {student_vocab_size} but the teacher model has "
-                f"vocab_size {teacher_vocab_size}. GKD compares the teacher's full next-token "
-                f"distribution, which requires a shared vocabulary. Use a teacher with the same vocab_size, or "
+                f"The student model has `vocab_size` {student_vocab_size} but the teacher model has "
+                f"`vocab_size` {teacher_vocab_size}. GKD compares the teacher's full next-token "
+                f"distribution, which requires a shared vocabulary. Use a teacher with the same `vocab_size`, or "
                 f"GOLD for cross-tokenizer distillation."
             )
 
@@ -310,7 +311,7 @@ class GKDTrainer(SFTTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -403,11 +404,14 @@ class GKDTrainer(SFTTrainer):
 
         return generated_tokens, new_attention_mask, new_labels
 
-    def training_step(
-        self, model: nn.Module, inputs: dict[str, torch.Tensor | Any], num_items_in_batch: int | None = None
-    ) -> torch.Tensor:
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        # On-policy and sequence-level KD replace the dataset labels with generated ones. Generate as the batches are
+        # collected, so that `Trainer` counts the label tokens that normalize the loss on the generated completions.
+        return super().get_batch_samples(map(self._maybe_generate, epoch_iterator), num_batches, device)
+
+    def _maybe_generate(self, inputs: dict[str, torch.Tensor | Any]) -> dict[str, torch.Tensor | Any]:
         """
-        Perform a training step for the Generalized Knowledge Distillation (GKD) model.
+        Prepare a batch for the Generalized Knowledge Distillation (GKD) model.
 
         This method implements the on-policy learning approach described in the GKD paper. With probability
         `self.lmbda`, it generates new responses using the student model, which are then used for training instead of
@@ -416,7 +420,7 @@ class GKDTrainer(SFTTrainer):
         if random.random() <= self.lmbda:
             with (
                 unwrap_model_for_generation(
-                    model,
+                    self.model_wrapped,
                     self.accelerator,
                     generation_kwargs=self.generation_kwargs,  # Override model.generation_config with generation_kwargs to fix transformers#42762
                     gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
@@ -443,5 +447,4 @@ class GKDTrainer(SFTTrainer):
             inputs["attention_mask"] = new_attention_mask
             inputs["labels"] = new_labels
 
-        loss = super().training_step(model, inputs, num_items_in_batch)
-        return loss
+        return inputs
