@@ -35,12 +35,11 @@ from accelerate.utils import (
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback, is_wandb_available
 from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -195,7 +194,7 @@ def build_teacher_inputs_from_texts(
     prompt_token_ids = tokenizer(prompt_texts, add_special_tokens=True)["input_ids"]
     if use_extended_uld:
         # Only the extended path needs the fast tokenizer's byte offsets; positional ULD works with slow
-        # (e.g. SentencePiece) tokenizers that have no `backend_tokenizer`.
+        # (e.g., SentencePiece) tokenizers that have no `backend_tokenizer`.
         completion_encs = encode_with_byte_offsets(
             tokenizer.backend_tokenizer, completion_texts, add_special_tokens=False
         )
@@ -515,7 +514,7 @@ class ULDLoss(nn.Module):
                 s_answer = student_byte_offsets[i, student_start : student_start + student_size].tolist()
                 t_answer = teacher_byte_offsets[i, teacher_start : teacher_start + teacher_size].tolist()
                 student_groups, teacher_groups = self._align_by_byte_offsets(s_answer, t_answer)
-                # Drop degenerate pairs where either side is empty — e.g. teacher's trailing zero-width EOS at
+                # Drop degenerate pairs where either side is empty — e.g., teacher's trailing zero-width EOS at
                 # ``(content_len, content_len)`` paired with an empty student group merges to a zero distribution
                 # and inflates the loss (only reachable when ``skip_teacher_eos=False``).
                 paired = [(sg, tg) for sg, tg in zip(student_groups, teacher_groups, strict=False) if sg and tg]
@@ -836,7 +835,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     - Dense top-k: ``dict["indices"]`` / ``dict["likelihoods"]`` tensors.
     - Sparse multi-token: ``dict[(s_id, t_id)] -> count``.
 
-    Both are normalised to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
+    Both are normalized to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
     https://huggingface.co/papers/2605.21699.
     """
     key = (str(path), str(device), int(student_vocab_size), int(teacher_vocab_size))
@@ -867,7 +866,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         normalize_rows = True
     else:
         raise ValueError(
-            f"Unrecognised projection matrix format at {path}. Expected dict with "
+            f"Unrecognized projection matrix format at {path}. Expected dict with "
             "`'indices'`/`'likelihoods'` tensors or `dict[(s_id, t_id)] -> count`."
         )
 
@@ -1451,7 +1450,7 @@ class GOLDTrainer(SFTTrainer):
             if self.teacher_tokenizer.pad_token is None:
                 self.teacher_tokenizer.pad_token = self.teacher_tokenizer.eos_token
 
-        # Initialise to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
+        # Initialize to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
         self.xtoken_loss_fn = None
 
         super().__init__(
@@ -1482,7 +1481,7 @@ class GOLDTrainer(SFTTrainer):
             else None
         )
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in teacher_model.config.get_text_config()._attn_implementation
@@ -1495,7 +1494,7 @@ class GOLDTrainer(SFTTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
                 f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
                 "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                 "`teacher_model_init_kwargs` instead."
@@ -1849,7 +1848,7 @@ class GOLDTrainer(SFTTrainer):
                 updated_slice[k] = torch.cat([prompt_part, comp_part], dim=1)
         if "original_prompt_text" not in updated_slice:
             updated_slice["original_prompt_text"] = prompt_texts
-        # Keep special tokens (e.g. EOS) so the teacher inputs are built from text covering the same generated
+        # Keep special tokens (e.g., EOS) so the teacher inputs are built from text covering the same generated
         # content as the supervised `labels != -100` tokens. The alignment itself remains byte-offset based.
         updated_slice["original_completion_text"] = completion_texts
         self._maybe_add_completion_byte_offsets(updated_slice)
@@ -2305,6 +2304,7 @@ class GOLDTrainer(SFTTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
             )
             if needs_padding_workaround:
                 # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
@@ -2403,7 +2403,7 @@ class GOLDTrainer(SFTTrainer):
             synthetic_examples = []
             for i, example in enumerate(raw_for_slice):
                 synthetic = dict(example)
-                # Wrap as content blocks so VLM chat templates (e.g. SmolVLM) that index
+                # Wrap as content blocks so VLM chat templates (e.g., SmolVLM) that index
                 # `message.content[0]` can render the synthetic assistant turn.
                 synthetic["completion"] = [
                     {
@@ -2617,7 +2617,7 @@ class GOLDTrainer(SFTTrainer):
             prompt, add_generation_prompt=True, tokenize=False, **chat_template_kwargs
         )
         full_text = processing_class.apply_chat_template(prompt + completion, tokenize=False, **chat_template_kwargs)
-        # The generation prompt is not always a prefix of the full render (e.g. templates that open a `<think>` block
+        # The generation prompt is not always a prefix of the full render (e.g., templates that open a `<think>` block
         # in the generation prompt but strip it from rendered assistant turns), so split at the common prefix.
         prompt_text = "".join(
             x for x, _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, full_text, strict=False))
@@ -2832,7 +2832,7 @@ class GOLDTrainer(SFTTrainer):
                         (max(0, s - prompt_byte_len), e - prompt_byte_len) for s, e in full_offs[completion_start:]
                     ]
                 else:
-                    # Works with slow tokenizers too (e.g. SentencePiece): no `backend_tokenizer` needed.
+                    # Works with slow tokenizers too (e.g., SentencePiece): no `backend_tokenizer` needed.
                     encoding = processing_class(full_text, add_special_tokens=False, return_offsets_mapping=True)
                     input_ids = encoding["input_ids"]
                     # Same boundary rule as extended ULD: a leading space at the seam is normally attached to
@@ -3013,7 +3013,7 @@ class GOLDTrainer(SFTTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -3052,7 +3052,7 @@ class GOLDTrainer(SFTTrainer):
         use_byte_offsets = self.uld_loss_fn is None or self.uld_loss_fn.use_extended_uld
         if use_byte_offsets:
             # Only the extended path needs the fast tokenizer's byte offsets; positional ULD works with slow
-            # (e.g. SentencePiece) tokenizers that have no `backend_tokenizer`.
+            # (e.g., SentencePiece) tokenizers that have no `backend_tokenizer`.
             backend = self.teacher_tokenizer.backend_tokenizer
             completion_encs = encode_with_byte_offsets(backend, completion_texts, add_special_tokens=False)
         else:
@@ -3093,7 +3093,7 @@ class GOLDTrainer(SFTTrainer):
             labels[: len(prompt_ids)] = -100
             labels_list.append(labels)
 
-            # Sequence-aligned multimodal keys (e.g. token_type_ids for Gemma): keep the prompt values
+            # Sequence-aligned multimodal keys (e.g., token_type_ids for Gemma): keep the prompt values
             # and zero-fill the completion span.
             for key in self._SEQUENCE_KEYS:
                 if key in teacher_prompt_processed:
@@ -3388,7 +3388,7 @@ class GOLDTrainer(SFTTrainer):
     def generate_on_policy_outputs(self, model, inputs, generation_config):
         # Generate output with respect to the prompt only
         # Drop sequence-aligned multimodal keys (token_type_ids, mm_token_type_ids): generate recomputes them from
-        # `input_ids` as it extends the sequence, and some models (e.g. Qwen3-VL) reject them as unknown
+        # `input_ids` as it extends the sequence, and some models (e.g., Qwen3-VL) reject them as unknown
         # `generate` kwargs.
         generate_kwargs = self._get_model_forward_kwargs(inputs, exclude=self._SEQUENCE_KEYS)
         generated_outputs = model.generate(

@@ -52,7 +52,7 @@ from trl.import_utils import (
 #
 # To update a tiny model:
 # 1. Open a PR on its Hub repo (`--create-pr` in `scripts/generate_tiny_models`)
-# 2. In a TRL PR, temporarily set the model's entry to the Hub PR ref (e.g. "refs/pr/5") to run CI against it
+# 2. In a TRL PR, temporarily set the model's entry to the Hub PR ref (e.g., "refs/pr/5") to run CI against it
 # 3. Once CI is green, merge the Hub PR
 # 4. Replace the PR ref with the commit sha that the merge created on the Hub `main`, then merge the TRL PR
 #
@@ -85,7 +85,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-GptOssForCausalLM": "cb95c03d6ab62791e09ef922fc28856d18b45909",
     "trl-internal-testing/tiny-GraniteMoeForCausalLM": "76b45c5376916fcc17bdeb598df3337cd14a4f5e",
     "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM": "20f5f5324121827dbddfb64e22b1f0b3a424cfa5",
-    "trl-internal-testing/tiny-Idefics2ForConditionalGeneration": "05488b3ae9bb1815d8bc16019d3a60f5387e3f54",
+    "trl-internal-testing/tiny-Idefics2ForConditionalGeneration": "bbe4bfa56adba8cb4ddb138b2a67b6f0a63c7578",
     "trl-internal-testing/tiny-Idefics3ForConditionalGeneration": "ae70d0c8b17b38347e1f7d15d064efc077048781",
     "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "03440e4f995792e355ee918423da6e1714fa12e5",
     "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "5e761216759d5d040c09f458d5f077b9aaa5ac78",
@@ -96,13 +96,15 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5": "1e9ac722a12cea565443504973060b960a328c37",
     "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5": "af6b0e20385279de1530104e215a3a2f5155d182",
     "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5": "8fc8355b6992a35fdfdfde474e12023469624292",
+    "trl-internal-testing/tiny-Lfm3ForCausalLM": "36bb5f37686ac8fc372df776284fe2b78c677eff",
     "trl-internal-testing/tiny-LlamaForCausalLM-3": "fed7bca1617c3a3835860260e81aa387e7afe07d",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "c234f265b635252535f848a9609c50852614ac84",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "ca56c655e3da5ec96243a4b470faf767a3085783",
     "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5": "c021fcddfafe13c9cab5cf7ce806f677156e9ffe",
+    "trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama": "841d4e454137362bba8311632ac2c9aadd9502c2",
     "trl-internal-testing/tiny-LlamaForSequenceClassification-3.2": "769052e57a412de8772065109aeb4d646985f5e6",
     "trl-internal-testing/tiny-LlavaForConditionalGeneration": "3738203c7cc82fe21eea97903905eda2c6263dba",
-    "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "34b0eb03416a48ccfa394261b109c845e6fee0f1",
+    "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "72fb4db2bcb1ed51e14535e02c2cf2579960c614",
     "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7": "c2207f4e1f533d2756cc65b2bc7f7a2d9e720ae5",
     "trl-internal-testing/tiny-Mistral3ForConditionalGeneration": "c8a2133eb87de190e95d4c06fe3073773965a001",
     "trl-internal-testing/tiny-MistralForCausalLM-0.1": "d9e019faaeff83b77b8e047562a22325082a2a18",
@@ -209,7 +211,7 @@ def is_bf16_supported() -> bool:
     """Whether the current device has hardware bf16 support for `bf16=True` training.
 
     `is_torch_bf16_gpu_available` already covers CUDA (Ampere or newer), XPU, HPU, NPU, etc., and XLA devices are added
-    via `is_torch_xla_available`. On a CPU or a pre-Ampere GPU (e.g. T4), `bf16=True` raises "Your setup doesn't
+    via `is_torch_xla_available`. On a CPU or a pre-Ampere GPU (e.g., T4), `bf16=True` raises "Your setup doesn't
     support bf16/gpu", so tests should pass `bf16=is_bf16_supported()` instead of a hard-coded `True`.
 
     `transformers`' `TrainingArguments` validation also accepts `bf16=True` when `use_cpu=True` (CPU training is an

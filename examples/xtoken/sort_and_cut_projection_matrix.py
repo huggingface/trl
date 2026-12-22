@@ -15,7 +15,7 @@
 """Step 3 of the X-Token projection-matrix pipeline.
 
 Sorts each row of a dense top-k projection matrix by descending weight, trims to a new (smaller) top-k, applies
-Sinkhorn row normalisation, and writes the result as a new ``.pt`` file.
+Sinkhorn row normalization, and writes the result as a new ``.pt`` file.
 
 Run this after ``build_projection_matrix.py`` (Step 1) and optionally ``reapply_exact_map.py`` (Step 2).
 
@@ -46,7 +46,7 @@ import tqdm
 
 
 def _sinkhorn_one_dim(A: torch.Tensor, n_iters: int = 1) -> torch.Tensor:
-    """Row-normalise A in-place (ignores rows that sum to zero)."""
+    """Row-normalize A in-place (ignores rows that sum to zero)."""
     for _ in range(n_iters):
         row_sums = A.sum(dim=1, keepdim=True)
         safe = torch.where(row_sums == 0, torch.ones_like(row_sums), row_sums)
@@ -62,7 +62,7 @@ def _sinkhorn_one_dim(A: torch.Tensor, n_iters: int = 1) -> torch.Tensor:
 def sort_and_cut(
     input_path: str, output_path: str, new_top_k: int, *, preserve_last: bool = False, verbose: bool = True
 ) -> None:
-    """Sort rows by descending weight, trim to ``new_top_k``, normalise, save."""
+    """Sort rows by descending weight, trim to ``new_top_k``, normalize, save."""
     if verbose:
         print(f"Loading: {input_path}")  # noqa: T201
 

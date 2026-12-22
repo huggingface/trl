@@ -157,7 +157,7 @@ GOLD aligns these sequences and merges the teacher's multi-token probabilities i
 
 For a teacher sequence of tokens `[token₀, token₁, ..., tokenₖ]` that maps to a single student token, GOLD computes:
 
-```
+```text
 P_merged(y) = P(y | context) × P(token₁ | token₀, context) × ... × P(tokenₖ | ..., context)
 ```
 
@@ -175,13 +175,13 @@ This ensures:
 ### Example
 
 Given:
-```
+```text
 P(x₀):         ["HF": 0.6,  "is": 0.3,  "cool": 0.1]
 P(x₁ | "HF"):  ["HF": 0.05, "is": 0.9,  "cool": 0.05]
 ```
 
 If tokens 0 and 1 are merged, and the actual sequence was `["HF", "is"]`:
-```
+```text
 P_merged("HF")   = 0.6 × 0.9 = 0.54  ✓ (correct joint probability)
 P_merged("is")   = 0.3 × 0.9 = 0.27
 P_merged("cool") = 0.1 × 0.9 = 0.09
@@ -210,7 +210,7 @@ python examples/gold_chatbot_arena/gold_chatbot_arena.py \
 
 [`experimental.gold.GOLDTrainer`] supports VLM-to-VLM distillation. Both student and teacher must be vision-language models. To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision datasets](dataset_formats#vision-datasets) section.
 
-When the student and teacher share the same architecture and tokenizer (e.g. Qwen3-VL-8B to Qwen3-VL-2B), the standard generalized JSD loss applies directly. When they have different `model_type` (e.g. Qwen3-VL to LFM2.5-VL), set `use_uld_loss=True` to enable cross-tokenizer alignment via Universal Logit Distillation. Images are processed separately through each model's processor.
+When the student and teacher share the same architecture and tokenizer (e.g., Qwen3-VL-8B to Qwen3-VL-2B), the standard generalized JSD loss applies directly. When they have different `model_type` (e.g., Qwen3-VL to LFM2.5-VL), set `use_uld_loss=True` to enable cross-tokenizer alignment via Universal Logit Distillation. Images are processed separately through each model's processor.
 
 ```python
 from datasets import load_dataset
