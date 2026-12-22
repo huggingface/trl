@@ -45,6 +45,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
     TrainerCallback,
+    is_trackio_available,
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
@@ -60,7 +61,6 @@ from ...trainer.utils import (
     create_model_from_path,
     get_config_model_id,
     get_peak_flops_per_device,
-    is_trackio_available,
     pad,
 )
 from .async_distillation_config import AsyncDistillationConfig
@@ -1223,6 +1223,11 @@ class AsyncDistillationTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
+            if "device_map" in model_init_kwargs:
+                raise ValueError(
+                    "`AsyncDistillationTrainer` places the model on its device itself, so `device_map` can't be set "
+                    "in `model_init_kwargs`. Remove it."
+                )
             attn_implementation = model_init_kwargs.get("attn_implementation", attn_implementation)
             # A per-sub-config dict loads with the model: `set_attn_implementation` rejects or drops it (#8695)
             if not isinstance(attn_implementation, dict):

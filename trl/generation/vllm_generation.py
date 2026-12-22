@@ -14,10 +14,13 @@
 
 """vLLM-based generation backend for TRL trainers."""
 
+import atexit
 import logging
 import math
 import os
 from contextlib import nullcontext
+from fnmatch import fnmatchcase
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,6 +29,7 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.tensor import DTensor
 from transformers import (
     AutoConfig,
     PreTrainedModel,
@@ -56,6 +60,39 @@ if is_peft_available():
 if is_vllm_available():
     from vllm import LLM, RequestOutput, SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
+    from vllm.utils.network_utils import get_ip
+
+if is_vllm_available(min_version="0.33.0"):
+    from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
+    from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
+    from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo, NCCLTrainerWeightTransferEngine
+
+    class _TrainerWeightSource(WeightSource):
+        """The weights of the trainer, as vLLM's trainer-side engines read them."""
+
+        def __init__(self, iter_named_params, preserved):
+            self._iter_named_params = iter_named_params
+            self._preserved = preserved  # patterns of the weights that the server keeps, left out of each update
+
+        def _iter_sent_params(self):
+            for name, param in self._iter_named_params():
+                if not any(fnmatchcase(name, pattern) for pattern in self._preserved):
+                    yield name, param
+
+        @cached_property
+        def metadata(self):
+            return [ParamMeta(name, param.dtype, tuple(param.shape)) for name, param in self._iter_sent_params()]
+
+        def iter_full(self):
+            # A tensor's dtype can change after its metadata is collected (bitsandbytes casts the biases of a 4-bit
+            # layer to the compute dtype in the first forward pass)
+            for meta, (name, param) in zip(self.metadata, self._iter_sent_params(), strict=True):
+                yield name, param.to(meta.dtype)
+
+
+if is_vllm_available(min_version="0.36.0"):
+    from vllm.distributed.weight_transfer.clients import LLMWeightSyncClient
+    from vllm.distributed.weight_transfer.inproc_engine import InprocTrainerInitInfo, InprocTrainerWeightTransferEngine
 
 
 logger = logging.getLogger(__name__)
@@ -345,6 +382,9 @@ class VLLMGeneration:
         # Tensor names, dtypes and shapes streamed to the server on each weight sync. Collected on the first sync, as
         # it requires gathering the parameters, and constant afterwards.
         self._weight_metadata = None
+        # vLLM's trainer-side engine, which streams the weights (server: vLLM >= 0.33, colocate: vLLM >= 0.36). Created
+        # on the first sync, for the same reason.
+        self._weight_transfer_engine = None
 
         if is_peft_model(model):
             # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which other PEFT methods and
@@ -389,7 +429,10 @@ class VLLMGeneration:
                 self.vllm_client = VLLMClient(
                     base_url=base_url, group_port=self.group_port, connection_timeout=self.server_timeout
                 )
-                self.vllm_client.init_communicator(device=accelerator.device)
+                if is_vllm_available(min_version="0.33.0"):
+                    self.vllm_client._check_weight_transfer(accelerator.device)
+                else:
+                    self.vllm_client.init_communicator(device=accelerator.device)
 
         elif self.mode == "colocate":
             # Make sure tensor_parallel_size group size evenly divides the world size - each group should have
@@ -458,6 +501,12 @@ class VLLMGeneration:
                 # The extensible KV cache (vLLM >= 0.34) caps torch's allocator for the whole process and keeps the cap
                 # while asleep, so the colocated trainer could not use the memory that sleep frees.
                 **({"enable_extensible_kv_cache": False} if is_vllm_available(min_version="0.34.0") else {}),
+                # Weights are passed by reference to the engine in this process (vLLM >= 0.36)
+                **(
+                    {"weight_transfer_config": {"backend": "inproc"}}
+                    if is_vllm_available(min_version="0.36.0")
+                    else {}
+                ),
             )
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
@@ -557,7 +606,6 @@ class VLLMGeneration:
                     # For PEFT with FSDP we need to use the memory efficient post-order traversal
                     yield from self._iter_fsdp_params(model, lora_layers)
                 else:
-                    # DeepSpeed ZeRO-3 with PEFT
                     for name, param in model.named_parameters():
                         # When using PEFT, we need to recover the original parameter name
                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
@@ -576,6 +624,9 @@ class VLLMGeneration:
                         # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
                         if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
                             weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
+                        # Models sharded at load time can have DTensor base weights and plain LoRA adapters.
+                        if isinstance(weight, DTensor):
+                            weight = weight.full_tensor()
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
                         yield name, weight
@@ -588,7 +639,42 @@ class VLLMGeneration:
                 for name, param in model.named_parameters():
                     name = self._fix_param_name_to_vllm(name)
                     with self._dist.gather_params([param]):
-                        yield name, param.data
+                        weight = param.data
+                        yield name, weight.full_tensor() if isinstance(weight, DTensor) else weight
+
+    def _init_weight_transfer_engine(self):
+        """Create vLLM's trainer-side weight transfer engine. Every process must call it."""
+        accelerator = self.accelerator
+        if self.mode == "colocate":
+            return InprocTrainerWeightTransferEngine.trainer_init(
+                InprocTrainerInitInfo(rank=accelerator.process_index),
+                client=LLMWeightSyncClient(self.llm),
+                source=_TrainerWeightSource(self._iter_named_params, preserved=[]),
+            )
+
+        # Only the main process talks to the server
+        is_main_process = accelerator.is_main_process
+        server_info = [
+            (self.vllm_client.base_url, self.vllm_client.get_world_size(), self.vllm_client._preserved)
+            if is_main_process
+            else None
+        ]
+        base_url, world_size, preserved = broadcast_object_list(server_info, from_process=0)[0]
+        engine = NCCLTrainerWeightTransferEngine.trainer_init(
+            NCCLTrainerInitInfo(
+                rank=accelerator.process_index,
+                master_address=get_ip(),
+                master_port=self.group_port,
+                world_size=world_size + 1,  # the main process joins the vLLM workers
+            ),
+            client=HTTPVLLMWeightSyncClient(base_url, timeout=None),  # an update can take long on a large model
+            source=_TrainerWeightSource(self._iter_named_params, preserved),
+        )
+        if is_main_process:
+            # `close_communicator` closes the weight update group
+            self.vllm_client.communicator = engine.model_update_group
+            atexit.register(self.vllm_client.close_communicator)
+        return engine
 
     def sync_weights(self):
         """Synchronize model weights to vLLM.
@@ -605,7 +691,11 @@ class VLLMGeneration:
 
         accelerator = self.accelerator
 
-        if self.mode == "server":
+        if is_vllm_available(min_version="0.36.0" if self.mode == "colocate" else "0.33.0"):
+            if self._weight_transfer_engine is None:
+                self._weight_transfer_engine = self._init_weight_transfer_engine()
+            self._weight_transfer_engine.send_weights()
+        elif self.mode == "server":
             # The server must know every tensor it is about to receive before the first one is broadcast, so the
             # parameters are walked once to collect their metadata, and streamed on subsequent passes.
             if self._weight_metadata is None:
@@ -629,8 +719,10 @@ class VLLMGeneration:
         # Reset cache on vLLM
         if self.mode == "server" and accelerator.is_main_process:
             self.vllm_client.reset_prefix_cache()
+            self.vllm_client.reset_encoder_cache()
         elif self.mode == "colocate":
             self.llm.reset_prefix_cache()
+            self.llm.llm_engine.reset_encoder_cache()
 
     def _place_features(self, features: dict | None, prompt_ids: list[int]) -> dict | None:
         """Point the image features at the image tokens of `prompt_ids`.

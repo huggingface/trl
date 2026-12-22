@@ -31,6 +31,7 @@ from accelerate.utils import broadcast_object_list, gather_object, is_peft_model
 from datasets import Dataset
 from packaging.version import Version
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.tensor import DTensor
 from torch.utils.data import IterableDataset
 from transformers import (
     AutoConfig,
@@ -890,8 +891,10 @@ class OnlineDPOTrainer(_BaseTrainer):
         # Reset cache on vLLM
         if self.vllm_mode == "server" and self.accelerator.is_main_process:
             self.vllm_client.reset_prefix_cache()
+            self.vllm_client.reset_encoder_cache()
         elif self.vllm_mode == "colocate":
             self.llm.reset_prefix_cache()
+            self.llm.llm_engine.reset_encoder_cache()
 
     def _iter_named_params(self):
         # For DeepSpeed ZeRO-3 and FSDP, we need to gather all parameters before operations
@@ -927,7 +930,6 @@ class OnlineDPOTrainer(_BaseTrainer):
                     elif fsdp_version == 2:
                         yield from self._iter_fsdp2_params(self.model, lora_layers)
                 else:
-                    # DeepSpeed ZeRO-3 with PEFT
                     for name, param in self.model.named_parameters():
                         # When using PEFT, we need to recover the original parameter name
                         name = name.removeprefix("base_model.model.").replace(".base_layer", "")
@@ -946,6 +948,9 @@ class OnlineDPOTrainer(_BaseTrainer):
                         # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
                         if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
                             weight = bnb.functional.dequantize_4bit(param.data, param.quant_state)
+                        # Models sharded at load time can have DTensor base weights and plain LoRA adapters.
+                        if isinstance(weight, DTensor):
+                            weight = weight.full_tensor()
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
                         yield name, weight
@@ -964,7 +969,8 @@ class OnlineDPOTrainer(_BaseTrainer):
                 for name, param in self.model.named_parameters():
                     name = self._fix_param_name_to_vllm(name)
                     with gather_if_zero3([param]):
-                        yield name, param.data
+                        weight = param.data
+                        yield name, weight.full_tensor() if isinstance(weight, DTensor) else weight
 
     def _iter_fsdp1_params(self, module: nn.Module, prefix: str = "", visited: set[str] | None = None):
         """Memory-efficient post-order traversal of FSDP modules to extract full parameters."""

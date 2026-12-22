@@ -116,23 +116,48 @@ def tree_prepare_compression_groups(op, states, attention_mask, group_size, tail
     return states[:, members], states.new_zeros(states.shape[0], group_size, states.shape[-1])
 
 
-def tree_select_compression_indices(op, scores, attention_mask, budget, group_size, include_tail=True, **tree):
+def tree_select_compression_indices(
+    op, scores, attention_mask, budget, group_size, include_tail=True, tree_queries=None, **tree
+):
     """
     Tree version of transformers' `select_compression_indices` (`op`, unused): each query keeps the `budget //
-    group_size` best groups on its path, scored `(1, n_tokens, groups)`, and the tail after its last full group, as key
-    positions `(1, n_tokens, selected)`, `-1` for none.
+    group_size` best groups on its path, scored `(1, queries, groups)`, and the tail after its last full group, as key
+    positions `(1, queries, selected)`, `-1` for none. The queries are the tokens at `tree_queries`, all of them by
+    default.
     """
     paths = tree["tree_paths"]
     last, members = paths.groups(group_size)
-    queries = torch.arange(paths.n_tokens, device=scores.device)
+    queries = torch.arange(paths.n_tokens, device=scores.device) if tree_queries is None else tree_queries
     scores = scores.masked_fill(~paths.sees(queries, last), float("-inf"))  # only complete groups on its path
     top = scores.topk(min(budget // group_size, len(last)), dim=-1)
     # A query that sees fewer groups gets -inf picks: they select nothing
     indices = members[top.indices].masked_fill(top.values.unsqueeze(-1) == float("-inf"), -1).flatten(-2)
     if include_tail:
         # The tokens after the last full group, up to the query itself (column k: k steps back)
-        tail = paths.sources(group_size)[:, : group_size - 1]
-        tail_length = (paths.depth + 1) % group_size
+        tail = paths.sources(group_size)[queries, : group_size - 1]
+        tail_length = (paths.depth[queries] + 1) % group_size
         tail = tail.masked_fill(torch.arange(group_size - 1, device=tail.device) >= tail_length.unsqueeze(1), -1)
         indices = torch.cat((indices, tail.unsqueeze(0)), dim=-1)
     return indices
+
+
+_SCORES_PER_CHUNK = 2**26  # 256 MiB of fp32 scores
+
+
+@torch.no_grad()  # the selection is an index: no gradient flows through the scores
+def tree_indexer_selector(op, module, q, k, *args, **tree):
+    """
+    Tree version of calling transformers' indexer selector layers (`op`, unused), which score the queries `(1,
+    n_tokens, heads, head_dim)` against the groups' keys `(1, groups, head_dim)` and select through
+    [`tree_select_compression_indices`]. A chunk of queries goes through the layer at a time, so the `(n_tokens, heads,
+    groups)` scores never exist whole. `args` are the hidden states the scores are weighted with, in the families that
+    have them, and the attention mask.
+    """
+    *hidden_states, attention_mask = args
+    forward = type(module).forward  # `module.forward` can be a Hub kernel, which selects without the tree
+    chunk_size = max(1, _SCORES_PER_CHUNK // max(1, q.shape[2] * k.shape[1]))
+    indices = []
+    for chunk in torch.arange(q.shape[1], device=q.device).split(chunk_size):
+        weighted = [states[:, chunk] for states in hidden_states]
+        indices.append(forward(module, q[:, chunk], k, *weighted, attention_mask, tree_queries=chunk, **tree))
+    return torch.cat(indices, dim=1)
