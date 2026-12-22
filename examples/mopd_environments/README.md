@@ -48,7 +48,7 @@ One H200 holds the student, both teachers and vLLM (colocated). The 56 steps run
 
 Both scripts start their environment servers on the same machine. The data-analysis server runs each session's code as its own unprivileged user, which needs root on Linux (a container or [Hugging Face Jobs](https://huggingface.co/docs/huggingface_hub/guides/jobs)). The coding server runs code in coding_env's restricted interpreter, one worker process per session. Neither server gets a token.
 
-Qwen3.5's default processor is multimodal, and `DistillationTrainer` doesn't support several teachers with vision-language models, so the script passes the tokenizer as `processing_class` (the tasks are text only). The saved student then has no image processor config: serve it with `vllm serve <model> --language-model-only`.
+Qwen3.5's default processor is multimodal, and `DistillationTrainer` in TRL 1.20 doesn't support several teachers with vision-language models, so the script passes the tokenizer as `processing_class` (the tasks are text only). The saved student then has no image processor config: serve it with `vllm serve <model> --language-model-only`.
 
 ## 3. A bigger teacher from the same family
 

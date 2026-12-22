@@ -340,7 +340,7 @@ def main() -> None:
             return "Answer received."
 
         def get_reward(self) -> float:
-            # Logged only, not used in the loss: 1.0 for a correct answer sent with `submit_answer`, else 0.0
+            # The reward: 1.0 for a correct answer sent with `submit_answer`, else 0.0
             if self.client is not None:
                 self.client.close()
                 self.client = None
@@ -354,8 +354,13 @@ def main() -> None:
             if self.client is not None:
                 self.client.close()
             self.tests, self.test_imports = tests, test_imports
-            self.client = CodingEnv(base_url=coding_url, message_timeout_s=300, websocket_ping_interval_s=None).sync()
-            self.client.reset()
+            try:
+                self.client = CodingEnv(
+                    base_url=coding_url, message_timeout_s=300, websocket_ping_interval_s=None
+                ).sync()
+                self.client.reset()
+            except Exception:  # a task that fails to start gives tool errors and a reward of 0
+                self.client = None
 
         def run_python(self, code: str):
             """
@@ -364,15 +369,26 @@ def main() -> None:
             Args:
                 code: The Python code to execute.
             """
-            observation = self.client.step(CodeAction(code=str(code))).observation
+            if self.client is None:
+                return "(tool error: the session is gone)"
+            try:
+                observation = self.client.step(CodeAction(code=str(code))).observation
+            except Exception as e:  # a lost connection loses the session, the episode scores 0
+                self.client = None
+                return f"(tool error: {type(e).__name__})"
             output = (observation.stdout or "") + (observation.stderr or "")
             return (output if output.strip() else f"(no output, exit_code={observation.exit_code})")[:MAX_CODE_OUTPUT]
 
         def get_reward(self) -> float:
-            # Logged only, not used in the loss: the share of the problem's hidden tests the final session passes
-            for code in self.test_imports:
-                self.client.step(CodeAction(code=code))
-            passed = sum(self.client.step(CodeAction(code=t)).observation.exit_code == 0 for t in self.tests)
+            # The reward: the share of the problem's hidden tests the final session passes
+            if self.client is None:
+                return 0.0
+            try:
+                for code in self.test_imports:
+                    self.client.step(CodeAction(code=code))
+                passed = sum(self.client.step(CodeAction(code=t)).observation.exit_code == 0 for t in self.tests)
+            except Exception:  # a lost connection loses the session, the episode scores 0
+                passed = 0
             self.client.close()
             self.client = None
             return passed / len(self.tests)
