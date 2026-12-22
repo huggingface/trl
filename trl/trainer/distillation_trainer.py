@@ -2347,6 +2347,12 @@ class DistillationTrainer(_BaseTrainer):
             "image_position_ids",
         )
         multimodal_inputs = {k: inputs[k] for k in multimodal_keys if k in inputs}
+        if inputs.get("num_images") is not None and not any(inputs["num_images"]):
+            # A micro-batch whose rows hold no image does not take the visual tower, and an empty `pixel_values`
+            # crashes it. Drop the visual fields, keeping the per-token ones.
+            multimodal_inputs = {
+                k: v for k, v in multimodal_inputs.items() if k in ("token_type_ids", "mm_token_type_ids")
+            }
 
         student_hidden_states = self._get_last_hidden_state(
             unwrapped_student, input_ids, attention_mask, logits_to_keep, **multimodal_inputs
@@ -2400,7 +2406,7 @@ class DistillationTrainer(_BaseTrainer):
                 }
                 batch = unsplit_pixel_values_by_grid(batch)
                 teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
-                if "num_images" in inputs and not any(inputs["num_images"][i] for i in scored):
+                if inputs.get("num_images") is not None and not any(inputs["num_images"][i] for i in scored):
                     # A teacher whose rows hold no image does not take the visual tower, and an empty `pixel_values`
                     # crashes it. Drop the visual fields, keeping the per-token ones.
                     teacher_multimodal_inputs = {
