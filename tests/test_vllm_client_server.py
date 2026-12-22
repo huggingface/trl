@@ -166,6 +166,14 @@ class TestMissingServerSettings(TrlTestCase):
             with pytest.raises(RuntimeError, match="--weight-transfer-config"):
                 client.init_communicator()
 
+    def test_init_communicator_with_quantized_engine(self):
+        client = self.make_client()
+        vllm_config = {"weight_transfer_config": {"backend": "nccl"}, "model_config": {"quantization": "fp8"}}
+        response = self.make_response(200, {"vllm_config": vllm_config})
+        with patch.object(client.session, "get", return_value=response):
+            with pytest.raises(RuntimeError, match="quantized engine"):
+                client.init_communicator()
+
     @require_vision
     def test_image_features_without_scale_out(self):
         from PIL import Image

@@ -792,6 +792,13 @@ class VLLMClient:
                 f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
                 """`--weight-transfer-config '{"backend": "nccl"}'`."""
             )
+        # A quantized engine can't load the unquantized weights the sync sends (#9172)
+        if server_info["model_config"]["quantization"] is not None:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} serves a quantized engine "
+                f"({server_info['model_config']['quantization']}), but the weight sync sends unquantized weights, "
+                "which a quantized engine can't load. Serve an unquantized checkpoint of the model."
+            )
         # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
         # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
         self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
