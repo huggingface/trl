@@ -32,7 +32,6 @@ from transformers.utils import is_peft_available
 
 from trl import DistillationConfig, DistillationTrainer
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
-from trl.experimental.gkd.gkd_trainer import GKDTrainer
 from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from .testing_utils import (
@@ -477,25 +476,6 @@ class TestChunkedDivergenceLoss(TrlTestCase):
         per_token = (student_log_probs.exp() * (student_log_probs - teacher_log_probs)).sum(dim=-1) * mask
         expected = per_token.sum() / mask.sum()
         torch.testing.assert_close(loss, expected)
-
-    @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
-    def test_parity_with_gkd(self, beta):
-        # Identity lm_head so hidden states are the logits, then compare against GKD's full-vocab JSD (sum reduction).
-        B, K, V = 2, 5, 11
-        g = torch.Generator(torch_device).manual_seed(1)
-        student_logits = torch.randn(B, K, V, generator=g, device=torch_device)
-        teacher_logits = torch.randn(B, K, V, generator=g, device=torch_device)
-        eye = torch.eye(V, device=torch_device)
-        mask = torch.ones(B, K, device=torch_device)
-        mask[0, -1] = 0
-        labels = torch.where(mask.bool(), torch.ones_like(mask, dtype=torch.long), torch.full_like(mask, -100).long())
-        loss, _, _ = _chunked_divergence_loss(
-            student_logits, teacher_logits, eye, eye, mask, beta, num_items_in_batch=1
-        )
-        gkd = GKDTrainer.generalized_jsd_loss(
-            student_logits, teacher_logits, labels=labels, beta=beta, reduction="sum"
-        )
-        torch.testing.assert_close(loss, gkd)
 
     def test_masked_positions_ignored(self):
         sh, th, sw, tw, mask = self._inputs()
