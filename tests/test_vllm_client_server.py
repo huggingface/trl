@@ -166,6 +166,14 @@ class TestMissingServerSettings(TrlTestCase):
             with pytest.raises(RuntimeError, match="--weight-transfer-config"):
                 client.init_communicator()
 
+    def test_init_communicator_with_quantized_engine(self):
+        client = self.make_client()
+        vllm_config = {"weight_transfer_config": {"backend": "nccl"}, "model_config": {"quantization": "fp8"}}
+        response = self.make_response(200, {"vllm_config": vllm_config})
+        with patch.object(client.session, "get", return_value=response):
+            with pytest.raises(RuntimeError, match="quantized engine"):
+                client.init_communicator()
+
     def test_load_lora_adapter_without_runtime_lora_updating(self):
         client = self.make_client()
         with patch.object(client.session, "post", return_value=self.make_response(404)):
@@ -448,6 +456,10 @@ class TestVLLMClientServer(TrlTestCase):
         # Test resetting the prefix cache
         self.client.reset_prefix_cache()
 
+    def test_reset_encoder_cache(self):
+        # Test resetting the encoder cache
+        self.client.reset_encoder_cache()
+
     @pytest.mark.xfail(reason="Importing `bitsandbytes` causes issues, see vllm-project/vllm#32793")
     def test_logprobs_match_with_non_default_sampling(self):
         prompts = ["Hello, AI!", "Tell me a joke"]
@@ -605,6 +617,21 @@ class TestVLLMClientServerPreservedWeights(TrlTestCase):
         model.model.norm.weight.data.zero_()
 
         self.client.update_model_params(model)
+
+        assert self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"] == before
+
+    def test_sync_weights_does_not_send_preserved_weights(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        prompt_ids = tokenizer(["Hello, AI!"])["input_ids"]
+        before = self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"]
+        self.client.close_communicator()  # the server holds one weight update group at a time
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, device_map=torch_device)
+        # A zero final norm zeroes every logit, so the greedy completion would change if the norm were sent
+        model.model.norm.weight.data.zero_()
+        vllm_generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="server", server_host="localhost")
+
+        vllm_generation.sync_weights()
+        vllm_generation.vllm_client.close_communicator()
 
         assert self.client.generate(prompt_ids, temperature=0.0, max_tokens=8)["completion_ids"] == before
 
@@ -766,6 +793,10 @@ class TestVLLMClientServerBaseURL(TrlTestCase):
     def test_reset_prefix_cache(self):
         # Test resetting the prefix cache
         self.client.reset_prefix_cache()
+
+    def test_reset_encoder_cache(self):
+        # Test resetting the encoder cache
+        self.client.reset_encoder_cache()
 
     @classmethod
     def teardown_class(cls):
@@ -931,6 +962,10 @@ class TestVLLMClientServerTP(TrlTestCase):
     def test_reset_prefix_cache(self):
         # Test resetting the prefix cache
         self.client.reset_prefix_cache()
+
+    def test_reset_encoder_cache(self):
+        # Test resetting the encoder cache
+        self.client.reset_encoder_cache()
 
     @classmethod
     def teardown_class(cls):

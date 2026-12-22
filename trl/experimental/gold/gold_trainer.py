@@ -35,12 +35,11 @@ from accelerate.utils import (
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback, is_wandb_available
 from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -1482,7 +1481,7 @@ class GOLDTrainer(SFTTrainer):
             else None
         )
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in teacher_model.config.get_text_config()._attn_implementation
@@ -1495,7 +1494,7 @@ class GOLDTrainer(SFTTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
                 f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
                 "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                 "`teacher_model_init_kwargs` instead."
@@ -2306,6 +2305,7 @@ class GOLDTrainer(SFTTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
             )
             if needs_padding_workaround:
                 # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists

@@ -25,6 +25,7 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
     TrainingArguments,
@@ -416,10 +417,19 @@ class TestSFTTrainer(TrlTestCase):
                     reason="LFM2-MoE requires transformers>=5.0.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -507,15 +517,15 @@ class TestSFTTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
             elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
@@ -659,7 +669,7 @@ class TestSFTTrainer(TrlTestCase):
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -836,7 +846,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -886,7 +896,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:  # We expect the peft params to be different
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -921,7 +931,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -968,13 +978,6 @@ class TestSFTTrainer(TrlTestCase):
         )
         assert any("layers.0.mlp." in n for n in changed), f"No dense layer weight has changed, only {changed}."
 
-    @require_peft
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.0.0")
-        or not is_peft_available()
-        or Version(peft.__version__) >= Version("0.19.0"),
-        reason="Only transformers v5 with peft<0.19 skips the routed experts (#7765)",
-    )
     @pytest.mark.parametrize(
         "model_id, target_modules, target_parameters, expect_error",
         [
@@ -1138,6 +1141,13 @@ class TestSFTTrainer(TrlTestCase):
             ),
         ],
     )
+    @require_peft
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0")
+        or not is_peft_available()
+        or Version(peft.__version__) >= Version("0.19.0"),
+        reason="Only transformers v5 with peft<0.19 skips the routed experts (#7765)",
+    )
     def test_moe_lora_raises_when_peft_skips_routed_experts(
         self, model_id, target_modules, target_parameters, expect_error
     ):
@@ -1161,15 +1171,6 @@ class TestSFTTrainer(TrlTestCase):
                 peft_config=peft_config,
             )
 
-    @require_peft
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.0.0")
-        or not is_peft_available()
-        or not Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0"),
-        reason="Only transformers v5 with peft 0.19 to 0.21 skips the dense and shared expert layers (#7767)",
-    )
-    # peft 0.21.0 to 0.21.3 emit a false-positive pattern-key warning for v4 MoE target names (#7587)
-    @pytest.mark.filterwarnings("ignore:The following (rank|alpha)_pattern keys did not match:RuntimeWarning")
     @pytest.mark.parametrize(
         "model_id, target_modules, expect_warning",
         [
@@ -1301,6 +1302,15 @@ class TestSFTTrainer(TrlTestCase):
             ),
         ],
     )
+    @require_peft
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0")
+        or not is_peft_available()
+        or not Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0"),
+        reason="Only transformers v5 with peft 0.19 to 0.21 skips the dense and shared expert layers (#7767)",
+    )
+    # peft 0.21.0 to 0.21.3 emit a false-positive pattern-key warning for v4 MoE target names (#7587)
+    @pytest.mark.filterwarnings("ignore:The following (rank|alpha)_pattern keys did not match:RuntimeWarning")
     def test_moe_lora_warns_when_peft_skips_dense_and_shared_layers(
         self, model_id, target_modules, expect_warning, caplog
     ):
@@ -1657,7 +1667,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1692,7 +1702,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1735,7 +1745,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1860,7 +1870,7 @@ class TestSFTTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_padding_free(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
@@ -2223,6 +2233,31 @@ class TestSFTTrainer(TrlTestCase):
         for example in trainer.train_dataset:
             assert example["input_ids"][-1] == eos_token_id
             assert example["labels"][-1] == eos_token_id  # EOS is trained on
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+        ],
+    )
+    def test_dataset_preparation_adds_single_bos(self, model_id):
+        """Raw text gets the BOS token from the tokenizer, and text rendered with the chat template, which already starts
+        with it, does not get a second one."""
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        raw_dataset = load_dataset("trl-internal-testing/zen", "standard_language_modeling", split="train")
+        conversations = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        rendered_dataset = conversations.map(
+            lambda example: {"text": tokenizer.apply_chat_template(example["messages"], tokenize=False)},
+            remove_columns="messages",
+        )
+
+        for dataset in (raw_dataset, rendered_dataset):
+            training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+            trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
+            for example in trainer.train_dataset:
+                assert example["input_ids"][0] == tokenizer.bos_token_id
+                assert example["input_ids"][1] != tokenizer.bos_token_id
 
     @pytest.mark.parametrize("config_name", ["standard_prompt_completion", "conversational_prompt_completion"])
     def test_dataset_preparation_builds_labels_for_completion_only(self, config_name):
@@ -2966,6 +3001,22 @@ class TestSFTTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
             pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="transformers < 5.24 cannot train the dequantized FP8 checkpoint "
+                        "(huggingface/transformers#50595, huggingface/transformers#50271)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -3151,27 +3202,28 @@ class TestSFTTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
-            # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
-            # reads, so the loss sends it no gradient. Assert it stays frozen.
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            # Qwen4-Exp, Qwen4, Mistral Large 4 and GLM-5.3-Flash: the sparse attention indexer only picks which tokens
+            # attention reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
                 model_id
                 in (
                     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                     "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                    "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3188,7 +3240,7 @@ class TestSFTTrainer(TrlTestCase):
                         Version("5.24.0") <= Version(transformers.__version__) < Version("5.26.0")
                         and not Version(transformers.__version__).is_devrelease,
                         raises=ValueError,
-                        reason="transformers 5.24 and 5.25 refuse Flash Attention for Gemma 4 (huggingface/transformers#51558)",
+                        reason="transformers 5.24 and 5.25 refuse FlashAttention for Gemma 4 (huggingface/transformers#51558)",
                         strict=True,
                     ),
                 ],
@@ -3202,6 +3254,8 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Idefics2 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
                     "transformers-5.0.0 (huggingface/transformers#43121)",
                     strict=True,
+                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
+                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
             pytest.param(
@@ -3213,6 +3267,8 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Idefics3 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
                     "transformers-5.0.0 (huggingface/transformers#42149)",
                     strict=True,
+                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
+                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
             pytest.param(
@@ -3259,7 +3315,7 @@ class TestSFTTrainer(TrlTestCase):
                     pytest.mark.xfail(
                         Version("5.24.0") <= Version(transformers.__version__) < Version("5.25.0")
                         and not Version(transformers.__version__).is_devrelease,
-                        reason="transformers 5.24 refuses Flash Attention kernels for the SigLIP2 vision tower (see #8504)",
+                        reason="transformers 5.24 refuses FlashAttention kernels for the SigLIP2 vision tower (see #8504)",
                         strict=True,
                     ),
                 ],
@@ -3357,7 +3413,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                     pytest.mark.xfail(
                         raises=ValueError,
-                        reason="Qwen4-Exp doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        reason="Qwen4-Exp doesn't support FlashAttention yet (huggingface/transformers#51369)",
                         strict=True,
                     ),
                 ],
@@ -3390,7 +3446,7 @@ class TestSFTTrainer(TrlTestCase):
                     ),
                     pytest.mark.xfail(
                         raises=ValueError,
-                        reason="Qwen4 doesn't support Flash Attention yet (huggingface/transformers#51369)",
+                        reason="Qwen4 doesn't support FlashAttention yet (huggingface/transformers#51369)",
                         strict=True,
                     ),
                 ],
@@ -3404,6 +3460,8 @@ class TestSFTTrainer(TrlTestCase):
                     reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
                     "transformers-5.18.0 (huggingface/transformers#45783)",
                     strict=True,
+                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
+                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
         ],
@@ -3412,10 +3470,10 @@ class TestSFTTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention(self, model_id):
-        # Flash Attention 3 runs on the vision tower too, and needs a head size that is a multiple of 8
+        # FlashAttention-3 runs on the vision tower too, and needs a head size that is a multiple of 8
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
@@ -3429,7 +3487,7 @@ class TestSFTTrainer(TrlTestCase):
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             model_init_kwargs={"attn_implementation": attn_implementation},
-            bf16=True,  # Flash Attention only supports bf16 and fp16
+            bf16=True,  # FlashAttention only supports bf16 and fp16
             report_to="none",
         )
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
@@ -3450,10 +3508,10 @@ class TestSFTTrainer(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
             # reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
@@ -3465,9 +3523,9 @@ class TestSFTTrainer(TrlTestCase):
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3495,7 +3553,7 @@ class TestSFTTrainer(TrlTestCase):
     @require_kernels
     @pytest.mark.skipif(
         not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
     )
     def test_train_vlm_flash_attention_image_mask_raises(self, model_id):
         if torch.version.hip:
@@ -3511,7 +3569,7 @@ class TestSFTTrainer(TrlTestCase):
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
             report_to="none",
         )
-        with pytest.raises(ValueError, match="Flash Attention"):
+        with pytest.raises(ValueError, match="FlashAttention"):
             SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
     @require_vision
@@ -3586,7 +3644,7 @@ class TestSFTTrainer(TrlTestCase):
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert not torch.equal(param, new_param), f"Param {n} is not updated"
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3664,9 +3722,9 @@ class TestSFTTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
-                assert torch.equal(param, new_param), f"Param {n} expected frozen, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_vision
     def test_train_vlm_prompt_completion_pad_to_multiple_of(self):
@@ -3688,6 +3746,115 @@ class TestSFTTrainer(TrlTestCase):
         assert batch["input_ids"].shape[1] % 128 == 0
         trainer.train()
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.parametrize(
+        "dataset_config", ["conversational_language_modeling", "conversational_prompt_completion"]
+    )
+    @require_vision
+    def test_vlm_with_chat_template_kwargs(self, dataset_config):
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_config, split="train")
+        dataset = dataset.add_column("chat_template_kwargs", [{"role_capital": True}] * len(dataset))
+
+        processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+        # A minimal Qwen2.5-VL template, where an additional argument `role_capital` capitalizes the roles
+        processor.chat_template = '{%- for message in messages -%}{{- "<|im_start|>" + (message.role.upper() if role_capital else message.role) + "\\n" -}}{%- for content in message.content -%}{%- if content.type == "image" -%}{{- "<|vision_start|><|image_pad|><|vision_end|>" -}}{%- else -%}{{- content.text -}}{%- endif -%}{%- endfor -%}{{- "<|im_end|>\\n" -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- "<|im_start|>" + ("ASSISTANT" if role_capital else "assistant") + "\\n" -}}{%- endif -%}'
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "<|im_start|>USER" in processor.decode(batch["input_ids"][0])
+
+    @pytest.mark.parametrize(
+        "dataset_config", ["conversational_language_modeling", "conversational_prompt_completion"]
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+    )
+    @require_vision
+    def test_vlm_with_tools(self, dataset_config):
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_config, split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        dataset = dataset.add_column("tools", [json.dumps([tool])] * len(dataset))
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "start_timer" in trainer.processing_class.decode(batch["input_ids"][0])
+
+    @pytest.mark.parametrize("column", ["tools", "chat_template_kwargs"])
+    @require_vision
+    def test_vlm_raises_when_a_batch_mixes_template_arguments(self, column):
+        # The examples of a conversational batch are rendered together, so they must share `tools` and
+        # `chat_template_kwargs`
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        tool = {
+            "type": "function",
+            "function": {"name": "start_timer", "parameters": {"type": "object", "properties": {}}},
+        }
+        values = {
+            "tools": [json.dumps([tool]), json.dumps([])],
+            "chat_template_kwargs": [{"enable_thinking": True}, {"enable_thinking": False}],
+        }[column]
+        dataset = dataset.add_column(column, [values[i % 2] for i in range(len(dataset))])
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with pytest.raises(ValueError, match="must have the same `tools` and `chat_template_kwargs`"):
+            next(iter(trainer.get_train_dataloader()))
+
+    @require_vision
+    def test_vlm_batch_mixes_empty_and_missing_tools(self):
+        # An empty tool list and a missing one both render without tools, so a batch can mix them
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        dataset = dataset.add_column("tools", [[json.dumps([]), None][i % 2] for i in range(len(dataset))])
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
+            max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "<tools>" not in trainer.processing_class.decode(batch["input_ids"][0])
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3725,7 +3892,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -3766,7 +3933,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -3809,9 +3976,9 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n.startswith("model.visual"):
-                torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @ignore_warnings(message="You are using packing, but the attention implementation is not.*", category=UserWarning)
     @require_vision
@@ -3842,9 +4009,9 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n.startswith("model.visual"):
-                torch.testing.assert_close(param, new_param, rtol=1e-12, atol=1e-12, msg=f"Param {n} is updated")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
-                assert not torch.equal(param, new_param), f"Param {n} is not updated"
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_vision
     def test_vision_dataset_with_text_model_raises(self):
@@ -3881,7 +4048,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if "base_model" in n:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "prompt_encoder" in n:  # We expect the peft params to be different
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             else:
@@ -4001,7 +4168,7 @@ class TestSFTTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if "base_model" in n:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "prompt_encoder" in n:  # We expect the peft params to be different
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             else:
