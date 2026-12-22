@@ -166,6 +166,61 @@ class TestMissingServerSettings(TrlTestCase):
             with pytest.raises(RuntimeError, match="--weight-transfer-config"):
                 client.init_communicator()
 
+    @pytest.mark.skipif(not is_vllm_available("0.26.0"), reason="requires vLLM's trainer factory")
+    def test_registered_weight_transfer_backend(self, request):
+        from vllm.distributed.weight_transfer.base import TrainerInitInfo, TrainerWeightTransferEngine
+        from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
+
+        class InitInfo(TrainerInitInfo):
+            backend = "trl_test"
+
+        class Trainer(TrainerWeightTransferEngine):
+            init_info_cls = InitInfo
+
+            @classmethod
+            def trainer_init(cls, init_info, *, client, source, **kwargs):
+                client.init_weight_transfer_engine({"rank": init_info.rank})
+                return cls(client=client, source=source, **kwargs)
+
+            def send_weights(self):
+                self.client.start_weight_update()
+                if is_vllm_available("0.33.0"):
+                    metadata, params = self.source.metadata, self.source.iter_full()
+                else:
+                    metadata, params = self.source.metadata(), iter(self.source)
+                for meta, (name, tensor) in zip(metadata, params, strict=True):
+                    assert (name, tensor.dtype, tuple(tensor.shape)) == (meta.name, meta.dtype, meta.shape)
+                    self.client.update_weights({"name": name, "value": tensor.item()})
+                self.client.finish_weight_update()
+
+        WeightTransferTrainerFactory.register_engine(InitInfo.backend, Trainer)
+        request.addfinalizer(lambda: WeightTransferTrainerFactory._registry.pop(InitInfo.backend))
+        client = self.make_client()
+        config = {
+            "weight_transfer_config": {"backend": InitInfo.backend},
+            "model_config": {"sleep_preserve_parameter_names": ["bias"]},
+        }
+        model = torch.nn.Linear(1, 1)
+        with (
+            patch.object(client.session, "get", return_value=self.make_response(200, {"vllm_config": config})),
+            patch.object(client.session, "post", return_value=self.make_response(200, {})) as post,
+        ):
+            client.init_communicator(device="cpu")
+            for value in (1, 2):
+                torch.nn.init.constant_(model.weight, value)
+                client.update_model_params(model)
+            client.close_communicator()
+
+        assert [(call.args[0].split("/")[-1], call.kwargs["json"]) for call in post.call_args_list] == [
+            ("init_weight_transfer_engine", {"init_info": {"rank": 0}}),
+            ("start_weight_update", {}),
+            ("update_weights", {"update_info": {"name": "weight", "value": 1}}),
+            ("finish_weight_update", {}),
+            ("start_weight_update", {}),
+            ("update_weights", {"update_info": {"name": "weight", "value": 2}}),
+            ("finish_weight_update", {}),
+        ]
+
     @require_vision
     def test_image_features_without_scale_out(self):
         from PIL import Image
