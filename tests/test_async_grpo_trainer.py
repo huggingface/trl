@@ -806,7 +806,9 @@ class TransformersVLLMServer:
                     if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
                         return
                     status, payload = server.post(urlsplit(self.path).path, json.loads(body or "{}"))
-                self.reply(status, payload)
+                # The client can also disconnect while the server generates (#8378)
+                with contextlib.suppress(BrokenPipeError):
+                    self.reply(status, payload)
 
             def reply(self, status, payload):
                 is_text = isinstance(payload, str)
@@ -6909,6 +6911,22 @@ def _tensors_handed_to_producer(info, stream):
     with patcher:
         client.send_weights(iter(stream))
     return sent
+
+
+@require_vllm  # WeightTransferClient's constructor requires vLLM
+def test_init_weight_transfer_with_quantized_engine():
+    class _Server:  # stands in for a vLLM server serving an FP8 checkpoint
+        server_url = "http://127.0.0.1:9"
+
+        def wait_for_server_ready(self):
+            return None
+
+        def get_server_info(self):
+            return {"model_config": {"quantization": "fp8"}}
+
+    client = WeightTransferClient(_Server(), {"names": [], "dtype_names": [], "shapes": []})
+    with pytest.raises(RuntimeError, match="quantized engine"):
+        client.init_weight_transfer()
 
 
 @require_vllm  # WeightTransferClient's constructor requires vLLM
