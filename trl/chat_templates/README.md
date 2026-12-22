@@ -480,6 +480,10 @@ Original SmolVLM chat template. Also matches SmolVLM2 (as shipped by `HuggingFac
 
 SmolVLM2 chat template (as shipped by `HuggingFaceTB/SmolVLM2-2.2B-Instruct` since [be92141](https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct/commit/be92141c8d) and `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` since [4cde9d2](https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/commit/4cde9d208e)). Same as `smolvlm.jinja`, except that string message content is rendered instead of dropped. Does not support tool calling.
 
+### `tinyllama.jinja`
+
+Original TinyLlama chat template (as shipped by `TinyLlama/TinyLlama-1.1B-Chat-v1.0` and `TinyLlama/TinyLlama-1.1B-Chat-v0.6`). Renders each message as `<|role|>\n{content}</s>\n`. Does not support tool calling.
+
 ## Training templates
 
 Patched templates that fix training-specific issues. Swapped in at init when tools are enabled (GRPO) or when `assistant_only_loss=True` (SFT).
@@ -952,3 +956,7 @@ Split the assistant message into its own branch so the `{% generation %}` / `{% 
 ### `smolvlm_v2_training.jinja`
 
 Patched SmolVLM2 template. Same diff as `smolvlm_training.jinja`, applied to `smolvlm_v2.jinja`.
+
+### `tinyllama_training.jinja`
+
+Patched TinyLlama template. Diff vs `tinyllama.jinja`: wraps the assistant content and its `</s>` with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
