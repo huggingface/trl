@@ -100,6 +100,45 @@ class TestDataCollatorForVisionUnpairedPreference(TrlTestCase):
             f"KL_input_ids shape {output['KL_input_ids'].shape}"
         )
 
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+        ],
+    )
+    def test_bos_token_preserved_without_duplication(self, model_id):
+        from PIL import Image
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionUnpairedPreference(processor, calculate_kl=True)
+        bos_id = processor.tokenizer.bos_token_id
+        image = Image.new("RGB", (16, 16))
+        examples = [
+            {
+                "images": [image],
+                "prompt": [{"role": "user", "content": "What is this?"}],
+                "completion": [{"role": "assistant", "content": "A red square."}],
+                "label": True,
+            },
+            {
+                "images": [image],
+                "prompt": [{"role": "user", "content": "Describe it."}],
+                "completion": [{"role": "assistant", "content": "An image."}],
+                "label": False,
+            },
+        ]
+        output = collator(examples)
+        for prefix in ("", "KL_"):
+            for row in range(output[f"{prefix}input_ids"].shape[0]):
+                ids = output[f"{prefix}input_ids"][row][output[f"{prefix}attention_mask"][row].bool()]
+                assert ids[0].item() == bos_id
+                assert ids[1].item() != bos_id
+            if f"{prefix}token_type_ids" in output:
+                assert output[f"{prefix}token_type_ids"].shape == output[f"{prefix}input_ids"].shape
+
     def test_output_keys(self):
         from PIL import Image
         from transformers import AutoProcessor

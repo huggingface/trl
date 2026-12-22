@@ -182,6 +182,39 @@ class TestDataCollatorForVisionPreference(TrlTestCase):
             f"input_ids shape {output['input_ids'].shape}"
         )
 
+    @require_vision
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+        ],
+    )
+    def test_bos_token_preserved_without_duplication(self, model_id):
+        from PIL import Image
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionPreference(processor)
+        bos_id = processor.tokenizer.bos_token_id
+        image = Image.new("RGB", (16, 16))
+        examples = [
+            {
+                "images": [image],
+                "prompt": [{"role": "user", "content": "What is this?"}],
+                "chosen": [{"role": "assistant", "content": "A red square."}],
+                "rejected": [{"role": "assistant", "content": "A blue circle."}],
+            }
+        ]
+        output = collator(examples)
+        for row in range(output["input_ids"].shape[0]):
+            ids = output["input_ids"][row][output["attention_mask"][row].bool()]
+            assert ids[0].item() == bos_id
+            assert ids[1].item() != bos_id
+        if "token_type_ids" in output:
+            assert output["token_type_ids"].shape == output["input_ids"].shape
+
 
 class TestDPOTrainer(TrlTestCase):
     @pytest.mark.parametrize(

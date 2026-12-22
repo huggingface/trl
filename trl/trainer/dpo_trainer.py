@@ -326,13 +326,15 @@ class DataCollatorForVisionPreference(DataCollatorMixin):
         chosens = [example["chosen"] for example in examples]
         rejecteds = [example["rejected"] for example in examples]
 
+        bos_token = self.processor.tokenizer.bos_token
+        add_special_tokens = not bos_token or not prompts[0].startswith(bos_token)
         processed_prompts = self.processor(
             images=images,
             text=prompts,
             padding=True,
             padding_side="left",
             return_tensors=self.return_tensors,
-            add_special_tokens=False,  # to avoid adding the BOS twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            add_special_tokens=add_special_tokens,
         )
         processed_chosens = self.processor(
             text=chosens,

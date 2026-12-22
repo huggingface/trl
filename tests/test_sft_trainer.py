@@ -36,7 +36,7 @@ from transformers.trainer_pt_utils import LabelSmoother
 from transformers.utils import is_peft_available
 
 from trl import SFTConfig, SFTTrainer
-from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+from trl.trainer.sft_trainer import DataCollatorForLanguageModeling, DataCollatorForVisionLanguageModeling
 
 from .testing_utils import (
     TrlTestCase,
@@ -309,6 +309,55 @@ class TestDataCollatorForLanguageModeling(TrlTestCase):
         assert len(result) == 2
         assert torch.equal(result[0], torch.tensor([0, 1, 0, 1]))
         assert torch.equal(result[1], torch.arange(3))
+
+
+class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
+    @require_vision
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+        ],
+    )
+    def test_bos_token_preserved_without_duplication(self, model_id):
+        from PIL import Image
+
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionLanguageModeling(processor)
+        bos_id = processor.tokenizer.bos_token_id
+        image = Image.new("RGB", (16, 16))
+
+        lm_output = collator(
+            [
+                {
+                    "images": [image],
+                    "messages": [
+                        {"role": "user", "content": "What is this?"},
+                        {"role": "assistant", "content": "A square."},
+                    ],
+                }
+            ]
+        )
+        lm_ids = lm_output["input_ids"][0][lm_output["attention_mask"][0].bool()]
+        assert lm_ids[0].item() == bos_id
+        assert lm_ids[1].item() != bos_id
+
+        pc_output = collator(
+            [
+                {
+                    "images": [image],
+                    "prompt": [{"role": "user", "content": "What is this?"}],
+                    "completion": [{"role": "assistant", "content": "A square."}],
+                }
+            ]
+        )
+        pc_ids = pc_output["input_ids"][0][pc_output["attention_mask"][0].bool()]
+        assert pc_ids[0].item() == bos_id
+        assert pc_ids[1].item() != bos_id
+        if "token_type_ids" in pc_output:
+            assert pc_output["token_type_ids"].shape == pc_output["input_ids"].shape
 
 
 class TestSFTTrainer(TrlTestCase):
