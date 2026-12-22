@@ -585,17 +585,7 @@ class TestGRPOTrainer(TrlTestCase):
                     reason="Beam was introduced in transformers-5.20.1",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Cohere2ForCausalLM",
-                id="cohere2",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
             pytest.param(
                 "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -616,17 +606,7 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",
@@ -674,17 +654,7 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
-            pytest.param(
-                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
-                id="minicpm5",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
@@ -6830,11 +6800,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
         ],
-    )
-    @pytest.mark.xfail(
-        Version(transformers.__version__) < Version("4.57.0"),
-        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
-        strict=True,
     )
     def test_train_vlm_multi_image(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
