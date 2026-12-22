@@ -3611,7 +3611,10 @@ class GRPOTrainer(_BaseTrainer):
             return (x * mask).sum(-1) / mask.sum(-1)
 
         def global_masked_mean(x):
-            if x.shape[1] == 1:  # when importance_sampling_level == "sequence": one value per sequence
+            # `x` is already one value per sequence (importance_sampling_level == "sequence") when it is narrower than
+            # the mask; a single-token completion is still per-token (`x.shape[1] == mask.shape[1] == 1`) and must be
+            # mask-normalized, not averaged over the batch.
+            if x.shape[1] != mask.shape[1]:
                 local_sum, local_count = x.sum(), torch.tensor(float(x.shape[0]), device=x.device)
             else:
                 local_sum, local_count = (x * mask).sum(), mask.sum().float()

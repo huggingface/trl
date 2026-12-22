@@ -494,6 +494,41 @@ class TestGRPORolloutDispatch(TrlTestCase):
         with pytest.raises(ValueError, match="`rollout_func` must return keys"):
             trainer._generate(["prompt"])
 
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_logged_entropy_is_mask_normalized_for_single_token_completions(self):
+        # With `max_completion_length=1` the completion is a single token, so the logged entropy tensor is (B, 1). The
+        # metric must still be the mask-normalized mean over the kept tokens: a masked-out (truncated) completion and an
+        # extra padding column must not change it. Regression test for the `global_masked_mean` shape heuristic
+        # misfiring on token-level single-token batches (#9182).
+        def rollout_func(prompts, trainer):
+            eos = trainer.processing_class.eos_token_id
+            # Two generations of one prompt: one ends on EOS (kept), one is truncated and masked out.
+            return {"prompt_ids": [[2, 3], [2, 3]], "completion_ids": [[eos], [3]], "logprobs": [[-1.0], [-1.0]]}
+
+        def logged_entropy(pad_to_multiple_of):
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=GRPOConfig(
+                    output_dir=self.tmp_dir,
+                    report_to="none",
+                    per_device_train_batch_size=2,
+                    num_generations=2,
+                    max_completion_length=1,
+                    mask_truncated_completions=True,
+                    pad_to_multiple_of=pad_to_multiple_of,
+                    max_steps=1,
+                    logging_steps=1,
+                    save_strategy="no",
+                ),
+                train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train"),
+                rollout_func=rollout_func,
+            )
+            trainer.train()
+            return next(row["entropy"] for row in trainer.state.log_history if "entropy" in row)
+
+        assert math.isclose(logged_entropy(None), logged_entropy(2), rel_tol=1e-4)
+
 
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.8.0"),
