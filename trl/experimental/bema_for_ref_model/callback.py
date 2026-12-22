@@ -95,7 +95,7 @@ class BEMACallback(_BEMACallback):
         ema_power (`float`, *optional*, defaults to `0.5`):
             Power for the EMA decay factor. Denoted  \\( \kappa \\) in the paper. To disable EMA, set this to `0.0`.
         bias_power (`float`, *optional*, defaults to `0.2`):
-            Power for the BEMA scaling factor. Denoted  \\( \eta \\) in the paper. A large value (e.g.
+            Power for the BEMA scaling factor. Denoted  \\( \eta \\) in the paper. A large value (e.g.,
             `8.0`) makes  \\( \alpha_t \\) decay to `0`, approximating disabled bias-correction; `0.0`
             instead pins  \\( \alpha_t \\) at `1` for every step (maximum, undecayed correction).
         lag (`int`, *optional*, defaults to `10`):
@@ -108,7 +108,7 @@ class BEMACallback(_BEMACallback):
         min_ema_multiplier (`float`, *optional*, defaults to `0.0`):
             Minimum value for the EMA decay factor.
         device (`str`, *optional*, defaults to `"cpu"`):
-            Device to use for the BEMA buffers, e.g. `"cpu"` or `"cuda"`. Note that in most cases, this device SHOULD
+            Device to use for the BEMA buffers, e.g., `"cpu"` or `"cuda"`. Note that in most cases, this device SHOULD
             BE DIFFERENT from the device used for training in order to avoid OOM.
         update_ref_model (`bool`, *optional*, defaults to `False`):
             Whether to update the reference model with BEMA weights. This creates a lagged, smoothed version of the

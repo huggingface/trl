@@ -23,7 +23,7 @@ When fine-tuning or post-training with TRL, you typically need to:
 
 RapidFire AI employs **adaptive chunk-based scheduling**:
 
-```
+```text
 GPU Timeline (Single GPU):
 Chunk 1: [Config A] → [Config B] → [Config C] → [Config D]
 Chunk 2: [Config A] → [Config B] → [Config C] → [Config D]
@@ -243,7 +243,7 @@ training_args = RFGRPOConfig(
 
 RapidFire AI divides training data into chunks and alternates between configurations:
 
-```
+```text
 GPU Timeline (Single GPU):
 Chunk 1: [Config A] → [Config B] → [Config C] → [Config D]
 Chunk 2: [Config A] → [Config B] → [Config C] → [Config D]

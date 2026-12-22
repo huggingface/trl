@@ -86,8 +86,8 @@ class SFTConfig(_BaseConfig):
             Whether to perform forward passes without padding by flattening all sequences in the batch into a single
             continuous sequence. This reduces memory usage by eliminating padding overhead. Currently, this is only
             supported with the FlashAttention 2 or 3, which can efficiently handle the flattened batch structure.
-            BFD-packed batches of models with recurrent or convolutional layers (e.g. Qwen3.5) are flattened regardless
-            of this parameter.
+            BFD-packed batches of models with recurrent or convolutional layers (e.g., Qwen3.5) are flattened
+            regardless of this parameter.
         pad_to_multiple_of (`int` or `str`, *optional*, defaults to `"auto"`):
             If set, the sequences will be padded to a multiple of this value. `"auto"` pads to a multiple of 128 on
             Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA GPUs of
@@ -245,7 +245,7 @@ class SFTConfig(_BaseConfig):
             "help": "Whether to perform forward passes without padding by flattening all sequences in the batch into "
             "a single continuous sequence. This reduces memory usage by eliminating padding overhead. Currently, this "
             "is only supported with the FlashAttention 2 or 3, which can efficiently handle the flattened batch "
-            "structure. BFD-packed batches of models with recurrent or convolutional layers (e.g. Qwen3.5) are "
+            "structure. BFD-packed batches of models with recurrent or convolutional layers (e.g., Qwen3.5) are "
             "flattened regardless of this parameter."
         },
     )
