@@ -1432,8 +1432,8 @@ def create_model_from_path(
         kwargs (`dict`):
             Initialization keyword arguments to pass to the model's `from_pretrained` method. When `'dtype'` is
             specified, it can be either a `torch.dtype` or one of the strings: `'bfloat16'`, `'float16'`, `'float32'`,
-            or `'auto'`. If not explicitly set, `dtype` defaults to `'float32'`. A checkpoint quantized in MXFP4 or FP8
-            is loaded dequantized, unless `'quantization_config'` is set.
+            or `'auto'`. If not explicitly set, `dtype` defaults to `'float32'`. A checkpoint quantized in MXFP4, FP8
+            or MXFP8 is loaded dequantized, unless `'quantization_config'` is set.
 
     Returns:
         [`~transformers.PreTrainedModel`]:
@@ -1443,9 +1443,9 @@ def create_model_from_path(
     config = AutoConfig.from_pretrained(
         model_id, revision=kwargs.get("revision"), trust_remote_code=kwargs.get("trust_remote_code", False)
     )
-    # A quantized checkpoint is a serving artifact: neither MXFP4 nor FP8 weights train in place, so the checkpoint is
-    # loaded dequantized, unless the caller chose how to load it with `quantization_config`
-    dequantizers = {"mxfp4": Mxfp4Config, "fp8": FineGrainedFP8Config}
+    # A quantized checkpoint is a serving artifact: MXFP4, FP8 and MXFP8 weights don't train in place, so the checkpoint
+    # is loaded dequantized, unless the caller chose how to load it with `quantization_config`
+    dequantizers = {"mxfp4": Mxfp4Config, "fp8": FineGrainedFP8Config, "mxfp8": FineGrainedFP8Config}
     quant_method = config.to_dict().get("quantization_config", {}).get("quant_method")
     if quant_method in dequantizers and "quantization_config" not in kwargs:
         if quant_method == "fp8" and Version(transformers.__version__) < Version("5.0.0"):

@@ -24,6 +24,7 @@ import torch.nn.functional as F
 import transformers
 from datasets import IterableDataset
 from packaging.version import Version
+from safetensors.torch import load_file, save_file
 from torch.utils.flop_counter import FlopCounterMode
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, Qwen2Config
 from transformers.testing_utils import torch_device
@@ -353,6 +354,28 @@ class TestCreateModelFromPath(TrlTestCase):
     def test_dequantizes_mxfp4_checkpoint(self):
         model = create_model_from_path("trl-internal-testing/tiny-GptOssForCausalLM")
         assert model.model.layers[0].mlp.experts.gate_up_proj.dtype == torch.float32
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.12.0"),
+        reason="MXFP8 checkpoints are supported since transformers-5.12.0",
+    )
+    def test_dequantizes_mxfp8_checkpoint(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model.save_pretrained(self.tmp_dir)
+        # MXFP8 stores FP8 values, and the exponent + 127 of a power-of-two scale for every 32 values of a row
+        state_dict = load_file(f"{self.tmp_dir}/model.safetensors")
+        name = "model.layers.0.mlp.down_proj.weight"
+        rows, columns = state_dict[name].shape
+        state_dict[name] = torch.ones(rows, columns, dtype=torch.float8_e4m3fn)
+        state_dict[f"{name}_scale_inv"] = torch.full((rows, columns // 32), 128, dtype=torch.uint8)
+        save_file(state_dict, f"{self.tmp_dir}/model.safetensors", metadata={"format": "pt"})
+        model.config.quantization_config = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+        model.config.save_pretrained(self.tmp_dir)
+
+        model = create_model_from_path(self.tmp_dir)
+        weight = model.model.layers[0].mlp.down_proj.weight
+        assert weight.dtype == torch.float32
+        assert (weight == 2.0).all()
 
 
 class TestModelAcceptsImages(TrlTestCase):
