@@ -156,6 +156,37 @@ class TestBEMACallback(TrlTestCase):
         assert os.path.isdir(bema_path), "BEMA directory was not created"
         AutoModelForCausalLM.from_pretrained(bema_path)
 
+    def test_resume_restores_bema_state(self):
+        """Test that a resumed run continues from the BEMA state saved in its checkpoint."""
+        training_args = TrainingArguments(output_dir=self.tmp_dir, max_steps=4, save_steps=2, report_to="none")
+        bema_callback = BEMACallback(update_freq=1, update_after=1)
+        trainer = Trainer(
+            model=self.model,
+            args=training_args,
+            train_dataset=self.dataset["train"],
+            processing_class=self.tokenizer,
+            callbacks=[bema_callback],
+        )
+        trainer.train()
+        uninterrupted = {name: param.clone() for name, param in bema_callback.running_model.named_parameters()}
+
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model.config.pad_token_id = self.tokenizer.pad_token_id
+        resumed_callback = BEMACallback(update_freq=1, update_after=1)
+        resumed_trainer = Trainer(
+            model=model,
+            args=TrainingArguments(output_dir=self.tmp_dir, max_steps=4, save_steps=2, report_to="none"),
+            train_dataset=self.dataset["train"],
+            processing_class=self.tokenizer,
+            callbacks=[resumed_callback],
+        )
+        resumed_trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-2"))
+        for name, param in uninterrupted.items():
+            torch.testing.assert_close(
+                resumed_callback.running_model.get_parameter(name), param, msg=f"BEMA parameter {name} differs."
+            )
+        assert os.path.isfile(os.path.join(self.tmp_dir, "checkpoint-2", "bema_state.safetensors"))
+
     def test_update_frequency_0(self):
         """Test that BEMA callback respects the update frequency."""
         training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")

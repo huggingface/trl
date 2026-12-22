@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import logging
+import os
 
 import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
+from safetensors import safe_open
+from safetensors.torch import save_file
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -30,7 +33,7 @@ from transformers import (
     TrainingArguments,
     is_wandb_available,
 )
-from transformers.trainer_utils import has_length
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, has_length
 from transformers.utils import is_rich_available
 
 from ..data_utils import maybe_apply_chat_template
@@ -588,6 +591,9 @@ class WeaveCallback(TrainerCallback):
         self._last_logged_step = state.global_step
 
 
+BEMA_STATE_NAME = "bema_state.safetensors"
+
+
 class BEMACallback(TrainerCallback):
     # docstyle-ignore
     r"""
@@ -724,6 +730,41 @@ class BEMACallback(TrainerCallback):
             self.theta0_params.append(theta0)
             self.ema_params.append(theta0.clone())  # initialize EMA with θ₀
 
+        # When resuming, restore the state saved with the checkpoint instead of starting from the resumed weights
+        if state.global_step > 0:
+            checkpoint_dir = os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}")
+            resume_from_checkpoint = getattr(args, "resume_from_checkpoint", None)
+            if isinstance(resume_from_checkpoint, str) and os.path.isdir(resume_from_checkpoint):
+                checkpoint_dir = resume_from_checkpoint
+            self._load_state(checkpoint_dir, state.global_step)
+
+    def _load_state(self, checkpoint_dir: str, global_step: int):
+        path = os.path.join(checkpoint_dir, BEMA_STATE_NAME)
+        if not os.path.isfile(path):
+            logger.warning(
+                f"Checkpoint {checkpoint_dir} does not contain {BEMA_STATE_NAME}; the BEMA state is reinitialized "
+                "from the checkpoint's model weights, so the resumed run can differ from an uninterrupted run."
+            )
+            return
+        with safe_open(path, framework="pt") as f:
+            saved_step = (f.metadata() or {}).get("global_step")
+            if saved_step is not None and saved_step != str(global_step):
+                logger.warning(
+                    f"{BEMA_STATE_NAME} in {checkpoint_dir} was saved at step {saved_step}, not at the resumed step "
+                    f"{global_step}; the BEMA state is reinitialized from the checkpoint's model weights."
+                )
+                return
+            tensors = {key: f.get_tensor(key) for key in f.keys()}
+        for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
+            theta0.copy_(tensors[f"theta0.{name}"].to(device=theta0.device, dtype=theta0.dtype))
+            ema.copy_(tensors[f"ema.{name}"].to(device=ema.device, dtype=ema.dtype))
+        running_state_dict = {
+            key[len("running.") :]: tensor.to(self.device)
+            for key, tensor in tensors.items()
+            if key.startswith("running.")
+        }
+        self.running_model.load_state_dict(running_state_dict)
+
     def _ema_beta(self, step: int) -> float:
         """Compute the EMA decay factor βₜ = (ρ + γ·t)⁻ᵏᵃᵖᵖᵃ."""
         beta = (self.lag + self.multiplier * step) ** (-self.ema_power)
@@ -768,6 +809,27 @@ class BEMACallback(TrainerCallback):
         elif (step - self.update_after) % self.update_freq == 0:
             self._update_bema_weights(step)
             logger.info(f"Updated BEMA weights at step {step}")
+
+    @torch.no_grad()
+    def on_save(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        if self.running_model is None or not state.is_world_process_zero:
+            return
+        checkpoint_dir = os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}")
+        if not os.path.isdir(checkpoint_dir):
+            logger.warning(f"Cannot save the BEMA state: checkpoint directory {checkpoint_dir} does not exist.")
+            return
+        tensors = {}
+        for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
+            tensors[f"theta0.{name}"] = theta0.detach().cpu().contiguous()
+            tensors[f"ema.{name}"] = ema.detach().cpu().contiguous()
+        for name, tensor in self.running_model.state_dict().items():
+            # Clone to keep tied weights (e.g. embeddings and lm_head) from sharing storage, which safetensors rejects.
+            tensors[f"running.{name}"] = tensor.detach().cpu().clone().contiguous()
+        save_file(
+            tensors,
+            os.path.join(checkpoint_dir, BEMA_STATE_NAME),
+            metadata={"global_step": str(state.global_step)},
+        )
 
     @torch.no_grad()
     def on_train_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
