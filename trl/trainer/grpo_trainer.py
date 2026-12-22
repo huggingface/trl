@@ -3687,10 +3687,8 @@ class GRPOTrainer(_BaseTrainer):
             metrics[key] = sum(valid) / len(valid) if valid else None
 
         # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
-        # `logs` start with the `metric_key_prefix` passed to `evaluate` ("eval", or "eval_<name>" for each dataset of a
-        # dict `eval_dataset`). We add the same prefix to the keys in `metrics`, so that the metrics of each eval dataset
-        # are logged under their own names. "<metric_key_prefix>_runtime" is always in `logs` and is the shortest key
-        # ending in "_runtime", since keys from `compute_metrics` add their own name after the prefix.
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
             prefix = min(
                 (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
