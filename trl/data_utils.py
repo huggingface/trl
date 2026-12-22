@@ -397,7 +397,12 @@ def _tokenize(
             input, tokenize=True, return_dict=True, **apply_chat_template_kwargs
         )
     else:  # non-conversational: plain text string
-        result = processing_class(text=input)
+        # Chat data should come as messages, but some templates lack what training needs (see the chat templates docs),
+        # so text is sometimes rendered with the chat template beforehand. It then already starts with the BOS token:
+        # don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+        bos_token = (processing_class.tokenizer if is_vlm else processing_class).bos_token
+        add_special_tokens = bos_token is None or not input.startswith(bos_token)
+        result = processing_class(text=input, add_special_tokens=add_special_tokens)
     # VLMs emit a batch dimension even for single examples; unwrap it
     if is_vlm:
         return {k: v[0] for k, v in result.items()}
