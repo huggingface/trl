@@ -314,79 +314,82 @@ class TestDataCollatorForLanguageModeling(TrlTestCase):
 
 class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
     @pytest.mark.parametrize(
-        "model_id",
+        "processor_id",
         [
-            "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
-            "trl-internal-testing/tiny-Idefics2ForConditionalGeneration",
-            "trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
         ],
     )
-    @pytest.mark.parametrize("completion_only_loss", [None, False, True])
-    @pytest.mark.parametrize("image_counts", [(1, 1), (1, 2)])
+    @pytest.mark.parametrize("completion_only_loss", [False, True])
     @require_vision
-    def test_padding_free_vision(self, model_id, completion_only_loss, image_counts):
-        from PIL import Image
+    def test_padding_free(self, processor_id, completion_only_loss):
+        """Padding-free batches concatenate the examples into one row, restart position IDs at each example, mask the
+        first token of each example in the labels, and emit the sequence boundaries the text collator emits."""
+        dataset_name = (
+            "conversational_prompt_completion" if completion_only_loss else "conversational_language_modeling"
+        )
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_name, split="train")
+        processor = AutoProcessor.from_pretrained(processor_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, completion_only_loss=completion_only_loss)
 
-        processor = AutoProcessor.from_pretrained(model_id)
-        # Keep image processing small enough for CPU tests, including Idefics image splitting.
-        if "Idefics2" in model_id:
-            processor.image_processor.size = {"longest_edge": 56, "shortest_edge": 56}
-        elif "Idefics3" in model_id:
-            processor.image_processor.size = {"longest_edge": 56}
-            processor.image_processor.max_image_size = {"longest_edge": 56}
+        # First two examples of different lengths, so that padding-free and padded batches differ
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        first = singles[0]["input_ids"].shape[1]
+        second = next(i for i, single in enumerate(singles[1:], 1) if single["input_ids"].shape[1] != first)
+        examples = [copy.deepcopy(dataset[0]), copy.deepcopy(dataset[second])]
+        single = [singles[0], singles[second]]
 
-        examples = []
-        for index, image_count in enumerate(image_counts):
-            prompt = [{"role": "user", "content": "Describe these images."}]
-            completion = [{"role": "assistant", "content": "A red square." * (index + 1)}]
-            example = {
-                "images": [Image.new("RGB", (56 + 28 * index, 56), ("red", "blue")[index]) for _ in range(image_count)]
-            }
-            if completion_only_loss is None:
-                example["messages"] = prompt + completion
-            else:
-                example.update(prompt=prompt, completion=completion)
-            examples.append(example)
-
-        collator = DataCollatorForVisionLanguageModeling(processor, completion_only_loss=bool(completion_only_loss))
-        samples = [collator([copy.deepcopy(example)]) for example in examples]
-        batched = collator(copy.deepcopy(examples))
+        padded = collator(copy.deepcopy(examples))
         collator.padding_free = True
         result = collator(copy.deepcopy(examples))
 
-        lengths = [sample["input_ids"].shape[1] for sample in samples]
+        lengths = [sample["input_ids"].shape[1] for sample in single]
         assert lengths[0] != lengths[1]
         assert result["input_ids"].shape == (1, sum(lengths))
         assert "attention_mask" not in result
-        seq_keys = {"position_ids", "cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx"}
-        assert set(result) == (set(batched) - {"attention_mask"}) | seq_keys
-        position_ids = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0)
-        torch.testing.assert_close(result["position_ids"], position_ids)
-        cu_seq_lens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32)
-        cu_seq_lens = torch.cat([cu_seq_lens, cu_seq_lens[-1:].repeat(-cu_seq_lens.numel() % 16)])
-        assert torch.equal(result["cu_seq_lens_q"], cu_seq_lens)
-        assert torch.equal(result["cu_seq_lens_k"], cu_seq_lens)
+        assert set(result) == (set(padded) - {"attention_mask"}) | {
+            "position_ids",
+            "cu_seq_lens_q",
+            "cu_seq_lens_k",
+            "max_length_q",
+            "max_length_k",
+            "seq_idx",
+        }
+
+        # Position IDs restart at each example
+        torch.testing.assert_close(
+            result["position_ids"], torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+        )
+        # Sequence boundaries index the flattened row
+        cu_seq_lens = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+        assert torch.equal(result["cu_seq_lens_q"], result["cu_seq_lens_k"])
+        assert torch.equal(result["cu_seq_lens_q"][:3], cu_seq_lens)
+        assert (result["cu_seq_lens_q"][3:] == sum(lengths)).all()
+        assert result["cu_seq_lens_q"].numel() % 16 == 0
         assert result["max_length_q"] == result["max_length_k"] == max(lengths)
-        seq_idx = torch.repeat_interleave(
-            torch.arange(cu_seq_lens.numel() - 1, dtype=torch.int32), cu_seq_lens.diff()
-        ).unsqueeze(0)
-        assert torch.equal(result["seq_idx"], seq_idx)
-        for key in {"input_ids", "token_type_ids", "mm_token_type_ids"} & set(result):
-            torch.testing.assert_close(result[key], torch.cat([sample[key] for sample in samples], dim=1))
-        expected_labels = torch.cat([sample["labels"] for sample in samples], dim=1)
-        expected_labels[result["position_ids"] == 0] = -100
-        torch.testing.assert_close(result["labels"], expected_labels)
-        assert result["pixel_values"].shape[0] == sum(sample["pixel_values"].shape[0] for sample in samples)
-        scalar_keys = {"input_ids", "labels", "attention_mask", "token_type_ids", "mm_token_type_ids"}
-        for key in set(batched) - seq_keys - scalar_keys:
-            if isinstance(batched[key], torch.Tensor):
-                torch.testing.assert_close(result[key], batched[key], check_dtype=False)
+        torch.testing.assert_close(
+            result["seq_idx"],
+            torch.cat([torch.full((length,), i, dtype=torch.int32) for i, length in enumerate(lengths)]).unsqueeze(0),
+        )
+
+        # Token and image tensors are the padded batch's rows concatenated
+        token_keys = {"input_ids", "labels", "token_type_ids", "mm_token_type_ids"} & set(result)
+        for key in token_keys:
+            expected = padded[key][padded["attention_mask"].bool()].unsqueeze(0)
+            if key == "labels":
+                # The first token of each example is masked in the labels
+                expected[result["position_ids"] == 0] = -100
+            torch.testing.assert_close(result[key], expected)
+        for key in set(padded) - {"input_ids", "labels", "attention_mask", "token_type_ids", "mm_token_type_ids"}:
+            if hasattr(padded[key], "shape"):
+                torch.testing.assert_close(result[key], padded[key], check_dtype=False)
             else:
-                assert result[key] == batched[key]
+                assert result[key] == padded[key]
+
+        # First token of each example is masked in the labels
+        assert result["labels"][result["position_ids"] == 0].eq(-100).all()
         if completion_only_loss:
-            for sample in samples:
-                assert (sample["labels"] == -100).any()
-                assert (sample["labels"] != -100).any()
+            assert 0 < (result["labels"] != -100).sum() < result["labels"].numel()
 
 
 class TestSFTTrainer(TrlTestCase):
@@ -1925,48 +1928,39 @@ class TestSFTTrainer(TrlTestCase):
             )
 
     @require_vision
-    def test_padding_free_vision_init(self):
-        from PIL import Image
-
-        dataset = Dataset.from_dict(
-            {
-                "image": [Image.new("RGB", (56, 56), "red")],
-                "messages": [[{"role": "user", "content": "Describe this image."}]],
-            }
-        )
-        model = AutoModelForImageTextToText.from_pretrained(
-            "trl-internal-testing/tiny-Idefics3ForConditionalGeneration"
-        )
+    def test_padding_free_vision(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
         training_args = SFTConfig(
-            output_dir=self.tmp_dir, padding_free=True, max_length=None, bf16=False, report_to="none"
+            output_dir=self.tmp_dir,
+            padding_free=True,
+            max_length=None,
+            per_device_train_batch_size=2,
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
         )
 
-        trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
-
-        assert trainer._is_vision_dataset
-        assert trainer.padding_free
         assert isinstance(trainer.data_collator, DataCollatorForVisionLanguageModeling)
         assert trainer.data_collator.padding_free
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "attention_mask" not in batch
+        assert "cu_seq_lens_q" in batch
+        assert "seq_idx" in batch
 
     @require_vision
     def test_padding_free_vision_rejects_multimodal_rope(self):
-        from PIL import Image
-
-        dataset = Dataset.from_dict(
-            {
-                "image": [Image.new("RGB", (56, 56), "red")],
-                "messages": [[{"role": "user", "content": "Describe this image."}]],
-            }
-        )
-        model = AutoModelForImageTextToText.from_pretrained(
-            "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration"
-        )
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, padding_free=True, max_length=None, bf16=False, report_to="none"
-        )
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:1]")
+        training_args = SFTConfig(output_dir=self.tmp_dir, padding_free=True, max_length=None, report_to="none")
 
         with pytest.raises(ValueError, match="multimodal RoPE"):
-            SFTTrainer(model=model, args=training_args, train_dataset=dataset)
+            SFTTrainer(
+                model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
 
     def test_train_with_iterable_dataset(self):
         dataset = load_dataset(

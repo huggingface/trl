@@ -412,18 +412,18 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
 
         # For padding-free, we should NOT create attention_mask as it causes FlashAttention to ignore position_ids and
         # compute wrong cu_seq_lens from the all-1s mask
-        output["position_ids"] = DataCollatorForLanguageModeling.get_position_ids_from_packed_seq_lengths(
-            [seq_lengths]
-        )[0].unsqueeze(0)
-        # The first token of each example would otherwise be predicted from the last token of the previous one.
+        output["position_ids"] = torch.cat([torch.arange(length) for length in seq_lengths]).unsqueeze(0)
         output["labels"][output["position_ids"] == 0] = -100
-        # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened rows
+        # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened rows.
+        # Computed here, on CPU, since the model would otherwise derive them from `position_ids` with
+        # device-to-host syncs in every layer.
         seq_starts = (output["position_ids"].flatten() == 0).nonzero().flatten()
         cu_seq_lens = torch.cat([seq_starts, torch.tensor([output["position_ids"].numel()])]).to(torch.int32)
         # Rounded up to a multiple of 16 with empty sequences, so that a compiled model only sees a few shapes
         cu_seq_lens = torch.cat([cu_seq_lens, cu_seq_lens[-1:].repeat(-cu_seq_lens.numel() % 16)])
         output["cu_seq_lens_q"] = output["cu_seq_lens_k"] = cu_seq_lens
         output["max_length_q"] = output["max_length_k"] = int(cu_seq_lens.diff().max())
+        # Sequence index of each token, for the short convolutions of linear-attention layers
         output["seq_idx"] = torch.repeat_interleave(
             torch.arange(cu_seq_lens.numel() - 1, dtype=torch.int32), cu_seq_lens.diff()
         ).view_as(output["position_ids"])
