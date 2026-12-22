@@ -155,7 +155,7 @@ class AsyncDistillationConfig(_BaseConfig):
         max_staleness (`int`, *optional*, defaults to `4`):
             Maximum number of weight update steps a rollout sample can lag behind the current model version before
             being dropped. Generation is held to it: a rollout starts only while the tokens queued and in flight fit in
-            what the trainer consumes in `max(max_staleness, 1)` steps.
+            what the trainer consumes in `max(max_staleness - 1, 1)` steps.
         weight_sync_steps (`int`, *optional*, defaults to `1`):
             Number of training steps between weight synchronizations to the student's vLLM server.
         rollout_worker_timeout (`float`, *optional*, defaults to `300.0`):
@@ -363,7 +363,7 @@ class AsyncDistillationConfig(_BaseConfig):
         metadata={
             "help": "Maximum number of weight update steps a rollout sample can lag behind the current model "
             "version before being dropped. Generation is held to it: a rollout starts only while the tokens queued "
-            "and in flight fit in what the trainer consumes in `max(max_staleness, 1)` steps."
+            "and in flight fit in what the trainer consumes in `max(max_staleness - 1, 1)` steps."
         },
     )
     weight_sync_steps: int = field(

@@ -625,7 +625,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `sample/time_in_queue_s`     how long THIS sample sat in it — its own idle time, and the seconds
             #                                half of its off-policyness
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
-            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
+            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness - 1` steps with no
             # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
             self.metrics["rollout/queue_size"].append(float(self.queue.qsize()))
             if sample.enqueued_at is not None:
@@ -1624,7 +1624,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 self.args.token_budget = self.vllm_client.get_max_model_len()
                 logger.info(f"token_budget unset; defaulting to vLLM max_model_len={self.args.token_budget}")
             self._rollout_dataset.lookahead_tokens = (
-                max(self.args.max_staleness, 1)
+                max(self.args.max_staleness - 1, 1)
                 * self.args.gradient_accumulation_steps
                 * num_processes
                 * self.args.token_budget
@@ -1982,7 +1982,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
             self._rollout_dataset.wait_s = 0.0
             if self._rollout_dataset.step_tokens:
                 self._rollout_dataset.lookahead_tokens = (
-                    max(self.args.max_staleness, 1) * self._rollout_dataset.step_tokens
+                    max(self.args.max_staleness - 1, 1) * self._rollout_dataset.step_tokens
                 )
                 self._rollout_dataset.token_allowance.value = (
                     self._rollout_dataset.consumed_tokens + self._rollout_dataset.lookahead_tokens

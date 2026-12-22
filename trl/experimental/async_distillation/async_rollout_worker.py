@@ -394,7 +394,9 @@ class _AsyncRolloutLoop:
                         t_gated = None
                 if t_gated is None and self._tokens_per_rollout and free_slots and not stop_event.is_set():
                     t_gated = time.monotonic()
-                    logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                    logger.info(
+                        "generation is max(max_staleness - 1, 1) steps ahead, waiting for the trainer to consume..."
+                    )
 
                 if not rollout_tasks:
                     if stop_event.is_set():
