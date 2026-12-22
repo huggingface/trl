@@ -31,7 +31,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
 
-import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import torch
@@ -100,11 +99,9 @@ from .utils import (
     repeat_iterable_dataset,
     shuffle_sequence_dict,
     shutdown_event_loop_in_daemon,
-    split_pixel_values_by_grid,
     split_tensor_dict,
     start_event_loop_in_daemon,
     strip_images_from_messages,
-    unsplit_pixel_values_by_grid,
     use_adapter,
 )
 
@@ -437,20 +434,6 @@ class GRPOTrainer(_BaseTrainer):
         # configs.
         model.config.get_text_config().pad_token_id = self._tokenizer.pad_token_id
         model.generation_config.pad_token_id = self._tokenizer.pad_token_id
-
-        # Resolve vision placeholder token IDs once. Used by the forward pass to rebuild mm_token_type_ids
-        # when tool responses inject images into the completion (see _generate forward_kwargs block).
-        self._image_pad_token_id = None
-        self._video_pad_token_id = None
-        if self._is_vlm:
-            for candidate in ("<|image_pad|>", "<|image|>"):
-                tid = self._tokenizer.convert_tokens_to_ids(candidate)
-                if tid != self._tokenizer.unk_token_id:
-                    self._image_pad_token_id = tid
-                    break
-            tid = self._tokenizer.convert_tokens_to_ids("<|video_pad|>")
-            if tid != self._tokenizer.unk_token_id:
-                self._video_pad_token_id = tid
 
         # PEFT
         if peft_config is not None:
@@ -1620,6 +1603,45 @@ class GRPOTrainer(_BaseTrainer):
         entropy_mask = masked_entropies >= entropy_threshold
         return entropy_mask & mask.bool()  # ensure padding tokens are always masked out
 
+    def _get_image_inputs(self, images, input_ids):
+        """
+        Process the images of a batch into the image inputs of the model.
+
+        Args:
+            images (`list[list[PIL.Image.Image] | None]`):
+                Images of each row of `input_ids`, in the order of their image tokens in the row. A row without images
+                holds `None` or `[]`.
+            input_ids (`torch.Tensor`):
+                Token IDs of shape `(batch_size, sequence_length)`, holding the image tokens of every image.
+
+        Returns:
+            `dict[str, torch.Tensor]`: Image inputs of the model (e.g., `pixel_values` and `image_grid_thw`), with its
+            per-token fields (e.g., `token_type_ids`) aligned with `input_ids`. Empty when no row holds an image.
+        """
+        images = [image_list for image_list in images if image_list]
+        if not images:
+            return {}  # the vision tower rejects empty image inputs
+        # The processor lays out the image inputs of its model. Its text holds one placeholder per image, since
+        # `input_ids` already holds the image tokens
+        texts = [
+            self.processing_class.apply_chat_template(
+                [{"role": "user", "content": [{"type": "image"}] * len(image_list)}],
+                tokenize=False,
+                **self.chat_template_kwargs,
+            )
+            for image_list in images
+        ]
+        image_inputs = self.processing_class(text=texts, images=images, padding=True, return_tensors="pt")
+        image_inputs = super()._prepare_inputs(image_inputs)
+        placeholder_ids = image_inputs.pop("input_ids")
+        image_inputs.pop("attention_mask")
+        # Per-token fields (e.g., Gemma 3's token_type_ids) mark the image tokens: mark the same tokens in `input_ids`
+        for key in ("token_type_ids", "mm_token_type_ids"):
+            if key in image_inputs:
+                image_token_ids = placeholder_ids[image_inputs[key] == 1]
+                image_inputs[key] = torch.isin(input_ids, image_token_ids).long()
+        return dict(image_inputs)
+
     @profiling_decorator
     def _get_per_token_logps_and_entropies(
         self,
@@ -1630,17 +1652,7 @@ class GRPOTrainer(_BaseTrainer):
         batch_size=None,
         compute_entropy=False,
         compute_aux_loss=False,
-        pixel_values=None,
-        image_grid_thw=None,
-        num_images=None,
-        pixel_attention_mask=None,
-        spatial_shapes=None,
-        num_tiles=None,
-        target_sizes=None,
-        image_sizes=None,
-        token_type_ids=None,
-        mm_token_type_ids=None,
-        image_position_ids=None,
+        images=None,
         sampling_mask=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Compute log-probs, (optionally) entropies, and (optionally) the MoE load-balancing aux loss."""
@@ -1655,51 +1667,8 @@ class GRPOTrainer(_BaseTrainer):
 
             # Build model inputs
             model_inputs = {"input_ids": input_ids_batch, "attention_mask": attention_mask_batch}
-            if num_images is not None:
-                cum_imgs = torch.tensor([0] + num_images).cumsum(0)
-                img_start, img_end = cum_imgs[start], cum_imgs[end]
-            if image_grid_thw is not None and pixel_values is not None:
-                rows_per_image = image_grid_thw.prod(dim=-1)
-                rows_per_sample = torch.split(rows_per_image, num_images)
-                rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
-                cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
-                row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
-                model_inputs["pixel_values"] = pixel_values[row_start:row_end]
-                model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
-            elif image_position_ids is not None and pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-                model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
-            elif spatial_shapes is not None and pixel_values is not None:
-                # LFM2-VL tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
-                model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
-            elif target_sizes is not None and pixel_values is not None:
-                # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
-                model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
-                model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
-            elif num_tiles is not None and pixel_values is not None:
-                # InternVL and Inkling tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-            elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-            elif pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[start:end]
-            if pixel_attention_mask is not None and spatial_shapes is None:
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
-            if image_sizes is not None:
-                model_inputs["image_sizes"] = image_sizes[img_start:img_end]
-            if token_type_ids is not None:
-                model_inputs["token_type_ids"] = token_type_ids[start:end]
-            if mm_token_type_ids is not None:
-                model_inputs["mm_token_type_ids"] = mm_token_type_ids[start:end]
+            if images is not None:
+                model_inputs.update(self._get_image_inputs(images[start:end], input_ids_batch))
 
             # MoE models: request router logits so the model returns the load-balancing loss
             if compute_aux_loss:
@@ -1761,7 +1730,6 @@ class GRPOTrainer(_BaseTrainer):
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 # self._buffered_inputs=None can occur when resuming from a checkpoint
                 generation_batch = self._generate_and_score_completions(generation_batch)
-                generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
                 # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
                 # holds similar lengths, so the trim below drops most of its padding. Rows only move between batches
@@ -1780,8 +1748,7 @@ class GRPOTrainer(_BaseTrainer):
                 )
                 keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
                 generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
-                generation_batches = split_tensor_dict(generation_batch, self.args.steps_per_generation)
-                self._buffered_inputs = [unsplit_pixel_values_by_grid(batch) for batch in generation_batches]
+                self._buffered_inputs = split_tensor_dict(generation_batch, self.args.steps_per_generation)
                 # The generation batch is padded to its longest completion: drop each batch's trailing completion
                 # columns that are padding in all its rows, so that a batch is sized by its own longest completion
                 for batch in self._buffered_inputs:
@@ -1802,9 +1769,6 @@ class GRPOTrainer(_BaseTrainer):
                         ):
                             if key in batch:
                                 batch[key] = batch[key][:, :length]
-                        for key in ("token_type_ids", "mm_token_type_ids"):  # span the prompt and the completion
-                            if key in batch:
-                                batch[key] = batch[key][:, :-excess]
             inputs = self._buffered_inputs[self._step % self.args.steps_per_generation]
         else:
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
@@ -1948,7 +1912,7 @@ class GRPOTrainer(_BaseTrainer):
         return rewards_per_func
 
     def _tokenize_prompts(self, prompts: list):
-        """Tokenize prompts and extract images/multimodal fields for generation."""
+        """Tokenize prompts and extract their images for generation."""
         if is_conversational({"prompt": prompts[0]}):
             # Normalize string content to content blocks for VLM processors that don't handle plain strings.
             if self._is_vlm:
@@ -1971,7 +1935,6 @@ class GRPOTrainer(_BaseTrainer):
             if self.environment_factories is not None:
                 # Tools differ per example across environments, so render each prompt with its own tool schema.
                 prompt_ids = []
-                multimodal_fields = {}
                 for prompt, name in zip(prompts, self._batch_environments, strict=True):
                     tokenized = self.processing_class.apply_chat_template(
                         conversation=[prompt],
@@ -1983,18 +1946,7 @@ class GRPOTrainer(_BaseTrainer):
                         **self.chat_template_kwargs,
                     )
                     prompt_ids.append(tokenized["input_ids"][0])
-                    # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
-                    for k, v in tokenized.items():
-                        if k not in ("input_ids", "attention_mask"):
-                            multimodal_fields.setdefault(k, []).append(v)
-                # Merge the per-prompt fields so the result matches the single batched `apply_chat_template` call used
-                # when there are no environments: image fields (pixel_values, image_grid_thw, ...) are flattened over
-                # patches/images and concatenated; per-token fields (e.g., token_type_ids) stay batched per prompt.
-                multimodal_fields = {
-                    k: torch.cat(v) if isinstance(v[0], torch.Tensor) else [row for prompt_v in v for row in prompt_v]
-                    for k, v in multimodal_fields.items()
-                }
-                return prompt_ids, images, multimodal_fields
+                return prompt_ids, images
 
             # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
             needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
@@ -2020,8 +1972,6 @@ class GRPOTrainer(_BaseTrainer):
                 ]
             else:
                 prompt_ids = tokenized["input_ids"]
-            # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
-            multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
             # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
             # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
@@ -2034,10 +1984,9 @@ class GRPOTrainer(_BaseTrainer):
                 text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
             )["input_ids"]
             images = None
-            multimodal_fields = {}
-        return prompt_ids, images, multimodal_fields
+        return prompt_ids, images
 
-    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, num_generations, has_tool_images=False):
+    def _generate_single_turn(self, prompt_ids, images, num_generations):
         device = self.accelerator.device
 
         # Generate completions using either vLLM or regular generation
@@ -2104,37 +2053,9 @@ class GRPOTrainer(_BaseTrainer):
                 pad_to_multiple_of=self.pad_to_multiple_of,
             )
             generate_inputs = {"input_ids": padded_ids, "attention_mask": attention_mask}
-            # For VLMs, include multimodal fields as tensors (pixel_values, image_grid_thw, etc.)
-            for k, v in multimodal_fields.items():
-                if isinstance(v, torch.Tensor):
-                    generate_inputs[k] = v
-                elif isinstance(v, list) and v and isinstance(v[0], list):
-                    # Per-token field (e.g., token_type_ids): left-pad like input_ids
-                    generate_inputs[k] = pad(
-                        [torch.tensor(np.array(x)) for x in v],
-                        padding_value=0,
-                        padding_side="left",
-                        pad_to_multiple_of=self.pad_to_multiple_of,
-                    )
-                else:
-                    generate_inputs[k] = torch.tensor(np.array(v))
-
-            # For VLM tool images: build token type IDs from the padded input IDs.
-            if self._is_vlm and self.tools and has_tool_images:
-                mm_ids = torch.zeros_like(padded_ids)
-                if self._image_pad_token_id is not None:
-                    mm_ids[padded_ids == self._image_pad_token_id] = 1
-                if self._video_pad_token_id is not None:
-                    mm_ids[padded_ids == self._video_pad_token_id] = 2
-
-                # Use the same key the model expects: token_type_ids for models like Gemma,
-                # mm_token_type_ids for models like Qwen.
-                if "image_grid_thw" in generate_inputs:
-                    generate_inputs["mm_token_type_ids"] = mm_ids
-                else:
-                    generate_inputs["token_type_ids"] = mm_ids
-
             generate_inputs = super()._prepare_inputs(generate_inputs)
+            if images is not None:
+                generate_inputs.update(self._get_image_inputs(images, generate_inputs["input_ids"]))
 
             with (
                 profiling_context(self, "transformers.generate"),
@@ -2229,9 +2150,7 @@ class GRPOTrainer(_BaseTrainer):
             suffix_ids = suffix_ids[1:]
         return suffix_ids
 
-    def _tool_call_loop(
-        self, prompts, prompt_ids, completion_ids, completions, logprobs, sampling_mask, images, multimodal_fields
-    ):
+    def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, logprobs, sampling_mask, images):
         # Tool execution loop: execute tools, then regenerate completions with tool results appended to the prompt
         tool_calls = [completion[0].get("tool_calls") for completion in completions]
         idxs_with_tool = [idx for idx, tool_call in enumerate(tool_calls) if tool_call]
@@ -2371,8 +2290,8 @@ class GRPOTrainer(_BaseTrainer):
             elif not idxs_with_tool:
                 break  # all overlong, exit tool loop
 
-            # Filter images and multimodal fields to match the current subset (index into full batch).
-            # Merge tool response images so the model can see visual feedback during generation.
+            # Select the images of the current subset (index into full batch). Merge tool response images so the model
+            # can see visual feedback during generation.
             merged_images = images
             if any(imgs for imgs in tool_images):
                 if merged_images is None:
@@ -2382,65 +2301,12 @@ class GRPOTrainer(_BaseTrainer):
                         (existing or []) + new for existing, new in zip(merged_images, tool_images, strict=True)
                     ]
             loop_images = [merged_images[i] for i in idxs_with_tool] if merged_images else None
-            if self._is_vlm and self.tools and any(imgs for imgs in tool_images):
-                flat_loop_images = [img for img_list in loop_images if img_list for img in img_list]
-                if flat_loop_images:
-                    image_inputs = self.processing_class.image_processor(images=flat_loop_images, return_tensors="pt")
-                    image_inputs = super()._prepare_inputs(image_inputs)
-                    loop_multimodal_fields = dict(image_inputs)
-                else:
-                    loop_multimodal_fields = {}
-            elif multimodal_fields and idxs_with_tool:
-                if "num_images" not in multimodal_fields and images is not None:
-                    multimodal_fields = {
-                        **multimodal_fields,
-                        "num_images": [len(img_list) if img_list else 0 for img_list in images],
-                    }
-                # LFM2-VL needs its tile counts to split pixel_values per sample (#8935)
-                if images is not None and "spatial_shapes" in multimodal_fields:
-                    num_images = multimodal_fields["num_images"]
-                    image_info = self.processing_class.image_processor(
-                        images=images, return_tensors="pt", return_row_col_info=True
-                    )
-                    tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
-                    if self.processing_class.image_processor.use_thumbnail:
-                        tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
-                    num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
-                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
-                split_fields = split_pixel_values_by_grid(multimodal_fields)
-                loop_multimodal_fields = {}
-                for k, v in split_fields.items():
-                    selected = [v[i] for i in idxs_with_tool]
-                    # Per-token type-id fields may arrive as tensors (e.g., via the padding workaround);
-                    # convert them to lists so they follow the same left-padding path as list-valued
-                    # per-token fields below, keeping them aligned with the left-padded input_ids.
-                    if k in ("token_type_ids", "mm_token_type_ids") and isinstance(selected[0], torch.Tensor):
-                        selected = [s.tolist() for s in selected]
-                    # Per-token fields (e.g., token_type_ids) need zero-padding to match extended prompt length
-                    if isinstance(selected[0], list):
-                        selected = [
-                            s + [0] * (len(pct) - len(s))
-                            for s, pct in zip(selected, prompt_completion_tool_ids, strict=True)
-                        ]
-                    elif isinstance(v, torch.Tensor):
-                        selected = torch.stack(selected)
-                    loop_multimodal_fields[k] = selected
-                loop_multimodal_fields = unsplit_pixel_values_by_grid(loop_multimodal_fields)
-                loop_multimodal_fields.pop("num_images", None)
-                loop_multimodal_fields.pop("num_tiles", None)
-                if "pixel_values" in loop_multimodal_fields and loop_multimodal_fields["pixel_values"].numel() == 0:
-                    for key in ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]:
-                        loop_multimodal_fields.pop(key, None)
-            else:
-                loop_multimodal_fields = {}
 
             # Generate new completions after tool execution (using concatenated IDs, no re-tokenization)
             post_tool_ids, post_tool_logprobs, post_tool_sampling_mask = self._generate_single_turn(
                 prompt_completion_tool_ids,
                 loop_images,
-                loop_multimodal_fields,
                 num_generations=1,  # each sample has its own history, so generate one completion per sample
-                has_tool_images=any(imgs for imgs in tool_images),
             )
 
             # Truncate so that pct[len(prompt_ids[idx]) :] + post_tool does not exceed max_completion_length.
@@ -2546,13 +2412,10 @@ class GRPOTrainer(_BaseTrainer):
             prompt_ids, completion_ids, logprobs = output["prompt_ids"], output["completion_ids"], output["logprobs"]
             sampling_mask = None
             images = None
-            multimodal_fields = {}
         else:
-            prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
+            prompt_ids, images = self._tokenize_prompts(prompts)
             num_generations = self.num_generations if mode == "train" else self.num_generations_eval
-            completion_ids, logprobs, sampling_mask = self._generate_single_turn(
-                prompt_ids, images, multimodal_fields, num_generations
-            )
+            completion_ids, logprobs, sampling_mask = self._generate_single_turn(prompt_ids, images, num_generations)
             extra_fields = {}
 
         # Decode completions. It's important to use `parse_response` when possible, because it handles tool calls.
@@ -2577,7 +2440,6 @@ class GRPOTrainer(_BaseTrainer):
             completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
 
         # Extract tool calls from the completions and (possibly) execute them
-        tool_images = []
         if self.tools:
             (
                 tool_mask,
@@ -2588,9 +2450,7 @@ class GRPOTrainer(_BaseTrainer):
                 tool_call_count,
                 tool_failure_count,
                 tool_images,
-            ) = self._tool_call_loop(
-                prompts, prompt_ids, completion_ids, completions, logprobs, sampling_mask, images, multimodal_fields
-            )
+            ) = self._tool_call_loop(prompts, prompt_ids, completion_ids, completions, logprobs, sampling_mask, images)
             # Merge tool response images into the images list for the forward pass
             if any(imgs for imgs in tool_images):
                 if images is None:
@@ -2663,7 +2523,6 @@ class GRPOTrainer(_BaseTrainer):
             sampling_mask,
             extra_fields,
             images,
-            tool_images,
         )
 
     def _generate_and_score_completions(
@@ -2778,7 +2637,6 @@ class GRPOTrainer(_BaseTrainer):
             sampling_mask_list,
             extra_fields,
             images,
-            tool_images,
         ) = self._generate(prompts)
         if images is None:
             images = dataset_images  # restore dataset images (rollout_func path returns None)
@@ -2860,156 +2718,6 @@ class GRPOTrainer(_BaseTrainer):
         logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
         batch_size = self.args.per_device_train_batch_size if mode == "train" else self.args.per_device_eval_batch_size
 
-        num_images = [len(img_list) if img_list else 0 for img_list in images] if images is not None else None
-
-        # Get forward_kwargs for models with multimodal inputs.
-        # When tool images are present (from _tool_call_loop), use image_processor directly and build
-        # mm_token_type_ids from prompt_completion_ids. Otherwise, use the full processor pipeline
-        # which returns model-specific keys (image_sizes, pixel_attention_mask, etc.).
-        if self.tools and any(imgs for imgs in tool_images) and self._is_vlm:
-            flat_images = [img for img_list in images if img_list for img in img_list]
-            image_inputs = self.processing_class.image_processor(images=flat_images, return_tensors="pt")
-            image_inputs = super()._prepare_inputs(image_inputs)
-            forward_kwargs = dict(image_inputs)
-        elif images is not None:
-            if self.environment_factories is not None:
-                per_prompt_tools = [self._env_tools[name] for name in self._batch_environments]
-            else:
-                per_prompt_tools = [self.tools] * len(prompts)
-            prompts_text = [
-                apply_chat_template(
-                    {"prompt": prompt}, self.processing_class, tools=tools, **self.chat_template_kwargs
-                )["prompt"]
-                for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
-            ]
-            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
-            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
-            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
-            bos_token = self._tokenizer.bos_token
-            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
-            prompt_inputs = self.processing_class(
-                images=images,
-                text=prompts_text,
-                padding=True,
-                return_tensors="pt",
-                add_special_tokens=add_special_tokens,
-            )
-            prompt_inputs = super()._prepare_inputs(prompt_inputs)
-            forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
-        else:
-            forward_kwargs = {}
-
-        # Recover LFM2-VL tile counts; the full processor drops row/column metadata.
-        num_tiles = None
-        if images is not None and "spatial_shapes" in forward_kwargs:
-            image_info = self.processing_class.image_processor(
-                images=images, return_tensors="pt", return_row_col_info=True
-            )
-            tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
-            if self.processing_class.image_processor.use_thumbnail:
-                tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
-            num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
-        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
-        elif images is not None and "target_sizes" in forward_kwargs:
-            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-        # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g., Inkling 2) also return more rows than images, but their grid splits them.
-        elif (
-            images is not None
-            and "image_grid_thw" not in forward_kwargs
-            and forward_kwargs["pixel_values"].ndim == 4
-            and forward_kwargs["pixel_values"].size(0) != sum(num_images)
-        ):
-            num_patches = self.processing_class.image_processor(
-                images=images, crop_to_patches=True, return_tensors="pt"
-            )["num_patches"]
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
-        elif (
-            images is not None
-            and forward_kwargs["pixel_values"].ndim == 5
-            and "pixel_attention_mask" not in forward_kwargs
-            and "image_sizes" not in forward_kwargs
-        ):
-            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-
-        # If token_type_ids are used, extend them with zeros for the completion part
-        if "token_type_ids" in forward_kwargs:
-            token_type_ids = forward_kwargs["token_type_ids"]
-            if self.pad_to_multiple_of is not None:
-                # Needed only with pad_to_multiple_of: otherwise prompt_ids and token_type_ids must have equal len
-                padding_size = prompt_ids.size(1) - token_type_ids.size(1)
-                if padding_size > 0:
-                    token_type_ids = torch.cat(
-                        [token_type_ids.new_zeros((token_type_ids.size(0), padding_size)), token_type_ids], dim=1
-                    )
-            forward_kwargs["token_type_ids"] = torch.cat(
-                [token_type_ids, token_type_ids.new_zeros(completion_ids.shape)], dim=1
-            )
-        # If mm_token_type_ids are used, extend them with zeros for the completion part
-        if "mm_token_type_ids" in forward_kwargs:
-            mm_token_type_ids = forward_kwargs["mm_token_type_ids"]
-            if self.pad_to_multiple_of is not None:
-                # Needed only with pad_to_multiple_of: otherwise prompt_ids and mm_token_type_ids must have equal len
-                padding_size = prompt_ids.size(1) - mm_token_type_ids.size(1)
-                if padding_size > 0:
-                    mm_token_type_ids = torch.cat(
-                        [mm_token_type_ids.new_zeros((mm_token_type_ids.size(0), padding_size)), mm_token_type_ids],
-                        dim=1,
-                    )
-            forward_kwargs["mm_token_type_ids"] = torch.cat(
-                [mm_token_type_ids, mm_token_type_ids.new_zeros(completion_ids.shape)], dim=1
-            )
-
-        # For VLM tool images: build token type IDs from the full prompt_completion_ids.
-        # This must happen AFTER the token_type_ids/mm_token_type_ids extension blocks above,
-        # because our version already covers the full sequence (images are in the completion,
-        # not just the prompt).
-        if self.tools and any(imgs for imgs in tool_images) and self._is_vlm:
-            mm_ids = torch.zeros_like(prompt_completion_ids)
-            if self._image_pad_token_id is not None:
-                mm_ids[prompt_completion_ids == self._image_pad_token_id] = 1
-            if self._video_pad_token_id is not None:
-                mm_ids[prompt_completion_ids == self._video_pad_token_id] = 2
-
-            # Use the same key the model expects: token_type_ids for models like Gemma,
-            # mm_token_type_ids for models like Qwen.
-            image_grid_thw = forward_kwargs.get("image_grid_thw")
-            if image_grid_thw is not None:
-                forward_kwargs["mm_token_type_ids"] = mm_ids
-            else:
-                forward_kwargs["token_type_ids"] = mm_ids
-
-            # Truncation safety (Qwen-style models with image_grid_thw only): if
-            # max_completion_length truncated some image tokens, the number of image pad tokens
-            # in input_ids won't match pixel_values features. Check per-sample and drop ALL
-            # images for any sample with a mismatch (safe fallback).
-            if image_grid_thw is not None and num_images is not None:
-                merge_length = getattr(self.processing_class.image_processor, "merge_size", 2) ** 2
-                img_offset = 0
-                has_mismatch = False
-                for b in range(mm_ids.shape[0]):
-                    sample_tokens = (mm_ids[b] == 1).sum().item()
-                    sample_features = 0
-                    for i in range(num_images[b]):
-                        grid_idx = img_offset + i
-                        if grid_idx < image_grid_thw.shape[0]:
-                            sample_features += image_grid_thw[grid_idx].prod().item() // merge_length
-                    if sample_tokens != sample_features:
-                        has_mismatch = True
-                        break
-                    img_offset += num_images[b]
-
-                if has_mismatch:
-                    # Drop all images: safer than partial trim which is error-prone
-                    forward_kwargs.pop("pixel_values", None)
-                    forward_kwargs.pop("image_grid_thw", None)
-                    mm_ids.zero_()
-                    forward_kwargs["mm_token_type_ids"] = mm_ids
-                    num_images = None
-
         # When gradient checkpointing is enabled with use_reentrant=True (non default), calling the model inside a
         # torch.no_grad() block triggers a harmless PyTorch warning ("None of the inputs have requires_grad=True").
         # Temporarily disable checkpointing to avoid this warning during inference.
@@ -3027,10 +2735,8 @@ class GRPOTrainer(_BaseTrainer):
                     attention_mask,
                     logits_to_keep,
                     batch_size=batch_size,
-                    num_images=num_images,
-                    num_tiles=num_tiles,
+                    images=images,
                     sampling_mask=sampling_mask,
-                    **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                 )
             else:
                 old_per_token_logps = None
@@ -3044,10 +2750,8 @@ class GRPOTrainer(_BaseTrainer):
                         attention_mask,
                         logits_to_keep,
                         batch_size=batch_size,
-                        num_images=num_images,
-                        num_tiles=num_tiles,
+                        images=images,
                         sampling_mask=sampling_mask,
-                        **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                     )
                 else:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
@@ -3061,10 +2765,8 @@ class GRPOTrainer(_BaseTrainer):
                             attention_mask,
                             logits_to_keep,
                             batch_size=batch_size,
-                            num_images=num_images,
-                            num_tiles=num_tiles,
+                            images=images,
                             sampling_mask=sampling_mask,
-                            **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                         )
             else:
                 ref_per_token_logps = None
@@ -3211,28 +2913,8 @@ class GRPOTrainer(_BaseTrainer):
             output["sampling_mask"] = sampling_mask
         if ref_per_token_logps is not None:
             output["ref_per_token_logps"] = ref_per_token_logps
-        if "pixel_values" in forward_kwargs:
-            output["pixel_values"] = forward_kwargs["pixel_values"]
-        if "image_grid_thw" in forward_kwargs:
-            output["image_grid_thw"] = forward_kwargs["image_grid_thw"]
-        if "pixel_attention_mask" in forward_kwargs:
-            output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
-        if "spatial_shapes" in forward_kwargs:
-            output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
-        if "target_sizes" in forward_kwargs:
-            output["target_sizes"] = forward_kwargs["target_sizes"]
-        if "image_sizes" in forward_kwargs:
-            output["image_sizes"] = forward_kwargs["image_sizes"]
-        if "token_type_ids" in forward_kwargs:
-            output["token_type_ids"] = forward_kwargs["token_type_ids"]
-        if "mm_token_type_ids" in forward_kwargs:
-            output["mm_token_type_ids"] = forward_kwargs["mm_token_type_ids"]
-        if "image_position_ids" in forward_kwargs:
-            output["image_position_ids"] = forward_kwargs["image_position_ids"]
         if images is not None:
-            output["num_images"] = num_images
-            if num_tiles is not None:
-                output["num_tiles"] = num_tiles
+            output["images"] = images
         if tool_mask is not None:
             output["tool_mask"] = tool_mask
         return output
@@ -3336,17 +3018,7 @@ class GRPOTrainer(_BaseTrainer):
             logits_to_keep,
             compute_entropy=True,
             compute_aux_loss=self.aux_loss_enabled,
-            pixel_values=inputs.get("pixel_values"),
-            image_grid_thw=inputs.get("image_grid_thw"),
-            num_images=inputs.get("num_images"),
-            pixel_attention_mask=inputs.get("pixel_attention_mask"),
-            spatial_shapes=inputs.get("spatial_shapes"),
-            num_tiles=inputs.get("num_tiles"),
-            target_sizes=inputs.get("target_sizes"),
-            image_sizes=inputs.get("image_sizes"),
-            token_type_ids=inputs.get("token_type_ids"),
-            mm_token_type_ids=inputs.get("mm_token_type_ids"),
-            image_position_ids=inputs.get("image_position_ids"),
+            images=inputs.get("images"),
             sampling_mask=inputs.get("sampling_mask"),
         )
 
