@@ -1217,6 +1217,15 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Short convolution packing requires transformers>=5.22.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                False,
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", False, id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", False, id="llama3.2"),

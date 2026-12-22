@@ -1448,14 +1448,17 @@ class AsyncRolloutLoop:
         loop = asyncio.get_running_loop()
         t_gated = None
         dispatched = 0
+        blocked_by, blocked_since, waited = None, time.monotonic(), 0.0
 
         try:
             while True:
                 # Wall-clock for cross-process comparison; parent uses time.time() in check_health.
                 self._heartbeat_value.value = time.time()
+                allowance_full = False
                 while len(rollout_tasks) < self._kv_cap and not stop_event.is_set():
                     starts_group = dispatched % self.config.num_generations == 0
                     if starts_group and not self._fits_token_allowance():
+                        allowance_full = True
                         break
                     group_id, row_index, row = next(work_iter)
                     # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
@@ -1564,14 +1567,27 @@ class AsyncRolloutLoop:
                         f"generation is {max(self.config.max_staleness - 1, 1)} steps ahead, waiting for the trainer to "
                         "consume..."
                     )
+                now = time.monotonic()
+                for limit in ("staleness", "kv_cap", "max_concurrent"):
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][0] += waited * (limit == blocked_by)
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][1] += now - blocked_since
+                if allowance_full:
+                    blocked_by = "staleness"
+                elif self._kv_cap < self.config.max_concurrent_rollouts:
+                    blocked_by = "kv_cap"
+                else:
+                    blocked_by = "max_concurrent"
+                blocked_since, waited = now, 0.0
                 self._concurrency = len(rollout_tasks)  # gauge, reported by the score loop's push
                 if not rollout_tasks:
                     if stop_event.is_set():
                         return
                     await asyncio.sleep(0.01)
+                    waited = time.monotonic() - now
                     continue
 
                 done, _ = await asyncio.wait(rollout_tasks, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
+                waited = time.monotonic() - now
                 if not done:
                     continue
 
@@ -3960,9 +3976,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self._last_forward_time_s = time.time() - forward_start
 
         log_ratio = log_probs - old_log_probs
-        coef_1 = torch.exp(log_ratio)
         low, high = self.args.vllm_importance_sampling_clip_min, self.args.vllm_importance_sampling_clip_max
-        is_masked = (coef_1 < low) | (coef_1 > high)
+        # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
+        # Leave headroom for summing diagnostic ratios across tokens and ranks.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
+        is_masked = (metric_ratio < low) | (metric_ratio > high)
+        coef_1 = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
         if self.args.score_centering:
             # Score centering: https://huggingface.co/papers/2609.20807, Appendix A.2
             score_log_probs = outputs.score_log_probs[0][token_index]
@@ -3999,14 +4019,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
-            local_ratio_sum = coef_1.sum()
+            local_ratio_sum = metric_ratio.sum()
             local_count = torch.full_like(local_ratio_sum, float(log_probs.numel()))
             local_logp_diff_sum = log_ratio.abs().sum()
             local_entropy_sum = entropy.sum()
 
             # Compute the clipped probability ratios
-            is_low_clipped = (coef_1 < 1 - self.epsilon_low) & (advantages < 0)
-            is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages > 0)
+            is_low_clipped = (metric_ratio < 1 - self.epsilon_low) & (advantages < 0)
+            is_high_clipped = (metric_ratio > 1 + self.epsilon_high) & (advantages > 0)
             is_region_clipped = is_low_clipped | is_high_clipped
             local_low_clip_sum = is_low_clipped.float().sum()
             local_high_clip_sum = is_high_clipped.float().sum()
@@ -4042,7 +4062,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 global_count,
             ) = stats.unbind(0)
             ratio_min, ratio_max, logp_diff_max = (
-                self.accelerator.gather(torch.stack([coef_1.min(), coef_1.max(), log_ratio.abs().max()]))
+                self.accelerator.gather(torch.stack([metric_ratio.min(), metric_ratio.max(), log_ratio.abs().max()]))
                 .view(-1, 3)
                 .unbind(1)
             )

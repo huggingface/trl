@@ -932,6 +932,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -1886,6 +1894,58 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         torch.testing.assert_close(loss_global, loss_mean, rtol=1e-4, atol=1e-6)
         # Doubling the global count exactly halves the loss (sum / num_items is linear in 1/num_items).
         torch.testing.assert_close(loss_double, loss_mean / 2, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.usefixtures("stub_weight_transfer")
+    @pytest.mark.parametrize("advantage", [1.0, -1.0])
+    @pytest.mark.parametrize("score_centering", [False, True])
+    def test_loss_masked_overflow_has_finite_gradients(self, advantage, score_centering):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir, dtype="bfloat16", report_to="none", score_centering=score_centering
+            ),
+            train_dataset=dataset,
+        )
+        trainer.current_gradient_accumulation_steps = 1
+        sample = _tree_sample(list(range(1, 13)), n_prompt=8, advantage=advantage)
+        batch = DataCollatorForRollout(pad_token_id=0)([[_tree_row([sample])]])
+        batch = {key: value.to(trainer.accelerator.device) for key, value in batch.items()}
+        # Match the sampler log-probs to the policy for all but one token, so some tokens contribute to the loss.
+        captured = []
+
+        def capture_log_probs(_module, _inputs, outputs):
+            captured.append(outputs.log_probs)
+            if outputs.log_probs.requires_grad:
+                outputs.log_probs.retain_grad()
+
+        with trainer.model.register_forward_hook(capture_log_probs):
+            with torch.no_grad():
+                trainer.compute_loss(trainer.model, batch)
+            selected = batch["token_index"] >= 0
+            token_index = batch["token_index"][selected]
+            old_log_probs = captured.pop().flatten()[token_index].detach().clone()
+            old_log_probs[0] = -1000.0
+            batch["old_log_probs"][selected] = old_log_probs
+            trainer._metrics["train"].clear()
+            loss = trainer.compute_loss(trainer.model, batch)
+
+        assert torch.isfinite(loss)
+        metrics = trainer._metrics["train"]
+        assert math.isfinite(metrics["sampling/importance_sampling_ratio/max"][-1])
+        assert math.isfinite(metrics["sampling/importance_sampling_ratio/mean"][-1])
+        assert 0 < metrics["sampling/masked_mean"][-1] < 1
+        loss.backward()
+        grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
+        assert grads and all(torch.isfinite(grad).all() for grad in grads)
+        token_log_probs = captured[0].flatten()[token_index].detach()
+        ratio = (token_log_probs - old_log_probs).exp()
+        unmasked = (ratio >= trainer.args.vllm_importance_sampling_clip_min) & (
+            ratio <= trainer.args.vllm_importance_sampling_clip_max
+        )
+        token_grads = captured[0].grad.flatten()[token_index]
+        assert (token_grads[unmasked] != 0).any()
 
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_loss_weighs_every_token_of_the_step_equally(self):
@@ -4880,6 +4940,15 @@ class TestTreeIndexedAttention(TrlTestCase):
             id="lfm2.5-vl",
             marks=_LFM2_CONV_BEFORE_5_22,
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            {},
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", {}, id="qwen2-vl"),
         pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, id="qwen2.5-vl"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", {}, id="llama3.1"),
@@ -5297,6 +5366,8 @@ class TestTokenAllowance(TrlTestCase):
                 await settled(worker, 2 * num_generations)
                 stop_event.set()
                 await worker
+                payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
+                assert sum(p.get("rollout/blocked_by_staleness_frac", (0.0, 0.0))[0] for p in payloads) > 0
 
         try:
             loop._loop.run_until_complete(run())

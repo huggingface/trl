@@ -248,6 +248,12 @@ def pytest_collection_finish(session):
     gc.freeze()
 
 
+def pytest_unconfigure(config):
+    # Left running, the NCCL watchdog can query CUDA events while the driver shuts down, which crashes the process
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+
+
 @pytest.fixture(autouse=True)
 def cleanup_gpu():
     """
