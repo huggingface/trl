@@ -3236,6 +3236,7 @@ class TestGRPOTrainer(TrlTestCase):
             patch.object(VLLMClient, "check_server"),
             patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
             patch.object(VLLMClient, "init_communicator"),
+            patch.object(VLLMClient, "_check_weight_transfer"),
             patch.object(VLLMClient, "get_server_info", return_value=server_info),
         ):
             trainer = GRPOTrainer(
