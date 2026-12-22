@@ -49,6 +49,10 @@ from trl.chat_template_utils import (
     glm5_3_chat_template,
     glm5_3_v2_chat_template,
     glm5_chat_template,
+    laguna_chat_template,
+    laguna_v2_chat_template,
+    laguna_v3_chat_template,
+    laguna_v4_chat_template,
     olmo3_instruct_chat_template,
     olmo3_instruct_v2_chat_template,
     olmo3_instruct_v3_chat_template,
@@ -4654,6 +4658,70 @@ class TestGRPOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient
             if ".indexer." in n:
                 torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(laguna_chat_template, id="laguna"),
+            pytest.param(laguna_v2_chat_template, id="laguna-v2"),
+            pytest.param(laguna_v3_chat_template, id="laguna-v3"),
+            pytest.param(laguna_v4_chat_template, id="laguna-v4"),
+        ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.16.0"),
+        reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+    )
+    @require_response_parsing
+    def test_train_with_tools_laguna(self, chat_template):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LagunaForCausalLM")
+        tokenizer.chat_template = chat_template
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-LagunaForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=tokenizer,
+            tools=[multiply_tool],
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                "<tool_call>multiply_tool<arg_key>a</arg_key><arg_value>3</arg_value>"
+                "<arg_key>b</arg_key><arg_value>4</arg_value></tool_call></assistant>",
+                "I don't know any tool</assistant>",
+            ],
+            after_tool="Done!</assistant>",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            if "e_score_correction_bias" in n:
+                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
