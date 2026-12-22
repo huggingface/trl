@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import os
 import sys
 import warnings
 from functools import partial
@@ -34,6 +35,7 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoProcessor,
     AutoTokenizer,
+    BitsAndBytesConfig,
     GenerationConfig,
     LlamaConfig,
     PreTrainedTokenizerFast,
@@ -62,12 +64,44 @@ from trl.experimental.utils import (
 from trl.trainer.utils import RepeatSampler, identity
 
 from ..testing_utils import (
+    MODEL_REVISIONS,
     TrlTestCase,
     is_ampere_or_newer,
+    require_bitsandbytes,
     require_kernels,
     require_torch_accelerator,
     require_vision,
 )
+
+
+@require_bitsandbytes
+@pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+def test_gold_fsdp1_quantized_body():
+    model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+    revision = MODEL_REVISIONS[model_id]
+    args = GOLDConfig(
+        output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+        fsdp="full_shard",
+        fsdp_config={"fsdp_version": 1, "cpu_ram_efficient_loading": False},
+        model_init_kwargs={"revision": revision},
+        lmbda=0.0,
+        use_uld_loss=False,
+        max_steps=1,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        report_to="none",
+    )
+    teacher = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        revision=revision,
+        quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+        device_map={"": args.device},
+    )
+    assert teacher.is_loaded_in_4bit
+    dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+    trainer = GOLDTrainer(model=model_id, teacher_model=teacher, args=args, train_dataset=dataset)
+    assert trainer.is_fsdp_enabled
+    assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 
 
 @pytest.fixture(scope="module")
