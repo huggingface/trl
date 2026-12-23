@@ -26,18 +26,6 @@ MOPD is not part of the [2306.13649](https://huggingface.co/papers/2306.13649) p
 > [!WARNING]
 > With the default `distillation_method="token"`, every teacher must share the student's tokenizer. Completions travel to the teachers as raw token IDs, and teacher candidate IDs index the student's vocabulary directly. Use `distillation_method="csd"` and explicit `teacher_tokenizers` for teachers with different vocabularies.
 
-### Choose a divergence per teacher
-
-A scalar `beta` applies to every teacher. To mix objectives in a packed batch, pass a dictionary with exactly the keys in `teacher_server_urls`. The row's `teacher_id` selects both the scoring server and the divergence. For example, `beta={"math": 1.0, "code": 0.0}` uses reverse KL for math and forward KL for code.
-
-| `beta` | Divergence | Candidates in token mode |
-| --- | --- | --- |
-| `0.0` (trainer default) | Forward KL, teacher to student | All reported candidates |
-| Between `0.0` and `1.0` | Generalized Jensen–Shannon divergence, symmetric at `0.5` | Teacher's top token and the sampled token, deduplicated |
-| `1.0` | Reverse KL, student to teacher | Sampled token only |
-
-In CSD, every divergence uses the same aligned events plus REST. In both modes, the trainer sums the losses across teachers before dividing by the step's total completion token count (token mode) or aligned chunk count (CSD). To change how often an expert scores a prompt, adjust the dataset mix. `beta` only selects the objective.
-
 ### Cross-tokenizer MOPD with CSD
 
 Common-Support Distillation ([NeMo reference implementation](https://github.com/NVIDIA-NeMo/RL/pull/4680)) retains domain routing while comparing events that both tokenizers express. TRL adapts NeMo’s [token mapping](https://github.com/NVIDIA-NeMo/RL/blob/83248b4789cc6361bc602abe9b13f509f5d7767f/tools/csd/build_subtoks_table.py) and [CSD loss](https://github.com/NVIDIA-NeMo/RL/blob/83248b4789cc6361bc602abe9b13f509f5d7767f/nemo_rl/algorithms/loss/csd.py) to asynchronous HTTP scoring. Each optimizer step normalizes the weighted loss by the number of aligned chunks across all ranks and micro-batches.
@@ -52,7 +40,7 @@ args = AsyncDistillationConfig(
         "math": "BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Math",
         "code": "BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Code",
     },
-    beta={"math": 1.0, "code": 0.0},
+    beta=0.5,
     teacher_top_k=64,
     csd_mismatch_weight=5.0,
 )
@@ -64,7 +52,7 @@ Tokenizers must match the served models, including revisions and added tokens. L
 
 CSD uses the selected support at every `beta`; it does not apply token mode's reverse-KL top-1 narrowing. `teacher_top_k=1` compares the observed event with REST. Larger finite values approximate dense CSD. The loss weights mismatch chunks by `csd_mismatch_weight`, multiplies KD by the temperature squared, and divides by the valid chunk count across all ranks and accumulation microbatches in the optimizer step. It does not add NeMo's off-policy CE term to student-generated answers. The small event distributions use paired log-ratios, `expm1`, and higher precision to mitigate [softmax cancellation](https://jonbarron.info/softmaxfix/#sec:bug2); teacher scores already rounded by the server cannot be made exact by the trainer.
 
-For the example above, start each teacher with `--max-logprobs 64` to allow the requested top 64 candidates. The teachers need enough context for their own tokenized sequences plus the scoring token; a fixed margin above the student's length is insufficient across tokenizer families. Each request is checked against that teacher's reported context limit. Monitor `teacher/<id>/chunk_frac` alongside the existing token shares and divergences: CSD weights domains by aligned chunks. These metrics and alignment coverage are reported through the same Trackio integration as token-mode MOPD. See `examples/async_distillation_mopd/README.md` for the four-GPU Qwen experiment.
+For the example above, start each teacher with `--max-logprobs 64` to allow the requested top 64 candidates. The teachers need enough context for their own tokenized sequences plus the scoring token; a fixed margin above the student's length is insufficient across tokenizer families. Each request is checked against that teacher's reported context limit. Monitor `teacher/<id>/chunk_frac` alongside the existing token shares and divergences: CSD weights domains by aligned chunks. These metrics and alignment coverage are reported through the same Trackio integration as token-mode MOPD.
 
 **Checkpoint and resume**: `ignore_data_skip` defaults to `True`; the base Trainer's skip-and-replay loop does not apply to a live rollout queue. Instead, the index of the first prompt not yet trained on is saved to `rollout_state.json` alongside each checkpoint and restored on resume, so the worker fast-forwards to that prompt without replaying samples. It is the *trained* position, not the generator's: the worker runs ahead of training by the rollout queue depth, and those buffered samples are lost when the run ends, so resuming from the generator's position would skip prompts that were generated but never trained on. Rollouts finish out of order, so some prompts after that index may already be trained: their positions are saved too, and the worker skips them on resume instead of generating them again. Streaming datasets (`IterableDataset`) cannot be repositioned; their worker restarts from prompt 0 on resume. Under FSDP with `bf16=True` (the default) or `fp16=True`, `model.safetensors` is written in that dtype even though the master weights are fp32, so a pushed checkpoint is the size of the served model, not twice it; the fp32 master weights and optimizer state still go to the resume files (`pytorch_model_fsdp.bin`, `optimizer.bin`), which are what a resume reads, so resuming is unaffected. Without FSDP the checkpoint is also the resume file, so it keeps the master dtype.
 
@@ -316,17 +304,17 @@ One micro-batch is `world_size` rows (remember packing flattens into 1 sequence)
 
 ### The divergence
 
-The trainer keeps the metric name `jsd` for all divergences, including forward and reverse KL. With mixed objectives, compare each teacher's trend over time. KL and JSD have different scales, so the blended `jsd` can change just because the domain mix changed.
+What the objective itself measures, averaged over the trained tokens of the window. These are the numbers to watch for learning, as opposed to for throughput.
 
 | metric                          | meaning                                                                                                                                                              |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `jsd` | Mean divergence across scored tokens or aligned CSD chunks, before CSD mismatch weighting and temperature scaling. |
+| `jsd`                           | the generalized JSD the loss minimizes, at the configured `beta`. Falling means the student's distribution is converging on the teacher's                             |
 | `entropy`                       | the student's own predictive entropy. A collapse here with a falling `jsd` is the student narrowing rather than learning                                             |
 | `teacher_entropy`               | the teacher's entropy over the candidates it reported. Bounded below the true value, since only `teacher_top_k` candidates cross the wire                             |
-| `teacher/<id>/jsd` | Mean divergence for this teacher, using its own `beta`. In the example above, `teacher/math/jsd` reports reverse KL and `teacher/code/jsd` reports forward KL. |
+| `teacher/<id>/jsd`              | MOPD only: `jsd` restricted to the tokens that teacher scored. Teachers in different domains can diverge at very different rates, which the blended `jsd` conflates  |
 | `teacher/<id>/entropy`          | MOPD only: the same breakdown of `teacher_entropy`                                                                                                                  |
-| `teacher/<id>/token_frac` | Share of scored tokens in token mode or of completion tokens in CSD. |
-| `teacher/<id>/chunk_frac` | CSD only. Share of aligned chunks before mismatch weighting. |
+| `teacher/<id>/token_frac`       | MOPD only: the share of scored tokens that teacher took. Routing skew is otherwise invisible: a teacher starved of rows still reports a healthy `teacher/<id>/jsd`   |
+| `teacher/<id>/chunk_frac`       | MOPD with CSD only: the share of aligned chunks that teacher took, which is what weighs each domain in the CSD loss                                                  |
 | `aux_loss` | the MoE router's load-balancing loss per micro-batch, averaged over ranks, logged when the model returns router logits and `router_aux_loss_coef` isn't 0. Unlike the rows above, it isn't a per-token average |
 
 There is no per-teacher `entropy`: the student's entropy is a property of its own policy, not of which teacher scored the sample, so the blended metric already covers it.

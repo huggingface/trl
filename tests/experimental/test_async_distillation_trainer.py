@@ -1587,7 +1587,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=2,
             gradient_accumulation_steps=2,
             max_completion_length=32,
-            beta={"smol": 0.0, "llama": 1.0},
+            beta=0.5,
             teacher_top_k=8,
             token_budget=128,
             max_concurrent_rollouts=1,
@@ -1616,50 +1616,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 assert sum(row[f"teacher/{expert}/chunk_frac"] for expert in server.models) == pytest.approx(1.0)
         finally:
             trainer.end()
-
-    @pytest.mark.parametrize("method", ["token", "csd"])
-    def test_packed_teacher_betas_match_separate_scalar_gradients(self, method, csd_mixed_teachers):
-        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
-        urls = {"0": "http://localhost:8001", "1": "http://localhost:8002"}
-        betas = {"1": 1.0, "0": 0.0}
-        if method == "csd":
-            _, _, samples = csd_mixed_teachers
-        else:
-            samples = [_rollout_sample(length, teacher_id=str(i % 2)) for i, length in enumerate((5, 11, 3))]
-            for i, sample in enumerate(samples):
-                ids, logps = _make_teacher_topk(32, sample["input_ids"][1:].tolist(), TEACHER_TOP_K, seed=i)
-                sample["teacher_topk_ids"][1:, :-1] = ids
-                sample["teacher_topk_logprobs"][1:, :-1] = logps
-        trainer = AsyncDistillationTrainer(
-            model=model_id,
-            args=AsyncDistillationConfig(
-                output_dir=self.tmp_dir,
-                distillation_method=method,
-                teacher_server_urls=urls,
-                teacher_tokenizers=dict.fromkeys(urls, model_id) if method == "csd" else None,
-                beta=betas,
-                report_to="none",
-            ),
-            train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
-        )
-        trainer.model.eval()
-        collator = DataCollatorForRollout(0, 1, {"0": 0, "1": 1})
-
-        def batch(rows):
-            return {k: v.to(trainer.accelerator.device) for k, v in collator([[rows]]).items()}
-
-        packed = batch(samples)
-        count = packed["global_n_chunks" if method == "csd" else "global_n_tokens"][0]
-        weight = trainer.model.get_output_embeddings().weight
-        loss = trainer.compute_loss(trainer.model, packed)
-        grad = torch.autograd.grad(loss, weight)[0]
-        reference = 0
-        for teacher, beta in betas.items():
-            trainer.args.beta = beta
-            rows = [sample for sample in samples if sample["teacher_id"] == teacher]
-            reference = reference + trainer.compute_loss(trainer.model, batch(rows), num_items_in_batch=count)
-        torch.testing.assert_close(loss, reference)
-        torch.testing.assert_close(grad, torch.autograd.grad(reference, weight)[0], rtol=0.01, atol=1e-6)
 
     def test_csd_normalizes_by_aligned_chunks_across_the_step(self, csd_mixed_teachers):
         _, _, samples = csd_mixed_teachers

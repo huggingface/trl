@@ -119,15 +119,19 @@ class AsyncDistillationConfig(_BaseConfig):
         csd_mismatch_weight (`float`, *optional*, defaults to `5.0`):
             Relative weight of a chunk spanning multiple tokens on either side, following NeMo CSD's
             `csd_mismatch_loss_beta`. Only used with `distillation_method="csd"`.
-        beta (`float` or `dict[str, float]`, *optional*, defaults to `0.0`):
-            Pass one coefficient for all teachers or a mapping with exactly the keys in `teacher_server_urls`. For
-            example, `beta={"math": 1.0, "code": 0.0}` selects reverse KL for math and forward KL for code. The
-            coefficient controls the divergence, not the sampling frequency. `0.0` is forward KL (mean-seeking), `1.0`
-            is reverse KL (mode-seeking), and values in between interpolate, following the same generalized-JSD
-            formulation [`DistillationTrainer`] computes internally. In token mode, forward KL uses the full reported
-            support, reverse KL uses the realized token, and intermediate values use the teacher's top token and the
-            realized token. CSD uses the selected common events and the remaining probability mass (REST) at every
-            `beta`.
+        beta (`float`, *optional*, defaults to `0.0`):
+            Interpolation coefficient for the generalized Jensen-Shannon Divergence. `0.0` is forward KL
+            (mean-seeking), `1.0` is reverse KL (mode-seeking), and values in between interpolate, following the same
+            generalized-JSD formulation [`DistillationTrainer`] computes internally. The support the divergence is
+            computed over differs by regime, mirroring
+            [`~trl.experimental.server_distillation.ServerDistillationTrainer`]: at `beta=0.0`, the full
+            `teacher_top_k`-wide teacher-reported support (plus tail bucket) is used, since forward KL's weighting is
+            exactly what that support provides. At `beta != 0.0`, the support is narrowed to just two candidates — the
+            teacher's own top-1 token and the completion's actual/realized token — since those are the only two token
+            identities the wire protocol guarantees a teacher logprob for without transmitting a wider (or full)
+            vocabulary; anything wider would only be a probabilistic approximation of covering the student's own likely
+            tokens, not a guarantee. CSD uses the selected common events and the remaining probability mass (REST) at
+            every `beta`.
         teacher_temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature of the divergence, applied to *both* sides: sent to the teacher so vLLM computes its
             logprobs at this temperature server-side (exact, not a client-side rescaling), and applied to the student's
@@ -195,7 +199,6 @@ class AsyncDistillationConfig(_BaseConfig):
         "model_init_kwargs",
         "teacher_server_urls",
         "teacher_tokenizers",
-        "beta",
         "chat_template_kwargs",
     ]
 
@@ -335,12 +338,15 @@ class AsyncDistillationConfig(_BaseConfig):
     )
 
     # Parameters that control the distillation loss
-    beta: float | str | dict[str, float] = field(
+    beta: float = field(
         default=0.0,
         metadata={
-            "help": "One generalized JSD coefficient or a mapping by teacher ID. In token mode, forward KL (0.0) uses "
-            "the full reported support, reverse KL (1.0) uses the realized token, and intermediate values use "
-            "the teacher's top token and the realized token. CSD uses the same common support at every beta."
+            "help": "Interpolation coefficient for the generalized JSD. At beta=0.0 (forward KL), the divergence is "
+            "computed over the full teacher_top_k-wide teacher-reported support (plus tail bucket). At beta != 0.0, "
+            "the support narrows to two candidates only (the teacher's own top-1 token and the completion's "
+            "actual/realized token), mirroring ServerDistillationTrainer's own beta>0 path, since those are the "
+            "only two token identities the wire protocol guarantees a teacher logprob for. CSD uses the same common "
+            "support at every beta."
         },
     )
     teacher_temperature: float = field(
@@ -422,10 +428,7 @@ class AsyncDistillationConfig(_BaseConfig):
     def __post_init__(self):
         super().__post_init__()
 
-        if isinstance(self.beta, str):
-            self.beta = float(self.beta)
-        betas = self.beta.values() if isinstance(self.beta, dict) else [self.beta]
-        if any(not 0.0 <= beta <= 1.0 for beta in betas):
+        if self.beta < 0.0 or self.beta > 1.0:
             raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
 
         if self.parallelism_config is not None and (
@@ -443,9 +446,6 @@ class AsyncDistillationConfig(_BaseConfig):
             self.teacher_server_urls = {"default": "http://localhost:8001"}
         if not self.teacher_server_urls:
             raise ValueError("`teacher_server_urls` must have at least one entry.")
-
-        if isinstance(self.beta, dict) and self.beta.keys() != self.teacher_server_urls.keys():
-            raise ValueError("`beta` must have exactly the same keys as `teacher_server_urls`.")
 
         if self.distillation_method not in ("token", "csd"):
             raise ValueError("`distillation_method` must be `'token'` or `'csd'`.")

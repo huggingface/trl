@@ -1883,88 +1883,33 @@ class AsyncDistillationTrainer(_BaseTrainer):
             lm_head_bias = lm_head_bias[:vocab_size]
 
         num_teachers = len(self._teacher_ids)
-        if isinstance(self.args.beta, dict):
-            betas = [self.args.beta[tid] for tid in self._teacher_ids]
-        else:
-            betas = [self.args.beta]
+        positions = completion_mask[0].bool().nonzero(as_tuple=True)[0]
+        target_ids = teacher_topk_ids[0][positions]
+        teacher_target_logps = teacher_topk_logprobs[0][positions]
+        actual_ids = input_ids[0, 1:][positions]
         if self.args.distillation_method == "csd":
-            csd_prefix_lengths = inputs["csd_prefix_lengths"][mask_bool][1:]
-            csd_weights = inputs["csd_weights"][mask_bool][1:]
-
-        # Each completion belongs to one teacher, so selecting its positions preserves whole CSD prefix chains.
-        # A shared beta keeps the packed batch together. Normalize once across all teachers below.
-        results = []
-        local_count = hidden_states.new_zeros((), dtype=torch.float32)
-        for idx, beta in enumerate(betas):
-            positions = completion_mask[0].bool()
-            if len(betas) > 1:
-                positions = positions & (teacher_id_idx[0] == idx)
-            positions = positions.nonzero(as_tuple=True)[0]
-            target_ids = teacher_topk_ids[0][positions]
-            teacher_target_logps = teacher_topk_logprobs[0][positions]
-            actual_ids = input_ids[0, 1:][positions]
-            if self.args.distillation_method == "csd":
-                local_count += (csd_weights[positions] > 0).sum()
-            else:
-                valid_candidate_mask = target_ids != -1
-                if beta != 0.0:
-                    target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
-                        target_ids, teacher_target_logps, actual_ids, valid_candidate_mask, beta
-                    )
-                # Missing teacher scores would produce a synthetic all-tail distribution.
-                valid = valid_candidate_mask.any(dim=-1)
-                positions = positions[valid]
-                target_ids = target_ids[valid]
-                teacher_target_logps = teacher_target_logps[valid]
-                valid_candidate_mask = valid_candidate_mask[valid]
-                local_count += valid.sum()
-            hidden_valid = hidden_states[positions]
-            if hidden_valid.size(0) == 0:
-                continue
-            teacher_id_idx_valid = teacher_id_idx[0][positions] if teacher_id_idx is not None else None
-            if self.args.distillation_method == "csd":
-                result = _chunked_csd_loss(
-                    hidden_valid,
-                    lm_head_weight,
-                    lm_head_bias,
-                    logit_scale,
-                    final_logit_softcapping,
-                    target_ids,
-                    teacher_target_logps,
-                    actual_ids,
-                    csd_prefix_lengths[positions],
-                    csd_weights[positions],
-                    beta,
-                    self.args.teacher_temperature,
-                    teacher_id_idx_valid,
-                    num_teachers,
-                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
-                )
-            else:
-                result = _chunked_jsd_loss(
-                    hidden_valid,
-                    lm_head_weight,
-                    lm_head_bias,
-                    logit_scale,
-                    final_logit_softcapping,
-                    target_ids,
-                    teacher_target_logps,
-                    valid_candidate_mask,
-                    beta,
-                    self.args.teacher_temperature,
-                    self.args.add_tail_bucket,
-                    teacher_id_idx_valid,
-                    num_teachers,
-                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
-                )
-
-            results.append(result)
-
-        if results:
-            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
-                sum(values) for values in zip(*results, strict=True)
-            )
+            csd_prefix_lengths = inputs["csd_prefix_lengths"][mask_bool][1:][positions]
+            csd_weights = inputs["csd_weights"][mask_bool][1:][positions]
+            local_count = (csd_weights > 0).sum().float()
         else:
+            valid_candidate_mask = target_ids != -1
+            if self.args.beta != 0.0:
+                # Narrow the support to the candidates a mixture/reverse-KL divergence needs, mirroring
+                # `ServerDistillationTrainer`'s beta>0 path (including its beta==1.0 special case).
+                target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
+                    target_ids, teacher_target_logps, actual_ids, valid_candidate_mask, self.args.beta
+                )
+            # Missing teacher scores would produce a synthetic all-tail distribution.
+            valid = valid_candidate_mask.any(dim=-1)
+            positions = positions[valid]
+            target_ids = target_ids[valid]
+            teacher_target_logps = teacher_target_logps[valid]
+            valid_candidate_mask = valid_candidate_mask[valid]
+            local_count = valid.sum().float()
+        hidden_valid = hidden_states[positions]
+        teacher_id_idx_valid = teacher_id_idx[0][positions] if teacher_id_idx is not None else None
+
+        if hidden_valid.size(0) == 0:
             # Whole micro-batch has no usable teacher signal. Keep the loss connected to the autograd graph through
             # every trainable parameter (backbone via `hidden_states`, `lm_head` via `lm_head_weight`) so
             # `.backward()` succeeds and DDP/FSDP gradient sync doesn't hang on a "missing" parameter's grad.
@@ -1975,6 +1920,45 @@ class AsyncDistillationTrainer(_BaseTrainer):
             local_entropy_sum = local_count.new_zeros(())
             local_teacher_entropy_sum = local_count.new_zeros(())
             local_per_teacher_stats = local_count.new_zeros(3 * num_teachers)
+        elif self.args.distillation_method == "csd":
+            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
+                _chunked_csd_loss(
+                    hidden_valid,
+                    lm_head_weight,
+                    lm_head_bias,
+                    logit_scale,
+                    final_logit_softcapping,
+                    target_ids,
+                    teacher_target_logps,
+                    actual_ids,
+                    csd_prefix_lengths,
+                    csd_weights,
+                    self.args.beta,
+                    self.args.teacher_temperature,
+                    teacher_id_idx_valid,
+                    num_teachers,
+                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
+                )
+            )
+        else:
+            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
+                _chunked_jsd_loss(
+                    hidden_valid,
+                    lm_head_weight,
+                    lm_head_bias,
+                    logit_scale,
+                    final_logit_softcapping,
+                    target_ids,
+                    teacher_target_logps,
+                    valid_candidate_mask,
+                    self.args.beta,
+                    self.args.teacher_temperature,
+                    self.args.add_tail_bucket,
+                    teacher_id_idx_valid,
+                    num_teachers,
+                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
+                )
+            )
         # DDP/FSDP averages gradients across processes. A direct call on one micro-batch is its own window.
         if num_items_in_batch is None:
             count_key = "global_n_chunks" if self.args.distillation_method == "csd" else "global_n_tokens"

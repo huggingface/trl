@@ -27,9 +27,8 @@ teacher scores it.
 The experts are the ones released with [Open-MOPD](https://huggingface.co/papers/2608.19098): three SmolLM3-3B models
 (math, code and instruction following), each trained with GRPO from the same mixed-domain SFT checkpoint. The student
 starts from that SFT checkpoint, so this is the fusion stage of the paper's recipe. Every prompt of the released RL
-prompt mix has a `domain` label, which becomes the `teacher_id` that routes it to its expert. The default token objective
-uses their shared tokenizer. For a student with a different tokenizer, pass `--distillation-method csd` and
-`--student-model`. The CSD example requests 64 candidates, so start each teacher with `--max-logprobs 64`.
+prompt mix has a `domain` label, which becomes the `teacher_id` that routes it to its expert. All checkpoints share one
+tokenizer and chat template, as the trainer requires.
 
 Runs on 4 GPUs: the student's vLLM server, two teachers sharing a GPU, the third teacher, and training. Each teacher
 gets a larger `--max-model-len` than the student, because scoring sends the student's whole sequence plus one token.
@@ -61,31 +60,12 @@ CUDA_VISIBLE_DEVICES=2 vllm serve BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Code
 CUDA_VISIBLE_DEVICES=3 python examples/async_distillation_mopd/async_distillation_mopd.py
 """
 
-import argparse
-
 from datasets import interleave_datasets, load_dataset
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--student-model", default="BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-MixSFT")
-    parser.add_argument("--teacher-model-prefix", default="BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B")
-    parser.add_argument("--distillation-method", choices=("token", "csd"), default="token")
-    parser.add_argument("--teacher-top-k", type=int)
-    parser.add_argument("--beta", help="Shared coefficient or JSON object keyed by teacher ID.")
-    parser.add_argument("--max-steps", type=int, default=90)
-    parser.add_argument("--max-completion-length", type=int, default=16384)
-    parser.add_argument("--output-dir", default="async_distillation_mopd")
-    parser.add_argument("--max-concurrent-rollouts", type=int)
-    parser.add_argument("--save-steps", type=int, default=20)
-    parser.add_argument("--resume-from-checkpoint")
-    parser.add_argument("--report-to", default="trackio")
-    parser.add_argument("--run-name")
-    parser.add_argument("--trackio-space-id")
-    args = parser.parse_args()
-    csd = args.distillation_method == "csd"
     dataset = load_dataset("BytedTsinghua-SIA/Open-MOPD-Data", data_files="rl_prompt_mix/train.parquet", split="train")
     # The prompts already carry each domain's system prompt, so only the domain label needs renaming
     dataset = dataset.select_columns(["prompt", "domain"]).rename_column("domain", "teacher_id").shuffle(seed=42)
@@ -97,21 +77,12 @@ def main() -> None:
     )
 
     config = AsyncDistillationConfig(
-        output_dir=args.output_dir,
+        output_dir="async_distillation_mopd",
         per_device_train_batch_size=4,
         gradient_accumulation_steps=16,
-        max_completion_length=args.max_completion_length,
-        distillation_method=args.distillation_method,
-        # CSD defaults to NeMo's symmetric JSD; --beta 1 selects reverse KL on common events plus REST.
-        beta=args.beta if args.beta is not None else (0.5 if csd else 1.0),
-        teacher_top_k=args.teacher_top_k if args.teacher_top_k is not None else (64 if csd else 1),
-        teacher_tokenizers={
-            "math": f"{args.teacher_model_prefix}-RL-Math",
-            "code": f"{args.teacher_model_prefix}-RL-Code",
-            "if": f"{args.teacher_model_prefix}-RL-IF",
-        }
-        if csd
-        else None,
+        max_completion_length=16384,
+        beta=1.0,  # MOPD's fusion stage minimizes reverse KL against the routed teacher
+        teacher_top_k=1,  # with beta=1.0 only the teacher's logprob of the sampled token is used
         teacher_server_urls={
             "math": "http://localhost:8001",
             "code": "http://localhost:8002",
@@ -121,29 +92,21 @@ def main() -> None:
         # 16K-token completions can take longer than the default 1800 s to generate under load
         vllm_server_timeout=3600,
         max_staleness=8,
-        max_concurrent_rollouts=args.max_concurrent_rollouts
-        if args.max_concurrent_rollouts is not None
-        else (16 if csd else 512),
-        max_steps=args.max_steps,
-        save_strategy="steps" if csd else "no",
-        save_steps=args.save_steps,
-        save_total_limit=2,
+        max_steps=90,
+        save_strategy="no",
         learning_rate=1.5e-6,
         lr_scheduler_type="constant",
-        report_to=args.report_to,
-        trackio_space_id=args.trackio_space_id
-        or ("async-distillation-mopd-csd" if csd else "async-distillation-mopd"),
-        project="async-distillation-mopd-csd" if csd else "async-distillation-mopd",
-        run_name=args.run_name or (f"csd-{args.student_model.split('/')[-1]}" if csd else None),
+        report_to="trackio",
+        trackio_space_id="async-distillation-mopd",
+        project="async-distillation-mopd",
         log_completions=True,
     )
     trainer = AsyncDistillationTrainer(
-        model=args.student_model,
+        model="BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-MixSFT",
         args=config,
         train_dataset=dataset,
     )
-    trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
-    trainer.save_model()
+    trainer.train()
 
     trainer.end()
 
