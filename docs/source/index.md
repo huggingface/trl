@@ -54,9 +54,7 @@ Below is an overview of TRL trainers, organized by maturity and method type.
 
 #### Online methods
 
-- [`A2POTrainer`](a2po_trainer)
 - [`GMPOTrainer`](gmpo)
-- [`OnlineDPOTrainer`](online_dpo_trainer)
 
 </div>
 <div style="flex: 1; min-width: 0;">
@@ -89,12 +87,14 @@ Learn post-training with TRL and other libraries in 🤗 [smol course](https://g
 
 The documentation is organized into the following sections:
 
-- **Getting Started**: installation and quickstart guide.
-- **Conceptual Guides**: dataset formats, training FAQ, and understanding logs.
-- **How-to Guides**: reducing memory usage, speeding up training, distributing training, etc.
+- **Getting started**: installation and quickstart guide.
+- **Conceptual guides**: chat templates, dataset formats, and the paper index.
+- **Trainers**: one page per trainer, from SFT to GRPO.
+- **How-to guides**: reducing memory usage, speeding up training, distributing training, etc.
 - **Integrations**: DeepSpeed, PEFT, etc.
 - **Examples**: example overview, community tutorials, etc.
-- **API**: trainers, utils, etc.
+- **API**: utilities, callbacks, reward functions, etc.
+- **Experimental**: trainers and features that may change or be removed.
 
 ## Blog posts
 

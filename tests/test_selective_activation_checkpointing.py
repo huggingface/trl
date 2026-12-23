@@ -31,7 +31,7 @@ from .testing_utils import TrlTestCase, require_torch_accelerator
 
 
 class _SDPACounter(TorchDispatchMode):
-    """Counts dispatcher calls the SAC policy would save, not just anything named `scaled_dot_product` - e.g. the
+    """Counts dispatcher calls the SAC policy would save, not just anything named `scaled_dot_product` - e.g., the
     `_scaled_dot_product_attention_math` fallback (older transformers, explicit causal mask) still has that name but
     isn't in the policy's save list, so it must not count as "the policy has something to save"."""
 
@@ -57,7 +57,7 @@ class TestSelectiveActivationCheckpointingPolicy(TrlTestCase):
             assert policy_fn(None, op) == CheckpointPolicy.MUST_SAVE
 
     def test_saves_flash_attn_ops_by_name(self):
-        # flash-attn's custom kernels live under hashed namespaces (e.g. `_flash_attn2_cuda_f12afc9::varlen_fwd`),
+        # flash-attn's custom kernels live under hashed namespaces (e.g., `_flash_attn2_cuda_f12afc9::varlen_fwd`),
         # so they can only be recognized by substring, not by identity like the aten ops above.
         policy_fn = _build_policy_fn(set())
         assert policy_fn(None, "flash_attn2_cuda::varlen_fwd") == CheckpointPolicy.MUST_SAVE

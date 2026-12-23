@@ -15,6 +15,18 @@
 import torch
 
 
+def tree_reach(cu_seqlens, depths, n_tokens):
+    """
+    `(n_tokens,)`: the end of each token's segment subtree. A segment's descendants follow it contiguously in
+    depth-first order, up to the next segment no deeper than it. A key `j` is then seen by the queries `i` from itself
+    to the end of its segment's subtree: `j <= i < reach[j]`.
+    """
+    segments = torch.arange(depths.numel(), device=cu_seqlens.device)
+    stop = (segments[None] > segments[:, None]) & (depths[None] <= depths[:, None])
+    subtree_end = cu_seqlens[torch.where(stop.any(1), stop.int().argmax(1), depths.numel())]
+    return subtree_end.repeat_interleave(cu_seqlens[1:] - cu_seqlens[:-1], output_size=n_tokens).int()
+
+
 def tree_path_sources(cu_seqlens, parents, n_tokens, width):
     """
     `(n_tokens, width)` indices: column `k` holds the token `k` steps back along each token's own root path, into its

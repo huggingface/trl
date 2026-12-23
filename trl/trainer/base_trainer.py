@@ -46,14 +46,12 @@ _TELEMETRY_TRAINERS = {
     "RLOOTrainer",
     "SFTTrainer",
     # Experimental
-    "A2POTrainer",
     "AsyncDistillationTrainer",
     "CPOTrainer",
     "GKDTrainer",
     "GMPOTrainer",
     "GOLDTrainer",
     "IWOPDTrainer",
-    "OnlineDPOTrainer",
     "ORPOTrainer",
     "SDFTTrainer",
     "SDPOTrainer",
@@ -73,13 +71,11 @@ _TELEMETRY_TRAINER_NAMES = {
     "RLOO": "RLOOTrainer",
     "SFT": "SFTTrainer",
     # Experimental
-    "A2PO": "A2POTrainer",
     "AsyncDistillation": "AsyncDistillationTrainer",
     "CPO": "CPOTrainer",
     "GKD": "GKDTrainer",
     "GOLD": "GOLDTrainer",
     "IW-OPD": "IWOPDTrainer",
-    "Online DPO": "OnlineDPOTrainer",
     "ORPO": "ORPOTrainer",
     "SDFT": "SDFTTrainer",
     "SDPO": "SDPOTrainer",
@@ -148,7 +144,7 @@ class _BaseTrainer(Trainer):
         if not isinstance(self.train_dataset, Dataset):
             dataset_source = "other"  # IterableDataset, torch Dataset, or no training dataset
         elif not self.train_dataset.cache_files:
-            dataset_source = "memory"  # e.g. `Dataset.from_dict`
+            dataset_source = "memory"  # e.g., `Dataset.from_dict`
         elif any("___" in part for part in Path(self.train_dataset.cache_files[0]["filename"]).parts):
             dataset_source = "hub"
         else:

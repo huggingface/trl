@@ -39,8 +39,9 @@ class RLOOConfig(_BaseConfig):
 
         model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
             Keyword arguments for [`~transformers.AutoModelForCausalLM.from_pretrained`], used when the `model`
-            argument of the [`RLOOTrainer`] is provided as a string. The `revision` value is also used when loading the
-            processing class.
+            argument of the [`RLOOTrainer`] is provided as a string, and to load the reference model and the reward
+            models given as strings (without `revision`). The `revision` value is also used when loading the processing
+            class.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             Whether to allow loading models and tokenizers that ship custom Python code from the Hub. Forwarded to
             [`~transformers.AutoModelForCausalLM.from_pretrained`] and [`~transformers.AutoProcessor.from_pretrained`].
@@ -59,8 +60,7 @@ class RLOOConfig(_BaseConfig):
             Whether to only keep the column `"prompt"` in the dataset. If you use a custom reward function that
             requires any column other than `"prompts"` and `"completions"`, you should keep this to `False`.
         num_generations (`int`, *optional*, defaults to `2`):
-            Number of generations per prompt to sample. The effective batch size (num_processes * per_device_batch_size
-            * gradient_accumulation_steps) must be evenly divisible by this value.
+            Number of generations per prompt to sample. `generation_batch_size` must be divisible by this value.
         num_generations_eval (`int`, *optional*):
             Number of generations to sample during evaluation. This allows using fewer generations during evaluation to
             save computation. If `None`, uses the value of `num_generations`.
@@ -302,11 +302,11 @@ class RLOOConfig(_BaseConfig):
             "that requires any column other than 'prompts' and 'completions', you should keep this to `False`."
         },
     )
-    num_generations: int | None = field(
+    num_generations: int = field(
         default=2,
         metadata={
-            "help": "Number of generations per prompt to sample. The effective batch size (num_processes * "
-            "per_device_batch_size * gradient_accumulation_steps) must be evenly divisible by this value."
+            "help": "Number of generations per prompt to sample. `generation_batch_size` must be divisible by "
+            "this value."
         },
     )
     num_generations_eval: int | None = field(
@@ -657,7 +657,7 @@ class RLOOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "RLOOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
+                "`RLOOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` or "
                 "`parallelism_config.sp_size > 1`) yet. RLOO builds model inputs after generation inside the trainer, "
                 "so Transformers' context-parallel / Ulysses sequence-parallel input sharding cannot be applied to the "
                 "raw generation batch. Set both `cp_size=1` and `sp_size=1`, or disable `parallelism_config`."
@@ -668,9 +668,9 @@ class RLOOConfig(_BaseConfig):
         # prompt. There's no way to preserve the invariant while shrinking the batch, so reject it up front.
         if self.auto_find_batch_size:
             raise ValueError(
-                "auto_find_batch_size is not supported by RLOO, because the generation batch must contain full "
-                "prompt groups of num_generations completions, and reducing the batch size on out-of-memory breaks "
-                "this invariant. Set auto_find_batch_size=False and lower per_device_train_batch_size instead."
+                "`auto_find_batch_size` is not supported by RLOO, because the generation batch must contain full "
+                "prompt groups of `num_generations` completions, and reducing the batch size on out-of-memory breaks "
+                "this invariant. Set `auto_find_batch_size=False` and lower `per_device_train_batch_size` instead."
             )
 
         num_processes = self.world_size
@@ -682,8 +682,8 @@ class RLOOConfig(_BaseConfig):
             # Just ensure the value is divisible by the global batch size
             if self.generation_batch_size % (self.per_device_train_batch_size * num_processes) != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size "
-                    f"({self.per_device_train_batch_size * num_processes})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({self.per_device_train_batch_size * num_processes})."
                 )
             self.steps_per_generation = self.generation_batch_size // (
                 self.per_device_train_batch_size * num_processes
@@ -692,7 +692,7 @@ class RLOOConfig(_BaseConfig):
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
             raise ValueError(
-                "'generation_batch_size' and 'steps_per_generation' can not be both configured at the same time"
+                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time"
             )
 
         if self.do_eval and self.eval_strategy != "no":
@@ -710,7 +710,7 @@ class RLOOConfig(_BaseConfig):
         # num_generations.
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations "
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
                 f"({self.num_generations})."
             )
 
