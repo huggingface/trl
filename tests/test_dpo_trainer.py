@@ -54,6 +54,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.config import CordaConfig
     from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
@@ -1079,7 +1080,10 @@ class TestDPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
 
-        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        corda_config = CordaConfig() if init_lora_weights == "corda" else None
+        peft_config = LoraConfig(
+            r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights, corda_config=corda_config
+        )
         if init_lora_weights == "corda":
             sample_ids = torch.randint(0, 1000, (1, 64))
             preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
