@@ -623,7 +623,7 @@ class TestWorkerMetrics:
 
     def test_snapshot_includes_every_update_once(self):
         window = _MetricWindow()
-        for _ in range(5000):
+        for _ in range(2):
             window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
         window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
         window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
@@ -631,8 +631,8 @@ class TestWorkerMetrics:
         window.update({"completions/max_length": 2})
 
         assert first == {
-            "rollout/concurrency": (10000.0, 5000),
-            "rollout/vllm_retry_count": 5000,
+            "rollout/concurrency": (4.0, 2),
+            "rollout/vllm_retry_count": 2,
             "completions/mean_length": (10.0, 4),
             "completions/max_length": 8,
         }

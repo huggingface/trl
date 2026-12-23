@@ -1796,11 +1796,10 @@ class AsyncRolloutLoop:
         """Answer the trainer's request with the metrics recorded since the previous one."""
         try:
             connection.recv_bytes()
+            self._push_metrics({})
+            connection.send(self._metric_window.snapshot())
         except (EOFError, OSError):
             self._loop.remove_reader(connection.fileno())
-            return
-        self._push_metrics({})
-        self._loop.run_in_executor(None, connection.send, self._metric_window.snapshot())
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
         """Record a worker update together with the counters and rates accumulated since the last push."""
@@ -4257,8 +4256,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
-        if mode == "train" and self.accelerator.is_main_process and self.rollout_worker:
+        if self.accelerator.is_main_process and self.rollout_worker:
             for key, value in self.rollout_worker.get_metrics(timeout=0.1).items():
+                # The worker only generates training rollouts, so its metrics always go to the train metrics
                 self._metrics["train"][key].append(value)
 
         metrics = {}
