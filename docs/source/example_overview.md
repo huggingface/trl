@@ -82,13 +82,13 @@ Check for additional optional dependencies [here](https://github.com/huggingface
 
 You can run the example scripts on multiple GPUs with torchrun:
 
-```shell
+```bash
 torchrun --nproc_per_node {NUM_GPUS} path_to_script.py --all_arguments_of_the_script
 ```
 
 For DeepSpeed ZeRO-{1,2,3}:
 
-```shell
+```bash
 torchrun --nproc_per_node {NUM_GPUS} path_to_script.py --deepspeed examples/deepspeed_configs/zero{1,2,3}.json --all_arguments_of_the_script
 ```
 

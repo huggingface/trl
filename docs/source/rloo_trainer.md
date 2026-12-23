@@ -158,7 +158,7 @@ While training and evaluating, we record the following metrics:
 
 Generation is often the main bottleneck when training with online methods. To accelerate generation, you can use [vLLM](https://github.com/vllm-project/vllm), a high-throughput, low-latency inference engine for LLMs. To enable it, first install the package with
 
-```shell
+```bash
 pip install trl[vllm]
 ```
 
@@ -230,7 +230,7 @@ When training large models like **Qwen2.5-72B**, you need several key optimizati
 
 Below is an example SLURM script to train a 70B model with RLOO on multiple nodes. This script trains a model on 4 nodes and uses the 5th node for vLLM-powered generation.
 
-```sh
+```bash
 #!/bin/bash
 #SBATCH --nodes=5
 #SBATCH --gres=gpu:8

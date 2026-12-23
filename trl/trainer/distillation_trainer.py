@@ -1082,6 +1082,7 @@ class DistillationTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 # Colocate mode configuration
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
@@ -1310,9 +1311,16 @@ class DistillationTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
             # Some processors pad by default (huggingface/transformers#52162)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -2054,7 +2062,18 @@ class DistillationTrainer(_BaseTrainer):
                 )["prompt"]
                 for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
             ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
+            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
+            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
+            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
+            prompt_inputs = self.processing_class(
+                images=images,
+                text=prompts_text,
+                padding=True,
+                return_tensors="pt",
+                add_special_tokens=add_special_tokens,
+            )
             prompt_inputs = super()._prepare_inputs(prompt_inputs)
             forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
         else:
@@ -2329,6 +2348,12 @@ class DistillationTrainer(_BaseTrainer):
             "image_position_ids",
         )
         multimodal_inputs = {k: inputs[k] for k in multimodal_keys if k in inputs}
+        if inputs.get("num_images") is not None and not any(inputs["num_images"]):
+            # A micro-batch whose rows hold no image does not take the visual tower, and an empty `pixel_values`
+            # crashes it. Drop the visual fields, keeping the per-token ones.
+            multimodal_inputs = {
+                k: v for k, v in multimodal_inputs.items() if k in ("token_type_ids", "mm_token_type_ids")
+            }
 
         student_hidden_states = self._get_last_hidden_state(
             unwrapped_student, input_ids, attention_mask, logits_to_keep, **multimodal_inputs
@@ -2382,7 +2407,7 @@ class DistillationTrainer(_BaseTrainer):
                 }
                 batch = unsplit_pixel_values_by_grid(batch)
                 teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
-                if "num_images" in inputs and not any(inputs["num_images"][i] for i in scored):
+                if inputs.get("num_images") is not None and not any(inputs["num_images"][i] for i in scored):
                     # A teacher whose rows hold no image does not take the visual tower, and an empty `pixel_values`
                     # crashes it. Drop the visual fields, keeping the per-token ones.
                     teacher_multimodal_inputs = {
@@ -2498,10 +2523,14 @@ class DistillationTrainer(_BaseTrainer):
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

@@ -1217,6 +1217,15 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Short convolution packing requires transformers>=5.22.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                False,
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", False, id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", False, id="llama3.2"),
@@ -2205,6 +2214,22 @@ def _tensors_handed_to_producer(info, stream):
     with patcher:
         client.send_weights(iter(stream))
     return sent
+
+
+@require_vllm  # WeightTransferClient's constructor requires vLLM
+def test_init_weight_transfer_with_quantized_engine():
+    class _Server:  # stands in for a vLLM server serving an FP8 checkpoint
+        server_url = "http://127.0.0.1:9"
+
+        def wait_for_server_ready(self):
+            return None
+
+        def get_server_info(self):
+            return {"model_config": {"quantization": "fp8"}}
+
+    client = WeightTransferClient(_Server(), {"names": [], "dtype_names": [], "shapes": []})
+    with pytest.raises(RuntimeError, match="quantized engine"):
+        client.init_weight_transfer()
 
 
 @require_vllm  # WeightTransferClient's constructor requires vLLM

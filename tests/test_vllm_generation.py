@@ -14,11 +14,13 @@
 
 import glob
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
 from accelerate import Accelerator
 from safetensors.torch import load_file
+from torch.distributed.tensor import DeviceMesh, DTensor, Shard, distribute_tensor
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, is_bitsandbytes_available
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -34,6 +36,48 @@ if is_bitsandbytes_available():
 if is_peft_available():
     from peft import LoraConfig, get_peft_model
     from peft.tuners.lora import LoraLayer
+
+
+class TestVLLMGenerationDTensor(TrlTestCase):
+    @pytest.mark.parametrize("use_peft", [False, pytest.param(True, marks=require_peft)])
+    def test_sync_weights_sharded_at_load(self, use_peft):
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        projection = model.model.layers[0].self_attn.q_proj
+        expected = projection.weight.detach().clone()
+
+        # Reproduce load-time sharding without enabling Accelerate's FSDP plugin.
+        accelerator = Accelerator()
+        torch.distributed.init_process_group("gloo", store=torch.distributed.HashStore(), rank=0, world_size=1)
+        try:
+            mesh = DeviceMesh("cpu", [0])
+            projection.weight = torch.nn.Parameter(distribute_tensor(projection.weight.detach(), mesh, [Shard(0)]))
+            if use_peft:
+                model = get_peft_model(model, LoraConfig(target_modules=["q_proj"], init_lora_weights=False))
+                layer = model.get_base_model().model.layers[0].self_attn.q_proj
+                expected += layer.get_delta_weight("default").detach()
+
+            received = {}
+            with (
+                # vLLM < 0.33: the weights go through `update_named_params`, which the mocked client records
+                patch(
+                    "trl.generation.vllm_generation.is_vllm_available",
+                    side_effect=lambda min_version=None: min_version is None,
+                ),
+                patch("trl.generation.vllm_generation.VLLMClient") as client,
+            ):
+                client.return_value.update_named_params.side_effect = lambda metadata, params: received.update(params)
+                # A server started without `--enable-lora`, so a PEFT model syncs merged weights
+                client.return_value.get_server_info.return_value = {"lora_config": None}
+                generation = VLLMGeneration(model, accelerator, tokenizer, mode="server")
+                generation.sync_weights()
+
+            weight = received["model.layers.0.self_attn.q_proj.weight"]
+            assert not isinstance(weight, DTensor)
+            torch.testing.assert_close(weight, expected)
+        finally:
+            torch.distributed.destroy_process_group()
 
 
 @require_peft

@@ -157,7 +157,7 @@ GOLD aligns these sequences and merges the teacher's multi-token probabilities i
 
 For a teacher sequence of tokens `[token₀, token₁, ..., tokenₖ]` that maps to a single student token, GOLD computes:
 
-```
+```text
 P_merged(y) = P(y | context) × P(token₁ | token₀, context) × ... × P(tokenₖ | ..., context)
 ```
 
@@ -175,13 +175,13 @@ This ensures:
 ### Example
 
 Given:
-```
+```text
 P(x₀):         ["HF": 0.6,  "is": 0.3,  "cool": 0.1]
 P(x₁ | "HF"):  ["HF": 0.05, "is": 0.9,  "cool": 0.05]
 ```
 
 If tokens 0 and 1 are merged, and the actual sequence was `["HF", "is"]`:
-```
+```text
 P_merged("HF")   = 0.6 × 0.9 = 0.54  ✓ (correct joint probability)
 P_merged("is")   = 0.3 × 0.9 = 0.27
 P_merged("cool") = 0.1 × 0.9 = 0.09
