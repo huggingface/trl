@@ -1735,11 +1735,9 @@ class DistillationTrainer(_BaseTrainer):
         """
         if self.use_vllm:
             budget = self.vllm_generation.generation_kwargs.get("max_tokens", self.max_completion_length)
+            max_model_len = self.vllm_generation.max_model_len
         else:
             budget = self.generation_kwargs.get("max_new_tokens", self.max_completion_length)
-        if self.use_vllm and self.vllm_mode == "colocate":
-            max_model_len = self.vllm_generation.llm.llm_engine.model_config.max_model_len
-        else:
             config = self.model.config.text_config if self._is_vlm else self.model.config
             max_model_len = getattr(config, "max_position_embeddings", None)
         eos_and_pad = (*self.eos_token_ids, self._tokenizer.pad_token_id)

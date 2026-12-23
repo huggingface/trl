@@ -294,7 +294,10 @@ class VLLMClient:
         self._updating_weights = False  # set while inside `weight_update`
         self._preserved = []  # the server's `--sleep-preserve-parameter-names`, read in `init_communicator`
         self.check_server(connection_timeout)  # check server and fail after timeout
-        self.model = self._get(f"{self.base_url}/v1/models")["data"][0]["id"]
+        model = self._get(f"{self.base_url}/v1/models")["data"][0]
+        self.model = model["id"]
+        # The served context length (prompt and completion), which `--max-model-len` can set below the model config's
+        self.max_model_len = model.get("max_model_len")
 
     def _get(self, url: str, **kwargs) -> dict:
         response = self.session.get(url, **kwargs)

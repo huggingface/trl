@@ -672,6 +672,10 @@ class VLLMGeneration:
                 self.vllm_client = VLLMClient(
                     base_url=base_url, group_port=self.group_port, connection_timeout=self.server_timeout
                 )
+            # Only rank 0 holds the client, and every rank needs the server's context length to tell completions cut
+            # by it from ones that ended on their own
+            max_model_len = [self.vllm_client.max_model_len if accelerator.is_main_process else None]
+            self.max_model_len = broadcast_object_list(max_model_len, from_process=0)[0]
             # Rank 0 probes the server for the sync mode, which every rank must agree on: one arm runs a collective
             # adapter save, the other a collective parameter gather, and a split decision hangs both. A failed probe is
             # broadcast in its place and raised on every rank before rank 0 builds anything else, since raising on
@@ -773,6 +777,7 @@ class VLLMGeneration:
                     else {}
                 ),
             )
+            self.max_model_len = self.llm.llm_engine.model_config.max_model_len
             if self.enable_sleep_mode:
                 self.llm.sleep(level=2)
             # Sleep level 2 discards the weights and the KV cache; track them so that generate() knows it must re-push
