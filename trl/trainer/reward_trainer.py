@@ -68,7 +68,14 @@ if Version(transformers.__version__) >= Version("5.0.0"):
 
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
+    from peft import (
+        LoraConfig,
+        PeftConfig,
+        PeftModel,
+        PromptEncoderConfig,
+        PromptTuningConfig,
+        get_peft_model,
+    )
 
 
 logger = get_logger(__name__)
@@ -546,6 +553,17 @@ class RewardTrainer(_BaseTrainer):
                     "not yet released. See https://github.com/huggingface/trl/issues/7767."
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
+
+        # Older versions read the reward at a padding token (#9204)
+        if (
+            is_peft_model(model)
+            and Version(transformers.__version__) < Version("5.28.0")
+            and any(isinstance(cfg, (PromptTuningConfig, PromptEncoderConfig)) for cfg in model.peft_config.values())
+        ):
+            raise ValueError(
+                "Prompt tuning and P-tuning require `transformers>=5.28.0`: earlier versions read the reward of padded "
+                "sequences at a padding token. Upgrade transformers, or use another PEFT method, such as LoRA."
+            )
 
         # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing before DeepSpeed 0.19.3. For more details, see
         # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703 and
