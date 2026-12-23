@@ -196,9 +196,9 @@ class TestReconciler(TrlTestCase):
         if mask == [0, 0, 0]:
             assert rows == []
         else:
-            assert rows[0].completion_mask == [0, 0] + (mask if mask is not None else [1, 1, 1])
-            assert rows[0].input_ids == [1, 2, 3, 4, 5]
-            assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
+            assert rows[0].completion_mask.tolist() == [0, 0] + (mask if mask is not None else [1, 1, 1])
+            assert rows[0].input_ids.tolist() == [1, 2, 3, 4, 5]
+            assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
 
     def test_common_prefix_len(self):
         assert _common_prefix_len([1, 2, 3], [1, 2, 3]) == 3  # identical
@@ -211,10 +211,10 @@ class TestReconciler(TrlTestCase):
     def test_single_turn(self):
         rows = _finalize([TurnRecord([1, 2, 3], [10, 11], [-0.1, -0.2])])
         assert len(rows) == 1
-        assert rows[0].input_ids == [1, 2, 3, 10, 11]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1]
-        assert rows[0].old_log_probs == [0.0, 0.0, 0.0, -0.1, -0.2]
-        assert rows[0].sampling_mask == [[], [], [], [], []]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1]
+        assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, 0.0, 0.0, -0.1, -0.2])
+        assert rows[0].sampling_mask is None
         assert rows[0].rollout_id == "r0"
 
     def test_sampling_mask_follows_the_sampled_tokens(self):
@@ -223,9 +223,53 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 11, 20], [30], [-0.3], output_sampling_mask=[[30, 31, 32]])
         rows = _finalize([turn1, turn2])
         assert len(rows) == 1
-        assert rows[0].input_ids == [1, 2, 3, 10, 11, 20, 30]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1, 0, 1]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 20, 30]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 0, 1]
         assert rows[0].sampling_mask == [[], [], [], [10, 12], [11], [], [30, 31, 32]]
+
+    def test_sampler_logprobs_follow_the_sampled_tokens(self):
+        turn1 = TurnRecord(
+            [1, 2, 3],
+            [10, 11],
+            [-0.1, -0.2],
+            output_sampler_ids=np.array([[10, 12], [11, -1]]),
+            output_sampler_logprobs=np.array([[-0.125, -2.5], [-0.25, -np.inf]], dtype=np.float32),
+        )
+        turn2 = TurnRecord(
+            [1, 2, 3, 10, 11, 20],
+            [30],
+            [-0.5],
+            output_sampler_ids=np.array([[31, 30, 32]]),
+            output_sampler_logprobs=np.array([[-0.25, -0.5, -4.0]], dtype=np.float32),
+        )
+        rows = _finalize([turn1, turn2])
+        assert len(rows) == 1
+        assert rows[0].sampler_ids.tolist() == [
+            [-1, -1, -1],
+            [-1, -1, -1],
+            [-1, -1, -1],
+            [10, 12, -1],
+            [11, -1, -1],
+            [-1, -1, -1],
+            [31, 30, 32],
+        ]
+        inf = math.inf
+        assert rows[0].sampler_logprobs.tolist() == [
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-0.125, -2.5, -inf],
+            [-0.25, -inf, -inf],
+            [-inf, -inf, -inf],
+            [-0.25, -0.5, -4.0],
+        ]
+
+    def test_sampler_logprobs_as_dicts_warns(self):
+        turn = TurnRecord([1], [10, 11], [-0.1, -0.2], output_sampler_logprobs=[{10: -0.1}, {11: -0.2, 12: -3.0}])
+        with pytest.warns(FutureWarning, match="output_sampler_ids"):
+            rows = _finalize([turn])
+        assert rows[0].sampler_ids.tolist() == [[-1, -1], [10, -1], [11, 12]]
+        np.testing.assert_allclose(rows[0].sampler_logprobs, [[-np.inf, -np.inf], [-0.1, -np.inf], [-0.2, -3.0]])
 
     def test_clean_chain_stays_one_row(self):
         # Turn 2's re-tokenized prompt starts with the held tokens (gen [10,11] + tool [20,21]), so it extends the row.
@@ -233,9 +277,9 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 11, 20, 21], [30, 31], [-0.3, -0.4])
         rows = _finalize([turn1, turn2])
         assert len(rows) == 1
-        assert rows[0].input_ids == [1, 2, 3, 10, 11, 20, 21, 30, 31]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1, 0, 0, 1, 1]  # prompt=0 gen=1 tool=0 gen=1
-        assert rows[0].old_log_probs == [0.0, 0.0, 0.0, -0.1, -0.2, 0.0, 0.0, -0.3, -0.4]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 20, 21, 30, 31]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 0, 0, 1, 1]  # prompt=0 gen=1 tool=0 gen=1
+        assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, 0.0, 0.0, -0.1, -0.2, 0.0, 0.0, -0.3, -0.4])
 
     def test_rewrite_forks_into_two_rows(self):
         # Turn 2's prompt rewrites turn 1's answer, so turn 2 starts a new row. Every generated token is trained in
@@ -244,10 +288,10 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 99, 88, 77], [30, 31, 32], [-0.2] * 3)
         rows = _finalize([turn1, turn2])
         assert len(rows) == 2
-        assert rows[0].input_ids == [1, 2, 3, 10, 11, 12, 13]
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1, 1, 1]
-        assert rows[1].input_ids == [1, 2, 3, 10, 99, 88, 77, 30, 31, 32]
-        assert rows[1].completion_mask == [0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
+        assert rows[0].input_ids.tolist() == [1, 2, 3, 10, 11, 12, 13]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1, 1, 1]
+        assert rows[1].input_ids.tolist() == [1, 2, 3, 10, 99, 88, 77, 30, 31, 32]
+        assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
 
     def test_reports_the_drift_of_each_fork(self):
         turn1 = TurnRecord([1, 2, 3], [10, 11, 12, 13], [-0.2] * 4)
@@ -264,10 +308,10 @@ class TestReconciler(TrlTestCase):
         turn2 = TurnRecord([1, 2, 3, 10, 12], [30, 31], [-0.3, -0.4])
         rows = _finalize([turn1, turn2])
         assert len(rows) == 2
-        assert rows[0].completion_mask == [0, 0, 0, 1, 1]
-        assert rows[1].input_ids == [1, 2, 3, 10, 12, 30, 31]
-        assert rows[1].completion_mask == [0, 0, 0, 0, 0, 1, 1]
-        assert rows[1].old_log_probs == [0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4]
+        assert rows[0].completion_mask.tolist() == [0, 0, 0, 1, 1]
+        assert rows[1].input_ids.tolist() == [1, 2, 3, 10, 12, 30, 31]
+        assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 1, 1]
+        assert rows[1].old_log_probs.tolist() == pytest.approx([0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4])
 
 
 def _rollout_loop(loop_cls=ZeroSyncRolloutLoop, **kwargs):
@@ -471,9 +515,9 @@ class TestRolloutLoop(TrlTestCase):
         rollout, rows = _run(turns=[_FINAL])
         assert len(rows) == 1
         n = len(rollout.completion_ids)
-        assert rows[0].input_ids[-n:] == rollout.completion_ids
-        assert rows[0].completion_mask == [0] * (len(rows[0].input_ids) - n) + [1] * n
-        assert rows[0].old_log_probs[-n:] == [-0.1] * n
+        assert rows[0].input_ids[-n:].tolist() == rollout.completion_ids
+        assert rows[0].completion_mask.tolist() == [0] * (len(rows[0].input_ids) - n) + [1] * n
+        assert rows[0].old_log_probs[-n:].tolist() == pytest.approx([-0.1] * n)
         assert [m["role"] for m in rollout.completion] == ["assistant"]
         assert rollout.tool_call_count == 0 and rollout.tool_failure_count == 0
 
@@ -568,6 +612,40 @@ class TestRolloutLoopEnvironments(TrlTestCase):
         loop = self._make_loop(PropertyEnvironment)
         try:
             assert [tool.__name__ for tool in loop.tools] == ["echo"]
+        finally:
+            loop._loop.close()
+
+    def test_environment_rewards_are_concurrent(self):
+        class ConcurrentRewardEnvironment:
+            barrier = None
+            next_reward = 0
+
+            def reset(self, **kwargs):
+                type(self).next_reward += 1
+                self.reward = float(type(self).next_reward)
+
+            async def get_reward(self):
+                await asyncio.wait_for(type(self).barrier.wait(), timeout=1)
+                return self.reward
+
+        loop = self._make_loop(ConcurrentRewardEnvironment)
+
+        async def fake_generate_one(prompt, tools, group_id=0):
+            return Rollout([{"role": "assistant", "content": "x"}], [2], [])
+
+        async def run():
+            ConcurrentRewardEnvironment.barrier = asyncio.Barrier(2)
+            loop.generate_one = fake_generate_one
+            stop_event = asyncio.Event()
+            worker = asyncio.create_task(loop._generate_loop(stop_event))
+            group = await asyncio.wait_for(loop._groups_to_score.get(), timeout=5)
+            stop_event.set()
+            await asyncio.wait_for(worker, timeout=5)
+            return group
+
+        try:
+            group = loop._loop.run_until_complete(run())
+            assert sorted(reward for _, reward in group.env_rewards) == [1.0, 2.0]
         finally:
             loop._loop.close()
 
@@ -806,10 +884,32 @@ class TestScoreGroupOptionThree(TrlTestCase):
 
     def test_one_advantage_per_conversation_stamped_on_every_row(self):
         # conv 0: one row; conv 1: two rows (a fork).
-        seq_a = TrainingSequence([1, 2, 3, 10, 11], [0, 0, 0, 1, 1], [0, 0, 0, -0.1, -0.2], [[]] * 5, [{}] * 5, "c0")
-        seq_b1 = TrainingSequence([1, 2, 3, 20, 21], [0, 0, 0, 1, 1], [0, 0, 0, -0.3, -0.4], [[]] * 5, [{}] * 5, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 3, 10, 11],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, -0.1, -0.2],
+            [[]] * 5,
+            np.zeros((5, 0)),
+            np.zeros((5, 0)),
+            "c0",
+        )
+        seq_b1 = TrainingSequence(
+            [1, 2, 3, 20, 21],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, -0.3, -0.4],
+            [[]] * 5,
+            np.zeros((5, 0)),
+            np.zeros((5, 0)),
+            "c1",
+        )
         seq_b2 = TrainingSequence(
-            [1, 2, 3, 20, 99, 30], [0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, -0.5], [[]] * 6, [{}] * 6, "c1"
+            [1, 2, 3, 20, 99, 30],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 0, -0.5],
+            [[]] * 6,
+            np.zeros((6, 0)),
+            np.zeros((6, 0)),
+            "c1",
         )
         group = _group([[seq_a], [seq_b1, seq_b2]], completions_ids=[[10, 11], [20, 21, 30]])
 
@@ -838,9 +938,17 @@ class TestScoreGroupOptionThree(TrlTestCase):
 
     def test_candidate_sets_are_laid_end_to_end(self):
         seq_a = TrainingSequence(
-            [1, 2, 10, 11], [0, 0, 1, 1], [0, 0, -0.1, -0.2], [[], [], [10, 12], [11]], [{}] * 4, "c0"
+            [1, 2, 10, 11],
+            [0, 0, 1, 1],
+            [0, 0, -0.1, -0.2],
+            [[], [], [10, 12], [11]],
+            np.zeros((4, 0)),
+            np.zeros((4, 0)),
+            "c0",
         )
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c1")
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.3], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b]], completions_ids=[[10, 11], [20]])
 
         samples = asyncio.run(_rollout_loop(reward_funcs=[two_reward])._score_group(group))
@@ -851,8 +959,12 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[1].sampling_mask.tolist() == [] and samples[1].sampling_mask_counts.tolist() == [0, 0, 0]
 
     def test_async_callable_class_reward_func_is_awaited(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
 
         loop = _rollout_loop(reward_funcs=[AsyncTwoReward()])
@@ -864,9 +976,15 @@ class TestScoreGroupOptionThree(TrlTestCase):
         assert samples[1].advantage == pytest.approx(1.0)
 
     def test_metrics_are_per_conversation_and_independent(self):
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b1 = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        seq_b2 = TrainingSequence([1, 2, 20, 30], [0, 0, 0, 1], [0, 0, 0, -0.3], [[]] * 4, [{}] * 4, "c1")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b1 = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
+        seq_b2 = TrainingSequence(
+            [1, 2, 20, 30], [0, 0, 0, 1], [0, 0, 0, -0.3], [[]] * 4, np.zeros((4, 0)), np.zeros((4, 0)), "c1"
+        )
         group = _group([[seq_a], [seq_b1, seq_b2]], completions_ids=[[10], [20, 30]])
 
         loop = _rollout_loop(reward_funcs=[two_reward])
@@ -886,9 +1004,15 @@ class TestScoreGroupOptionThree(TrlTestCase):
         def maybe_none(completions, **kwargs):
             return [None, 2.0, 4.0]
 
-        seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-        seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
-        seq_c = TrainingSequence([1, 2, 30], [0, 0, 1], [0, 0, -0.3], [[]] * 3, [{}] * 3, "c2")
+        seq_a = TrainingSequence(
+            [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+        )
+        seq_b = TrainingSequence(
+            [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+        )
+        seq_c = TrainingSequence(
+            [1, 2, 30], [0, 0, 1], [0, 0, -0.3], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c2"
+        )
         group = _group([[seq_a], [seq_b], [seq_c]], completions_ids=[[10], [20], [30]])
 
         samples = asyncio.run(_rollout_loop(reward_funcs=[maybe_none])._score_group(group))
@@ -919,8 +1043,12 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
 
     def _score(self, loop, reward_funcs):
         for group_id, reward_func in enumerate(reward_funcs):
-            seq_a = TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, "c0")
-            seq_b = TrainingSequence([1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, [{}] * 3, "c1")
+            seq_a = TrainingSequence(
+                [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
+            )
+            seq_b = TrainingSequence(
+                [1, 2, 20], [0, 0, 1], [0, 0, -0.2], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c1"
+            )
             group = _group([[seq_a], [seq_b]], completions_ids=[[10], [20]])
             group.group_id = group_id
             group.queued_at = time.monotonic()
@@ -953,7 +1081,14 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
             return [float(ids[0]) if ids[0] else None for ids in completion_ids]
 
         loop = _rollout_loop(reward_funcs=[first_token_reward])
-        seqs = [[TrainingSequence([1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, [{}] * 3, f"c{i}")] for i in range(2)]
+        seqs = [
+            [
+                TrainingSequence(
+                    [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), f"c{i}"
+                )
+            ]
+            for i in range(2)
+        ]
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[1, 10], [2, 10]])))  # kept
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[3, 10], [3, 10]])))  # dropped, duplicated
         asyncio.run(loop._score_group(_group(seqs, completions_ids=[[0, 10], [4, 10]])))  # dropped, one scored
@@ -1158,6 +1293,18 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
+
+    def test_init_rejects_device_map_in_model_init_kwargs(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        with pytest.raises(ValueError, match="device_map"):
+            ZeroSyncGRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=ZeroSyncGRPOConfig(
+                    output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}, report_to="none"
+                ),
+                reward_funcs=str_length_reward,
+                train_dataset=dataset,
+            )
 
     def test_logps_match_plain_forward(self):
         # The fused LM head scores the completion tokens like a plain forward of the model, at the sampling temperature
@@ -1706,6 +1853,51 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
         expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
         torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
 
+    @pytest.mark.parametrize("advantage", [1.0, -1.0])
+    def test_loss_masked_overflow_has_finite_gradients(self, advantage):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = ZeroSyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=ZeroSyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        trainer.current_gradient_accumulation_steps = 1
+        sample = _rollout_sample(list(range(1, 13)), n_prompt=8, advantage=advantage)
+        batch = trainer._prepare_inputs([sample])
+        selected = batch["completion_mask"][:, 1:].bool()
+        captured = []
+
+        def capture_log_probs(_module, _inputs, outputs):
+            captured.append(outputs.log_probs)
+            if outputs.log_probs.requires_grad:
+                outputs.log_probs.retain_grad()
+
+        with trainer.model.register_forward_hook(capture_log_probs):
+            with torch.no_grad():
+                trainer.compute_loss(trainer.model, batch)
+            old_log_probs = captured.pop()[selected].detach().clone()
+            old_log_probs[0] = -1000.0
+            batch["old_per_token_logps"][:, 1:][selected] = old_log_probs
+            trainer._metrics["train"].clear()
+            loss = trainer.compute_loss(trainer.model, batch)
+
+        assert torch.isfinite(loss)
+        metrics = trainer._metrics["train"]
+        assert math.isfinite(metrics["sampling/importance_sampling_ratio/max"][-1])
+        assert math.isfinite(metrics["sampling/importance_sampling_ratio/mean"][-1])
+        assert 0 < metrics["sampling/masked_mean"][-1] < 1
+        loss.backward()
+        grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
+        assert grads and all(torch.isfinite(grad).all() for grad in grads)
+        token_log_probs = captured[0][selected].detach()
+        ratio = (token_log_probs - old_log_probs).exp()
+        unmasked = (ratio >= trainer.args.importance_sampling_clip_min) & (
+            ratio <= trainer.args.importance_sampling_clip_max
+        )
+        token_grads = captured[0].grad[selected]
+        assert (token_grads[unmasked] != 0).any()
+
     def test_warning_raised_all_rewards_none(self, caplog):
         """Test that a proper warning is raised when all rewards are None."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -1731,7 +1923,7 @@ class TestZeroSyncGRPOTrainer(TrlTestCase):
         with caplog.at_level("WARNING", logger="trl.experimental.zero_sync_grpo.zero_sync_grpo_trainer"):
             trainer.train()
 
-        expected_warning = "All reward functions returned None for the following kwargs:"
+        expected_warning = "All reward functions returned `None` for the following kwargs:"
         assert expected_warning in caplog.text
 
     def test_train_num_generations_larger_than_batch_size(self):

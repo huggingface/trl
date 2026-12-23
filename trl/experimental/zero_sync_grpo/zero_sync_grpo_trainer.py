@@ -28,7 +28,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import chain, repeat
+from itertools import chain
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
@@ -48,6 +48,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
     TrainerCallback,
+    is_trackio_available,
 )
 from transformers.configuration_utils import get_head_shapes
 from transformers.distributed.configuration_utils import DistributedConfig
@@ -77,7 +78,6 @@ from ...trainer.utils import (
     get_peak_flops_per_device,
     identity,
     is_async_callable,
-    is_trackio_available,
     nanmax,
     nanmin,
     print_prompt_completions_sample,
@@ -189,9 +189,12 @@ class TurnRecord:
         output_sampling_mask (`list[list[int]]`, *optional*):
             One list per token in `output_ids`: the token ids the sampler could draw from under `top_k` / `top_p`
             truncation. If `None`, the full vocabulary.
-        output_sampler_logprobs (`list[dict[int, float]]`, *optional*):
-            One dict per token in `output_ids`: the sampler's log-probabilities of its most likely tokens, keyed by
-            token id. Used by score centering (`num_sampler_logprobs`).
+        output_sampler_ids (`np.ndarray`, *optional*):
+            Array of shape `(len(output_ids), K)`: the ids of the sampler's most likely tokens at each position, padded
+            with `-1`. Used by score centering (`num_sampler_logprobs`).
+        output_sampler_logprobs (`np.ndarray`, *optional*):
+            Array of shape `(len(output_ids), K)`: the sampler's log-probabilities of the tokens in
+            `output_sampler_ids`, padded with `-inf`.
     """
 
     prompt_ids: list[int]
@@ -199,18 +202,20 @@ class TurnRecord:
     output_log_probs: list[float] = field(default_factory=list)
     output_mask: list[int] | None = None
     output_sampling_mask: list[list[int]] | None = None
-    output_sampler_logprobs: list[dict[int, float]] | None = None
+    output_sampler_ids: np.ndarray | None = None
+    output_sampler_logprobs: np.ndarray | None = None
 
 
 @dataclass
 class TrainingSequence:
     """One training row. Maps 1:1 onto the array fields of `RolloutSample`."""
 
-    input_ids: list[int]  # full tokens (prompt included)
-    completion_mask: list[int]  # 1 = train this token, 0 = context
-    old_log_probs: list[float]  # sampled logprobs; prompt-only context is zero-filled
-    sampling_mask: list[list[int]]  # per token, the sampler's candidate set; empty for context and without truncation
-    sampler_logprobs: list[dict[int, float]]  # per token, the sampler's top log-probs by id; empty when not asked
+    input_ids: np.ndarray  # full tokens (prompt included)
+    completion_mask: np.ndarray  # 1 = train this token, 0 = context
+    old_log_probs: np.ndarray  # sampled logprobs; prompt-only context is zero-filled
+    sampling_mask: list[list[int]] | None  # per token, the sampler's candidate set ([] for context); None if all empty
+    sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's top token ids, padded with -1; K is 0 when not asked
+    sampler_logprobs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     rollout_id: RolloutId  # which conversation this row came from
 
 
@@ -236,16 +241,35 @@ class _SampleBuilder:
         self.loss_mask: list[int] = []
         self.logprobs: list[float] = []
         self.sampling_mask: list[list[int]] = []
-        self.sampler_logprobs: list[dict[int, float]] = []
+        self.sampler_ids: list[np.ndarray] = []
+        self.sampler_logprobs: list[np.ndarray] = []
 
     def append_turn(self, turn: TurnRecord) -> None:
+        sampler_ids, sampler_logprobs = turn.output_sampler_ids, turn.output_sampler_logprobs
+        if isinstance(sampler_logprobs, list):
+            warnings.warn(
+                "Passing `output_sampler_logprobs` as a list of dicts is deprecated and will be removed in v2.0.0. "
+                "Pass the token ids in `output_sampler_ids` and their log-probs in `output_sampler_logprobs`, both as "
+                "`(len(output_ids), K)` arrays.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            width = max(map(len, sampler_logprobs), default=0)
+            shape = (len(sampler_logprobs), width)
+            sampler_ids = np.array(
+                [[*top, *[-1] * (width - len(top))] for top in sampler_logprobs], dtype=np.int64
+            ).reshape(shape)
+            sampler_logprobs = np.array(
+                [[*top.values(), *[-math.inf] * (width - len(top))] for top in sampler_logprobs], dtype=np.float32
+            ).reshape(shape)
         self._append(turn.prompt_ids[len(self.tokens) :], mask=0)
         self._append(
             turn.output_ids,
             mask=turn.output_mask if turn.output_mask is not None else 1,
             logprobs=turn.output_log_probs,
             sampling_mask=turn.output_sampling_mask,
-            sampler_logprobs=turn.output_sampler_logprobs,
+            sampler_ids=sampler_ids,
+            sampler_logprobs=sampler_logprobs,
         )
 
     def _append(
@@ -254,7 +278,8 @@ class _SampleBuilder:
         mask: int | list[int],
         logprobs: list[float] | None = None,
         sampling_mask: list[list[int]] | None = None,
-        sampler_logprobs: list[dict[int, float]] | None = None,
+        sampler_ids: np.ndarray | None = None,
+        sampler_logprobs: np.ndarray | None = None,
     ) -> None:
         """Append tokens with a uniform or per-token supervision mask."""
         masks = [mask] * len(ids) if isinstance(mask, int) else mask
@@ -270,18 +295,30 @@ class _SampleBuilder:
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
         self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
+        self.sampler_ids.append(sampler_ids if sampler_ids is not None else np.full((len(ids), 0), -1, dtype=np.int64))
+        self.sampler_logprobs.append(
+            sampler_logprobs if sampler_logprobs is not None else np.full((len(ids), 0), -math.inf, dtype=np.float32)
+        )
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
 
     def to_training_sequence(self) -> TrainingSequence:
+        width = max(top.shape[1] for top in self.sampler_ids)
         return TrainingSequence(
-            list(self.tokens),
-            list(self.loss_mask),
-            list(self.logprobs),
-            list(self.sampling_mask),
-            list(self.sampler_logprobs),
+            np.asarray(self.tokens, dtype=np.int64),
+            np.asarray(self.loss_mask, dtype=np.int64),
+            np.asarray(self.logprobs, dtype=np.float32),
+            self.sampling_mask if any(self.sampling_mask) else None,
+            np.concatenate(
+                [np.pad(top, ((0, 0), (0, width - top.shape[1])), constant_values=-1) for top in self.sampler_ids]
+            ),
+            np.concatenate(
+                [
+                    np.pad(top, ((0, 0), (0, width - top.shape[1])), constant_values=-math.inf)
+                    for top in self.sampler_logprobs
+                ]
+            ),
             self.rollout_id,
         )
 
@@ -512,7 +549,7 @@ class ZeroSyncRolloutLoop:
                 self._environment_pool[name] = [instance]
                 self.tools += [method for method in methods if method not in self.tools]
             # Each environment that owns its reward via `get_reward` becomes an extra reward source, named after the env
-            # class (its per-rollout value is scored inline in `_generate_loop` and summed in `_score_group`). One
+            # class (its per-rollout value is graded with the rollout and summed in `_score_group`). One
             # column per such class: mixing an env that owns its reward with one that does not is safe.
             for env_type in self._env_reward_types:
                 self.reward_func_names.append(env_type.__name__)
@@ -631,13 +668,17 @@ class ZeroSyncRolloutLoop:
             f"temperature={self.config.temperature}, top_p={self.config.top_p}, top_k={self.config.top_k}"
         )
         await self.setup()
+        tasks = [
+            asyncio.create_task(self._generate_loop(stop_event=stop_event)),
+            asyncio.create_task(self._score_loop(stop_event=stop_event)),
+            asyncio.create_task(self._result_loop(stop_event=stop_event)),
+        ]
         try:
-            await asyncio.gather(
-                asyncio.create_task(self._generate_loop(stop_event=stop_event)),
-                asyncio.create_task(self._score_loop(stop_event=stop_event)),
-                asyncio.create_task(self._result_loop(stop_event=stop_event)),
-            )
+            await asyncio.gather(*tasks)
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self.close()
 
     async def _result_loop(self, stop_event: asyncio.Event) -> None:
@@ -658,6 +699,29 @@ class ZeroSyncRolloutLoop:
                 await asyncio.sleep(0.001)
                 continue
             self._turn_results.pop(output.request_id).set_result(output)
+
+    async def _generate_and_score_environment(
+        self, prompt: Messages, tools: list[Callable], group_id: int, environment: object
+    ) -> tuple[Rollout, tuple[type, float] | None]:
+        rollout = await self.generate_one(prompt, tools, group_id=group_id)
+        env_reward = None
+        # Score while this rollout's environment still holds its final state. The environment is returned to the pool
+        # by the generate loop, so it cannot be reset by another rollout during the await. Keep the `(env class,
+        # reward)` record to let `_score_group` place it in the matching column; `None` stays aligned with the other
+        # per-rollout lists when the environment owns no reward.
+        if self._env_reward_types:
+            env_type = type(environment)
+            if env_type in self._env_reward_types:
+                get_reward = environment.get_reward
+                t0 = time.monotonic()
+                if inspect.iscoroutinefunction(get_reward):
+                    reward = await get_reward()
+                else:
+                    reward = await asyncio.get_running_loop().run_in_executor(self._tool_pool, get_reward)
+                self._rates["env/reward_s"][0] += time.monotonic() - t0
+                self._rates["env/reward_s"][1] += 1
+                env_reward = (env_type, reward)
+        return rollout, env_reward
 
     async def _generate_loop(self, stop_event: asyncio.Event) -> None:
         pending_groups: dict[int, RolloutGroup] = {}
@@ -686,7 +750,7 @@ class ZeroSyncRolloutLoop:
                         )
                     # Draw a reusable environment instance for this rollout (creating one only if the pool is
                     # exhausted); it is returned to the pool when the task completes. Reset it BEFORE building the
-                    # prompt and capture its initial observation (e.g. a task instruction), since an environment can
+                    # prompt and capture its initial observation (e.g., a task instruction), since an environment can
                     # hold the task in the observation rather than in the dataset prompt. Mirror GRPOTrainer: fold the
                     # observation into the last prompt message. reset() may be stochastic, so this is done per generation (each
                     # generation gets its own observation -> its own prompt and prompt_ids). `environment` is a control
@@ -755,7 +819,9 @@ class ZeroSyncRolloutLoop:
                         )
                         pending_completed[group_id] = 0
 
-                    task = asyncio.create_task(self.generate_one(prompt, tools, group_id=group_id))
+                    task = asyncio.create_task(
+                        self._generate_and_score_environment(prompt, tools, group_id, environment)
+                    )
                     rollout_tasks[task] = (group_id, name, environment, prompt, time.monotonic())
 
                 self._concurrency = len(rollout_tasks)  # gauge, reported by the score loop's push
@@ -775,8 +841,8 @@ class ZeroSyncRolloutLoop:
                         raise task.exception()
                     self._total_rollouts += 1
 
-                    rollout = task.result()
-                    sequences, drifts = _chain_to_sequences(rollout)
+                    rollout, env_reward = task.result()
+                    sequences, drifts = await asyncio.to_thread(_chain_to_sequences, rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
                             turns=len(rollout.turns),
@@ -793,26 +859,9 @@ class ZeroSyncRolloutLoop:
                     group.tool_call_counts.append(rollout.tool_call_count)
                     group.tool_failure_counts.append(rollout.tool_failure_count)
                     group.rollout_rewards.append(rollout.reward)
-                    # The environment owns the reward: score it now, while this rollout's environment still holds its
-                    # final state and before returning it to the pool. `get_reward` may be async awaiting yields to
-                    # in-flight requests instead of halting them. The env is returned to the pool only after scoring, so
-                    # a concurrent rollout can't draw and reset it during the await. Record `(env class, reward)` so
-                    # `_score_group` can place it in the matching env's reward column; rollouts whose env owns no reward
-                    # record `None` (turned into NaN and ignored) to stay aligned with the group's other per-rollout lists.
-                    if self._env_reward_types:
-                        env_type = type(environment)
-                        if env_type in self._env_reward_types:
-                            get_reward = environment.get_reward
-                            t0 = time.monotonic()
-                            if inspect.iscoroutinefunction(get_reward):
-                                reward = await get_reward()
-                            else:
-                                reward = await loop.run_in_executor(self._tool_pool, get_reward)
-                            self._rates["env/reward_s"][0] += time.monotonic() - t0
-                            self._rates["env/reward_s"][1] += 1
-                            group.env_rewards.append((env_type, reward))
-                        else:
-                            group.env_rewards.append(None)
+                    # Reward grading ran concurrently with the other rollouts. Only now, after grading, can this
+                    # rollout's environment be reset and reused.
+                    group.env_rewards.append(env_reward)
                     if environment is not None:
                         self._environment_pool[name].append(environment)
                     self._total_completion_tokens += len(rollout.completion_ids)
@@ -1185,7 +1234,7 @@ class ZeroSyncRolloutLoop:
         for reward_func_name, rewards in zip(self.reward_func_names, all_rewards, strict=False):
             if len(rewards) != len(group.completions):
                 raise ValueError(
-                    f"The reward function '{reward_func_name}' returned {len(rewards)} rewards, but "
+                    f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                     f"{len(group.completions)} were expected (one per prompt-completion pair). Make sure the reward "
                     f"function returns exactly one reward per completion."
                 )
@@ -1211,7 +1260,7 @@ class ZeroSyncRolloutLoop:
             row_reward_kwargs["prompt"] = group.prompts[nan_row_idx]
             row_reward_kwargs["completion"] = group.completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
         return all_rewards
@@ -1264,7 +1313,7 @@ class ZeroSyncRolloutLoop:
         self._rates["reward"][0] += float(scored.sum())
         self._rates["reward"][1] += len(scored)
         # Each reward function's mean over the rollouts it scored, dropped groups included, like `reward`. A function
-        # that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no reward) adds nothing.
+        # that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no reward) adds nothing.
         for name, func_rewards in zip(self.reward_func_names, per_func_rewards, strict=True):
             func_scored = func_rewards[~np.isnan(func_rewards)]
             if len(func_scored):
@@ -1286,7 +1335,7 @@ class ZeroSyncRolloutLoop:
                 self._rates["reward_zero_std_groups"][1] += 1
             return []
 
-        # A reward source that scored no rollout of the group (e.g. the `rollout` column when `generate_one` sets no
+        # A reward source that scored no rollout of the group (e.g., the `rollout` column when `generate_one` sets no
         # reward) is not logged, rather than logged as NaN.
         used_columns = ~np.all(np.isnan(per_func_rewards), axis=1)
 
@@ -1308,32 +1357,18 @@ class ZeroSyncRolloutLoop:
                 },
             }
             for seq in sequences:
-                width = max(map(len, seq.sampler_logprobs))
-                shape = (len(seq.input_ids), width)
-                tops = seq.sampler_logprobs
-                sampler_ids = np.fromiter(
-                    chain.from_iterable(chain(top, repeat(-1, width - len(top))) for top in tops),
-                    dtype=np.int64,
-                    count=shape[0] * width,
-                ).reshape(shape)
-                sampler_log_probs = np.fromiter(
-                    chain.from_iterable(chain(top.values(), repeat(-math.inf, width - len(top))) for top in tops),
-                    dtype=np.float32,
-                    count=shape[0] * width,
-                ).reshape(shape)
+                masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
                 samples.append(
                     RolloutSample(
                         prompt=prompt,
                         completion=completion,
-                        input_ids=np.asarray(seq.input_ids, dtype=np.int64),
-                        completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
-                        old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                        sampling_mask=np.fromiter(chain.from_iterable(seq.sampling_mask), dtype=np.int64),
-                        sampling_mask_counts=np.fromiter(
-                            map(len, seq.sampling_mask), dtype=np.int64, count=len(seq.sampling_mask)
-                        ),
-                        sampler_ids=sampler_ids,
-                        sampler_log_probs=sampler_log_probs,
+                        input_ids=seq.input_ids,
+                        completion_mask=seq.completion_mask,
+                        old_log_probs=seq.old_log_probs,
+                        sampling_mask=np.fromiter(chain.from_iterable(masks), dtype=np.int64),
+                        sampling_mask_counts=np.fromiter(map(len, masks), dtype=np.int64, count=len(masks)),
+                        sampler_ids=seq.sampler_ids,
+                        sampler_log_probs=seq.sampler_logprobs,
                         advantage=float(advantage),
                         model_version=group.model_version,
                         group_id=group.group_id,
@@ -1346,7 +1381,7 @@ class ZeroSyncRolloutLoop:
 def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[str], max_traces: int = 16) -> None:
     """Log rollout samples to trackio as inspectable traces (prompt + completion + reward/advantage per sample).
 
-    Call from rank 0 during training, where the HF trackio callback has already initialised the run; the traces then
+    Call from rank 0 during training, where the HF trackio callback has already initialized the run; the traces then
     show up under the run's Traces tab so rollouts can be read directly instead of grepping logs. No-op unless trackio
     is the active logging backend (installed and listed in `report_to`). Best-effort: a trackio hiccup must never break
     training.
@@ -1355,7 +1390,7 @@ def log_rollout_traces(samples: list[RolloutSample], step: int, report_to: list[
         samples (`list[RolloutSample]`):
             Consumed rollout samples to log; the first `max_traces` are recorded.
         step (`int`):
-            Step value the traces are logged under (e.g. the policy version, so the UI groups by policy).
+            Step value the traces are logged under (e.g., the policy version, so the UI groups by policy).
         report_to (`list[str]`):
             The training args' `report_to`; logging happens only when it contains `"trackio"`.
         max_traces (`int`, *optional*, defaults to `16`):
@@ -1470,8 +1505,9 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            ignored. The samples must be in [conversational](dataset_formats#conversational) format: each sample
-            contains structured messages (e.g., role and content).
+            passed to the reward functions as keyword arguments. The samples must be in
+            [conversational](dataset_formats#conversational) format: each sample contains structured messages (e.g.,
+            role and content).
 
             May be omitted only when an `environment_factory` is provided and the environment owns (or procedurally
             generates) the data, returning the prompt from its `reset()` method. In that case, `max_steps` must be set
@@ -1512,7 +1548,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
 
     To customize which prompts are sampled, how a rollout is generated or how advantages are computed, subclass
@@ -1558,7 +1594,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
     ):
         if not Version(transformers.__version__) >= Version("5.27.0"):
             raise ImportError(
-                "ZeroSyncGRPOTrainer requires transformers>=5.27.0. "
+                "`ZeroSyncGRPOTrainer` requires transformers>=5.27.0. "
                 "Please upgrade with `pip install --upgrade transformers`."
             )
 
@@ -1581,6 +1617,11 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             # The same weights both generate and train, so they are loaded in the training precision rather than fp32
             # (see the check below), and in the checkpoint dtype without mixed precision
             model_init_kwargs.setdefault("dtype", "bfloat16" if args.bf16 else "auto")
+            if "device_map" in model_init_kwargs:
+                raise ValueError(
+                    "`ZeroSyncGRPOTrainer` places the model on its device itself, so `device_map` can't be set in "
+                    "`model_init_kwargs`. Remove it."
+                )
             # Distributed training requires device_map=None ("auto" fails)
             if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                 model_init_kwargs["device_map"] = None
@@ -1619,7 +1660,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         # values. The optimizer keeps fp32 copies of the parameters, see `create_optimizer`.
         if args.bf16 and model.dtype != torch.bfloat16:
             raise ValueError(
-                f"The model is in {model.dtype}, but training runs in bf16. ZeroSyncGRPOTrainer generates from the "
+                f"The model is in {model.dtype}, but training runs in bf16. `ZeroSyncGRPOTrainer` generates from the "
                 "weights it trains, so they must be in bf16: load the model in bf16, or train with `bf16=False`."
             )
 
@@ -1749,14 +1790,14 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with ZeroSyncGRPOTrainer on transformers below 5.13.0 requires the jmespath library "
+                    "Using tools with `ZeroSyncGRPOTrainer` on transformers below 5.13.0 requires the jmespath library "
                     "for response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
                     "5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # The rollout loop sets a response template when none is set, but keeps a legacy `response_schema`: warn here,
@@ -1829,7 +1870,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -1843,7 +1884,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         dataset_sample = next(iter(train_dataset))
         if "image" in dataset_sample or "images" in dataset_sample:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but "
                 "`ZeroSyncGRPOTrainer` trains on text only, vision-language models included. Please remove the images "
                 "from your dataset."
             )
@@ -2483,9 +2524,13 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
         global_counts = self.accelerator.reduce(torch.tensor(local_counts, device=log_probs.device), "sum")
 
         log_ratio = log_probs - old_log_probs
-        coef_1 = torch.exp(log_ratio)
         low, high = self.args.importance_sampling_clip_min, self.args.importance_sampling_clip_max
-        is_masked = (coef_1 < low) | (coef_1 > high)
+        # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
+        # Leave headroom for summing diagnostic ratios across tokens and ranks.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
+        is_masked = (metric_ratio < low) | (metric_ratio > high)
+        coef_1 = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
         coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
         per_token_loss1 = coef_1 * advantages
         per_token_loss2 = coef_2 * advantages
@@ -2505,14 +2550,14 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
-            local_ratio_sum = coef_1.sum()
+            local_ratio_sum = metric_ratio.sum()
             local_count = torch.full_like(local_ratio_sum, float(log_probs.numel()))
             local_logp_diff_sum = log_ratio.abs().sum()
             local_entropy_sum = entropy.sum()
 
             # Compute the clipped probability ratios
-            is_low_clipped = (coef_1 < 1 - self.epsilon_low) & (advantages < 0)
-            is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages > 0)
+            is_low_clipped = (metric_ratio < 1 - self.epsilon_low) & (advantages < 0)
+            is_high_clipped = (metric_ratio > 1 + self.epsilon_high) & (advantages > 0)
             is_region_clipped = is_low_clipped | is_high_clipped
             local_low_clip_sum = is_low_clipped.float().sum()
             local_high_clip_sum = is_high_clipped.float().sum()
@@ -2545,7 +2590,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
                 global_count,
             ) = stats.unbind(0)
             ratio_min, ratio_max, logp_diff_max = (
-                self.accelerator.gather(torch.stack([coef_1.min(), coef_1.max(), log_ratio.abs().max()]))
+                self.accelerator.gather(torch.stack([metric_ratio.min(), metric_ratio.max(), log_ratio.abs().max()]))
                 .view(-1, 3)
                 .unbind(1)
             )
@@ -2617,7 +2662,7 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
     def _log_step_metrics(self) -> None:
         """Flush one optimizer step's worth of accounting: the time budget, what the batch held, and throughput.
 
-        Called from `on_step_end`, i.e. after `optimizer.step()`, so `perf/optimizer_s` covers this step.
+        Called from `on_step_end`, i.e., after `optimizer.step()`, so `perf/optimizer_s` covers this step.
         """
         time_after = time.perf_counter()
         metrics = self._metrics["train"]
@@ -2684,10 +2729,14 @@ class ZeroSyncGRPOTrainer(_BaseTrainer):
             valid = [v for v in val if isinstance(v, tuple) or not math.isnan(v)]
             metrics[key] = _reduce_metric(key, valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

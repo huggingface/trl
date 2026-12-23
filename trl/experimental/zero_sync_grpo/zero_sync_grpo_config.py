@@ -312,7 +312,7 @@ class ZeroSyncGRPOConfig(_BaseConfig):
 
         if self.remove_unused_columns:
             raise ValueError(
-                "`remove_unused_columns=True` is not supported: ZeroSyncGRPO passes every dataset column to the reward "
+                "`remove_unused_columns=True` is not supported: ZeroSync passes every dataset column to the reward "
                 "functions. Remove the columns you don't need from the dataset before passing it to the trainer, for "
                 "example with `dataset.remove_columns(...)`."
             )
@@ -325,7 +325,7 @@ class ZeroSyncGRPOConfig(_BaseConfig):
 
         if self.fp16:
             raise ValueError(
-                "`fp16=True` is not supported: ZeroSyncGRPO keeps fp32 copies of the parameters in its optimizer and "
+                "`fp16=True` is not supported: ZeroSync keeps fp32 copies of the parameters in its optimizer and "
                 "trains bf16 weights, and fp16 would need loss scaling, which that optimizer does not do. Use `bf16`."
             )
 
@@ -339,7 +339,7 @@ class ZeroSyncGRPOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "ZeroSyncGRPOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
+                "`ZeroSyncGRPOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
                 "or `parallelism_config.sp_size > 1`) yet. GRPO builds model inputs after generation "
                 "inside the trainer, so Transformers' context-parallel / Ulysses sequence-parallel input "
                 "sharding cannot be applied to the raw generation batch. Set both `cp_size=1` and `sp_size=1`, "
