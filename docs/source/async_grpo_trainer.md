@@ -81,7 +81,7 @@ In [`GRPOTrainer`], generation and training are sequential: generate a batch, co
 
 The rollout worker keeps up to `max_concurrent_rollouts` requests in flight to the vLLM server. For each prompt, it generates a group of  \\( G \\) completions (`num_generations`) and, once the whole group is done, scores it and computes its advantages. The resulting training samples go into a queue, which the training loop pulls from. Generation waits only when it is `max_staleness` steps ahead of training (see [Concurrency](#concurrency)), and a training step only waits when the queue is empty.
 
-Every `weight_sync_steps` training steps, the trainer sends its updated weights to the vLLM server over NCCL, so the next completions come from the latest policy. A completion can therefore come from a policy a few steps older than the one being trained: a sample more than `max_staleness` weight updates behind when the trainer pulls it is dropped.
+Every `weight_sync_steps` training steps, the trainer sends its updated weights to the vLLM server over NCCL, so the next completions come from the latest policy. A completion can therefore come from a policy a few steps older than the one being trained: a sample more than `max_staleness` weight updates behind when the trainer pulls it is dropped. The dataloader prepares one micro-batch ahead, so a sample can be trained one or two weight updates after that check, and `sample/staleness_max` can exceed `max_staleness`.
 
 The metrics and the rest of this page use the following terms for the stages a completion goes through:
 

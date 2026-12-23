@@ -2983,6 +2983,33 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
         assert [kwargs["topic"] for kwargs in sent] == [topic]
 
+    @pytest.mark.usefixtures("stub_rollout_worker", "stub_weight_transfer")
+    def test_staleness_metric_counts_the_sync_after_the_prefetch(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=2,
+            max_staleness=0,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            token_budget=64,
+            vllm_server_timeout=5.0,
+            logging_steps=1,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        # The dataloader fetches the second micro-batch before the first step's sync
+        assert [log["sample/staleness_mean"] for log in trainer.state.log_history[:2]] == [0.0, 1.0]
+        assert [log["sample/staleness_max"] for log in trainer.state.log_history[:2]] == [0.0, 1.0]
+
     def _train_one_step_and_save(self, peft_config=None, **config_kwargs):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
@@ -4771,6 +4798,7 @@ def _rollout_sample(length: int, advantage: float = 0.0, reward: float = 0.0) ->
         "sampler_log_probs": np.full((length, 0), -np.inf, dtype=np.float32),
         "advantage": advantage,
         "group_id": int(input_ids[0]),
+        "model_version": 0,
         "metrics": {"reward": reward},
     }
 
@@ -4941,6 +4969,7 @@ def _tree_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0, group
         "sampler_log_probs": np.full((len(tokens), 0), -np.inf, dtype=np.float32),
         "advantage": advantage,
         "group_id": group_id,
+        "model_version": 0,
         "metrics": {"reward": 0.0},
     }
 
