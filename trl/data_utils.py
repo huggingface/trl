@@ -393,8 +393,9 @@ def _tokenize(
     if isinstance(input, list):  # conversational: list of message dicts
         if is_vlm:
             input = prepare_multimodal_messages(input)
+        # Pixtral defaults to tensors, which the collators add instead of concatenating (#9105)
         result = processing_class.apply_chat_template(
-            input, tokenize=True, return_dict=True, **apply_chat_template_kwargs
+            input, tokenize=True, return_dict=True, return_tensors=None, **apply_chat_template_kwargs
         )
     else:  # non-conversational: plain text string
         # Chat data should come as messages, but some templates lack what training needs (see the chat templates docs),
@@ -402,7 +403,7 @@ def _tokenize(
         # don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
         bos_token = (processing_class.tokenizer if is_vlm else processing_class).bos_token
         add_special_tokens = bos_token is None or not input.startswith(bos_token)
-        result = processing_class(text=input, add_special_tokens=add_special_tokens)
+        result = processing_class(text=input, add_special_tokens=add_special_tokens, return_tensors=None)
     # VLMs emit a batch dimension even for single examples; unwrap it
     if is_vlm:
         return {k: v[0] for k, v in result.items()}

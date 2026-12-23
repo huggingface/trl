@@ -496,7 +496,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     transformers 5.28.0, the selection is called by an indexer selector layer, whose call is wrapped too. `"hybrid"`
     layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and `dynamic_causal_conv1d_fn`, and
     their relative bias reads the distances of `get_relative_distance`. The functions of the model's family are
-    wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise they run unchanged.
+    wrapped: given the tree of [`TreeRow.pack`] they run their tree version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -2796,7 +2796,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     the batch stays rectangular for `DataLoaderDispatcher` to scatter row `i` -> rank `i`; this inter-rank padding is
     stripped per-rank in `compute_loss`.
 
-    Each row is a [`~packing.TreeRow`], so a token shared by several of its samples is forwarded once.
+    Each row is a [`TreeRow`], so a token shared by several of its samples is forwarded once.
 
     The micro-batch arrives already partitioned into `num_processes` rows by the upstream planner
     ([`TokenBudgetBatcher`]) — which balances each row's attention cost to avoid stragglers at the gradient all-reduce

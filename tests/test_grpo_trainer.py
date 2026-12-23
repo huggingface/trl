@@ -80,6 +80,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.config import CordaConfig
     from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
@@ -1779,7 +1780,10 @@ class TestGRPOTrainer(TrlTestCase):
             report_to="none",
         )
 
-        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        corda_config = CordaConfig() if init_lora_weights == "corda" else None
+        peft_config = LoraConfig(
+            r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights, corda_config=corda_config
+        )
         if init_lora_weights == "corda":
             sample_ids = torch.randint(0, 1000, (1, 64))
             preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
@@ -3163,6 +3167,7 @@ class TestGRPOTrainer(TrlTestCase):
             "model_config": {
                 "logprobs_mode": "processed_logprobs",
                 "return_sampling_mask": server_returns_sampling_mask,
+                "quantization": None,
             },
             "weight_transfer_config": {"backend": "nccl"},
         }
@@ -3188,6 +3193,62 @@ class TestGRPOTrainer(TrlTestCase):
                         args=training_args,
                         train_dataset=dataset,
                     )
+
+    @require_peft
+    @require_vllm
+    @pytest.mark.parametrize(
+        ("lora_config", "lora_sync"),
+        [({"max_lora_rank": 16, "max_loras": 2}, True), (None, False)],
+        ids=["enable-lora", "no-lora"],
+    )
+    def test_vllm_server_lora_sync(self, lora_config, lora_sync):
+        # Only the adapter is synced when the server was started with `--enable-lora`
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        server_info = {
+            "lora_config": lora_config,
+            "model_config": {"logprobs_mode": "processed_logprobs"},
+            "parallel_config": {"data_parallel_size": 1},
+        }
+        with (  # stand in for the vLLM server
+            patch.object(VLLMClient, "check_server"),
+            patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
+            patch.object(VLLMClient, "init_communicator"),
+            patch.object(VLLMClient, "_check_weight_transfer"),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
+        ):
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(),
+            )
+        assert trainer.vllm_generation.lora_sync is lora_sync
+
+    @require_peft
+    @require_vllm
+    def test_vllm_server_lora_sync_needs_two_adapter_slots(self):
+        # Each sync loads the new adapter before unloading the previous one
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        server_info = {
+            "lora_config": {"max_lora_rank": 16, "max_loras": 1},
+            "parallel_config": {"data_parallel_size": 1},
+        }
+        with (  # stand in for the vLLM server
+            patch.object(VLLMClient, "check_server"),
+            patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
+            pytest.raises(ValueError, match="--max-loras 2"),
+        ):
+            GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(),
+            )
 
     def test_vllm_repetition_penalty_requires_no_importance_sampling_correction(self):
         with pytest.raises(ValueError, match="repetition_penalty"):
