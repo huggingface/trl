@@ -83,7 +83,7 @@ class DPODataCollatorWithPadding:
                         if self.pad_token_id is None:
                             raise ValueError(
                                 "Padding is enabled, but the tokenizer is not configured with a padding token."
-                                " Explicitly set `tokenizer.pad_token` (e.g. `tokenizer.pad_token = tokenizer.eos_token`)"
+                                " Explicitly set `tokenizer.pad_token` (e.g., `tokenizer.pad_token = tokenizer.eos_token`)"
                                 " before calling the trainer."
                             )
                         padding_value = self.pad_token_id
@@ -92,7 +92,7 @@ class DPODataCollatorWithPadding:
                     elif k.startswith(("chosen", "rejected", "completion")) or ("decoder" in k):
                         padding_value = -100
                     else:
-                        raise ValueError(f"Unexpected key in batch '{k}'")
+                        raise ValueError(f"Unexpected key in batch `'{k}'`")
                     padded_batch[k] = pad_sequence(to_pad, batch_first=True, padding_value=padding_value)
                 else:
                     # Set padding value based on the key
@@ -100,7 +100,7 @@ class DPODataCollatorWithPadding:
                         if self.pad_token_id is None:
                             raise ValueError(
                                 "Padding is enabled, but the tokenizer is not configured with a padding token."
-                                " Explicitly set `tokenizer.pad_token` (e.g. `tokenizer.pad_token = tokenizer.eos_token`)"
+                                " Explicitly set `tokenizer.pad_token` (e.g., `tokenizer.pad_token = tokenizer.eos_token`)"
                                 " before calling the trainer."
                             )
                         padding_value = self.pad_token_id
@@ -111,7 +111,7 @@ class DPODataCollatorWithPadding:
                     elif k.endswith("_pixel_values"):
                         padding_value = 0  # TODO: check if this is correct
                     else:
-                        raise ValueError(f"Unexpected key in batch '{k}'")
+                        raise ValueError(f"Unexpected key in batch `'{k}'`")
 
                     # Set padding side based on the key
                     if k in ["prompt_input_ids", "prompt_attention_mask"]:
@@ -275,7 +275,7 @@ def encode_with_byte_offsets(backend, texts: list[str], add_special_tokens: bool
     encs = backend.encode_batch(texts, add_special_tokens=add_special_tokens)
     out = []
     for text, enc in zip(texts, encs, strict=True):
-        # Some tokenizer.json files enable batch padding (e.g. Gemma), so drop the pad positions.
+        # Some tokenizer.json files enable batch padding (e.g., Gemma), so drop the pad positions.
         keep = [idx for idx, mask in enumerate(enc.attention_mask) if mask]
         tokens = [enc.tokens[idx] for idx in keep]
         char_to_byte = [0]
@@ -399,7 +399,7 @@ class DataCollatorForChatML:
 
             if len(current_prompt_ids) == 0:
                 raise ValueError(
-                    f"An example has no prompt tokens left after truncation to max_length={self.max_length}. This "
+                    f"An example has no prompt tokens left after truncation to `max_length={self.max_length}`. This "
                     "happens when the completion alone fills the whole window, so the prompt is entirely dropped, "
                     "leaving nothing to generate from. Increase `max_length`."
                 )
@@ -492,7 +492,7 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         if "prompt" not in examples[0] or "completion" not in examples[0]:
             raise KeyError(
-                "DataCollatorForVisionLanguageChatML requires 'prompt' and 'completion' keys in examples. "
+                "`DataCollatorForVisionLanguageChatML` requires `'prompt'` and `'completion'` keys in examples. "
                 f"Got keys: {list(examples[0].keys())}."
             )
 
@@ -679,37 +679,6 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
         output["original_completion_text"] = raw_completion_texts
 
         return output
-
-
-def truncate_right(
-    input_ids: torch.Tensor, stop_token_ids: list[int], pad_token_id: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Truncates the input tensor from the right side after the first occurrence of a stop token.
-
-    Args:
-        input_ids (`torch.Tensor`):
-            The tensor containing the responses to be truncated
-        stop_token_ids (`list[int]`):
-            The token IDs representing the stop tokens where truncation occurs
-        pad_token_id (`int`):
-            The token ID representing the pad token used to fill the truncated responses
-
-    Returns:
-        tuple:
-            - `output_ids` (`torch.Tensor`):
-                The truncated responses tensor with pad tokens filled after the stop token
-            - `mask` (`torch.Tensor`):
-                The mask tensor to indicate the padding tokens
-    """
-    trunc_idxs = first_true_indices(
-        torch.isin(input_ids, torch.tensor(stop_token_ids, device=input_ids.device))
-    ).unsqueeze(-1)
-    new_size = [1] * (len(input_ids.size()) - 1) + [input_ids.shape[1]]
-    idxs = torch.arange(input_ids.shape[1], device=input_ids.device).view(*new_size)
-    output_ids = torch.masked_fill(input_ids, idxs > trunc_idxs, pad_token_id)
-    mask = torch.masked_fill(torch.ones_like(input_ids), idxs > trunc_idxs, 0)
-    return output_ids, mask
 
 
 def add_bos_token_if_needed(
@@ -998,7 +967,7 @@ def create_reference_model(
             The number of initial layers that are shared between both models and kept frozen. Shared layers reference
             the same storage as the source model, so they are not duplicated in memory.
         pattern (`str`, *optional*):
-            The shared layers are selected with a string pattern (e.g. "transformer.h.{layer}" for GPT2) and if a
+            The shared layers are selected with a string pattern (e.g., "transformer.h.{layer}" for GPT2) and if a
             custom pattern is necessary it can be passed here.
 
     Returns:
