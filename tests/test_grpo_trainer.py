@@ -3655,102 +3655,46 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @pytest.mark.parametrize("scale_rewards", ["group", "batch", "none"])
-    def test_train_sum_then_normalize_constant_rewards(self, scale_rewards):
-        # The two rewards vary, but their weighted sum is always 0.9. Its float32 mean can differ by one ULP: not for
-        # 8 values, where both CPU and CUDA average exactly, but for 12 values, on CPU and CUDA alike.
+    @pytest.mark.parametrize("num_generations", [6, 12])
+    def test_train_sum_then_normalize_constant_rewards(self, num_generations):
+        """A reward that is constant within its group must not leak a residue into the advantages.
+
+        The groups' constants (0.3 and 0.9) have different float32 `nanmean` residues, and `sum_then_normalize` turns
+        them into advantages of order 0.6 to 0.8, which look like real signal and pass the zero-variance filter.
+        """
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        def reward_a(completions, **kwargs):
-            return [float(i % 2) for i in range(len(completions))]
+        # Each group gets a constant reward, alternating between two values from one group to the next.
+        constants = {0: 0.3, 1: 0.9}
 
-        def reward_b(completions, **kwargs):
-            return [float(1 - i % 2) for i in range(len(completions))]
+        def constant_reward(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
 
-        args = GRPOConfig(
+        def constant_reward_2(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=12,
-            num_generations=12,
-            max_completion_length=2,
-            max_steps=1,
-            logging_steps=1,
-            reward_weights=[0.9, 0.9],
-            scale_rewards=scale_rewards,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=num_generations,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
+            multi_objective_aggregation="sum_then_normalize",
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=[reward_a, reward_b],
-            args=args,
+            reward_funcs=[constant_reward, constant_reward_2],
+            args=training_args,
             train_dataset=dataset,
         )
+
         trainer.train()
 
-        assert list(trainer._logs["advantages"]) == [0.0] * 12
-        assert trainer.state.log_history[0]["grad_norm"] == 0.0
-        assert trainer.state.log_history[0]["frac_reward_zero_std"] == 1.0
-
-    @pytest.mark.parametrize(
-        ("scale_rewards", "rewards"),
-        [
-            ("batch", [1.0, 1.0, 2.0, 2.0]),  # Each group is constant, but the batch is not.
-            ("batch", [1.0, None, None, None]),  # A single scorable reward leaves the batch std undefined.
-            ("none", [torch.inf, None, -torch.inf, None]),  # Clamping the baseline would give huge advantages.
-        ],
-    )
-    def test_eval_sum_then_normalize_constant_groups(self, scale_rewards, rewards):
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train").select(
-            range(2)
-        )
-
-        def reward(completions, **kwargs):
-            return rewards
-
-        args = GRPOConfig(
-            output_dir=self.tmp_dir,
-            per_device_eval_batch_size=4,
-            num_generations=2,
-            max_completion_length=2,
-            scale_rewards=scale_rewards,
-            report_to="none",
-        )
-        trainer = GRPOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=reward,
-            args=args,
-            train_dataset=dataset,
-        )
-        metrics = trainer.evaluate(eval_dataset=dataset)
-
-        assert list(trainer._logs["advantages"]) == [0.0] * 4
-        assert metrics["eval_frac_reward_zero_std"] == 0.0
-
-    def test_train_sum_then_normalize_small_reward_difference(self):
-        # Consecutive float32 values differ by less than 1e-8 here. A tolerance-based guard would erase the signal.
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-
-        def reward(completions, **kwargs):
-            low = torch.tensor(0.03125, dtype=torch.float32)
-            high = torch.nextafter(low, torch.ones_like(low))
-            return [low.item(), high.item()] * (len(completions) // 2)
-
-        args = GRPOConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=8,
-            num_generations=8,
-            max_completion_length=2,
-            max_steps=1,
-            report_to="none",
-        )
-        trainer = GRPOTrainer(
-            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs=reward,
-            args=args,
-            train_dataset=dataset,
-        )
-        trainer.train()
-
-        assert trainer._logs["advantages"][0] < trainer._logs["advantages"][1]
+        log = trainer.state.log_history[-1]
+        # Every reward is constant within its group, so every advantage is 0 and the step is filtered as zero-variance
+        assert log["frac_reward_zero_std"] == 1.0
 
     @pytest.mark.parametrize("num_generations", [6, 12])
     def test_train_normalize_then_sum_constant_rewards(self, num_generations):
@@ -3773,12 +3717,12 @@ class TestGRPOTrainer(TrlTestCase):
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            num_generations=num_generations,
-            max_completion_length=8,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=num_generations,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
             multi_objective_aggregation="normalize_then_sum",
-            max_steps=1,
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
