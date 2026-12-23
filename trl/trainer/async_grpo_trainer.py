@@ -73,6 +73,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
     TrainerCallback,
+    is_trackio_available,
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
@@ -106,7 +107,6 @@ from .utils import (
     get_config_model_id,
     get_peak_flops_per_device,
     is_async_callable,
-    is_trackio_available,
     nanmax,
     nanmin,
     pad,
@@ -492,11 +492,11 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
     `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method.
-    `"hybrid"` layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and
-    `dynamic_causal_conv1d_fn`, and their relative bias reads the distances of `get_relative_distance`. The functions
-    of the model's family are wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version,
-    otherwise they run unchanged.
+    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. From
+    transformers 5.28.0, the selection is called by an indexer selector layer, whose call is wrapped too. `"hybrid"`
+    layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and `dynamic_causal_conv1d_fn`, and
+    their relative bias reads the distances of `get_relative_distance`. The functions of the model's family are
+    wrapped: given the tree of [`TreeRow.pack`] they run their tree version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -514,6 +514,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         tree_dynamic_causal_conv1d,
     )
     from ..kernels.tree_indexed_attention import (
+        tree_indexer_selector,
         tree_prepare_compression_groups,
         tree_select_compression_indices,
         tree_shift_right_ignore_eos,
@@ -582,6 +583,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
                     op, token_ids, shift, module.eos_token_id, **tree
                 ),
             )
+        for cls in [c for c in names.values() if isinstance(c, type) and c.__name__.endswith("IndexerSelector")]:
+            # Not `forward`: kernelizing the model replaces it on each layer
+            cls.__call__ = follow_tree(cls.__call__, tree_indexer_selector)
     _PATCHED.add((modeling, layer_type))
     return True
 
@@ -595,26 +599,64 @@ Messages: TypeAlias = list[dict[str, str]]
 RolloutId: TypeAlias = str
 
 
-def _by_token_id(top_logprobs: list[dict[str, float]]) -> list[dict[int, float]]:
-    """Key each token's top log-probs by token id, which vLLM spells `token_id:<id>` when asked for ids."""
-    return [{int(token.removeprefix("token_id:")): logprob for token, logprob in top.items()} for top in top_logprobs]
-
-
-def _generate_top_logprobs(content: list[dict]) -> list[dict[int, float]]:
+def _by_token_id(top_logprobs: list[dict[str, float]]) -> tuple[np.ndarray, np.ndarray]:
     """
-    Key each token's top log-probs from a `/inference/v1/generate` response by token id.
+    Read each token's top log-probs as token ids, which vLLM spells `token_id:<id>` when asked for ids, and log-probs.
+    Returns both as `(num_tokens, K)` arrays, padded with `-1` and `-inf` past a token's entries.
+    """
+    width = max(map(len, top_logprobs))
+    shape = (len(top_logprobs), width)
+    ids = np.fromiter(
+        chain.from_iterable(
+            chain((int(token.removeprefix("token_id:")) for token in top), repeat(-1, width - len(top)))
+            for top in top_logprobs
+        ),
+        dtype=np.int64,
+        count=shape[0] * width,
+    ).reshape(shape)
+    logprobs = np.fromiter(
+        chain.from_iterable(chain(top.values(), repeat(-math.inf, width - len(top))) for top in top_logprobs),
+        dtype=np.float32,
+        count=shape[0] * width,
+    ).reshape(shape)
+    return ids, logprobs
+
+
+def _generate_top_logprobs(content: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Read each token's top log-probs from a `/inference/v1/generate` response as token ids and log-probs.
 
     vLLM 0.32.0 (vllm-project/vllm#58181) changed the entries of this endpoint from `{"token": "token_id:<id>", ...}`
     to `{"token_id": <id>, ...}`. The shape is read from each entry, not from the installed vLLM, because the server
     can run another version.
+
+    Returns both as `(num_tokens, K)` arrays, padded with `-1` and `-inf` past a token's entries.
     """
-    return [
-        {
-            (top["token_id"] if "token_id" in top else int(top["token"].removeprefix("token_id:"))): top["logprob"]
-            for top in token["top_logprobs"]
-        }
-        for token in content
-    ]
+    tops = [token["top_logprobs"] for token in content]
+    width = max(map(len, tops))
+    shape = (len(tops), width)
+    ids = np.fromiter(
+        chain.from_iterable(
+            chain(
+                (
+                    entry["token_id"] if "token_id" in entry else int(entry["token"].removeprefix("token_id:"))
+                    for entry in top
+                ),
+                repeat(-1, width - len(top)),
+            )
+            for top in tops
+        ),
+        dtype=np.int64,
+        count=shape[0] * width,
+    ).reshape(shape)
+    logprobs = np.fromiter(
+        chain.from_iterable(
+            chain((entry["logprob"] for entry in top), repeat(-math.inf, width - len(top))) for top in tops
+        ),
+        dtype=np.float32,
+        count=shape[0] * width,
+    ).reshape(shape)
+    return ids, logprobs
 
 
 @dataclass(frozen=True)
@@ -635,9 +677,12 @@ class TurnRecord:
         output_sampling_mask (`list[list[int]]`, *optional*):
             One list per token in `output_ids`: the token ids the sampler could draw from under `top_k` / `top_p`
             truncation. If `None`, the full vocabulary.
-        output_sampler_logprobs (`list[dict[int, float]]`, *optional*):
-            One dict per token in `output_ids`: the sampler's log-probabilities of its most likely tokens, keyed by
-            token id. Used by score centering (`num_sampler_logprobs`).
+        output_sampler_ids (`np.ndarray`, *optional*):
+            Array of shape `(len(output_ids), K)`: the ids of the sampler's most likely tokens at each position, padded
+            with `-1`. Used by score centering (`num_sampler_logprobs`).
+        output_sampler_logprobs (`np.ndarray`, *optional*):
+            Array of shape `(len(output_ids), K)`: the sampler's log-probabilities of the tokens in
+            `output_sampler_ids`, padded with `-inf`.
     """
 
     prompt_ids: list[int]
@@ -645,7 +690,8 @@ class TurnRecord:
     output_log_probs: list[float] = field(default_factory=list)
     output_mask: list[int] | None = None
     output_sampling_mask: list[list[int]] | None = None
-    output_sampler_logprobs: list[dict[int, float]] | None = None
+    output_sampler_ids: np.ndarray | None = None
+    output_sampler_logprobs: np.ndarray | None = None
 
 
 @dataclass
@@ -656,7 +702,8 @@ class TrainingSequence:
     completion_mask: np.ndarray  # 1 = train this token, 0 = context
     old_log_probs: np.ndarray  # sampled logprobs; prompt-only context is zero-filled
     sampling_mask: list[list[int]] | None  # per token, the sampler's candidate set ([] for context); None if all empty
-    sampler_logprobs: list[dict[int, float]] | None  # per token, the sampler's top log-probs by id; None if all empty
+    sampler_ids: np.ndarray  # (len(input_ids), K), the sampler's top token ids, padded with -1; K is 0 when not asked
+    sampler_logprobs: np.ndarray  # (len(input_ids), K), their log-probs, padded with -inf
     rollout_id: RolloutId  # which conversation this row came from
 
 
@@ -682,16 +729,35 @@ class _SampleBuilder:
         self.loss_mask: list[int] = []
         self.logprobs: list[float] = []
         self.sampling_mask: list[list[int]] = []
-        self.sampler_logprobs: list[dict[int, float]] = []
+        self.sampler_ids: list[np.ndarray] = []
+        self.sampler_logprobs: list[np.ndarray] = []
 
     def append_turn(self, turn: TurnRecord) -> None:
+        sampler_ids, sampler_logprobs = turn.output_sampler_ids, turn.output_sampler_logprobs
+        if isinstance(sampler_logprobs, list):
+            warnings.warn(
+                "Passing `output_sampler_logprobs` as a list of dicts is deprecated and will be removed in v2.0.0. "
+                "Pass the token ids in `output_sampler_ids` and their log-probs in `output_sampler_logprobs`, both as "
+                "`(len(output_ids), K)` arrays.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            width = max(map(len, sampler_logprobs), default=0)
+            shape = (len(sampler_logprobs), width)
+            sampler_ids = np.array(
+                [[*top, *[-1] * (width - len(top))] for top in sampler_logprobs], dtype=np.int64
+            ).reshape(shape)
+            sampler_logprobs = np.array(
+                [[*top.values(), *[-math.inf] * (width - len(top))] for top in sampler_logprobs], dtype=np.float32
+            ).reshape(shape)
         self._append(turn.prompt_ids[len(self.tokens) :], mask=0)
         self._append(
             turn.output_ids,
             mask=turn.output_mask if turn.output_mask is not None else 1,
             logprobs=turn.output_log_probs,
             sampling_mask=turn.output_sampling_mask,
-            sampler_logprobs=turn.output_sampler_logprobs,
+            sampler_ids=sampler_ids,
+            sampler_logprobs=sampler_logprobs,
         )
 
     def _append(
@@ -700,7 +766,8 @@ class _SampleBuilder:
         mask: int | list[int],
         logprobs: list[float] | None = None,
         sampling_mask: list[list[int]] | None = None,
-        sampler_logprobs: list[dict[int, float]] | None = None,
+        sampler_ids: np.ndarray | None = None,
+        sampler_logprobs: np.ndarray | None = None,
     ) -> None:
         """Append tokens with a uniform or per-token supervision mask."""
         masks = [mask] * len(ids) if isinstance(mask, int) else mask
@@ -716,18 +783,30 @@ class _SampleBuilder:
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
         self.sampling_mask.extend(sampling_mask if sampling_mask is not None else [[]] * len(ids))
-        self.sampler_logprobs.extend(sampler_logprobs if sampler_logprobs is not None else [{}] * len(ids))
+        self.sampler_ids.append(sampler_ids if sampler_ids is not None else np.full((len(ids), 0), -1, dtype=np.int64))
+        self.sampler_logprobs.append(
+            sampler_logprobs if sampler_logprobs is not None else np.full((len(ids), 0), -math.inf, dtype=np.float32)
+        )
 
     def has_trained_token(self) -> bool:
         return any(self.loss_mask)
 
     def to_training_sequence(self) -> TrainingSequence:
+        width = max(top.shape[1] for top in self.sampler_ids)
         return TrainingSequence(
             np.asarray(self.tokens, dtype=np.int64),
             np.asarray(self.loss_mask, dtype=np.int64),
             np.asarray(self.logprobs, dtype=np.float32),
             self.sampling_mask if any(self.sampling_mask) else None,
-            self.sampler_logprobs if any(self.sampler_logprobs) else None,
+            np.concatenate(
+                [np.pad(top, ((0, 0), (0, width - top.shape[1])), constant_values=-1) for top in self.sampler_ids]
+            ),
+            np.concatenate(
+                [
+                    np.pad(top, ((0, 0), (0, width - top.shape[1])), constant_values=-math.inf)
+                    for top in self.sampler_logprobs
+                ]
+            ),
             self.rollout_id,
         )
 
@@ -1236,13 +1315,17 @@ class AsyncRolloutLoop:
                 f"temperature={self.config.temperature}, top_p={self.config.top_p}, top_k={self.config.top_k}, min_p={self.config.min_p}"
             )
             await self.setup()
+            tasks = [
+                asyncio.create_task(self._generate_loop(stop_event=stop_event)),
+                asyncio.create_task(self._score_loop(stop_event=stop_event)),
+                asyncio.create_task(self._control_loop(stop_event=stop_event)),
+            ]
             try:
-                await asyncio.gather(
-                    asyncio.create_task(self._generate_loop(stop_event=stop_event)),
-                    asyncio.create_task(self._score_loop(stop_event=stop_event)),
-                    asyncio.create_task(self._control_loop(stop_event=stop_event)),
-                )
+                await asyncio.gather(*tasks)
             finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await self.close()
 
     def _fits_token_allowance(self) -> bool:
@@ -1365,14 +1448,17 @@ class AsyncRolloutLoop:
         loop = asyncio.get_running_loop()
         t_gated = None
         dispatched = 0
+        blocked_by, blocked_since, waited = None, time.monotonic(), 0.0
 
         try:
             while True:
                 # Wall-clock for cross-process comparison; parent uses time.time() in check_health.
                 self._heartbeat_value.value = time.time()
+                allowance_full = False
                 while len(rollout_tasks) < self._kv_cap and not stop_event.is_set():
                     starts_group = dispatched % self.config.num_generations == 0
                     if starts_group and not self._fits_token_allowance():
+                        allowance_full = True
                         break
                     group_id, row_index, row = next(work_iter)
                     # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
@@ -1478,14 +1564,27 @@ class AsyncRolloutLoop:
                 ):
                     t_gated = time.monotonic()
                     logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                now = time.monotonic()
+                for limit in ("staleness", "kv_cap", "max_concurrent"):
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][0] += waited * (limit == blocked_by)
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][1] += now - blocked_since
+                if allowance_full:
+                    blocked_by = "staleness"
+                elif self._kv_cap < self.config.max_concurrent_rollouts:
+                    blocked_by = "kv_cap"
+                else:
+                    blocked_by = "max_concurrent"
+                blocked_since, waited = now, 0.0
                 self._concurrency = len(rollout_tasks)  # gauge, reported by the score loop's push
                 if not rollout_tasks:
                     if stop_event.is_set():
                         return
                     await asyncio.sleep(0.01)
+                    waited = time.monotonic() - now
                     continue
 
                 done, _ = await asyncio.wait(rollout_tasks, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
+                waited = time.monotonic() - now
                 if not done:
                     continue
 
@@ -1927,11 +2026,14 @@ class AsyncRolloutLoop:
                 label="vllm /v1/completions",
             )
             choice = output["choices"][0]
-            sampler_logprobs = _by_token_id(choice["logprobs"]["top_logprobs"]) if self.num_sampler_logprobs else None
+            sampler_ids, sampler_logprobs = (
+                _by_token_id(choice["logprobs"]["top_logprobs"]) if self.num_sampler_logprobs else (None, None)
+            )
             return TurnRecord(
                 prompt_ids,
                 choice["token_ids"],
                 choice["logprobs"]["token_logprobs"],
+                output_sampler_ids=sampler_ids,
                 output_sampler_logprobs=sampler_logprobs,
             )
         payload = {
@@ -1948,12 +2050,13 @@ class AsyncRolloutLoop:
         choice = output["choices"][0]
         content = choice["logprobs"]["content"]
         logprobs = [token["logprob"] for token in content]
-        sampler_logprobs = _generate_top_logprobs(content) if self.num_sampler_logprobs else None
+        sampler_ids, sampler_logprobs = _generate_top_logprobs(content) if self.num_sampler_logprobs else (None, None)
         return TurnRecord(
             prompt_ids,
             choice["token_ids"],
             logprobs,
             output_sampling_mask=choice["sampling_mask"],
+            output_sampler_ids=sampler_ids,
             output_sampler_logprobs=sampler_logprobs,
         )
 
@@ -2102,20 +2205,7 @@ class AsyncRolloutLoop:
                 },
             }
             for seq in sequences:
-                tops = seq.sampler_logprobs if seq.sampler_logprobs is not None else []
                 masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
-                width = max(map(len, tops), default=0)
-                shape = (len(seq.input_ids), width)
-                sampler_ids = np.fromiter(
-                    chain.from_iterable(chain(top, repeat(-1, width - len(top))) for top in tops),
-                    dtype=np.int64,
-                    count=shape[0] * width,
-                ).reshape(shape)
-                sampler_log_probs = np.fromiter(
-                    chain.from_iterable(chain(top.values(), repeat(-math.inf, width - len(top))) for top in tops),
-                    dtype=np.float32,
-                    count=shape[0] * width,
-                ).reshape(shape)
                 samples.append(
                     RolloutSample(
                         prompt=prompt,
@@ -2125,8 +2215,8 @@ class AsyncRolloutLoop:
                         old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
                         sampling_mask=np.fromiter(chain.from_iterable(masks), dtype=np.int64),
                         sampling_mask_counts=np.fromiter(map(len, masks), dtype=np.int64, count=len(masks)),
-                        sampler_ids=sampler_ids,
-                        sampler_log_probs=sampler_log_probs,
+                        sampler_ids=seq.sampler_ids,
+                        sampler_log_probs=seq.sampler_logprobs,
                         advantage=float(advantage),
                         model_version=group.model_version,
                         group_id=group.group_id,
@@ -2706,7 +2796,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     the batch stays rectangular for `DataLoaderDispatcher` to scatter row `i` -> rank `i`; this inter-rank padding is
     stripped per-rank in `compute_loss`.
 
-    Each row is a [`~packing.TreeRow`], so a token shared by several of its samples is forwarded once.
+    Each row is a [`TreeRow`], so a token shared by several of its samples is forwarded once.
 
     The micro-batch arrives already partitioned into `num_processes` rows by the upstream planner
     ([`TokenBudgetBatcher`]) — which balances each row's attention cost to avoid stragglers at the gradient all-reduce
@@ -3267,6 +3357,16 @@ class AsyncGRPOTrainer(_BaseTrainer):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
+            if "attn_implementation" in model_init_kwargs:
+                raise ValueError(
+                    "`AsyncGRPOTrainer` packs samples into prefix trees and always uses tree attention, so "
+                    "`attn_implementation` can't be set in `model_init_kwargs`. Remove it."
+                )
+            if "device_map" in model_init_kwargs:
+                raise ValueError(
+                    "`AsyncGRPOTrainer` places the model on its device itself, so `device_map` can't be set in "
+                    "`model_init_kwargs`. Remove it."
+                )
             model_revision = model_init_kwargs.get("revision")
             model = create_model_from_path(
                 model,
@@ -3873,9 +3973,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self._last_forward_time_s = time.time() - forward_start
 
         log_ratio = log_probs - old_log_probs
-        coef_1 = torch.exp(log_ratio)
         low, high = self.args.vllm_importance_sampling_clip_min, self.args.vllm_importance_sampling_clip_max
-        is_masked = (coef_1 < low) | (coef_1 > high)
+        # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
+        # Leave headroom for summing diagnostic ratios across tokens and ranks.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
+        is_masked = (metric_ratio < low) | (metric_ratio > high)
+        coef_1 = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
         if self.args.score_centering:
             # Score centering: https://huggingface.co/papers/2609.20807, Appendix A.2
             score_log_probs = outputs.score_log_probs[0][token_index]
@@ -3912,14 +4016,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
-            local_ratio_sum = coef_1.sum()
+            local_ratio_sum = metric_ratio.sum()
             local_count = torch.full_like(local_ratio_sum, float(log_probs.numel()))
             local_logp_diff_sum = log_ratio.abs().sum()
             local_entropy_sum = entropy.sum()
 
             # Compute the clipped probability ratios
-            is_low_clipped = (coef_1 < 1 - self.epsilon_low) & (advantages < 0)
-            is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages > 0)
+            is_low_clipped = (metric_ratio < 1 - self.epsilon_low) & (advantages < 0)
+            is_high_clipped = (metric_ratio > 1 + self.epsilon_high) & (advantages > 0)
             is_region_clipped = is_low_clipped | is_high_clipped
             local_low_clip_sum = is_low_clipped.float().sum()
             local_high_clip_sum = is_high_clipped.float().sum()
@@ -3955,7 +4059,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 global_count,
             ) = stats.unbind(0)
             ratio_min, ratio_max, logp_diff_max = (
-                self.accelerator.gather(torch.stack([coef_1.min(), coef_1.max(), log_ratio.abs().max()]))
+                self.accelerator.gather(torch.stack([metric_ratio.min(), metric_ratio.max(), log_ratio.abs().max()]))
                 .view(-1, 3)
                 .unbind(1)
             )
@@ -4107,10 +4211,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             valid = [v for v in val if isinstance(v, tuple) or not math.isnan(v)]
             metrics[key] = _reduce_metric(key, valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
