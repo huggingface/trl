@@ -229,11 +229,7 @@ class _Fp32Projection(torch.autograd.Function):
         grad_hidden = (
             torch.mm(grad_logits, weight, out_dtype=torch.float32).to(hidden.dtype) if ctx.needs_hidden_grad else None
         )
-        grad_weight = (
-            grad_logits.t() @ hidden
-            if ctx.needs_weight_grad
-            else None
-        )
+        grad_weight = grad_logits.t() @ hidden if ctx.needs_weight_grad else None
         return grad_hidden, grad_weight
 
 

@@ -500,7 +500,6 @@ class TestFp32Projection:
         reference_logits = reference @ reference_weight.t()
         reference_logits.backward(grad_logits)
         torch.testing.assert_close(ours_logits, reference_logits)
-        torch.testing.assert_close(ours_logits, reference_logits, atol=1e-2, rtol=1e-3)
         torch.testing.assert_close(ours.grad.float(), reference.grad, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(ours_weight.grad.float(), reference_weight.grad, atol=2e-2, rtol=2e-2)
 
