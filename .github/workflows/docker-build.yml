@@ -44,15 +44,13 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
-      - name: Install Hugging Face CLI
-        run: |
-          curl -LsSf https://hf.co/cli/install.sh | bash
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Login to Hugging Face
         env:
           HF_OIDC_RESOURCE: containers/huggingface/trl
-        run: hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
+        run: uvx hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
 
       - name: Build and Push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0

@@ -324,8 +324,7 @@ class RewardTrainer(_BaseTrainer):
             Note that the labels (second parameter) will be `None` if the dataset does not have them.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated, or if `quantization_config` is also set
-            in `args.model_init_kwargs`.
+            for QLoRA training. Ignored if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped. Note that if the loaded
             model is a causal LM, it's highly recommended to set `modules_to_save=["score"]` in the PEFT configuration
@@ -887,10 +886,14 @@ class RewardTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         metrics = {key: sum(val) / len(val) for key, val in self._metrics[mode].items()}  # average the metrics
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

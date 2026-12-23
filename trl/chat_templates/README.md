@@ -211,11 +211,15 @@ Later revision of the LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-230M`
 
 ### `lfm2_2_5_v3.jinja`
 
-Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` and `LiquidAI/LFM2.5-2.6B`). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` before [4d5edc9](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/commit/4d5edc994e9146ba9c02985c126b1c5c10be758e) and `LiquidAI/LFM2.5-2.6B` before [3048f29](https://huggingface.co/LiquidAI/LFM2.5-2.6B/commit/3048f2902ed66200b45e63a9610e026785fc3607)). Same tool-call format as `lfm2_2_5_v2.jinja`, with two rendering differences: the generation prompt pre-fills `<think>`, so the model's output starts inside the reasoning block, and string arguments are escaped (`\\`, `\'`, `\n`, `\r`) while lists render as JSON. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm2_2_5_v3_training.jinja`. Response parsing uses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_v4.jinja`
 
 LFM2.5 chat template shipped by `LiquidAI/LFM2.5-1.2B-Instruct` (since [df58c17](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct/commit/df58c174f05ff733f83f8cae10ea9298224c8006)), `LiquidAI/LFM2.5-350M`, `LiquidAI/LFM2.5-1.2B-Thinking` and `LiquidAI/LFM2-24B-A2B`. Differs from `lfm2_2_5_v3.jinja` in two ways: the generation prompt does not pre-fill `<think>`, and only the last assistant turn keeps its reasoning, instead of every turn after the last user message. Already carries `{% generation %}` markers, so no training patch is needed. Response parsing reuses `lfm2_2_5_v3_template`.
+
+### `lfm2_2_5_v5.jinja`
+
+Later LFM2.5 chat template (as shipped by `LiquidAI/LFM2.5-24B-A2B` since [4d5edc9](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/commit/4d5edc994e9146ba9c02985c126b1c5c10be758e) and `LiquidAI/LFM2.5-2.6B` since [3048f29](https://huggingface.co/LiquidAI/LFM2.5-2.6B/commit/3048f2902ed66200b45e63a9610e026785fc3607)). Same as `lfm2_2_5_v3_training.jinja` without its header comment: the Hub repos adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `lfm2_2_5_v3_training.jinja`. Response parsing reuses `lfm2_2_5_v3_template`.
 
 ### `lfm2_2_5_vl.jinja`
 
@@ -224,6 +228,14 @@ Original LFM2.5-VL chat template (as shipped by `LiquidAI/LFM2.5-VL-3B`). Identi
 ### `lfm2_2_5_vl_v2.jinja`
 
 LFM2.5-VL chat template shipped by `LiquidAI/LFM2.5-VL-450M`. Same tool-call format as `lfm2_2_5_vl.jinja`, except that string arguments are double-quoted and not escaped, and lists render as Python literals instead of JSON. Only the last assistant turn keeps its reasoning: earlier turns drop their `thinking` and any reasoning left in their content. Already carries `{% generation %}` markers, so no training patch is needed. Response parsing reuses `lfm2_2_5_template`.
+
+### `lfm3.jinja`
+
+Original LFM3 chat template (as shipped by `LiquidAI/LFM3-1.7B` before [f72dfe9](https://huggingface.co/LiquidAI/LFM3-1.7B/commit/f72dfe953f), `LiquidAI/LFM3-1.7B-Base` before [9078183](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/commit/9078183e52) and `LiquidAI/LFM3-VL-2B` before [f0d0e1d](https://huggingface.co/LiquidAI/LFM3-VL-2B/commit/f0d0e1df7b)). ChatML-style. The generation prompt pre-fills `<think>`, or `<think></think>` with `enable_thinking=False`, and every assistant turn renders a think block, empty when it has no reasoning. Ships its own `{% generation %}` markers, which `get_training_chat_template` replaces with `lfm3_training.jinja`.
+
+### `lfm3_v2.jinja`
+
+LFM3 chat template (as shipped by `LiquidAI/LFM3-1.7B` since [f72dfe9](https://huggingface.co/LiquidAI/LFM3-1.7B/commit/f72dfe953f), `LiquidAI/LFM3-1.7B-Base` since [9078183](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/commit/9078183e52) and `LiquidAI/LFM3-VL-2B` since [f0d0e1d](https://huggingface.co/LiquidAI/LFM3-VL-2B/commit/f0d0e1df7b)). Same as `lfm3_training.jinja` without its header comment: the Hub repos adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `lfm3_training.jinja`.
 
 ### `llama3.jinja`
 
@@ -243,7 +255,7 @@ Original Llava-Next chat template (as shipped by `llava-hf/llava-v1.6-mistral-7b
 
 ### `minicpm5.jinja`
 
-Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving.
+Original MiniCPM5 chat template (as shipped by `openbmb/MiniCPM5-2B`). ChatML format with an always-rendered thinking block (`<think>\n\n</think>\n\n` when the turn has no reasoning) and XML `<function>` tool calls. Unlike Qwen3, past assistant turns keep their reasoning, so the template is already prefix-preserving. Response parsing uses `minicpm5_template`.
 
 ### `minicpmv4_7.jinja`
 
@@ -264,6 +276,10 @@ Mistral chat template shipped by `mistralai/Mistral-7B-Instruct-v0.2` from [dca6
 ### `mistral_7b_v0_3.jinja`
 
 Original Mistral 7B v0.3 chat template (as shipped by `mistralai/Mistral-7B-Instruct-v0.3` and `mistralai/Mixtral-8x22B-Instruct-v0.1`). Renders the `[INST] ... [/INST]` format, with the system message prepended to the user turn only when it is the last message (a conversation that ends with an assistant turn drops it), and `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` blocks for tool calling. It raises unless every tool call ID is a 9-character alphanumeric string, so `supports_tool_calling` reports that it does not support tool calling.
+
+### `mistral_nemo.jinja`
+
+Original Mistral Nemo chat template (as shipped by `mistralai/Mistral-Nemo-Instruct-2407`). Same as `mistral_7b_v0_3.jinja`, without the space after `[INST]`, `[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]` and before the assistant content, which is not trimmed. `supports_tool_calling` also reports that it does not support tool calling, for the same reason.
 
 ### `mistral_large_4.jinja`
 
@@ -448,6 +464,14 @@ Qwen3-Coder-Next chat template (as shipped by `Qwen/Qwen3-Coder-Next`). Same as 
 
 Original SmolLM2 chat template (`HuggingFaceTB/SmolLM2-135M-Instruct`, `HuggingFaceTB/SmolLM2-360M-Instruct`, `HuggingFaceTB/SmolLM2-1.7B-Instruct`). Does not support tool calling.
 
+### `smollm3.jinja`
+
+Original SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B` before [fcdab60](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/commit/fcdab60028)). Reads the reasoning inline in the assistant `content`, and ships its own `{% generation %}` / `{% endgeneration %}` markers.
+
+### `smollm3_v2.jinja`
+
+SmolLM3 chat template (as shipped by `HuggingFaceTB/SmolLM3-3B` since [fcdab60](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/commit/fcdab60028)). Same as `smollm3_training.jinja` without its header comment: the Hub repo adopted its `{% generation %}` markers, so `get_training_chat_template` maps it to `smollm3_training.jinja`.
+
 ### `smolvlm.jinja`
 
 Original SmolVLM chat template. Also matches SmolVLM2 (as shipped by `HuggingFaceTB/SmolVLM2-2.2B-Instruct` before [be92141](https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct/commit/be92141c8d) and `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` before [4cde9d2](https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/commit/4cde9d208e)), which shipped a byte-identical template. Does not support tool calling.
@@ -455,6 +479,10 @@ Original SmolVLM chat template. Also matches SmolVLM2 (as shipped by `HuggingFac
 ### `smolvlm_v2.jinja`
 
 SmolVLM2 chat template (as shipped by `HuggingFaceTB/SmolVLM2-2.2B-Instruct` since [be92141](https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct/commit/be92141c8d) and `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` since [4cde9d2](https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/commit/4cde9d208e)). Same as `smolvlm.jinja`, except that string message content is rendered instead of dropped. Does not support tool calling.
+
+### `tinyllama.jinja`
+
+Original TinyLlama chat template (as shipped by `TinyLlama/TinyLlama-1.1B-Chat-v1.0` and `TinyLlama/TinyLlama-1.1B-Chat-v0.6`). Renders each message as `<|role|>\n{content}</s>\n`. Does not support tool calling.
 
 ## Training templates
 
@@ -650,7 +678,11 @@ Patched LFM2-24B-A2B template, earlier revision. Same diff as `lfm2_training.jin
 
 ### `lfm2_2_5_v3_training.jinja`
 
-Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged.
+Patched later LFM2.5 template. Diff vs `lfm2_2_5_v3.jinja`: the original's `{% generation %}` markers also cover the `<think>` that opens a turn with reasoning, which the generation prompt already ends with. The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged. Also used for `lfm2_2_5_v5.jinja`, which the Hub repos ship since they adopted this template.
+
+### `lfm3_training.jinja`
+
+Patched LFM3 template. Diff vs `lfm3.jinja`: the original's `{% generation %}` markers also cover the start of the think block, which the generation prompt already ends with (`<think>`, or `<think></think>` with `enable_thinking=False`). The training template emits it before the markers, so that `return_assistant_tokens_mask=True` doesn't train it. The rendered text is unchanged. Also used for `lfm3_v2.jinja`, which the Hub repos ship since they adopted this template.
 
 ### `llama3_training.jinja`
 
@@ -695,6 +727,10 @@ Patched earlier Mistral template. Diff vs `mistral_v3.jinja`: wraps the assistan
 ### `mistral_7b_v0_3_training.jinja`
 
 Patched Mistral 7B v0.3 template. Diff vs `mistral_7b_v0_3.jinja`: wraps both assistant branches (the `[TOOL_CALLS] [...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
+
+### `mistral_nemo_training.jinja`
+
+Patched Mistral Nemo template. Diff vs `mistral_nemo.jinja`: same change as `mistral_7b_v0_3_training.jinja`, wrapping both assistant branches (the `[TOOL_CALLS][...]` block and the plain content, each with its `</s>`) with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.
 
 ### `mistral_large_4_training.jinja`
 
@@ -907,6 +943,10 @@ Patched SmolLM2 template. Diff vs `smollm2.jinja`:
 
 Split the assistant message into its own branch so the `{% generation %}` / `{% endgeneration %}` markers wrap the assistant content. This enables `return_assistant_tokens_mask=True` to produce correct masks for SFT assistant-only loss.
 
+### `smollm3_training.jinja`
+
+Patched SmolLM3 template. Diff vs `smollm3.jinja`: the original's `{% generation %}` markers also cover the `<|im_start|>assistant\n` that opens the turn and, with thinking off, the empty thinking block after it, which the generation prompt already ends with. The training template emits them before the markers, so that `return_assistant_tokens_mask=True` doesn't train them. The rendered text is unchanged. Also used for `smollm3_v2.jinja`, which the Hub repo ships since it adopted this template.
+
 ### `smolvlm_training.jinja`
 
 Patched SmolVLM template (also used for SmolVLM2-2.2B-Instruct before [be92141](https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct/commit/be92141c8d) and SmolVLM2-500M-Video-Instruct before [4cde9d2](https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/commit/4cde9d208e), which shipped a byte-identical template). Diff vs `smolvlm.jinja`:
@@ -916,3 +956,7 @@ Split the assistant message into its own branch so the `{% generation %}` / `{% 
 ### `smolvlm_v2_training.jinja`
 
 Patched SmolVLM2 template. Same diff as `smolvlm_training.jinja`, applied to `smolvlm_v2.jinja`.
+
+### `tinyllama_training.jinja`
+
+Patched TinyLlama template. Diff vs `tinyllama.jinja`: wraps the assistant content and its `</s>` with `{% generation %}` / `{% endgeneration %}` so that `return_assistant_tokens_mask=True` produces correct masks for SFT assistant-only loss.

@@ -312,7 +312,7 @@ For details on the expected dataset structure, see the [Dataset Format — Tool 
 
 ## Training vision language models
 
-[`SFTTrainer`] fully supports training Vision-Language Models (VLMs). To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision Dataset](dataset_formats#vision-dataset) section.
+[`SFTTrainer`] fully supports training Vision-Language Models (VLMs). To train a VLM, provide a dataset with either an `image` column (single image per sample) or an `images` column (list of images per sample). For more information on the expected dataset structure, see the [Dataset Format — Vision datasets](dataset_formats#vision-datasets) section.
 An example of such a dataset is the [LLaVA Instruct Mix](https://huggingface.co/datasets/trl-lib/llava-instruct-mix).
 
 ```python
@@ -335,6 +335,9 @@ trainer.train()
 > ```
 >
 > Only use `max_length` when you've verified that truncation won't remove image tokens for the entire dataset.
+
+> [!NOTE]
+> Conversational examples of a vision dataset (a `messages` column) are rendered together, batch by batch, so all the examples of a batch must have the same `tools` and `chat_template_kwargs`.
 
 ## SFTTrainer
 
