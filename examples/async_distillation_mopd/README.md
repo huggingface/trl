@@ -73,4 +73,6 @@ AIME with 4 samples per problem, so a few points either way is noise, and IFEval
 
 The example uses math, code and instruction following because those are the experts Open-MOPD released. With your own RL experts, trained from the same base model so they share a tokenizer, serve each one with vLLM, add its URL to `teacher_server_urls` and label each prompt with its domain. To close the instruction-following gap, train longer or give those prompts more weight, and the per-teacher metrics will tell you if it helps.
 
+To give each expert its own loss, set `beta` per teacher, e.g., `beta={"math": 1.0, "code": 0.0, "if": 0.5}` for reverse KL on math, forward KL on code and symmetric JSD on instruction following. Forward KL uses every candidate the teacher reports, so raise `teacher_top_k` (and the teachers' `--max-logprobs`) with it. Each `teacher/<id>/jsd` then reports its own divergence, on its own scale.
+
 The [MOPD blog post](https://huggingface.co/blog/sergiopaniego/mopd-trl) covers which labs use MOPD and how, and the checkpoint, the dashboard and the Open-MOPD models and data are in [this collection](https://huggingface.co/collections/sergiopaniego/mopd-with-trl-experiment).
