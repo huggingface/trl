@@ -47,6 +47,16 @@ for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layer
     logging.getLogger(_logger_name).addFilter(_DropLoadReport())
 
 
+# transformers < 5.28 logs a length conflict when only the checkpoint's generation config sets `max_length` (#9040)
+class _DropMaxLengthConflict(logging.Filter):
+    def filter(self, record):
+        return "seem to have been set. `max_new_tokens` will take precedence" not in record.getMessage()
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    logging.getLogger("transformers.generation.utils").addFilter(_DropMaxLengthConflict())
+
+
 # transformers 5.20 to 5.27 log RoPE warnings for Qwen2-VL and Qwen2.5-VL configs saved with v4 (#9063)
 class _DropQwenVLRootRopeKeys(logging.Filter):
     def filter(self, record):

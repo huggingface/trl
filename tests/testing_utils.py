@@ -87,7 +87,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM": "20f5f5324121827dbddfb64e22b1f0b3a424cfa5",
     "trl-internal-testing/tiny-Idefics2ForConditionalGeneration": "bbe4bfa56adba8cb4ddb138b2a67b6f0a63c7578",
     "trl-internal-testing/tiny-Idefics3ForConditionalGeneration": "ae70d0c8b17b38347e1f7d15d064efc077048781",
-    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "03440e4f995792e355ee918423da6e1714fa12e5",
+    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "1a2b1ab00acccee552f1831b88300f3064cc9e30",
     "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "5e761216759d5d040c09f458d5f077b9aaa5ac78",
     "trl-internal-testing/tiny-InklingForConditionalGeneration": "0e2558582d4c6c8538d178db0c2df065ac5a9ac5",
     "trl-internal-testing/tiny-InternVLForConditionalGeneration": "99c02d42d51fd4f83e12f19850a126627d473109",
