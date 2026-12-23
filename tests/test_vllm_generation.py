@@ -18,10 +18,19 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import transformers
 from accelerate import Accelerator
+from packaging.version import Version
 from safetensors.torch import load_file
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard, distribute_tensor
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, is_bitsandbytes_available
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoProcessor,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    is_bitsandbytes_available,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -126,3 +135,29 @@ class TestVLLMGenerationColocate(TrlTestCase):
             # In vLLM's dtype
             weight = weight.to(received[name].dtype)
             assert torch.equal(received[name], weight), f"vLLM holds a {name} that is not the merged weight."
+
+
+@require_torch_accelerator
+@require_vllm
+class TestVLLMGenerationColocateConvertedModel(TrlTestCase):
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.6.0"),
+        reason="transformers renames Gemma 3's vision tower on load from transformers-5.6.0",
+    )
+    def test_sync_weights_loads_converted_weights(self):
+        model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.float32, device_map=torch_device)
+        with torch.no_grad():
+            model.model.vision_tower.embeddings.position_embedding.weight.add_(1.0)
+        processor = AutoProcessor.from_pretrained(model_id)
+        vllm_generation = VLLMGeneration(model, Accelerator(), processor, mode="colocate")
+
+        vllm_generation.sync_weights()
+
+        vllm_generation.llm.collective_rpc("save_sharded_state", args=(self.tmp_dir,))
+        received = {}
+        for path in glob.glob(os.path.join(self.tmp_dir, "*.safetensors")):
+            received.update(load_file(path))
+        weight = model.model.vision_tower.embeddings.position_embedding.weight.cpu()
+        received_weight = received["vision_tower.vision_model.embeddings.position_embedding.weight"]
+        assert torch.equal(received_weight, weight.to(received_weight.dtype))
