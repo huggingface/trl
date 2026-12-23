@@ -900,6 +900,9 @@ class SFTTrainer(_BaseTrainer):
             raise ValueError(
                 "Packing is not supported for vision datasets. Please set `packing=False` in the `SFTConfig`."
             )
+        # Padding-free relies on position_ids to separate the examples of a row. Multimodal RoPE models expand 2D
+        # position_ids to 3 rows and drop the text positions, so the examples see each other
+        # (huggingface/transformers#51789, fixed for Qwen3-VL in huggingface/transformers#44158)
         if (
             self._is_vision_dataset
             and args.padding_free
