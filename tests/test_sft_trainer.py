@@ -2234,6 +2234,31 @@ class TestSFTTrainer(TrlTestCase):
             assert example["input_ids"][-1] == eos_token_id
             assert example["labels"][-1] == eos_token_id  # EOS is trained on
 
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+        ],
+    )
+    def test_dataset_preparation_adds_single_bos(self, model_id):
+        """Raw text gets the BOS token from the tokenizer, and text rendered with the chat template, which already starts
+        with it, does not get a second one."""
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        raw_dataset = load_dataset("trl-internal-testing/zen", "standard_language_modeling", split="train")
+        conversations = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        rendered_dataset = conversations.map(
+            lambda example: {"text": tokenizer.apply_chat_template(example["messages"], tokenize=False)},
+            remove_columns="messages",
+        )
+
+        for dataset in (raw_dataset, rendered_dataset):
+            training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+            trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
+            for example in trainer.train_dataset:
+                assert example["input_ids"][0] == tokenizer.bos_token_id
+                assert example["input_ids"][1] != tokenizer.bos_token_id
+
     @pytest.mark.parametrize("config_name", ["standard_prompt_completion", "conversational_prompt_completion"])
     def test_dataset_preparation_builds_labels_for_completion_only(self, config_name):
         """Dataset preparation must bake the completion mask into a labels column when completion_only_loss
@@ -2581,6 +2606,9 @@ class TestSFTTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_entropy" in metrics
+            assert "eval_data2_entropy" in metrics
 
     def test_evaluate_dict_with_packing(self):
         # Each split of a dict passed to `evaluate` is prepared once: preparing a packed split again would re-pack it
@@ -3229,6 +3257,8 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Idefics2 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
                     "transformers-5.0.0 (huggingface/transformers#43121)",
                     strict=True,
+                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
+                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
             pytest.param(
@@ -3240,6 +3270,8 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Idefics3 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
                     "transformers-5.0.0 (huggingface/transformers#42149)",
                     strict=True,
+                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
+                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
             pytest.param(
@@ -3431,6 +3463,8 @@ class TestSFTTrainer(TrlTestCase):
                     reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
                     "transformers-5.18.0 (huggingface/transformers#45783)",
                     strict=True,
+                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
+                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
         ],

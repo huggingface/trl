@@ -73,6 +73,7 @@ from trl.chat_template_utils import (
     lfm2_chat_template,
     lfm2_v2_chat_template,
     lfm2_v3_chat_template,
+    lfm3_v2_chat_template,
     llama3_1_v2_chat_template,
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_chat_template,
@@ -2422,11 +2423,28 @@ _GEMMA4_EMPTY_THOUGHT = (
                 ),
             ],
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Lfm3ForCausalLM", lfm3_v2_chat_template),
+            id="lfm3-v2",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param(("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision

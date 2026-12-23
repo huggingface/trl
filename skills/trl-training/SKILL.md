@@ -20,7 +20,7 @@ Each method pairs a `*Trainer` class with a `*Config` dataclass. Configs extend 
 | `KTOTrainer` | unpaired preference (per-sample bool label) |
 | `RewardTrainer` | preference (chosen/rejected pairs); trains a scalar reward model, not a policy |
 
-Many more trainers (OnlineDPO, ORPO, CPO, GKD, …) live in `trl.experimental` with unstable APIs: https://huggingface.co/docs/trl/experimental_overview
+Many more trainers (ORPO, CPO, GKD, …) live in `trl.experimental` with unstable APIs: https://huggingface.co/docs/trl/experimental_overview
 
 ```python
 from datasets import load_dataset
@@ -75,3 +75,5 @@ The generation batch is `per_device_train_batch_size × num_processes × steps_p
 ## CLI
 
 Flags mirror the config fields: `trl sft --model_name_or_path Qwen/Qwen2.5-0.5B --dataset_name trl-lib/Capybara`. YAML via `--config`; multi-GPU via `--nproc_per_node 8`, DeepSpeed via `--deepspeed examples/deepspeed_configs/zero3.json`, FSDP via `--fsdp` (Python scripts: `torchrun --nproc_per_node 8 train.py`).
+
+If you don't have access to a suitable local GPU, you can run TRL training scripts on [Hugging Face Jobs](https://huggingface.co/docs/trl/jobs_training).
