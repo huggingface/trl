@@ -18,7 +18,7 @@ import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
-from accelerate.utils import gather_object, is_wandb_available
+from accelerate.utils import gather_object
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -28,6 +28,7 @@ from transformers import (
     TrainerControl,
     TrainerState,
     TrainingArguments,
+    is_wandb_available,
 )
 from transformers.trainer_utils import has_length
 from transformers.utils import is_rich_available
@@ -161,7 +162,7 @@ class RichProgressCallback(TrainerCallback):
 
     def __init__(self):
         if not is_rich_available():
-            raise ImportError("RichProgressCallback requires the `rich` extra. To install, run `pip install rich`.")
+            raise ImportError("`RichProgressCallback` requires the `rich` extra. To install, run `pip install rich`.")
 
         self.training_bar = None
         self.evaluation_bar = None
@@ -303,7 +304,7 @@ class LogCompletionsCallback(TrainerCallback):
         self._last_logged_step = -1
 
         if self.trainer.eval_dataset is None:
-            raise ValueError("Trainer must have an evaluation dataset to use the LogCompletionsCallback.")
+            raise ValueError("`Trainer` must have an evaluation dataset to use the `LogCompletionsCallback`.")
         else:
             self.eval_dataset = self.trainer.eval_dataset
 
@@ -442,7 +443,7 @@ class WeaveCallback(TrainerCallback):
         self._weave_initialized = False
 
         if self.trainer.eval_dataset is None:
-            raise ValueError("Trainer must have an evaluation dataset to use the WeaveCallback.")
+            raise ValueError("`Trainer` must have an evaluation dataset to use the `WeaveCallback`.")
         else:
             self.eval_dataset = self.trainer.eval_dataset
 
@@ -467,9 +468,9 @@ class WeaveCallback(TrainerCallback):
 
                     if self.project_name is None:
                         raise ValueError(
-                            "No existing Weave client found and no project_name provided. "
+                            "No existing Weave client found and no `project_name` provided. "
                             "Please either initialize weave with `weave.init('project-name')`, "
-                            "provide a project_name to the `WeaveTraceCallback`, "
+                            "provide a `project_name` to the `WeaveTraceCallback`, "
                             "or ensure an active wandb run exists."
                         )
 
@@ -554,7 +555,7 @@ class WeaveCallback(TrainerCallback):
                                 total_score_values[scorer_name].append(score)
 
                             except Exception as scorer_e:
-                                logger.warning(f"Failed to apply scorer '{scorer_name}': {scorer_e}")
+                                logger.warning(f"Failed to apply scorer `'{scorer_name}'`: {scorer_e}")
 
                     pred_logger.finish()
                     successful_predictions += 1
@@ -626,7 +627,7 @@ class BEMACallback(TrainerCallback):
         ema_power (`float`, *optional*, defaults to `0.5`):
             Power for the EMA decay factor. Denoted  \\( \kappa \\) in the paper. To disable EMA, set this to `0.0`.
         bias_power (`float`, *optional*, defaults to `0.2`):
-            Power for the BEMA scaling factor. Denoted  \\( \eta \\) in the paper. A large value (e.g.
+            Power for the BEMA scaling factor. Denoted  \\( \eta \\) in the paper. A large value (e.g.,
             `8.0`) makes  \\( \alpha_t \\) decay to `0`, approximating disabled bias-correction; `0.0`
             instead pins  \\( \alpha_t \\) at `1` for every step (maximum, undecayed correction).
         lag (`int`, *optional*, defaults to `10`):
@@ -639,7 +640,7 @@ class BEMACallback(TrainerCallback):
         min_ema_multiplier (`float`, *optional*, defaults to `0.0`):
             Minimum value for the EMA decay factor.
         device (`str`, *optional*, defaults to `"cpu"`):
-            Device to use for the BEMA buffers, e.g. `"cpu"` or `"cuda"`. Note that in most cases, this device SHOULD
+            Device to use for the BEMA buffers, e.g., `"cpu"` or `"cuda"`. Note that in most cases, this device SHOULD
             BE DIFFERENT from the device used for training in order to avoid OOM.
 
     Example:
