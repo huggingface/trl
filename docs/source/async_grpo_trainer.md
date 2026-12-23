@@ -199,6 +199,7 @@ Units:
 - `rollout/score_wait_s`: The time a completed group waited before being scored.
 - `rollout/score_block_s`: The time generation was blocked because the scoring queue was full.
 - `rollout/backpressure_s`: The time generation waited to start a rollout because it was `max_staleness` steps ahead of training, averaged over the waits in the logging window. See [Concurrency](#concurrency).
+- `rollout/blocked_by_staleness_frac`, `rollout/blocked_by_kv_cap_frac`, `rollout/blocked_by_max_concurrent_frac`: The fraction of time generation waited on each limit to start more rollouts. The rest of the time it was handling completions, waiting on a full scoring queue or starting rollouts. `staleness` is the `max_staleness` limit, `kv_cap` is the cap that follows the server's load, `max_concurrent` is `max_concurrent_rollouts`. See [Concurrency](#concurrency). If the trainer waits for data while the staleness limit rarely binds, generation capacity is the bottleneck.
 - `rollout/vllm_retry_count`: The number of retried vLLM requests. A degraded server otherwise looks like unexplained slowness.
 - `rollout/vllm_kv_cache_usage_frac`: The vLLM KV cache usage (maximum over engines), averaged over the polls in the logging window.
 - `rollout/vllm_running_requests`: The number of requests the server's engines are decoding (vLLM's `num_requests_running`, summed over engines). The gap to `rollout/concurrency` is what sits in the API server process, building responses.
@@ -287,7 +288,7 @@ Some models hold large weights that training never changes, such as the 41 GB n-
 
 Three limits decide how many rollouts run at once. The first two adapt on their own; the third is yours to set.
 
-**Staleness.** `max_staleness` sets how many training steps generation may run ahead of the trainer. The worker tracks this in tokens, because the number of samples in a step changes as completions get longer or shorter. After each step, the trainer counts the tokens it used, and lets the worker keep up to `max(max_staleness, 1)` times that many tokens queued or in progress. Before the first step, it assumes every row is full. The worker starts a new group of rollouts only while it is under that limit. At the very start it doesn't know yet how many tokens a rollout produces, so it starts one group at a time until the first group finishes. A sample that still ends up more than `max_staleness` steps old is dropped.
+**Staleness.** `max_staleness` sets how many training steps generation may run ahead of the trainer. The worker tracks this in tokens, because the number of samples in a step changes as completions get longer or shorter. After each step, the trainer counts the tokens it used, and lets the worker keep up to `max(max_staleness, 1)` times that many tokens queued or in progress. Before the first step, it assumes every row is full. The worker starts a new group of rollouts only while it is under that limit. At the very start it doesn't know yet how many tokens a rollout produces, so it starts one group at a time until the first group finishes. The trainer pulls the oldest policy version first from what is queued, so a slow group that finishes after younger ones doesn't wait behind them and expire. A sample that still ends up more than `max_staleness` steps old is dropped.
 
 **vLLM load.** Sending vLLM too many requests at once makes it slower: the KV cache fills up, and vLLM has to pause and redo some requests. So the worker also keeps a live limit on how many rollouts run at once, logged as `rollout/concurrency_cap`, and checks the server's `/metrics` every 5 seconds to adjust it. The limit starts at the number of requests that fit in the KV cache at full length (`KV cache tokens / max_model_len`), so the server isn't overloaded at the start. While KV-cache usage stays below 60% and no requests are waiting, the limit goes up by 25%, at most once per cap's worth of finished rollouts. When usage goes above 80%, it goes down by 30%: running requests keep going, and new ones wait. If the server has no `/metrics` endpoint, the limit is `max_concurrent_rollouts`.
 
@@ -364,7 +365,7 @@ The samples of a micro-batch are packed into one row per process, without paddin
 
 On two rollouts of one prompt, where `p` is the prompt and `a`, `b` the two completions:
 
-```
+```text
 1. Rollouts         r0:  p1 p2 p3 a1 a2                10 tokens
                     r1:  p1 p2 p3 b1 b2
 
@@ -394,7 +395,7 @@ A few consequences:
 - **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
 - **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
-- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.26.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path, and their attention runs a Triton kernel over the keys each query selects.
+- **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.27.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path, and their attention runs a Triton kernel over the keys each query selects.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 
@@ -865,9 +866,9 @@ if __name__ == "__main__":
 An environment class has two reserved methods: `reset` and `get_reward`. Unlike any other public methods, these are not exposed to the model as tools.
 
 - `reset` (required) is called when the rollout starts. It can return either `None` or a string. When it returns a string, that string is the user prompt.
-- `get_reward` (optional, sync or async) takes no argument and returns a `float`: the environment scores the episode it just ran from its own internal state (did the game end in a win? was the word guessed?). It is called once per completed rollout and acts as a reward source.
+- `get_reward` (optional, sync or async) takes no argument and returns a `float`: the environment scores the episode it just ran from its own internal state (did the game end in a win? was the word guessed?). It is called once per completed rollout and acts as a reward source. Rewards are graded concurrently across rollouts.
 
-Both run on the worker's tool thread pool, so a slow environment delays its own rollout but not the others in flight. Their durations are logged as `env/reset_s` and `env/reward_s`.
+Synchronous environment calls run on the worker's tool thread pool, so a slow environment delays its own rollout but not the others in flight. Their durations are logged as `env/reset_s` and `env/reward_s`.
 
 > [!NOTE]
 > Because the environment self-samples on each `reset()`, the `G` members of a GRPO group may not share the same initial state, making the group baseline slightly noisier. For identical states within a group, have `reset()` derive the state deterministically from a shared key.

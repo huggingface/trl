@@ -42,7 +42,7 @@ from ...extras.profiling import profiling_decorator
 from ...generation.vllm_generation import VLLMGeneration
 from ...import_utils import is_vllm_available
 from ...models import prepare_deepspeed
-from ...models.utils import unwrap_model_for_generation
+from ...models.utils import prepare_fsdp_teacher, unwrap_model_for_generation
 from ...trainer.base_trainer import _BaseTrainer
 from ...trainer.utils import (
     RepeatSampler,
@@ -576,6 +576,8 @@ class IWOPDTrainer(_BaseTrainer):
                 teacher_model.resize_token_embeddings(self.model.config.get_text_config().vocab_size)
             if self.is_deepspeed_enabled:
                 self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
+            elif self.is_fsdp_enabled:
+                self.teacher_model = prepare_fsdp_teacher(teacher_model, self.accelerator)
             else:
                 self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
         else:
@@ -657,6 +659,7 @@ class IWOPDTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 max_model_length=args.vllm_max_model_length,
@@ -1151,6 +1154,9 @@ class IWOPDTrainer(_BaseTrainer):
         Returns:
             Scalar loss tensor.
         """
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         student_logits = student_logits / temperature
         teacher_logits = teacher_logits / temperature
 
@@ -1362,7 +1368,7 @@ class IWOPDTrainer(_BaseTrainer):
                 return self.teacher_model(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
-                ).logits
+                ).logits.float()
         elif self.use_teacher_server:
             raise NotImplementedError(
                 "Fetching full teacher logits with `use_teacher_server=True` is not supported. "
@@ -1593,7 +1599,7 @@ class IWOPDTrainer(_BaseTrainer):
             #   topk_token_ids   – (B, T, K) corresponding token IDs
             teacher_result = self._get_teacher_token_logprobs_from_server(inputs, prompt_length)
 
-            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :]
+            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :].float()
             student_log_probs = F.log_softmax(student_logits / self.temperature, dim=-1)
 
             comp_len = teacher_result["actual_logprobs"].shape[1]
@@ -1635,7 +1641,7 @@ class IWOPDTrainer(_BaseTrainer):
         else:
             # Local teacher: exact full-vocabulary loss except for the shared mixed top-1 path.
             teacher_logits = self._get_teacher_logits(inputs)
-            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :]
+            student_logits = student_outputs.logits[:, prompt_length - 1 : -1, :].float()
             teacher_logits = teacher_logits[:, prompt_length - 1 : -1, :]
             if self.distillation_objective == "iw_opd":
                 teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
@@ -1756,8 +1762,14 @@ class IWOPDTrainer(_BaseTrainer):
             self._on_policy_loss_total = self._off_policy_loss_total = 0.0
             self._on_policy_step_equiv = self._off_policy_step_equiv = 0.0
 
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

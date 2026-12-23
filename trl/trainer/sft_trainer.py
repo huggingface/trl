@@ -219,7 +219,7 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
             for row, ids in zip(output["position_ids"], position_ids, strict=True):
                 row[len(ids) :] = torch.arange(row.numel() - len(ids))
             output["labels"][output["position_ids"] == 0] = -100
-            # Sequence boundaries for the varlen kernels (flash attention, linear attention), indexing the flattened
+            # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened
             # rows. Computed here, on CPU, since the model would otherwise derive them from `position_ids` with
             # device-to-host syncs in every layer.
             seq_starts = (output["position_ids"].flatten() == 0).nonzero().flatten()
@@ -402,6 +402,21 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             messages = [
                 prepare_multimodal_messages(example["messages"], images=example["images"]) for example in examples
             ]
+            # `apply_chat_template` renders the whole batch with one set of template arguments
+            all_tools = [example.get("tools") for example in examples]
+            all_tools = [json.loads(tools) if isinstance(tools, str) else tools for tools in all_tools]
+            # `or None`: Llama bug: it renders tool boilerplate for tools=[]
+            all_tools = [tools or None for tools in all_tools]
+            tools = all_tools[0]
+            chat_template_kwargs = examples[0].get("chat_template_kwargs", {})
+            if any(
+                example_tools != tools or example.get("chat_template_kwargs", {}) != chat_template_kwargs
+                for example, example_tools in zip(examples, all_tools, strict=True)
+            ):
+                raise ValueError(
+                    "Conversational vision-language examples are rendered together, so all the examples of a batch "
+                    "must have the same `tools` and `chat_template_kwargs`."
+                )
             # transformers 5.4.0 moved processor kwargs to the `processor_kwargs` argument (transformers#44881)
             if Version(transformers.__version__) >= Version("5.4.0"):
                 template_kwargs = {"processor_kwargs": processor_kwargs}
@@ -410,10 +425,12 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             output = self.processor.apply_chat_template(
                 messages,
                 chat_template=self.chat_template,
+                tools=tools,
                 tokenize=True,
                 return_dict=True,
                 return_tensors=self.return_tensors,
                 return_assistant_tokens_mask=self.assistant_only_loss,
+                **chat_template_kwargs,
                 **template_kwargs,
             )
         elif self.dataset_text_field in examples[0]:  # standard case
@@ -444,7 +461,12 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             for example in examples:
                 example["prompt"] = prepare_multimodal_messages(example["prompt"], images=example["images"])
                 example["completion"] = prepare_multimodal_messages(example["completion"])
-            examples = [apply_chat_template(example, self.processor) for example in examples]
+            rendered = []
+            for example in examples:
+                tools = example.get("tools")
+                tools = json.loads(tools) if isinstance(tools, str) else tools
+                rendered.append(apply_chat_template(example, self.processor, tools=tools))
+            examples = rendered
 
         prompts = [example["prompt"] for example in examples]
         completions = [example["completion"] for example in examples]
@@ -848,7 +870,7 @@ class SFTTrainer(_BaseTrainer):
                 "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
                 "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -861,7 +883,7 @@ class SFTTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
                 "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
@@ -1616,7 +1638,15 @@ class SFTTrainer(_BaseTrainer):
         # padding-free), so we override the default signature columns to keep it alongside the model inputs.
         if self._signature_columns is None:
             if self._is_vision_dataset:
-                self._signature_columns = ["messages", "prompt", "completion", "image", "images"]
+                self._signature_columns = [
+                    "messages",
+                    "prompt",
+                    "completion",
+                    "image",
+                    "images",
+                    "tools",
+                    "chat_template_kwargs",
+                ]
             else:
                 self._signature_columns = ["input_ids", "labels", "seq_lengths"]
 
@@ -1832,10 +1862,14 @@ class SFTTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         metrics = {key: sum(val) / len(val) for key, val in self._metrics[mode].items()}  # average the metrics
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

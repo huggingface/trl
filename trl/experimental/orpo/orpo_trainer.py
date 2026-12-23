@@ -270,7 +270,7 @@ class ORPOTrainer(_BaseTrainer):
 
         if args.generate_during_eval and not (is_wandb_available() or is_comet_available()):
             raise ValueError(
-                "`generate_during_eval=True` requires Weights and Biases or Comet to be installed."
+                "`generate_during_eval=True` requires Weights & Biases or Comet to be installed."
                 " Please install `wandb` or `comet-ml` to resolve."
             )
 
