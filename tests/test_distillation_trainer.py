@@ -53,25 +53,20 @@ from .testing_utils import (
 # Tiny checkpoints used as teachers in the parametrized tests. Each teacher has the same vocabulary size as its
 # student and different weights. Models absent from the map train against themselves: they have no same-vocabulary
 # sibling that fits the student's tokenizer, inputs and transformers version floor.
+# fmt: off
 _TEACHER_MODEL_IDS = {
     # Text students:
     "trl-internal-testing/tiny-Gemma2ForCausalLM": "trl-internal-testing/tiny-GemmaForCausalLM",
     "trl-internal-testing/tiny-GemmaForCausalLM": "trl-internal-testing/tiny-Gemma2ForCausalLM",
     "trl-internal-testing/tiny-Lfm2ForCausalLM": "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
     "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5": "trl-internal-testing/tiny-Lfm2ForCausalLM",
-    "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5": (
-        "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5"
-    ),
+    "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5": "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
     "trl-internal-testing/tiny-Lfm3ForCausalLM": "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
     "trl-internal-testing/tiny-LlamaForCausalLM-3": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
-    "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning": (
-        "trl-internal-testing/tiny-NemotronHForCausalLM-nano"
-    ),
-    "trl-internal-testing/tiny-NemotronHForCausalLM-nano": (
-        "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning"
-    ),
+    "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-nano": "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
     "trl-internal-testing/tiny-NemotronHForCausalLM-super": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
     "trl-internal-testing/tiny-NemotronHForCausalLM-ultra": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
     "trl-internal-testing/tiny-Phi3ForCausalLM-3": "trl-internal-testing/tiny-PhimoeForCausalLM",
@@ -85,52 +80,25 @@ _TEACHER_MODEL_IDS = {
     "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder": "trl-internal-testing/tiny-Qwen3ForCausalLM",
     "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "trl-internal-testing/tiny-Qwen3ForCausalLM",
     # VLM students:
-    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": (
-        "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B"
-    ),
-    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": (
-        "trl-internal-testing/tiny-Gemma4ForConditionalGeneration"
-    ),
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
     "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
-    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": (
-        "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration"
-    ),
-    "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": (
-        "trl-internal-testing/tiny-Inkling2ForConditionalGeneration"
-    ),
-    "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5": (
-        "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5"
-    ),
+    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
+    "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
+    "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5": "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
     "trl-internal-testing/tiny-LlavaForConditionalGeneration": "trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
-    "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": (
-        "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration"
-    ),
-    "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration": (
-        "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
-    ),
-    "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration": (
-        "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration"
-    ),
+    "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
+    "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+    "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
     "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen3ForCausalLM",
-    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": (
-        "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think"
-    ),
-    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": (
-        "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think"
-    ),
-    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": (
-        "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink"
-    ),
-    "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": (
-        "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8"
-    ),
-    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": (
-        "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8"
-    ),
-    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration": (
-        "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8"
-    ),
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
+    "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
 }
+# fmt: on
 
 
 def multiply_tool(a: int, b: int) -> int:
