@@ -22,7 +22,6 @@ import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
-from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -495,7 +494,8 @@ class RLOOTrainer(_BaseTrainer):
                 ref_config = default_config
                 if isinstance(default_config, LoraConfig):
                     # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
-                    ref_config = replace(default_config, init_lora_weights=True)
+                    ref_config = copy.copy(default_config)
+                    ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
                     if ".default." in name:
