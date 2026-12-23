@@ -577,15 +577,15 @@ class GRPOTrainer(_BaseTrainer):
                     ref_config = copy.copy(default_config)
                     ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
-                params = dict(model.named_parameters())
-                for name, param in params.items():
-                    parts = name.split(".")
-                    if "default" in parts:
-                        idx = len(parts) - 1 - parts[::-1].index("default")
-                        parts[idx] = "ref"
-                        ref_name = ".".join(parts)
-                        if ref_name in params:
-                            params[ref_name].data.copy_(param.data)
+                for name, param in model.named_parameters():
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
+                        ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
+                        ref_param = model.get_parameter(ref_name)
+                        ref_param.data.copy_(param.data)
 
         # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing before DeepSpeed 0.19.3. For more details, see
         # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703 and
