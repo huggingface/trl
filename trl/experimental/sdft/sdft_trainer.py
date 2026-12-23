@@ -265,7 +265,7 @@ class SDFTTrainer(_BaseTrainer):
         elif args.model_init_kwargs is not None:
             logger.warning(
                 "You passed `model_init_kwargs` to the self-distillation config, but `model` is already "
-                "instantiated. The `model_init_kwargs` will be ignored."
+                "instantiated. The `model_init_kwargs` will only be used to load the teacher model, if one is needed."
             )
 
         self.model_kwarg_keys = (
@@ -290,7 +290,7 @@ class SDFTTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -335,7 +335,7 @@ class SDFTTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -426,6 +426,7 @@ class SDFTTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 max_model_length=args.vllm_max_model_length,
@@ -738,12 +739,21 @@ class SDFTTrainer(_BaseTrainer):
                 tokenize=True,
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             prompt_ids = tokenized["input_ids"]
         else:
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
         if self.max_prompt_length is not None:
             prompt_ids = [ids[-self.max_prompt_length :] for ids in prompt_ids]
         return prompt_ids
@@ -1035,6 +1045,9 @@ class SDFTTrainer(_BaseTrainer):
         sequences, prompt_lengths, _ = build_teacher_request_inputs(
             teacher_input_ids, teacher_attention_mask, prompt_attention_mask
         )
+        # With adapter-only LoRA sync, the trained weights are in the last adapter published, selected by name
+        if self.use_vllm and self.vllm_generation.lora_sync:
+            self.teacher_client.model = self.vllm_generation.lora_name
         result = self.teacher_client.get_sequence_logprobs(
             sequences=sequences,
             prompt_lengths=prompt_lengths,
@@ -1184,8 +1197,14 @@ class SDFTTrainer(_BaseTrainer):
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         metrics = {k: sum(v) / len(v) for k, v in self._metrics[mode].items() if v}
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{k}": v for k, v in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
         logs = {**logs, **metrics}
         super().log(logs, start_time)
         self._metrics[mode].clear()

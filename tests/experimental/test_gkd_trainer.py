@@ -20,8 +20,10 @@ import torch.nn.functional as F
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 from transformers.generation import GenerateDecoderOnlyOutput
+from transformers.testing_utils import torch_device
 
 from trl.experimental.gkd import GKDConfig, GKDTrainer
+from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from ..testing_utils import TrlTestCase, require_torch_accelerator
 
@@ -313,6 +315,26 @@ class TestGeneralizedJSDLoss(TrlTestCase):
         identical_logits = torch.randn(self.batch_size, self.seq_length, self.vocab_size)
         loss = GKDTrainer.generalized_jsd_loss(identical_logits, identical_logits)
         assert round(abs(loss.item() - 0), 6) == 0
+
+    @require_torch_accelerator
+    @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+    def test_parity_with_distillation(self, beta):
+        # Identity lm_head so hidden states are the logits, then compare against GKD's full-vocab JSD (sum reduction).
+        B, K, V = 2, 5, 11
+        g = torch.Generator(torch_device).manual_seed(1)
+        student_logits = torch.randn(B, K, V, generator=g, device=torch_device)
+        teacher_logits = torch.randn(B, K, V, generator=g, device=torch_device)
+        eye = torch.eye(V, device=torch_device)
+        mask = torch.ones(B, K, device=torch_device)
+        mask[0, -1] = 0
+        labels = torch.where(mask.bool(), torch.ones_like(mask, dtype=torch.long), torch.full_like(mask, -100).long())
+        loss, _, _ = _chunked_divergence_loss(
+            student_logits, teacher_logits, eye, eye, mask, beta, num_items_in_batch=1
+        )
+        gkd = GKDTrainer.generalized_jsd_loss(
+            student_logits, teacher_logits, labels=labels, beta=beta, reduction="sum"
+        )
+        torch.testing.assert_close(loss, gkd)
 
 
 class TestGKDTrainer(TrlTestCase):

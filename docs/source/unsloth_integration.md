@@ -1,6 +1,6 @@
 # Unsloth Integration
 
-Unsloth is an open‑source framework for fine‑tuning and reinforcement learning that trains LLMs (like Llama, OpenAI gpt-oss, Mistral, Gemma, DeepSeek, and more) up to 2× faster with up to 80% less VRAM. Unsloth allows [training](https://huggingface.co/docs/trl/en/unsloth_integration#Training), evaluation, running and [deployment](https://huggingface.co/docs/trl/en/unsloth_integration#Saving-the-model) with other inference engines like llama.cpp, Ollama and vLLM.
+Unsloth is an open‑source framework for fine‑tuning and reinforcement learning that trains LLMs (like Llama, OpenAI gpt-oss, Mistral, Gemma, DeepSeek, and more) up to 2× faster with up to 80% less VRAM. Unsloth allows [training](#training), evaluation, running and [deployment](#saving-the-model) with other inference engines like llama.cpp, Ollama and vLLM.
 
 The library provides a streamlined, Hugging Face compatible workflow for training, evaluation, inference and deployment and is fully compatible with [`SFTTrainer`].
 
@@ -18,7 +18,7 @@ The library provides a streamlined, Hugging Face compatible workflow for trainin
 
 Local Installation (Linux recommended):
 
-```sh
+```bash
 pip install unsloth
 ```
 
@@ -73,7 +73,7 @@ The saved model is fully compatible with Hugging Face's transformers library. Le
 
 ### Docker install
 
-```sh
+```bash
 docker run -d -e JUPYTER_PASSWORD="mypassword" \
   -p 8888:8888 -p 2222:22 \
   -v $(pwd)/work:/workspace/work \

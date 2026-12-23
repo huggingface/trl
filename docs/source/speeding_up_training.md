@@ -136,7 +136,7 @@ Optimized attention works across all TRL trainers. For more details, see [Kernel
 > [!WARNING]
 > Manually building optimized attention backends is complex and time-consuming. It's never recommended unless absolutely necessary. Consider using Kernels from the Hub instead, as described in the previous section.
 
-If you have manually installed an optimized attention backend like Flash Attention 2, you can specify it in the training arguments:
+If you have manually installed an optimized attention backend like FlashAttention-2, you can specify it in the training arguments:
 
 ```python
 from trl import SFTConfig
