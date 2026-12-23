@@ -37,7 +37,6 @@ from datasets import Dataset
 from transformers import PreTrainedTokenizerBase
 
 from ...import_utils import is_aiohttp_available
-from ...trainer._async_metrics import MetricsClient, register_metrics_reader
 from ...trainer.utils import print_prompt_completions_sample, redact_secrets
 
 
@@ -176,7 +175,6 @@ def _child_main(
     heartbeat_value: MPValue,
     failed_event: MPEvent,
     exception_info_queue: MPQueue,
-    metrics_queue: MPQueue | None,
     metrics_conn: Connection,
 ) -> None:
     _scrub_child_env()
@@ -185,8 +183,6 @@ def _child_main(
 
     PartialState()
 
-    if metrics_queue is not None:
-        metrics_queue.cancel_join_thread()
     rollout_loop = _AsyncRolloutLoop(
         **loop_kwargs,
         rollout_buffer=samples_queue,
@@ -195,9 +191,8 @@ def _child_main(
         heartbeat_value=heartbeat_value,
         failed_event=failed_event,
         exception_info_queue=exception_info_queue,
-        metrics_queue=metrics_queue,
     )
-    register_metrics_reader(rollout_loop._loop, metrics_conn, rollout_loop._collect_metrics)
+    rollout_loop._loop.add_reader(metrics_conn.fileno(), rollout_loop._send_metrics, metrics_conn)
     child_ready_event.set()
     watcher = _spawn_stop_watcher(rollout_loop, stop_event)
     try:
@@ -268,7 +263,6 @@ class _AsyncRolloutLoop:
         heartbeat_value: MPValue,
         failed_event: MPEvent,
         exception_info_queue: MPQueue,
-        metrics_queue: MPQueue | None,
         max_concurrent_rollouts: int = 512,
         vllm_server_url: str = "http://localhost:8000",
         lora_name: str | None = None,
@@ -309,7 +303,6 @@ class _AsyncRolloutLoop:
         self._heartbeat_value = heartbeat_value  # shared mp.Value('d'); wall-clock seconds
         self._failed_event = failed_event  # shared mp.Event
         self._exception_info_queue = exception_info_queue  # shared mp.Queue(maxsize=1)
-        self._metrics_queue = metrics_queue
         self._metric_window = _MetricWindow()
         # Metric accumulators
         self._counters: dict[str, float] = defaultdict(float)
@@ -528,11 +521,15 @@ class _AsyncRolloutLoop:
                 )
                 await asyncio.sleep(sleep)
 
-    def _collect_metrics(self) -> dict[str, float | tuple[float, float]]:
-        """Include pending counters before starting a fresh window on the rollout loop."""
-        if self._counters or self._rates:
-            self._push_metrics({})
-        return self._metric_window.snapshot()
+    def _send_metrics(self, connection: Connection) -> None:
+        """Answer the trainer's request with the metrics recorded since the previous one."""
+        try:
+            connection.recv_bytes()
+        except (EOFError, OSError):
+            self._loop.remove_reader(connection.fileno())
+            return
+        self._push_metrics({})
+        self._loop.run_in_executor(None, connection.send, self._metric_window.snapshot())
 
     def _push_metrics(self, values: dict[str, float | tuple[float, float]]) -> None:
         """Record a worker update together with the counters and rates accumulated since the last push."""
@@ -542,11 +539,6 @@ class _AsyncRolloutLoop:
         self._metric_window.update(payload)
         self._counters.clear()
         self._rates.clear()
-        if self._metrics_queue is not None:
-            try:
-                self._metrics_queue.put_nowait(payload)
-            except queue.Full:
-                pass
 
     def _push_rollout_metrics(
         self, *, completion_ids: list[int], teacher_id: str, score_s: float, duration_s: float
@@ -786,7 +778,6 @@ class AsyncRolloutWorker:
         self,
         *,
         child_ready_timeout: int = 300,
-        enable_metrics_queue: bool = True,
         **loop_kwargs: Any,
     ):
         if not is_aiohttp_available():
@@ -802,8 +793,8 @@ class AsyncRolloutWorker:
         self._heartbeat_value = ctx.Value("d", 0.0)
         self._failed_event = ctx.Event()
         self._exception_info_queue = ctx.Queue(maxsize=1)
-        self.metrics_queue = ctx.Queue(maxsize=4096) if enable_metrics_queue else None
-        self._metrics_client: MetricsClient | None = None
+        self._metrics_conn: Connection | None = None
+        self._metrics_requested = False
         # Forwarded verbatim to _AsyncRolloutLoop in the child.
         loop_kwargs.setdefault("dataset_start_index", 0)
         self._loop_kwargs = loop_kwargs
@@ -837,8 +828,8 @@ class AsyncRolloutWorker:
                 "picklable. Lambdas and closures are not: use a module-level function, `functools.partial`, or a "
                 "callable class instance instead."
             ) from e
-        parent_conn, metrics_conn = self._mp_ctx.Pipe()
-        self._metrics_client = MetricsClient(parent_conn)
+        self._metrics_conn, child_metrics_conn = self._mp_ctx.Pipe()
+        self._metrics_requested = False
         self._process = self._mp_ctx.Process(
             target=_child_main,
             args=(
@@ -851,16 +842,13 @@ class AsyncRolloutWorker:
                 self._heartbeat_value,
                 self._failed_event,
                 self._exception_info_queue,
-                self.metrics_queue,
-                metrics_conn,
+                child_metrics_conn,
             ),
             name="distillation-rollout-worker-child",
             daemon=True,
         )
-        try:
-            self._process.start()
-        finally:
-            metrics_conn.close()
+        self._process.start()
+        child_metrics_conn.close()
         logger.info(
             f"AsyncRolloutWorker spawned child pid={self._process.pid}; "
             f"waiting up to {self._child_ready_timeout}s for the ready signal"
@@ -871,7 +859,6 @@ class AsyncRolloutWorker:
         while not self._child_ready_event.wait(timeout=1.0):
             if not self._process.is_alive():
                 exit_code = self._process.exitcode
-                self._metrics_client.connection.close()
                 self._process = None
                 raise RuntimeError(
                     f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
@@ -884,15 +871,19 @@ class AsyncRolloutWorker:
         logger.info("AsyncRolloutWorker child is ready")
 
     def get_metrics(self, timeout: float) -> dict[str, float | tuple[float, float]]:
-        """Wait up to timeout seconds for a reply to start. Retry a delayed snapshot on the next call."""
+        """Return the metrics recorded since the last snapshot, or nothing if the worker takes over `timeout` seconds."""
         if self._process is None:
             return {}
         try:
-            return self._metrics_client.get(timeout)
-        except (EOFError, OSError) as error:
-            if self._failed_event.is_set():
-                self.check_health(timeout)
-            raise RuntimeError("Rollout worker metrics connection closed before the reply.") from error
+            if not self._metrics_requested:
+                self._metrics_conn.send_bytes(b"")
+                self._metrics_requested = True
+            if not self._metrics_conn.poll(timeout):
+                return {}
+            self._metrics_requested = False
+            return self._metrics_conn.recv()
+        except (EOFError, OSError):
+            return {}  # the child is gone, which `check_health` reports
 
     def check_health(self, stale_after_s: float) -> None:
         """Raise if the child crashed or hasn't ticked the heartbeat within `stale_after_s`."""
@@ -911,7 +902,7 @@ class AsyncRolloutWorker:
         if self._process is None:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
-        self._metrics_client.connection.close()
+        self._metrics_conn.close()
         self._stop_event_mp.set()
         # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert, skip cleanly.

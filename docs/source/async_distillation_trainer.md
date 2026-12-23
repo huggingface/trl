@@ -159,11 +159,7 @@ Let's also define some terms to make token metrics unambiguous:
 - **forwarded** tokens are every token the _forward_ pass processes: the prompt and the generated tokens.
 - **trained** tokens are the subset the loss is taken over where `completion_mask == 1`. Trained ≠ generated: a completion position the teacher scored no candidate for is masked out of the divergence but still forwarded.
 
-At each training log, the trainer requests the rollout metrics recorded since the worker took its last snapshot. The worker starts a fresh window before sending the snapshot. A window may contain rollouts from several policy versions. Evaluation leaves the training window open.
-
-The trainer waits up to 100 ms for a reply to start. If the worker is busy, the trainer logs the other metrics and retries the same pending snapshot at the next training log. A delayed snapshot can appear at a later step or go unreported if training ends first. The heartbeat timeout still controls worker health checks.
-
-The trainer combines values within each window as follows.
+Metrics are logged once per **logging window**: everything recorded since the previous log, which covers the last `logging_steps` optimizer steps. Over the window:
 
 - A mean measured per rollout, sample or call, like `rollout/duration_s` and `rollout/score_s`, is averaged over all the rollouts, samples or calls in the window. A rate like `rollout/generated_tokens_per_s` is the total tokens divided by the total seconds.
 - Otherwise, a name whose last part contains the word `count` is summed: `sample/dropped_stale_count` is the number of samples dropped since the last log, not since the start of training.
