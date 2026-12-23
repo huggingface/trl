@@ -114,17 +114,13 @@ _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.22.0"),
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
 )
-_QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.26.0"),
-    reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
+_INDEXED_ATTENTION_BEFORE_5_27 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.0"),
+    reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
 )
-_QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.26.0"),
-    reason="Qwen4-MoE was introduced in transformers-5.26.0",
-)
-_INKLING2_BEFORE_5_24 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.24.0.dev0"),
-    reason="Tree packing Inkling 2 needs get_relative_distance, introduced in transformers-5.24.0",
+_INKLING2_BEFORE_5_27_1 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.1"),
+    reason="Tree packing of Inkling 2 requires transformers>=5.27.1",
 )
 
 
@@ -1104,14 +1100,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                 0.001,
                 True,
                 id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 0.001,
                 True,
                 id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             # MoE that balances its experts with a router bias: it declares no coefficient, so the term stays off
             pytest.param(
@@ -1132,14 +1128,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                 0.0,
                 False,
                 id="inkling2",
-                marks=_INKLING2_BEFORE_5_24,
+                marks=_INKLING2_BEFORE_5_27_1,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 0.0,
                 False,
                 id="inkling2-loop",
-                marks=_INKLING2_BEFORE_5_24,
+                marks=_INKLING2_BEFORE_5_27_1,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
@@ -3480,12 +3476,12 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
-                marks=_INKLING2_BEFORE_5_24,
+                marks=_INKLING2_BEFORE_5_27_1,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 id="inkling2-loop",
-                marks=_INKLING2_BEFORE_5_24,
+                marks=_INKLING2_BEFORE_5_27_1,
             ),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param(
@@ -3537,12 +3533,12 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
@@ -3613,7 +3609,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
-                    _INKLING2_BEFORE_5_24,
+                    _INKLING2_BEFORE_5_27_1,
                     pytest.mark.xfail(
                         raises=RuntimeError,
                         reason="The tiny model's random completions never open an answer, so they all parse to the same "
@@ -3626,7 +3622,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 id="inkling2-loop",
                 marks=[
-                    _INKLING2_BEFORE_5_24,
+                    _INKLING2_BEFORE_5_27_1,
                     pytest.mark.xfail(
                         raises=RuntimeError,
                         reason="The tiny model's random completions never open an answer, so they all parse to the same "
@@ -3719,12 +3715,12 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
@@ -4125,12 +4121,12 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
-                marks=_INKLING2_BEFORE_5_24,
+                marks=_INKLING2_BEFORE_5_27_1,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
                 id="inkling2-loop",
-                marks=_INKLING2_BEFORE_5_24,
+                marks=_INKLING2_BEFORE_5_27_1,
             ),
             pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
             pytest.param(
@@ -4190,12 +4186,12 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                 id="qwen4-exp",
-                marks=_QWEN4_EXP_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param(
                 "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                 id="qwen4-moe",
-                marks=_QWEN4_MOE_BEFORE_5_26,
+                marks=_INDEXED_ATTENTION_BEFORE_5_27,
             ),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
@@ -5137,18 +5133,6 @@ class TestTreePacking(TrlTestCase):
 
         for micro_batch in itertools.islice(_micro_batches(batcher), 3):
             assert all(len(group) > 0 for group in micro_batch)
-
-
-_INDEXED_ATTENTION_BEFORE_5_27 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.27.0"),
-    reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
-)
-
-
-_INKLING2_BEFORE_5_27_1 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.27.1"),
-    reason="Tree packing of Inkling 2 requires transformers>=5.27.1",
-)
 
 
 class TestTreeIndexedAttention(TrlTestCase):
