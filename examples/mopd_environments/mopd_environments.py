@@ -310,6 +310,7 @@ def main() -> None:
                 try:
                     output = str(self.client.call_tool("run_python", code=str(code)))[:MAX_TOOL_OUTPUT]
                 except Exception as e:  # a lost connection loses the session, the episode scores 0
+                    self.client.close()
                     self.client, output = None, f"(tool error: {type(e).__name__})"
             # Tell the model when its next turn is the last one
             if self.calls == MAX_TURNS - 1:
@@ -332,6 +333,7 @@ def main() -> None:
                     action = CallToolAction(tool_name="submit_answer", arguments={"answer": str(answer)})
                     self.reward = float(self.client.step(action).reward or 0.0)
                 except Exception:  # a lost connection loses the session, the episode scores 0
+                    self.client.close()
                     self.client = None
             return "Answer received."
 
@@ -370,6 +372,7 @@ def main() -> None:
             try:
                 observation = self.client.step(CodeAction(code=str(code))).observation
             except Exception as e:  # a lost connection loses the session, the episode scores 0
+                self.client.close()
                 self.client = None
                 return f"(tool error: {type(e).__name__})"
             output = (observation.stdout or "") + (observation.stderr or "")
