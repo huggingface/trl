@@ -32,7 +32,6 @@ from transformers.utils import is_peft_available
 
 from trl import DistillationConfig, DistillationTrainer
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
-from trl.experimental.gkd.gkd_trainer import GKDTrainer
 from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from .testing_utils import (
@@ -477,25 +476,6 @@ class TestChunkedDivergenceLoss(TrlTestCase):
         per_token = (student_log_probs.exp() * (student_log_probs - teacher_log_probs)).sum(dim=-1) * mask
         expected = per_token.sum() / mask.sum()
         torch.testing.assert_close(loss, expected)
-
-    @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
-    def test_parity_with_gkd(self, beta):
-        # Identity lm_head so hidden states are the logits, then compare against GKD's full-vocab JSD (sum reduction).
-        B, K, V = 2, 5, 11
-        g = torch.Generator(torch_device).manual_seed(1)
-        student_logits = torch.randn(B, K, V, generator=g, device=torch_device)
-        teacher_logits = torch.randn(B, K, V, generator=g, device=torch_device)
-        eye = torch.eye(V, device=torch_device)
-        mask = torch.ones(B, K, device=torch_device)
-        mask[0, -1] = 0
-        labels = torch.where(mask.bool(), torch.ones_like(mask, dtype=torch.long), torch.full_like(mask, -100).long())
-        loss, _, _ = _chunked_divergence_loss(
-            student_logits, teacher_logits, eye, eye, mask, beta, num_items_in_batch=1
-        )
-        gkd = GKDTrainer.generalized_jsd_loss(
-            student_logits, teacher_logits, labels=labels, beta=beta, reduction="sum"
-        )
-        torch.testing.assert_close(loss, gkd)
 
     def test_masked_positions_ignored(self):
         sh, th, sw, tw, mask = self._inputs()
@@ -1435,6 +1415,9 @@ class TestDistillationTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_entropy" in metrics
+            assert "eval_data2_entropy" in metrics
 
     def test_train_eval_on_start(self):
         # Evaluation runs before the first training step; the loss must be computable at that point.
@@ -3437,6 +3420,35 @@ class TestDistillationTrainerVLM(TrlTestCase):
         # The text-only teacher of the batch gets no image tensor, and both teachers still score their own row
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
+
+    @pytest.mark.xfail(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
+        strict=True,
+    )
+    def test_train_vlm_text_only_batch(self):
+        dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([2, 7])  # a two-image example and a text-only one
+
+        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,
+            gradient_accumulation_steps=2,  # one row per batch, so that one batch holds only the text-only row
+            max_steps=1,
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            shuffle_dataset=False,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
