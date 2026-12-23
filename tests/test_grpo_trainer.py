@@ -49,6 +49,10 @@ from trl.chat_template_utils import (
     glm5_3_chat_template,
     glm5_3_v2_chat_template,
     glm5_chat_template,
+    laguna_chat_template,
+    laguna_v2_chat_template,
+    laguna_v3_chat_template,
+    laguna_v4_chat_template,
     olmo3_instruct_chat_template,
     olmo3_instruct_v2_chat_template,
     olmo3_instruct_v3_chat_template,
@@ -659,6 +663,14 @@ class TestGRPOTrainer(TrlTestCase):
                     reason="LFM2-MoE requires transformers>=5.0.0",
                 ),
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
@@ -774,15 +786,15 @@ class TestGRPOTrainer(TrlTestCase):
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient.
             # Assert it stays frozen.
             if model_id == "trl-internal-testing/tiny-GlmMoeDsaForCausalLM" and ".indexer." in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
             elif model_id == "trl-internal-testing/tiny-LagunaForCausalLM" and "e_score_correction_bias" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_cudnn_sdpa
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
+    @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -854,6 +866,46 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_train_with_templated_prompts_adds_single_bos(self):
+        # Prompts rendered with the chat template already start with the BOS token, so tokenizing them must not add a
+        # second one
+        model_id = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        dataset = dataset.map(
+            lambda example: {
+                "prompt": tokenizer.apply_chat_template(example["prompt"], tokenize=False, add_generation_prompt=True)
+            }
+        )
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model_id, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
+        )
+        sequences = []
+
+        def record_sequences(_module, _args, kwargs):
+            input_ids, attention_mask = kwargs["input_ids"], kwargs.get("attention_mask")
+            # Skip the decoding steps, which only get the last token, and the generation prefill without padding, for
+            # which generate drops the attention mask (the training forward still gets the same prompt)
+            if attention_mask is not None and input_ids.shape == attention_mask.shape:
+                sequences.extend(ids[mask.bool()] for ids, mask in zip(input_ids, attention_mask, strict=True))
+
+        with trainer.model.register_forward_pre_hook(record_sequences, with_kwargs=True):
+            trainer.train()
+
+        assert sequences  # the hook fired at all
+        for ids in sequences:
+            assert ids[0] == tokenizer.bos_token_id
+            assert ids[1] != tokenizer.bos_token_id
 
     def test_trust_remote_code(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -1259,6 +1311,9 @@ class TestGRPOTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_entropy" in metrics
+            assert "eval_data2_entropy" in metrics
 
     # Regression test for eval_on_start with loss_type="grpo" (one of the loss types that depends on
     # current_gradient_accumulation_steps): evaluation runs before the first training step, when that value is still
@@ -1447,7 +1502,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1689,7 +1744,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1734,8 +1789,8 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert "ref" not in trainer.model.peft_config
 
-    @require_peft
     @pytest.mark.parametrize("init_lora_weights", ["pissa", "OLoRA", "corda"])
+    @require_peft
     def test_peft_ref_adapter_is_added_when_the_init_changes_the_base_weights(self, init_lora_weights):
         # These inits move part of the base weights into the adapter, so the base model is no longer the initial model and
         # a frozen copy of the adapter serves as the reference. Adding that copy must leave the trained model unchanged.
@@ -1826,7 +1881,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -1866,7 +1921,7 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -2320,7 +2375,7 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             new_ref_param = trainer.ref_model.get_parameter(n)
-            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref Parameter {n} has not changed."
+            assert not torch.equal(previous_ref_params[n], new_ref_param), f"Ref parameter {n} has not changed."
 
     def test_train_beta_non_zero(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -3109,7 +3164,6 @@ class TestGRPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="top_k"):
             GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, report_to="none", **sampling_kwargs)
 
-    @require_vllm
     @pytest.mark.parametrize(
         "server_returns_sampling_mask",
         [
@@ -3123,6 +3177,7 @@ class TestGRPOTrainer(TrlTestCase):
             ),
         ],
     )
+    @require_vllm
     def test_vllm_server_structured_outputs_needs_sampling_mask(self, server_returns_sampling_mask):
         # Without the candidate sets the grammar leaves, the importance ratio would be ~0
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -3134,12 +3189,18 @@ class TestGRPOTrainer(TrlTestCase):
             top_k=10,
             vllm_structured_outputs_regex=r"\d+",
         )
-        model_config = {"logprobs_mode": "processed_logprobs", "return_sampling_mask": server_returns_sampling_mask}
+        server_info = {
+            "model_config": {
+                "logprobs_mode": "processed_logprobs",
+                "return_sampling_mask": server_returns_sampling_mask,
+            },
+            "weight_transfer_config": {"backend": "nccl"},
+        }
         with (  # stand in for the vLLM server
             patch.object(VLLMClient, "check_server"),
             patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
             patch.object(VLLMClient, "init_communicator"),
-            patch.object(VLLMClient, "get_server_info", return_value={"model_config": model_config}),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
         ):
             if server_returns_sampling_mask:
                 trainer = GRPOTrainer(
@@ -3157,6 +3218,62 @@ class TestGRPOTrainer(TrlTestCase):
                         args=training_args,
                         train_dataset=dataset,
                     )
+
+    @require_peft
+    @require_vllm
+    @pytest.mark.parametrize(
+        ("lora_config", "lora_sync"),
+        [({"max_lora_rank": 16, "max_loras": 2}, True), (None, False)],
+        ids=["enable-lora", "no-lora"],
+    )
+    def test_vllm_server_lora_sync(self, lora_config, lora_sync):
+        # Only the adapter is synced when the server was started with `--enable-lora`
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        server_info = {
+            "lora_config": lora_config,
+            "model_config": {"logprobs_mode": "processed_logprobs"},
+            "parallel_config": {"data_parallel_size": 1},
+        }
+        with (  # stand in for the vLLM server
+            patch.object(VLLMClient, "check_server"),
+            patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
+            patch.object(VLLMClient, "init_communicator"),
+            patch.object(VLLMClient, "_check_weight_transfer"),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
+        ):
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(),
+            )
+        assert trainer.vllm_generation.lora_sync is lora_sync
+
+    @require_peft
+    @require_vllm
+    def test_vllm_server_lora_sync_needs_two_adapter_slots(self):
+        # Each sync loads the new adapter before unloading the previous one
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        server_info = {
+            "lora_config": {"max_lora_rank": 16, "max_loras": 1},
+            "parallel_config": {"data_parallel_size": 1},
+        }
+        with (  # stand in for the vLLM server
+            patch.object(VLLMClient, "check_server"),
+            patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
+            pytest.raises(ValueError, match="--max-loras 2"),
+        ):
+            GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(),
+            )
 
     def test_vllm_repetition_penalty_requires_no_importance_sampling_correction(self):
         with pytest.raises(ValueError, match="repetition_penalty"):
@@ -3210,8 +3327,8 @@ class TestGRPOTrainer(TrlTestCase):
                 peft_config=lora_config,
             )
 
-    @require_peft
     @pytest.mark.parametrize("peft_config_name", ["prompt_tuning", "lora_bias"])
+    @require_peft
     def test_vllm_and_peft_without_lora_merge_raises(self, peft_config_name):
         # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which can't express the virtual
         # tokens of prompt tuning or a LoRA bias
@@ -3290,7 +3407,7 @@ class TestGRPOTrainer(TrlTestCase):
             if new_param.requires_grad:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
             else:
-                assert torch.equal(param, new_param), f"Parameter {n} has changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
 
     @pytest.mark.skipif(
         not is_vllm_available(min_version="0.28.0"),
@@ -3333,7 +3450,6 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    @require_vllm
     @pytest.mark.parametrize(
         "vllm_importance_sampling_clip_min, vllm_importance_sampling_clip_max",
         [
@@ -3342,6 +3458,7 @@ class TestGRPOTrainer(TrlTestCase):
             (0.5, 5.0),  # both (IcePop)
         ],
     )
+    @require_vllm
     def test_train_vllm_importance_sampling_correction(
         self, vllm_importance_sampling_clip_min, vllm_importance_sampling_clip_max
     ):
@@ -3700,7 +3817,7 @@ class TestGRPOTrainer(TrlTestCase):
         # Check that the params have not changed
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
-            assert torch.equal(param, new_param), f"Parameter {n} has changed."
+            torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
 
     def test_warning_raised_all_rewards_none(self, caplog):
         """Test that a proper warning is raised when all rewards are None."""
@@ -4316,13 +4433,13 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("tools", [[multiply_tool], [async_multiply_tool]])
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
         reason="Tool parsing is not supported in transformers versions below 5.0.0",
         strict=True,
     )
     @require_response_parsing
-    @pytest.mark.parametrize("tools", [[multiply_tool], [async_multiply_tool]])
     def test_train_with_tools(self, tools: list[Callable]):
         # In this test, we define a simple tool that multiplies two integers. Regardless of the input prompt,
         # the model will generate 3 completions, 2 of which will be valid tool calls. Among the 2 tool calls, one will
@@ -4428,6 +4545,52 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(2 / 3)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == 0
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+    )
+    @require_response_parsing
+    def test_train_with_tools_qwen3_coder_next(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                "<tool_call>\n<function=multiply_tool>\n<parameter=a>\n3\n</parameter>\n<parameter=b>\n4\n</parameter>\n"
+                "</function>\n</tool_call><|im_end|>",
+                "I don't know any tool<|im_end|>",
+            ],
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
@@ -4599,6 +4762,70 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             # GLM-5: the DSA indexer only picks which tokens attention reads, so the loss sends it no gradient
             if ".indexer." in n:
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(laguna_chat_template, id="laguna"),
+            pytest.param(laguna_v2_chat_template, id="laguna-v2"),
+            pytest.param(laguna_v3_chat_template, id="laguna-v3"),
+            pytest.param(laguna_v4_chat_template, id="laguna-v4"),
+        ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.16.0"),
+        reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+    )
+    @require_response_parsing
+    def test_train_with_tools_laguna(self, chat_template):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LagunaForCausalLM")
+        tokenizer.chat_template = chat_template
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,
+            report_to="none",
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-LagunaForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=tokenizer,
+            tools=[multiply_tool],
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                "<tool_call>multiply_tool<arg_key>a</arg_key><arg_value>3</arg_value>"
+                "<arg_key>b</arg_key><arg_value>4</arg_value></tool_call></assistant>",
+                "I don't know any tool</assistant>",
+            ],
+            after_tool="Done!</assistant>",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            # Laguna: the router bias only picks which experts run, so the loss sends it no gradient
+            if "e_score_correction_bias" in n:
                 assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
@@ -5678,6 +5905,22 @@ class TestGRPOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
             pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.24.0"),
+                        reason="transformers < 5.24 cannot train the dequantized FP8 checkpoint "
+                        "(huggingface/transformers#50595, huggingface/transformers#50271)",
+                        strict=True,
+                    ),
+                ],
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
                 id="inkling2",
                 marks=[
@@ -5895,25 +6138,26 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
-            # Qwen4-Exp, Qwen4 and Mistral Large 4: the sparse attention indexer only picks which tokens attention
-            # reads, so the loss sends it no gradient. Assert it stays frozen.
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            # Qwen4-Exp, Qwen4, Mistral Large 4 and GLM-5.3-Flash: the sparse attention indexer only picks which tokens
+            # attention reads, so the loss sends it no gradient. Assert it stays frozen.
             elif (
                 model_id
                 in (
                     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
                     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
                     "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                    "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
                 )
                 and ".indexer." in n
             ):
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
             elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
-                assert torch.equal(param, new_param), f"Parameter {n} expected frozen, but changed."
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -6008,6 +6252,49 @@ class TestGRPOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("bos_in_template", [True, False])
+    def test_train_vlm_token_type_ids_match_image_tokens(self, bos_in_template):
+        # Gemma 3's chat template starts the prompt with the BOS token. If the processor adds a second one when the
+        # prompts are tokenized again for the forward pass, token_type_ids are one token longer than the prompt and
+        # shifted by one position, which moves the bidirectional attention block off the image tokens. With a template
+        # that has no BOS token, the processor has to add it, or token_type_ids are one token short.
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            pad_to_multiple_of=None,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        if not bos_in_template:
+            chat_template = trainer.processing_class.chat_template
+            assert chat_template.startswith("{{ bos_token }}")
+            trainer.processing_class.chat_template = chat_template.removeprefix("{{ bos_token }}")
+        image_token_id = trainer.model.config.image_token_id
+        recorded = []
+
+        def record_scoring_inputs(_module, _args, kwargs):
+            if kwargs.get("fused_lm_head"):  # scoring passes, not generation
+                recorded.append((kwargs["input_ids"], kwargs["token_type_ids"]))
+
+        with trainer.model.register_forward_pre_hook(record_scoring_inputs, with_kwargs=True):
+            trainer.train()
+
+        assert recorded  # the hook fired at all
+        for input_ids, token_type_ids in recorded:
+            assert token_type_ids.shape == input_ids.shape
+            assert torch.equal(token_type_ids.bool(), input_ids == image_token_id)
+
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [
@@ -6054,16 +6341,16 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.5.0"),
-        reason="Gemma4 models were introduced in transformers-5.5.0",
-    )
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
         [
             pytest.param("trl-internal-testing/zen-image", "conversational_prompt_only", id="conversational"),
             pytest.param("trl-internal-testing/zen", "standard_prompt_only", id="standard"),
         ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_train_vlm_prompts_not_padded(self, dataset_name, dataset_config):
         # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
@@ -6170,7 +6457,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -6215,7 +6502,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             if n in base_param_names:  # We expect the base model params to be the same
-                torch.testing.assert_close(param, new_param, msg=f"Parameter {n} has changed.")
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "base_layer" not in n and "ref" not in n:  # and the peft params to be different (except base and ref)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -6536,6 +6823,11 @@ class TestGRPOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
         ],
     )
+    @pytest.mark.xfail(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
+        strict=True,
+    )
     def test_train_vlm_multi_image(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
 
@@ -6543,6 +6835,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            gradient_accumulation_steps=2,  # 2 prompts per generation, so that some batches hold only text-only rows
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -6573,7 +6866,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
                 "trl-internal-testing/tiny-LlavaForConditionalGeneration",
                 "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
             ) and ("encoder.layers.1" in n or "post_layernorm" in n):
-                assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -6803,12 +7096,12 @@ class TestGRPOTrainerVLM(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("eos_token", ["<eos>", "<turn|>"])
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="Gemma 4 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
     )
     @require_response_parsing
-    @pytest.mark.parametrize("eos_token", ["<eos>", "<turn|>"])
     def test_train_with_tools_gemma4(self, eos_token):
         # Gemma 4 ends a tool call with `<|tool_response>` and a turn with `<turn|>`, not with its tokenizer's eos
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")

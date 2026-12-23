@@ -118,7 +118,7 @@ vLLM loads adapters from disk rather than over the network, so the trainer write
 
 A rollout passes through several stages before it becomes a gradient. Let's first take a look at the different stages, from a prompt to our final batch composition:
 
-```
+```text
 Dataset row = PROMPT (message list + optional `teacher_id`)
  └─ ROLLOUT            (1 prompt -> 1 student completion -> 1 teacher scoring call)
      ├─ generate       (student's vLLM /v1/completions, sampled)
@@ -187,13 +187,13 @@ In all our metrics **a "step" always means one FULL optimizer step**, never a mi
 
 One step therefore holds a fixed number of **row-slots**:
 
-```
+```text
 row-slots per step = gradient_accumulation_steps x world_size
 ```
 
 which makes the batch metrics compose into a ladder you can check against each other:
 
-```
+```text
 sample                                     sample/forwarded_tokens_mean
   └─ packed into a ROW                     batch/samples_per_row, batch/row_tokens_mean
       └─ one row per DP rank               = one micro-batch
