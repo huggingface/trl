@@ -3193,6 +3193,7 @@ class TestGRPOTrainer(TrlTestCase):
             "model_config": {
                 "logprobs_mode": "processed_logprobs",
                 "return_sampling_mask": server_returns_sampling_mask,
+                "quantization": None,
             },
             "weight_transfer_config": {"backend": "nccl"},
         }
