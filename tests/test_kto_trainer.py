@@ -2399,10 +2399,11 @@ class TestKTOTrainerVLM(TrlTestCase):
     def test_train_vlm_with_iterable_dataset(self, dataset_config):
         dataset = load_dataset("trl-internal-testing/zen", dataset_config, split="train", streaming=True)
 
+        # Iterable (streaming) datasets have no length, so `max_steps` is required.
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            max_steps=1,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_steps=3,
             report_to="none",
         )
         trainer = KTOTrainer(

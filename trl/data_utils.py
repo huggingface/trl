@@ -398,7 +398,7 @@ def _tokenize(
             input, tokenize=True, return_dict=True, return_tensors=None, **apply_chat_template_kwargs
         )
     else:  # non-conversational: plain text string
-        result = processing_class(text=input, return_tensors=None)  # same as above
+        result = processing_class(text=input, return_tensors=None)
     # VLMs emit a batch dimension even for single examples; unwrap it
     if is_vlm:
         return {k: v[0] for k, v in result.items()}
