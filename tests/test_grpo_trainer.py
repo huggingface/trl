@@ -3657,7 +3657,8 @@ class TestGRPOTrainer(TrlTestCase):
 
     @pytest.mark.parametrize("scale_rewards", ["group", "batch", "none"])
     def test_train_sum_then_normalize_constant_rewards(self, scale_rewards):
-        # The two rewards vary, but their weighted sum is always 1.2. Its float32 mean can differ by one ULP.
+        # The two rewards vary, but their weighted sum is always 0.9. Its float32 mean can differ by one ULP: not for
+        # 8 values, where both CPU and CUDA average exactly, but for 12 values, on CPU and CUDA alike.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         def reward_a(completions, **kwargs):
@@ -3668,14 +3669,12 @@ class TestGRPOTrainer(TrlTestCase):
 
         args = GRPOConfig(
             output_dir=self.tmp_dir,
-            use_cpu=True,
-            bf16=False,
-            per_device_train_batch_size=8,
-            num_generations=8,
+            per_device_train_batch_size=12,
+            num_generations=12,
             max_completion_length=2,
             max_steps=1,
             logging_steps=1,
-            reward_weights=[1.2, 1.2],
+            reward_weights=[0.9, 0.9],
             scale_rewards=scale_rewards,
             report_to="none",
         )
@@ -3687,7 +3686,7 @@ class TestGRPOTrainer(TrlTestCase):
         )
         trainer.train()
 
-        assert list(trainer._logs["advantages"]) == [0.0] * 8
+        assert list(trainer._logs["advantages"]) == [0.0] * 12
         assert trainer.state.log_history[0]["grad_norm"] == 0.0
         assert trainer.state.log_history[0]["frac_reward_zero_std"] == 1.0
 
@@ -3709,8 +3708,6 @@ class TestGRPOTrainer(TrlTestCase):
 
         args = GRPOConfig(
             output_dir=self.tmp_dir,
-            use_cpu=True,
-            bf16=False,
             per_device_eval_batch_size=4,
             num_generations=2,
             max_completion_length=2,
@@ -3739,8 +3736,6 @@ class TestGRPOTrainer(TrlTestCase):
 
         args = GRPOConfig(
             output_dir=self.tmp_dir,
-            use_cpu=True,
-            bf16=False,
             per_device_train_batch_size=8,
             num_generations=8,
             max_completion_length=2,
