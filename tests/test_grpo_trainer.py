@@ -5107,7 +5107,7 @@ class TestGRPOTrainer(TrlTestCase):
         trainer.use_vllm = True
         trainer._last_loaded_step = trainer.state.global_step
         trainer.vllm_generation = SimpleNamespace(
-            sync_weights=MagicMock(), generate=fake_server_generate, sleep=MagicMock()
+            sync_weights=MagicMock(), generate=fake_server_generate, sleep=MagicMock(), generation_kwargs={}
         )
         trainer.train()
 

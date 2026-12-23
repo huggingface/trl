@@ -1642,10 +1642,12 @@ class RLOOTrainer(_BaseTrainer):
             max_model_len = self.vllm_generation.llm.llm_engine.model_config.max_model_len
         else:
             config = self.model.config.text_config if self._is_vlm else self.model.config
-            max_model_len = config.max_position_embeddings
+            max_model_len = getattr(config, "max_position_embeddings", None)
         eos_and_pad = (*self.eos_token_ids, self._tokenizer.pad_token_id)
         return [
-            len(ids) > 0 and ids[-1] not in eos_and_pad and len(ids) >= min(budget, max_model_len - len(prompt_ids[i]))
+            len(ids) > 0
+            and ids[-1] not in eos_and_pad
+            and len(ids) >= (budget if max_model_len is None else min(budget, max_model_len - len(prompt_ids[i])))
             for i, ids in enumerate(completion_ids)
         ]
 
