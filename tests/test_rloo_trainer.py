@@ -53,6 +53,7 @@ from .testing_utils import (
 if is_peft_available():
     import peft
     from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.config import CordaConfig
     from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
@@ -456,6 +457,46 @@ class TestRLOOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_train_with_templated_prompts_adds_single_bos(self):
+        # Prompts rendered with the chat template already start with the BOS token, so tokenizing them must not add a
+        # second one
+        model_id = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        dataset = dataset.map(
+            lambda example: {
+                "prompt": tokenizer.apply_chat_template(example["prompt"], tokenize=False, add_generation_prompt=True)
+            }
+        )
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model=model_id, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
+        )
+        sequences = []
+
+        def record_sequences(_module, _args, kwargs):
+            input_ids, attention_mask = kwargs["input_ids"], kwargs.get("attention_mask")
+            # Skip the decoding steps, which only get the last token, and the generation prefill without padding, for
+            # which generate drops the attention mask (the training forward still gets the same prompt)
+            if attention_mask is not None and input_ids.shape == attention_mask.shape:
+                sequences.extend(ids[mask.bool()] for ids, mask in zip(input_ids, attention_mask, strict=True))
+
+        with trainer.model.register_forward_pre_hook(record_sequences, with_kwargs=True):
+            trainer.train()
+
+        assert sequences  # the hook fired at all
+        for ids in sequences:
+            assert ids[0] == tokenizer.bos_token_id
+            assert ids[1] != tokenizer.bos_token_id
+
     def test_trust_remote_code(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model_id = "trl-internal-testing/tiny-RemoteForCausalLM"
@@ -754,6 +795,9 @@ class TestRLOOTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_entropy" in metrics
+            assert "eval_data2_entropy" in metrics
 
     def test_train_multiple_iterations(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -1092,7 +1136,10 @@ class TestRLOOTrainer(TrlTestCase):
             output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
         )
 
-        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        corda_config = CordaConfig() if init_lora_weights == "corda" else None
+        peft_config = LoraConfig(
+            r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights, corda_config=corda_config
+        )
         if init_lora_weights == "corda":
             sample_ids = torch.randint(0, 1000, (1, 64))
             preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
@@ -3559,6 +3606,11 @@ class TestRLOOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
         ],
     )
+    @pytest.mark.xfail(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
+        strict=True,
+    )
     def test_train_vlm_multi_image(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
 
@@ -3566,6 +3618,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            gradient_accumulation_steps=2,  # 2 prompts per generation, so that some batches hold only text-only rows
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
