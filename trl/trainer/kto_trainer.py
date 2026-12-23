@@ -841,8 +841,12 @@ class KTOTrainer(_BaseTrainer):
                     ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
-                    if ".default." in name:
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
                         ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 
