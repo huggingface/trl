@@ -18,6 +18,7 @@ import os
 from collections import defaultdict
 from unittest.mock import patch
 
+import accelerate
 import pytest
 import torch
 import torch.nn.functional as F
@@ -25,7 +26,10 @@ import transformers
 from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
+from safetensors.torch import load_file
+from torch.distributed.fsdp import FSDPModule, FullyShardedDataParallel
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
@@ -608,6 +612,49 @@ class TestChunkedDivergenceLoss(TrlTestCase):
 
 
 class TestDistillationTrainer(TrlTestCase):
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    @pytest.mark.skipif(Version(accelerate.__version__) < Version("1.13.0"), reason="requires accelerate >= 1.13")
+    def test_fsdp_teacher_body(self):
+        # Regression test for how FSDP2 shards the teacher (#9140)
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        args = DistillationConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
+            max_steps=1,
+            max_completion_length=8,
+            per_device_train_batch_size=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert all(isinstance(layer, FSDPModule) for layer in trainer.teacher_models[None].model.layers)
+        checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
+        for name, param in trainer.teacher_models[None].named_parameters():
+            torch.testing.assert_close(
+                param.full_tensor().cpu(), checkpoint[name].to(param.dtype), rtol=0, atol=0, msg=name
+            )
+        result = trainer.train()
+        assert torch.isfinite(torch.tensor(result.training_loss))
+
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp1_teacher_body(self):
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        args = DistillationConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 1},
+            max_steps=1,
+            max_completion_length=8,
+            per_device_train_batch_size=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert not isinstance(trainer.teacher_models[None], FullyShardedDataParallel)
+        assert next(trainer.teacher_models[None].parameters()).device == trainer.accelerator.device
+        assert torch.isfinite(torch.tensor(trainer.train().training_loss))
+
     def test_init_minimal(self):
         # Instantiate with only model, teacher_model and train_dataset.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
