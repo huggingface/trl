@@ -3100,8 +3100,9 @@ class GRPOTrainer(_BaseTrainer):
             grouped = rewards.view(-1, num_generations)
             # The float32 mean of a constant group can differ from its reward by one ULP. Use the exact
             # reward as the baseline in that case, ignoring missing scores and preserving even tiny differences.
-            group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1)
-            group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1)
+            missing = grouped.isnan()
+            group_max = grouped.masked_fill(missing, -torch.inf).amax(dim=1)
+            group_min = grouped.masked_fill(missing, torch.inf).amin(dim=1)
             is_constant = group_max == group_min
             mean_grouped_rewards = torch.where(is_constant, group_min, torch.nanmean(grouped, dim=1))
             mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(num_generations, dim=0)
@@ -3130,6 +3131,10 @@ class GRPOTrainer(_BaseTrainer):
             if self.scale_rewards != "none":
                 advantages = advantages / (std_rewards + 1e-4)
             is_std_zero = torch.isclose(std_rewards, torch.zeros_like(std_rewards))  # for logging
+            if self.scale_rewards == "batch":
+                # A constant batch can also have a rounding residue. Keep undefined standard deviations distinct.
+                batch_is_constant = group_max.amax() == group_min.amin()
+                is_std_zero |= batch_is_constant & ~std_rewards.isnan()
 
         elif self.multi_objective_aggregation == "normalize_then_sum":
             grouped = rewards_per_func.view(-1, num_generations, len(self.reward_funcs))

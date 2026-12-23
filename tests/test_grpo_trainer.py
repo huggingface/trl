@@ -3689,6 +3689,44 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert list(trainer._logs["advantages"]) == [0.0] * 8
         assert trainer.state.log_history[0]["grad_norm"] == 0.0
+        assert trainer.state.log_history[0]["frac_reward_zero_std"] == 1.0
+
+    @pytest.mark.parametrize(
+        ("scale_rewards", "rewards"),
+        [
+            ("batch", [1.0, 1.0, 2.0, 2.0]),  # Each group is constant, but the batch is not.
+            ("batch", [1.0, None, None, None]),  # A single scorable reward leaves the batch std undefined.
+            ("none", [torch.inf, None, -torch.inf, None]),  # Clamping the baseline would give huge advantages.
+        ],
+    )
+    def test_eval_sum_then_normalize_constant_groups(self, scale_rewards, rewards):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train").select(
+            range(2)
+        )
+
+        def reward(completions, **kwargs):
+            return rewards
+
+        args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            use_cpu=True,
+            bf16=False,
+            per_device_eval_batch_size=4,
+            num_generations=2,
+            max_completion_length=2,
+            scale_rewards=scale_rewards,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=reward,
+            args=args,
+            train_dataset=dataset,
+        )
+        metrics = trainer.evaluate(eval_dataset=dataset)
+
+        assert list(trainer._logs["advantages"]) == [0.0] * 4
+        assert metrics["eval_frac_reward_zero_std"] == 0.0
 
     def test_train_sum_then_normalize_small_reward_difference(self):
         # Consecutive float32 values differ by less than 1e-8 here. A tolerance-based guard would erase the signal.
