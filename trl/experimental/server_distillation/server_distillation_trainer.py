@@ -23,8 +23,8 @@ from .server_distillation_config import ServerDistillationConfig
 
 
 # Self-contained copy of the base trainer's `_jsd_divergence` (together with the `_compute_prompt_length` /
-# `_reduce_divergence_loss` methods below). The base deletes these while migrating to the chunked loss, but this
-# quarantined server path still depends on them; it is re-pointed at the stable base wholesale later (issue #6449).
+# `_reduce_divergence_loss` methods below). The server path builds its token-level divergence on these helpers
+# rather than on the base trainer's chunked loss.
 def _jsd_divergence(student_log_probs, teacher_log_probs, beta, support_mask=None):
     """Compute JSD (or forward/reverse KL) from log-probability tensors.
 
@@ -283,8 +283,7 @@ class ServerDistillationTrainer(DistillationTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         # Reconstruct the old `input_ids` / `attention_mask` / `labels` layout this server path is built on from GRPO's
-        # keys, so it rides on the base's (evolving) generation. The teacher-server loss is migrated onto the stable
-        # base wholesale later (issue #6449, item 58). The first four lines mirror `DistillationTrainer.compute_loss`.
+        # keys, so it rides on the base's (evolving) generation.
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
         completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
