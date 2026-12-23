@@ -50,14 +50,26 @@ from .testing_utils import (
 )
 
 
-# Tiny checkpoints used as teachers in the parametrized tests. Each teacher has the same vocabulary size as its
-# student and different weights. Models absent from the map train against themselves: they have no same-vocabulary
-# sibling that fits the student's tokenizer, inputs and transformers version floor.
+# Tiny checkpoints used as teachers in the tests. Each teacher has the same vocabulary size as its student and
+# different weights. The `-teacher` checkpoints are perturbed copies of their student, generated with
+# scripts/generate_tiny_models/teacher.py.
 # fmt: off
 _TEACHER_MODEL_IDS = {
     # Text students:
+    "trl-internal-testing/tiny-BeamForCausalLM": "trl-internal-testing/tiny-BeamForCausalLM-teacher",
+    "trl-internal-testing/tiny-Cohere2ForCausalLM": "trl-internal-testing/tiny-Cohere2ForCausalLM-teacher",
+    "trl-internal-testing/tiny-CohereForCausalLM": "trl-internal-testing/tiny-CohereForCausalLM-teacher",
+    "trl-internal-testing/tiny-DeepseekV3ForCausalLM": "trl-internal-testing/tiny-DeepseekV3ForCausalLM-teacher",
+    "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528": "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528-teacher",
+    "trl-internal-testing/tiny-FalconMambaForCausalLM": "trl-internal-testing/tiny-FalconMambaForCausalLM-teacher",
     "trl-internal-testing/tiny-Gemma2ForCausalLM": "trl-internal-testing/tiny-GemmaForCausalLM",
     "trl-internal-testing/tiny-GemmaForCausalLM": "trl-internal-testing/tiny-Gemma2ForCausalLM",
+    "trl-internal-testing/tiny-Glm4MoeForCausalLM": "trl-internal-testing/tiny-Glm4MoeForCausalLM-teacher",
+    "trl-internal-testing/tiny-GlmMoeDsaForCausalLM": "trl-internal-testing/tiny-GlmMoeDsaForCausalLM-teacher",
+    "trl-internal-testing/tiny-GptOssForCausalLM": "trl-internal-testing/tiny-GptOssForCausalLM-teacher",
+    "trl-internal-testing/tiny-GraniteMoeForCausalLM": "trl-internal-testing/tiny-GraniteMoeForCausalLM-teacher",
+    "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM": "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM-teacher",
+    "trl-internal-testing/tiny-LagunaForCausalLM": "trl-internal-testing/tiny-LagunaForCausalLM-teacher",
     "trl-internal-testing/tiny-Lfm2ForCausalLM": "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
     "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5": "trl-internal-testing/tiny-Lfm2ForCausalLM",
     "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5": "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
@@ -65,28 +77,47 @@ _TEACHER_MODEL_IDS = {
     "trl-internal-testing/tiny-LlamaForCausalLM-3": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
     "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
+    "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5": "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5-teacher",
+    "trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama": "trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama-teacher",
+    "trl-internal-testing/tiny-MistralForCausalLM-0.1": "trl-internal-testing/tiny-MistralForCausalLM-0.1-teacher",
+    "trl-internal-testing/tiny-MistralForCausalLM-0.2": "trl-internal-testing/tiny-MistralForCausalLM-0.2-teacher",
+    "trl-internal-testing/tiny-MistralForCausalLM-0.3": "trl-internal-testing/tiny-MistralForCausalLM-0.3-teacher",
+    "trl-internal-testing/tiny-MistralForCausalLM-Nemo": "trl-internal-testing/tiny-MistralForCausalLM-Nemo-teacher",
     "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
     "trl-internal-testing/tiny-NemotronHForCausalLM-nano": "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
     "trl-internal-testing/tiny-NemotronHForCausalLM-super": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
     "trl-internal-testing/tiny-NemotronHForCausalLM-ultra": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+    "trl-internal-testing/tiny-Olmo3ForCausalLM": "trl-internal-testing/tiny-Olmo3ForCausalLM-teacher",
     "trl-internal-testing/tiny-Phi3ForCausalLM-3": "trl-internal-testing/tiny-PhimoeForCausalLM",
     "trl-internal-testing/tiny-Phi3ForCausalLM-3.5": "trl-internal-testing/tiny-PhimoeForCausalLM",
     "trl-internal-testing/tiny-PhimoeForCausalLM": "trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
     "trl-internal-testing/tiny-Qwen2ForCausalLM": "trl-internal-testing/small-Qwen2ForCausalLM-2.5",
     "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5": "trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill": "trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill-teacher",
     "trl-internal-testing/tiny-Qwen3ForCausalLM": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
     "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507": "trl-internal-testing/tiny-Qwen3ForCausalLM",
     "trl-internal-testing/tiny-Qwen3MoeForCausalLM": "trl-internal-testing/tiny-Qwen3ForCausalLM",
     "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder": "trl-internal-testing/tiny-Qwen3ForCausalLM",
     "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+    "trl-internal-testing/tiny-SmolLM3ForCausalLM": "trl-internal-testing/tiny-SmolLM3ForCausalLM-teacher",
     # VLM students:
+    "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "trl-internal-testing/tiny-Gemma3ForConditionalGeneration-teacher",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+    "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration-teacher",
     "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+    "trl-internal-testing/tiny-Idefics2ForConditionalGeneration": "trl-internal-testing/tiny-Idefics2ForConditionalGeneration-teacher",
+    "trl-internal-testing/tiny-Idefics3ForConditionalGeneration": "trl-internal-testing/tiny-Idefics3ForConditionalGeneration-teacher",
     "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
     "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
+    "trl-internal-testing/tiny-InternVLForConditionalGeneration": "trl-internal-testing/tiny-InternVLForConditionalGeneration-teacher",
     "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5": "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
     "trl-internal-testing/tiny-LlavaForConditionalGeneration": "trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
+    "trl-internal-testing/tiny-LlavaNextForConditionalGeneration": "trl-internal-testing/tiny-LlavaNextForConditionalGeneration-teacher",
+    "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7": "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7-teacher",
+    "trl-internal-testing/tiny-Mistral3ForConditionalGeneration": "trl-internal-testing/tiny-Mistral3ForConditionalGeneration-teacher",
+    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration-teacher",
+    "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration": "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration-teacher",
     "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
     "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
     "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
@@ -97,6 +128,7 @@ _TEACHER_MODEL_IDS = {
     "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
     "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
     "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+    "trl-internal-testing/tiny-SmolVLMForConditionalGeneration": "trl-internal-testing/tiny-SmolVLMForConditionalGeneration-teacher",
 }
 # fmt: on
 
@@ -706,7 +738,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration-teacher",
             args=training_args,
             train_dataset=dataset,
         )
@@ -903,21 +935,12 @@ class TestDistillationTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
-        teacher_id = _TEACHER_MODEL_IDS.get(model_id, model_id)
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=teacher_id,
+            teacher_model=_TEACHER_MODEL_IDS[model_id],
             args=training_args,
             train_dataset=dataset,
         )
-
-        if teacher_id == model_id:
-            # No tiny checkpoint shares this tokenizer, so the teacher is the student itself. Perturb the teacher so
-            # the divergence, and the params-changed check below, clear fp noise.
-            torch.manual_seed(0)
-            with torch.no_grad():
-                for p in trainer.teacher_models[None].parameters():
-                    p.add_(0.5 * torch.randn_like(p))
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
@@ -1022,6 +1045,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
@@ -1033,12 +1057,16 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
-        # The point of this test is only that both prompt-only formats are accepted and train end to end: a full step
-        # ran and every parameter stayed finite. See `test_train` for the params-changed assertion.
         assert trainer.state.log_history[-1]["train_loss"] is not None
-        assert all(torch.isfinite(param).all() for param in trainer.model.parameters())
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
@@ -1054,6 +1082,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=128,
             report_to="none",
@@ -1065,6 +1094,8 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
             tools=[multiply_tool],
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         def fake_generate(input_ids, **kwargs):
             if input_ids.shape[0] == 3:  # first call
@@ -1106,6 +1137,11 @@ class TestDistillationTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(2 / 3)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] is not None
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(1 / 2)
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.0.0"),
@@ -1270,6 +1306,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -1285,10 +1322,17 @@ class TestDistillationTrainer(TrlTestCase):
             eval_dataset=dataset["test"],
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.state.log_history[0]["eval_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_with_iterable_dataset(self):
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
@@ -1296,6 +1340,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=4,
@@ -1311,9 +1356,16 @@ class TestDistillationTrainer(TrlTestCase):
         # Iterable datasets force `dispatch_batches=False` so the stream can be sharded per process.
         assert trainer.args.accelerator_config.dispatch_batches is False
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_iterable_dataset_requires_dispatch_batches_false(self):
         # `dispatch_batches=True` is incompatible with iterable datasets (see get_train_dataloader).
@@ -1516,6 +1568,7 @@ class TestDistillationTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             beta=0.5,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -1528,15 +1581,23 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_with_pad_to_multiple_of(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
@@ -1549,9 +1610,16 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_with_additional_generation_kwargs(self):
         """Test that training works with additional generation kwargs."""
@@ -1559,6 +1627,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
@@ -1575,15 +1644,23 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_with_generation_kwargs(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             # Pass gen kwargs
@@ -1597,15 +1674,23 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_with_chat_template_kwargs(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
@@ -1618,9 +1703,16 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_multiple_dataloader_workers(self):
         # Pytest/CI often starts background threads before tests run. With Python 3.12, using the default "fork" start
@@ -1638,6 +1730,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
@@ -1650,9 +1743,16 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_train_with_gradient_accumulation(self):
         # Gradient accumulation exercises the `num_items_in_batch` global-token normalizer (#4719) end to end: the loss
@@ -2126,7 +2226,7 @@ class TestDistillationTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="teacher_model_init_kwargs"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
-                teacher_model=AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM"),
+                teacher_model=AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM"),
                 args=DistillationConfig(
                     output_dir=self.tmp_dir, report_to="none", teacher_model_init_kwargs={"dtype": "float32"}
                 ),
@@ -2223,7 +2323,7 @@ class TestDistillationTrainer(TrlTestCase):
         training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
-            teacher_model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
+            teacher_model="trl-internal-testing/tiny-MistralForCausalLM-0.2-teacher",
             args=training_args,
             train_dataset=dataset,
         )
@@ -2512,6 +2612,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_tool_calling_iterations=2,
             report_to="none",
@@ -2523,6 +2624,8 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
             environment_factory=StartedCounterEnvironment,
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         increment_1 = '<tool_call>\n{"name": "increment", "arguments": {"step": 1}}\n</tool_call><|im_end|>'
         increment_2 = '<tool_call>\n{"name": "increment", "arguments": {"step": 2}}\n</tool_call><|im_end|>'
@@ -2542,6 +2645,11 @@ class TestDistillationTrainer(TrlTestCase):
         assert logged["completions/mean_length"] == pytest.approx(3 * num_turn_tokens)
         # The observation returned by `reset` is appended to the prompt
         assert {prompt.count("The counter starts at") for prompt in script.seen} == {1}
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.2.0"),
@@ -2605,6 +2713,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=64,
             max_steps=1,
@@ -2617,6 +2726,8 @@ class TestDistillationTrainer(TrlTestCase):
             train_dataset=dataset,
             environment_factory=DocumentEnvironment,
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         script = ScriptedTurns(
             trainer.processing_class,
@@ -2633,6 +2744,11 @@ class TestDistillationTrainer(TrlTestCase):
         assert script.turns_after_tool == trainer.state.global_step
         assert logged["completions/clipped_ratio"] == pytest.approx(1 / 3)
         assert logged["completions/max_length"] <= 64
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.2.0"),
@@ -2862,6 +2978,7 @@ class TestDistillationTrainer(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_steps=2,  # the first batch resets the pooled instances, the second re-lists their tools
             report_to="none",
@@ -2875,12 +2992,19 @@ class TestDistillationTrainer(TrlTestCase):
             environment_factory=PropertyEnvironment,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         # No tool call, so one generation round per rollout.
         script = ScriptedTurns(trainer.processing_class, first_turns=["I won't increment<|im_end|>"])
         with patch.object(trainer.model, "generate", script.generate):
             trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.2.0"),
@@ -3178,24 +3302,60 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=_TEACHER_MODEL_IDS.get(model_id, model_id),
+            teacher_model=_TEACHER_MODEL_IDS[model_id],
             args=training_args,
             train_dataset=dataset,
         )
         # A text-only batch would leave the vision tower without gradients, so DDP looks for unused parameters
         assert trainer.args.ddp_find_unused_parameters
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            # LLaVA & LLaVA-Next: vision_feature_layer=-2 leaves the last encoder layer (layers.1) and
+            # post_layernorm (pooler-only path) without gradient by design. Assert they stay frozen — if they
+            # ever start training, the feature-selection plumbing has likely regressed.
+            if model_id in (
+                "trl-internal-testing/tiny-LlavaForConditionalGeneration",
+                "trl-internal-testing/tiny-LlavaNextForConditionalGeneration",
+            ) and ("encoder.layers.1" in n or "post_layernorm" in n):
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            # Muse Spark Open: no dataset here feeds `audio_tower`, so it gets no gradient. Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-MuseSparkForConditionalGeneration" and "audio_tower" in n:
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            # Qwen4-Exp, Qwen4, Mistral Large 4 and GLM-5.3-Flash: the sparse attention indexer only picks which tokens
+            # attention reads, so the loss sends it no gradient. Assert it stays frozen.
+            elif (
+                model_id
+                in (
+                    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                    "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                )
+                and ".indexer." in n
+            ):
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            # Gemma 4 Unified: no dataset here feeds `embed_audio`, so it gets no gradient. Assert it stays frozen.
+            elif model_id == "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration" and "embed_audio" in n:
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
@@ -3227,20 +3387,35 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # both prompts in the same batch
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration-teacher",
             args=training_args,
             train_dataset=dataset,
         )
 
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            # The standard dataset is text-only, so the vision tower and projector get no gradient. Assert they stay
+            # frozen.
+            if dataset_name == "trl-internal-testing/zen" and n.startswith(
+                ("model.vision_tower.", "model.multi_modal_projector.")
+            ):
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",
@@ -3297,7 +3472,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration-teacher",
             args=training_args,
             train_dataset=dataset,
         )
@@ -3344,7 +3519,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         with pytest.raises(ValueError, match="FlashAttention"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration-teacher",
                 args=training_args,
                 train_dataset=dataset,
             )
@@ -3372,7 +3547,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         with pytest.raises(ValueError, match="FlashAttention"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration-teacher",
                 args=training_args,
                 train_dataset=dataset,
             )
@@ -3383,6 +3558,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
             max_steps=1,
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -3399,9 +3575,19 @@ class TestDistillationTrainerVLM(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
         trainer.train()
 
-        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            # The dataset is text-only, so the vision tower gets no gradient. Assert it stays frozen.
+            if n.startswith("model.visual."):
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3427,35 +3613,45 @@ class TestDistillationTrainerVLM(TrlTestCase):
         dataset = dataset.map(lambda example, idx: {"teacher_id": ["a", "b"][idx % 2]}, with_indices=True)
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
-            max_steps=1,
+            max_steps=8,  # a few steps are enough for every parameter to change
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
             remove_unused_columns=True,  # `teacher_id` must survive column removal
             report_to="none",
         )
-        teacher_id = _TEACHER_MODEL_IDS.get(model_id, model_id)
+        teacher_id = _TEACHER_MODEL_IDS[model_id]
         trainer = DistillationTrainer(
             model=model_id,
             teacher_model={"a": teacher_id, "b": teacher_id},
             args=training_args,
             train_dataset=dataset,
         )
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
         trainer.train()
 
-        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
-        # Both teachers score their own share of the completion tokens. A teacher that is the student's own checkpoint
-        # has zero divergence up to numerical noise; a same-vocabulary sibling has positive divergence (an absent
-        # teacher would log NaN).
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        # Both teachers score their own share of the completion tokens, with positive divergence (an absent teacher
+        # would log NaN).
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
-        if teacher_id == model_id:
-            assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
-            assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
-        else:
-            assert entry["teacher/a/jsd"] > 0.0
-            assert entry["teacher/b/jsd"] > 0.0
+        assert entry["teacher/a/jsd"] > 0.0
+        assert entry["teacher/b/jsd"] > 0.0
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            # LLaVA-Next: vision_feature_layer=-2 leaves the last encoder layer (layers.1) and post_layernorm
+            # (pooler-only path) without gradient by design. Assert they stay frozen — if they ever start training,
+            # the feature-selection plumbing has likely regressed.
+            if model_id == "trl-internal-testing/tiny-LlavaNextForConditionalGeneration" and (
+                "encoder.layers.1" in n or "post_layernorm" in n
+            ):
+                torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
+            else:
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         Version(transformers.__version__) < Version("4.57.0"),
@@ -3470,6 +3666,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # both rows in one batch, so each teacher owns one of them
             max_steps=1,
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -3486,12 +3683,18 @@ class TestDistillationTrainerVLM(TrlTestCase):
             args=training_args,
             train_dataset=dataset,
         )
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
         trainer.train()
 
-        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
+        assert trainer.state.log_history[-1]["train_loss"] is not None
         # The text-only teacher of the batch gets no image tensor, and both teachers still score their own row
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
@@ -3499,7 +3702,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration-teacher",
             args=training_args,
             train_dataset=dataset,
         )
@@ -3542,6 +3745,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             gradient_accumulation_steps=2,  # split the packed pixel_values across micro-batches
             max_completion_length=8,  # reduce the completion length to reduce memory usage
@@ -3549,16 +3753,23 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=_TEACHER_MODEL_IDS.get(model_id, model_id),
+            teacher_model=_TEACHER_MODEL_IDS[model_id],
             args=training_args,
             train_dataset=dataset,
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         trainer.train()
 
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3697,6 +3908,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
@@ -3705,16 +3917,23 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=_TEACHER_MODEL_IDS.get(model_id, model_id),
+            teacher_model=_TEACHER_MODEL_IDS[model_id],
             args=training_args,
             train_dataset=dataset,
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         trainer.train()
 
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.2.0"),
@@ -3741,6 +3960,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=512,
             report_to="none",
@@ -3752,6 +3972,8 @@ class TestDistillationTrainerVLM(TrlTestCase):
             train_dataset=dataset,
             tools=[screenshot_tool],
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         def fake_generate(input_ids, **kwargs):
             if input_ids.shape[0] == 2:  # first call
@@ -3790,6 +4012,11 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
 
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
     @pytest.mark.xfail(
         condition=Version(transformers.__version__) < Version("5.2.0"),
         reason="Qwen3.5 models were introduced in transformers-5.2.0",
@@ -3806,6 +4033,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=512,
             report_to="none",
@@ -3817,6 +4045,8 @@ class TestDistillationTrainerVLM(TrlTestCase):
             train_dataset=dataset,
             tools=[screenshot_tool],
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         def fake_generate(input_ids, **kwargs):
             if input_ids.shape[0] == 2:  # first call
@@ -3854,6 +4084,11 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
 
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
     @pytest.mark.skipif(
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="LFM2.5 response parsing is only provided as a new-style response template, which requires transformers>=5.13",
@@ -3869,6 +4104,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=512,
             report_to="none",
@@ -3880,6 +4116,8 @@ class TestDistillationTrainerVLM(TrlTestCase):
             train_dataset=dataset,
             tools=[screenshot_tool],
         )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
         script = ScriptedTurns(
             trainer.processing_class.tokenizer,
@@ -3901,3 +4139,8 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert torch.isfinite(torch.tensor(train_loss))
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
