@@ -288,14 +288,17 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
 
     The collator outputs a dictionary including:
     - `"input_ids"`: Tensor of token IDs.
-    - `"attention_mask"`: Tensor indicating attention mask. Omitted when `padding_free=True`.
+    - `"attention_mask"`: Tensor indicating attention mask. Returned unless `padding_free` is set to `True`.
     - `"pixel_values"`: Tensor representing image pixel values.
     - `"labels"`: Tensor for training labels.
+    If `padding_free` is set to `True`, the following keys are returned instead of `"attention_mask"`:
+    - `"position_ids"`: Tensor of position IDs, restarting at each sequence.
+    - `"cu_seq_lens_q"`, `"cu_seq_lens_k"`: Cumulative sequence lengths over the flattened rows, padded with empty
+      sequences to a multiple of 16.
+    - `"max_length_q"`, `"max_length_k"`: Length of the longest sequence.
+    - `"seq_idx"`: Tensor of the sequence index of each token.
 
     Additional keys may be present depending on the processor, such as `"image_grid_thw"` or `"image_position_ids"`.
-    When `padding_free=True`, token sequences are flattened into a single sequence and `"position_ids"` restart at zero
-    for each example. The batch also gets `"cu_seq_lens_q"`, `"cu_seq_lens_k"`, `"max_length_q"`, `"max_length_k"` and
-    `"seq_idx"`, and no `"attention_mask"`.
 
     Args:
         processor ([`~transformers.ProcessorMixin`]):
@@ -321,8 +324,8 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
         return_tensors (`str`, *optional*, defaults to `"pt"`):
             Type of Tensor to return. Only `"pt"` is currently supported.
         padding_free (`bool`, *optional*, defaults to `False`):
-            Whether to flatten the batch into a single sequence without padding. Requires a Flash Attention
-            implementation that uses position IDs to separate examples.
+            If set to `True`, the sequences will be flattened into a single sequence, and the position IDs will be
+            generated accordingly and returned instead of the attention mask.
 
     Example:
     ```python
@@ -402,8 +405,8 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
                 ).unsqueeze(0)
             else:
                 values = [sample[key] for sample in outputs if key in sample]
-                if key == "pixel_attention_mask" or (key == "pixel_values" and values[0].ndim == 5):
-                    # Idefics processors pad the image count and spatial dimensions within a batch.
+                if key == "pixel_attention_mask" or (key == "pixel_values" and values[0].ndim >= 4):
+                    # Idefics and Pixtral processors pad the image count or spatial dimensions within a batch.
                     output[key] = pad([row for value in values for row in value], padding_value=0)
                 elif isinstance(values[0], torch.Tensor):
                     output[key] = torch.cat(values, dim=0)
@@ -414,8 +417,8 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
         # compute wrong cu_seq_lens from the all-1s mask
         output["position_ids"] = torch.cat([torch.arange(length) for length in seq_lengths]).unsqueeze(0)
         output["labels"][output["position_ids"] == 0] = -100
-        # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened rows.
-        # Computed here, on CPU, since the model would otherwise derive them from `position_ids` with
+        # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened
+        # rows. Computed here, on CPU, since the model would otherwise derive them from `position_ids` with
         # device-to-host syncs in every layer.
         seq_starts = (output["position_ids"].flatten() == 0).nonzero().flatten()
         cu_seq_lens = torch.cat([seq_starts, torch.tensor([output["position_ids"].numel()])]).to(torch.int32)
@@ -900,12 +903,12 @@ class SFTTrainer(_BaseTrainer):
         if (
             self._is_vision_dataset
             and args.padding_free
-            and "mrope_section" in (model.config.get_text_config().rope_scaling or {})
+            and "mrope_section" in (getattr(model.config.get_text_config(), "rope_scaling", None) or {})
         ):
             raise ValueError(
                 "Padding-free training is not yet supported for vision datasets with models that use multimodal RoPE "
-                "(such as the Qwen-VL family): these models derive their 3D position ids from the batch and drop the "
-                "position ids that separate the packed examples. Please set `padding_free=False` in the `SFTConfig`."
+                "(such as the Qwen-VL family): these models derive their 3D position IDs from the batch and drop the "
+                "position IDs that separate the packed examples. Please set `padding_free=False` in the `SFTConfig`."
             )
         if (
             self._is_vision_dataset

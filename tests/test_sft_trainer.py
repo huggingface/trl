@@ -316,8 +316,17 @@ class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
     @pytest.mark.parametrize(
         "processor_id",
         [
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
             pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
             pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
         ],
     )
     @pytest.mark.parametrize("completion_only_loss", [False, True])
@@ -332,12 +341,19 @@ class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
         processor = AutoProcessor.from_pretrained(processor_id)
         collator = DataCollatorForVisionLanguageModeling(processor, completion_only_loss=completion_only_loss)
 
-        # First two examples of different lengths, so that padding-free and padded batches differ
+        # An example of a different length, so that padding-free and padded batches differ, and of a different image
+        # shape when the processor produces one, so that the image padding is exercised
         singles = [collator([copy.deepcopy(example)]) for example in dataset]
-        first = singles[0]["input_ids"].shape[1]
-        second = next(i for i, single in enumerate(singles[1:], 1) if single["input_ids"].shape[1] != first)
+        first = singles[0]
+        different_lengths = [
+            i for i, single in enumerate(singles[1:], 1) if single["input_ids"].shape != first["input_ids"].shape
+        ]
+        second = next(
+            (i for i in different_lengths if singles[i]["pixel_values"].shape != first["pixel_values"].shape),
+            different_lengths[0],
+        )
         examples = [copy.deepcopy(dataset[0]), copy.deepcopy(dataset[second])]
-        single = [singles[0], singles[second]]
+        single = [first, singles[second]]
 
         padded = collator(copy.deepcopy(examples))
         collator.padding_free = True
@@ -381,7 +397,7 @@ class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
                 expected[result["position_ids"] == 0] = -100
             torch.testing.assert_close(result[key], expected)
         for key in set(padded) - {"input_ids", "labels", "attention_mask", "token_type_ids", "mm_token_type_ids"}:
-            if hasattr(padded[key], "shape"):
+            if isinstance(padded[key], torch.Tensor):
                 torch.testing.assert_close(result[key], padded[key], check_dtype=False)
             else:
                 assert result[key] == padded[key]
