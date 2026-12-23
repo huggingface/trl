@@ -2605,6 +2605,25 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
     pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
     pytest.param(
+        "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+        id="glm5.3-flash",
+        marks=[
+            # A skip, not an xfail: these marks apply to both the forward and backward tests, which transformers fixed
+            # in different releases (forward in 5.21, backward in 5.23)
+            pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="GLM-5.3-Flash's fused LM head tests need transformers-5.23.0 (huggingface/transformers#49548, "
+                "huggingface/transformers#50031, huggingface/transformers#50413)",
+            ),
+            pytest.mark.xfail(
+                Version(transformers.__version__) < Version("5.28.0"),
+                raises=AssertionError,
+                reason="transformers loads GLM-5.3-Flash's conv1d in bfloat16 even with dtype=torch.float32 (#8873)",
+                strict=False,  # only the backward fails, and not on every run
+            ),
+        ],
+    ),
+    pytest.param(
         "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
         id="inkling2",
         marks=[
@@ -2915,6 +2934,22 @@ class TestAddFusedLMHeadLoss:
                     Version(transformers.__version__) < Version("5.16.0"),
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.21.0"),
+                        reason="transformers < 5.21 runs some dequantized FP8 layers of GLM-5.3-Flash on bfloat16 weights "
+                        "(huggingface/transformers#49548)",
+                        strict=True,
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",

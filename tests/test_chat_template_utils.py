@@ -68,10 +68,12 @@ from trl.chat_template_utils import (
     lfm2_2_5_chat_template,
     lfm2_2_5_v2_chat_template,
     lfm2_2_5_v4_chat_template,
+    lfm2_2_5_v5_chat_template,
     lfm2_2_5_vl_v2_chat_template,
     lfm2_chat_template,
     lfm2_v2_chat_template,
     lfm2_v3_chat_template,
+    lfm3_v2_chat_template,
     llama3_1_v2_chat_template,
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_chat_template,
@@ -80,6 +82,7 @@ from trl.chat_template_utils import (
     mistral_v3_chat_template,
     muse_glimmer_chat_template,
     muse_glimmer_v2_chat_template,
+    muse_spark_chat_template,
     muse_spark_v2_chat_template,
     muse_spark_v3_chat_template,
     olmo3_instruct_chat_template,
@@ -484,6 +487,13 @@ class TestAddResponseSchema:
         assert parse_response(tokenizer, response, prefix=prefix.input_ids) == messages[-1]
 
     @pytest.mark.parametrize(
+        "chat_template",
+        [
+            pytest.param(None, id="lfm2.5-moe"),
+            pytest.param(lfm2_2_5_v5_chat_template, id="lfm2.5-v5"),
+        ],
+    )
+    @pytest.mark.parametrize(
         "completion, expected",
         [
             pytest.param("</think>12<|im_end|>", {"role": "assistant", "content": "12"}, id="content"),
@@ -515,11 +525,13 @@ class TestAddResponseSchema:
         not _SUPPORTS_RESPONSE_TEMPLATE,
         reason="LFM2.5 only ships a new-style response template, which requires transformers>=5.13",
     )
-    def test_add_response_schema_lfm2_5_think_prefill(self, completion, expected):
-        # The LFM2.5 v3 generation prompt ends with `<think>`, so the model's output starts inside the reasoning block,
-        # and closes it right away when it skips reasoning. Rendered history turns have no such prefill, so the
+    def test_add_response_schema_lfm2_5_think_prefill(self, chat_template, completion, expected):
+        # The later LFM2.5 generation prompts end with `<think>`, so the model's output starts inside the reasoning
+        # block, and closes it right away when it skips reasoning. Rendered history turns have no such prefill, so the
         # completion can't be sliced off a rendered conversation.
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5")
+        if chat_template is not None:  # later Hub revision
+            tokenizer.chat_template = chat_template
         tokenizer = add_response_schema(tokenizer)
         messages = [{"role": "user", "content": "What is 3*4?"}]
         prefix = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True)
@@ -1368,6 +1380,14 @@ class TestSupportsToolCalling:
             ),
             pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                ),
+            ),
+            pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",
                 marks=pytest.mark.skipif(
@@ -1411,6 +1431,14 @@ class TestSupportsToolCalling:
                         reason="LFM2.5-VL requires transformers>=5.0.0",
                     ),
                 ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
+                ),
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
@@ -1876,6 +1904,15 @@ class TestGetChatTemplateEndOfTurnTokenId:
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
                     reason="LFM2-MoE requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                "<|im_end|>",
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", "<|eot_id|>", id="llama3"),
@@ -2368,6 +2405,14 @@ _GEMMA4_EMPTY_THOUGHT = (
             ),
         ),
         pytest.param(
+            ("trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5", lfm2_2_5_v5_chat_template),
+            id="lfm2.5-v5",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
             "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
             id="lfm2.5-vl",
             marks=[
@@ -2378,11 +2423,28 @@ _GEMMA4_EMPTY_THOUGHT = (
                 ),
             ],
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Lfm3ForCausalLM", lfm3_v2_chat_template),
+            id="lfm3-v2",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param(("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
@@ -2733,6 +2795,17 @@ _GEMMA4_EMPTY_THOUGHT = (
         pytest.param(
             "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
             id="muse-spark",
+            marks=[
+                require_vision,
+                pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.0"),
+                    reason="Muse Spark Open was introduced in transformers-5.20.0",
+                ),
+            ],
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-MuseSparkForConditionalGeneration", muse_spark_chat_template),
+            id="muse-spark-v1",
             marks=[
                 require_vision,
                 pytest.mark.skipif(

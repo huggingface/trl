@@ -891,9 +891,15 @@ lfm2_2_5_v3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3.jinja").read_tex
 
 lfm2_2_5_v4_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v4.jinja").read_text(encoding="utf-8")
 
+lfm2_2_5_v5_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v5.jinja").read_text(encoding="utf-8")
+
 lfm2_2_5_vl_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl.jinja").read_text(encoding="utf-8")
 
 lfm2_2_5_vl_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl_v2.jinja").read_text(encoding="utf-8")
+
+lfm3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3.jinja").read_text(encoding="utf-8")
+
+lfm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_v2.jinja").read_text(encoding="utf-8")
 
 llama3_chat_template = (_CHAT_TEMPLATES_DIR / "llama3.jinja").read_text(encoding="utf-8")
 
@@ -1024,6 +1030,8 @@ smollm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3_v2.jinja").read_text(
 smolvlm_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm.jinja").read_text(encoding="utf-8")
 
 smolvlm_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_v2.jinja").read_text(encoding="utf-8")
+
+tinyllama_chat_template = (_CHAT_TEMPLATES_DIR / "tinyllama.jinja").read_text(encoding="utf-8")
 
 # Stored chat templates, keyed without the single trailing newline that Jinja drops when rendering (#8502)
 _STORED_CHAT_TEMPLATES = {
@@ -1212,6 +1220,7 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         lfm2_2_5_v3_chat_template,
         lfm2_2_5_v3_training_chat_template,
         lfm2_2_5_v4_chat_template,
+        lfm2_2_5_v5_chat_template,
         lfm2_2_5_vl_chat_template,
     ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
@@ -1628,6 +1637,8 @@ lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja"
 
 lfm2_2_5_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3_training.jinja").read_text(encoding="utf-8")
 
+lfm3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_training.jinja").read_text(encoding="utf-8")
+
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
@@ -1781,6 +1792,8 @@ smollm3_training_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3_training.jinja"
 smolvlm_training_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_training.jinja").read_text(encoding="utf-8")
 
 smolvlm_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_v2_training.jinja").read_text(encoding="utf-8")
+
+tinyllama_training_chat_template = (_CHAT_TEMPLATES_DIR / "tinyllama_training.jinja").read_text(encoding="utf-8")
 
 
 def get_training_chat_template(
@@ -2001,6 +2014,17 @@ def get_training_chat_template(
     if chat_template == lfm2_2_5_v3_chat_template:
         return lfm2_2_5_v3_training_chat_template
 
+    # The Hub revision adopted `lfm2_2_5_v3_training.jinja` as is (#9009)
+    if chat_template == lfm2_2_5_v5_chat_template:
+        return lfm2_2_5_v3_training_chat_template
+
+    if chat_template == lfm3_chat_template:
+        return lfm3_training_chat_template
+
+    # The Hub revision adopted `lfm3_training.jinja` as is (#9011)
+    if chat_template == lfm3_v2_chat_template:
+        return lfm3_training_chat_template
+
     if chat_template == llama3_chat_template:
         return llama3_training_chat_template
 
@@ -2179,6 +2203,9 @@ def get_training_chat_template(
 
     if chat_template == smolvlm_v2_chat_template:
         return smolvlm_v2_training_chat_template
+
+    if chat_template == tinyllama_chat_template:
+        return tinyllama_training_chat_template
 
     # Otherwise, check if patching is needed. Prefix-preservation only matters when the template actually supports
     # tools (the check itself renders a tool message), so skip it otherwise.
