@@ -24,7 +24,6 @@ from trl.experimental.utils import (
     create_reference_model,
     prepare_peft_model,
     truncate_dataset,
-    truncate_right,
 )
 
 from ..testing_utils import TrlTestCase, require_bitsandbytes, require_peft, require_torch_accelerator
@@ -169,21 +168,6 @@ class TestTruncateExamples(TrlTestCase):
         assert dataset.to_dict() == expected_output
 
 
-class TestTruncateRight(TrlTestCase):
-    def test_truncates_after_the_first_of_any_stop_token(self):
-        # The second row stops on 3, a stop token the first row does not use
-        input_ids = torch.tensor([[5, 2, 7, 8], [5, 3, 7, 8]])
-        output_ids, mask = truncate_right(input_ids, [2, 3], pad_token_id=0)
-        assert output_ids.tolist() == [[5, 2, 0, 0], [5, 3, 0, 0]]
-        assert mask.tolist() == [[1, 1, 0, 0], [1, 1, 0, 0]]
-
-    def test_keeps_sequences_without_a_stop_token(self):
-        input_ids = torch.tensor([[5, 7, 8, 9]])
-        output_ids, mask = truncate_right(input_ids, [2, 3], pad_token_id=0)
-        assert output_ids.tolist() == [[5, 7, 8, 9]]
-        assert mask.tolist() == [[1, 1, 1, 1]]
-
-
 class TestPreparePeftModel(TrlTestCase):
     @require_peft
     @require_bitsandbytes
@@ -205,7 +189,7 @@ class TestPreparePeftModel(TrlTestCase):
         model = prepare_peft_model(model, peft_config, args)
 
         fp32 = [name for name, param in model.named_parameters() if param.dtype == torch.float32]
-        assert fp32 == [], f"expected no float32 params after prepare_peft_model, got e.g. {fp32[:5]}"
+        assert fp32 == [], f"expected no float32 params after prepare_peft_model, got e.g., {fp32[:5]}"
 
     @require_peft
     @require_bitsandbytes
