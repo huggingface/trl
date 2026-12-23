@@ -897,7 +897,7 @@ class OnlineDPOTrainer(_BaseTrainer):
             self.llm.llm_engine.reset_encoder_cache()
 
     def _iter_named_params(self):
-        # For DeepSpeed ZeRO-3 and FSDP, we need to gather all parameters before operations
+        # For DeepSpeed ZeRO-3 and FSDP, we need to gather parameters before operations
         deepspeed_plugin = self.accelerator.state.deepspeed_plugin
         zero_stage_3 = deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3
         if zero_stage_3:
@@ -914,36 +914,36 @@ class OnlineDPOTrainer(_BaseTrainer):
                 for module in self.model.modules()
                 if isinstance(module, LoraLayer)
             }
-            # With DeepSpeed ZeRO Stage 3, the full model is gathered at once, so that the adapters of each LoRA layer
-            # are gathered along with the weight they adapt.
-            with gather_if_zero3(list(self.model.parameters())):
-                # Update vLLM weights while parameters are gathered
-                if self.is_fsdp_enabled:  # note if using FSDP, gather_if_zero3 is nullcontext
-                    # Update vLLM weights while parameters are gathered
-                    # For PEFT with FSDP we need to use the memory efficient post-order traversal
-                    fsdp_plugin = getattr(self.accelerator.state, "fsdp_plugin", None)
-                    fsdp_version = getattr(fsdp_plugin, "fsdp_version", 1) if fsdp_plugin else 1
-                    if fsdp_version == 1:
-                        yield from self._iter_fsdp1_params(
-                            self.model
-                        )  # use memory-efficient post-order traversal for FSDP
-                    elif fsdp_version == 2:
-                        yield from self._iter_fsdp2_params(self.model, lora_layers)
-                else:
-                    for name, param in self.model.named_parameters():
-                        # When using PEFT, we need to recover the original parameter name
-                        name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-                        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
-                        if self.model.prefix in name:
-                            continue
-                        # When module to save, remove its prefix and discard the original module
-                        # and the other adapters' copies (e.g., a "ref" adapter)
-                        if "original_module" in name or (
-                            "modules_to_save." in name and "modules_to_save.default." not in name
-                        ):
-                            continue
-                        name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+            if self.is_fsdp_enabled:  # note if using FSDP, gather_if_zero3 is nullcontext
+                # For PEFT with FSDP we need to use the memory efficient post-order traversal
+                fsdp_plugin = getattr(self.accelerator.state, "fsdp_plugin", None)
+                fsdp_version = getattr(fsdp_plugin, "fsdp_version", 1) if fsdp_plugin else 1
+                if fsdp_version == 1:
+                    yield from self._iter_fsdp1_params(
+                        self.model
+                    )  # use memory-efficient post-order traversal for FSDP
+                elif fsdp_version == 2:
+                    yield from self._iter_fsdp2_params(self.model, lora_layers)
+            else:
+                for name, param in self.model.named_parameters():
+                    # When using PEFT, we need to recover the original parameter name
+                    name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+                    # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+                    if self.model.prefix in name:
+                        continue
+                    # When module to save, remove its prefix and discard the original module
+                    # and the other adapters' copies (e.g., a "ref" adapter)
+                    if "original_module" in name or (
+                        "modules_to_save." in name and "modules_to_save.default." not in name
+                    ):
+                        continue
+                    name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
 
+                    # Under DeepSpeed ZeRO Stage 3, the weight and the adapters merged into it are gathered together
+                    gather_params = [param]
+                    if param in lora_layers:
+                        gather_params += [p for p in lora_layers[param].parameters() if p is not param]
+                    with gather_if_zero3(gather_params):
                         weight = param.data
                         # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
                         if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
@@ -954,7 +954,6 @@ class OnlineDPOTrainer(_BaseTrainer):
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
                         yield name, weight
-                # Parameters will automatically be repartitioned when exiting the context
         else:
             # For non-PEFT models, simply gather (if needed) and read each parameter individually.
             if self.is_fsdp_enabled:
