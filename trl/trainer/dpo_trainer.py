@@ -785,8 +785,7 @@ class DPOTrainer(_BaseTrainer):
             else:
                 ref_config = default_config
                 if isinstance(default_config, LoraConfig):
-                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again.
-                    # Set the attribute rather than `replace`, whose checks warn that the init's config is ignored (#9167)
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
                     ref_config = copy.copy(default_config)
                     ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
