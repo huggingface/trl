@@ -858,8 +858,9 @@ class VLLMGeneration:
         if Version(transformers.__version__) >= Version("5.0.0"):
             from transformers.core_model_loading import revert_weight_conversion
 
+            base_model = self.model.get_base_model() if is_peft_model(self.model) else self.model
             for name, param in self._iter_model_params():
-                yield from revert_weight_conversion(self.model, {name: param}).items()
+                yield from revert_weight_conversion(base_model, {name: param}).items()
         else:
             yield from self._iter_model_params()
 

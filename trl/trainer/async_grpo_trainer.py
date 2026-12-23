@@ -3815,10 +3815,11 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # Collect weight metadata once — names/dtypes/shapes are fixed for the lifetime of training.
                 # DTensor.shape returns the global shape without triggering any all-gather.
                 weight_names, weight_dtype_names, weight_shapes = [], [], []
+                base_model = model.get_base_model() if is_peft_model(model) else model
                 for name, param in _iter_vllm_named_params(model):
                     # Reverted on the meta device, which gives the checkpoint names and shapes without gathering
                     meta = torch.empty(param.shape, dtype=param.dtype, device="meta")
-                    for checkpoint_name, tensor in revert_weight_conversion(model, {name: meta}).items():
+                    for checkpoint_name, tensor in revert_weight_conversion(base_model, {name: meta}).items():
                         weight_names.append(checkpoint_name)
                         weight_dtype_names.append(str(tensor.dtype).split(".")[-1])
                         weight_shapes.append(list(tensor.shape))
@@ -4241,6 +4242,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 for module in model.modules()
                 if isinstance(module, LoraLayer)
             }
+        base_model = model.get_base_model() if is_peft_model(model) else model
         for name, param in _iter_vllm_named_params(model):
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
@@ -4252,7 +4254,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
             # vLLM takes the checkpoint names and layout, which transformers converts on load (#9027)
-            yield from revert_weight_conversion(model, {name: full}).items()
+            yield from revert_weight_conversion(base_model, {name: full}).items()
 
     def _sync_weight(self):
         """Publish the current policy to vLLM, then bump the version the rollout worker requests.
