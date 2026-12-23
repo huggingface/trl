@@ -7123,10 +7123,10 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,
             max_completion_length=128,
-            max_steps=1,
+            max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
             report_to="none",
         )
         trainer = GRPOTrainer(
