@@ -22,6 +22,8 @@ from functools import wraps
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 from transformers.utils import is_peft_available, is_torch_xpu_available
 
 from trl.import_utils import is_vllm_available
@@ -43,6 +45,16 @@ class _DropLoadReport(logging.Filter):
 
 for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layers", "transformers.integrations.peft"):
     logging.getLogger(_logger_name).addFilter(_DropLoadReport())
+
+
+# transformers < 5.28 logs a length conflict when only the checkpoint's generation config sets `max_length` (#9040)
+class _DropMaxLengthConflict(logging.Filter):
+    def filter(self, record):
+        return "seem to have been set. `max_new_tokens` will take precedence" not in record.getMessage()
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    logging.getLogger("transformers.generation.utils").addFilter(_DropMaxLengthConflict())
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -241,6 +253,19 @@ def restore_mixed_precision_env(monkeypatch):
     monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", os.environ.get("ACCELERATE_MIXED_PRECISION", "no"))
 
 
+def pytest_collection_finish(session):
+    # `cleanup_gpu` runs a full garbage collection after each test, and its cost grows with the number of tracked
+    # objects: ~0.25 s with the ~650k that importing the test modules leaves behind. The collector skips frozen
+    # objects, so freezing them here leaves each collection with what the tests themselves allocate.
+    gc.freeze()
+
+
+def pytest_unconfigure(config):
+    # Left running, the NCCL watchdog can query CUDA events while the driver shuts down, which crashes the process
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+
+
 @pytest.fixture(autouse=True)
 def cleanup_gpu():
     """
@@ -270,7 +295,7 @@ def cleanup_vllm_dist_env():
 
     vLLM colocate mode initializes `torch.distributed` internally (`distributed_executor_backend="external_launcher"`)
     but the offline `LLM` class never tears it down: neither `LLM` nor `LLMEngine` calls vLLM's own
-    `cleanup_dist_env_and_memory()` on exit. Left undestroyed, PyTorch warns at interpreter shutdown (e.g.
+    `cleanup_dist_env_and_memory()` on exit. Left undestroyed, PyTorch warns at interpreter shutdown (e.g.,
     `TestGRPOTrainerSlow::test_vlm_processor_vllm_colocate_mode`). We call vLLM's own cleanup helper rather than a bare
     `torch.distributed.destroy_process_group()` so that vLLM's internal parallel-state globals (`_TP`, `_WORLD`, ...)
     are reset too, letting the next colocate test reinitialize cleanly.

@@ -83,7 +83,7 @@ class DPODataCollatorWithPadding:
                         if self.pad_token_id is None:
                             raise ValueError(
                                 "Padding is enabled, but the tokenizer is not configured with a padding token."
-                                " Explicitly set `tokenizer.pad_token` (e.g. `tokenizer.pad_token = tokenizer.eos_token`)"
+                                " Explicitly set `tokenizer.pad_token` (e.g., `tokenizer.pad_token = tokenizer.eos_token`)"
                                 " before calling the trainer."
                             )
                         padding_value = self.pad_token_id
@@ -100,7 +100,7 @@ class DPODataCollatorWithPadding:
                         if self.pad_token_id is None:
                             raise ValueError(
                                 "Padding is enabled, but the tokenizer is not configured with a padding token."
-                                " Explicitly set `tokenizer.pad_token` (e.g. `tokenizer.pad_token = tokenizer.eos_token`)"
+                                " Explicitly set `tokenizer.pad_token` (e.g., `tokenizer.pad_token = tokenizer.eos_token`)"
                                 " before calling the trainer."
                             )
                         padding_value = self.pad_token_id
@@ -275,7 +275,7 @@ def encode_with_byte_offsets(backend, texts: list[str], add_special_tokens: bool
     encs = backend.encode_batch(texts, add_special_tokens=add_special_tokens)
     out = []
     for text, enc in zip(texts, encs, strict=True):
-        # Some tokenizer.json files enable batch padding (e.g. Gemma), so drop the pad positions.
+        # Some tokenizer.json files enable batch padding (e.g., Gemma), so drop the pad positions.
         keep = [idx for idx, mask in enumerate(enc.attention_mask) if mask]
         tokens = [enc.tokens[idx] for idx in keep]
         char_to_byte = [0]
@@ -681,37 +681,6 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
         return output
 
 
-def truncate_right(
-    input_ids: torch.Tensor, stop_token_ids: list[int], pad_token_id: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Truncates the input tensor from the right side after the first occurrence of a stop token.
-
-    Args:
-        input_ids (`torch.Tensor`):
-            The tensor containing the responses to be truncated
-        stop_token_ids (`list[int]`):
-            The token IDs representing the stop tokens where truncation occurs
-        pad_token_id (`int`):
-            The token ID representing the pad token used to fill the truncated responses
-
-    Returns:
-        tuple:
-            - `output_ids` (`torch.Tensor`):
-                The truncated responses tensor with pad tokens filled after the stop token
-            - `mask` (`torch.Tensor`):
-                The mask tensor to indicate the padding tokens
-    """
-    trunc_idxs = first_true_indices(
-        torch.isin(input_ids, torch.tensor(stop_token_ids, device=input_ids.device))
-    ).unsqueeze(-1)
-    new_size = [1] * (len(input_ids.size()) - 1) + [input_ids.shape[1]]
-    idxs = torch.arange(input_ids.shape[1], device=input_ids.device).view(*new_size)
-    output_ids = torch.masked_fill(input_ids, idxs > trunc_idxs, pad_token_id)
-    mask = torch.masked_fill(torch.ones_like(input_ids), idxs > trunc_idxs, 0)
-    return output_ids, mask
-
-
 def add_bos_token_if_needed(
     bos_token_id: int | None,
     prompt_len_input_ids: int,
@@ -998,7 +967,7 @@ def create_reference_model(
             The number of initial layers that are shared between both models and kept frozen. Shared layers reference
             the same storage as the source model, so they are not duplicated in memory.
         pattern (`str`, *optional*):
-            The shared layers are selected with a string pattern (e.g. "transformer.h.{layer}" for GPT2) and if a
+            The shared layers are selected with a string pattern (e.g., "transformer.h.{layer}" for GPT2) and if a
             custom pattern is necessary it can be passed here.
 
     Returns:

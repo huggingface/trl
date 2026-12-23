@@ -113,7 +113,7 @@ class _RolloutEnvironment:
 
     Args:
         name (`str`, *optional*):
-            openreward.ai catalog name (e.g. ``"Eigent/SETA"``). Mutually exclusive with `base_url`. Requires
+            openreward.ai catalog name (e.g., ``"Eigent/SETA"``). Mutually exclusive with `base_url`. Requires
             ``OPENREWARD_API_KEY`` (env var or `api_key=`).
         base_url (`str`, *optional*):
             Direct URL of an ORS server (HF Space, local Docker, etc.). Mutually exclusive with `name`.
@@ -367,7 +367,7 @@ def _bind_tool_method(cls: type, spec: dict[str, Any]) -> None:
 
 
 def _spec_to_dict(spec: Any) -> dict[str, Any]:
-    """Normalise SDK ``ToolSpec`` and dict shapes to the same dict form.
+    """Normalize SDK ``ToolSpec`` and dict shapes to the same dict form.
 
     ``openreward.api.environments.types.ToolSpec`` is a stable dataclass with ``name``, ``description``,
     ``input_schema`` fields, so direct attribute access is safe.
@@ -385,7 +385,7 @@ def _join_text_blocks(blocks: list[Any]) -> str:
     """Concatenate the ``text`` field of every text block in order.
 
     Accepts both SDK ``TextBlock`` dataclasses and plain dicts. Both shapes expose a ``type`` discriminator (`"text"`
-    vs `"image"`); non-text blocks are skipped so e.g. ``ImageBlock`` doesn't trip up the join.
+    vs `"image"`); non-text blocks are skipped so e.g., ``ImageBlock`` doesn't trip up the join.
     """
     if not blocks:
         return ""
