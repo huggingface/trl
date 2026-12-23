@@ -10,7 +10,8 @@ generate_tiny_models/
 ├── for_causal_lm/                # *ForCausalLM + GPT-2 LM head + small/PEFT variants
 ├── for_sequence_classification/  # *ForSequenceClassification (reward models)
 ├── for_conditional_generation/   # *ForConditionalGeneration (VLMs + T5 + Bart encoder-decoder)
-└── for_block_diffusion/          # *ForBlockDiffusion (DiffusionGemma)
+├── for_block_diffusion/          # *ForBlockDiffusion (DiffusionGemma)
+└── teacher.py                    # `<tiny-model>-teacher`: perturbed copy of a tiny model
 ```
 
 ## Running
@@ -64,6 +65,16 @@ This matters because `HfApi.create_commit` drops files that are unchanged, so a 
 The call has to come before the model is constructed rather than before `init_weights_tiny_model`: most scripts never call that helper, and by then the randomness has already happened inside the model's own initialization.
 
 Note that the seed fixes the RNG stream, not the library that produces it. `check_transformers_version` pins transformers exactly, but `nn.init` belongs to torch, which is pinned nowhere, so a torch upgrade can still change the weights.
+
+## Teacher checkpoints
+
+`teacher.py` derives a distillation teacher from an existing tiny model instead of building one: it downloads the model at its pinned revision and pushes a copy under `<model_id>-teacher` with the same config, tokenizer or processor, and generation config, and deterministic noise added to its floating-point weights (seed `SEED + 1`, quantization scales untouched). Keeping the files identical to the student preserves compatibility with the student's transformers version.
+
+```bash
+python -m scripts.generate_tiny_models.teacher trl-internal-testing/tiny-Gemma3ForConditionalGeneration
+```
+
+It reads the student's revision from `MODEL_REVISIONS`, skips repos that already exist, and prints the commit sha to pin the teacher.
 
 ## Adding a new tiny model
 
