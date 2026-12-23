@@ -34,7 +34,7 @@ trainer = SFTTrainer(
 trainer.train()
 ```
 
-Pass `model` as a string and route loading kwargs through `model_init_kwargs` (e.g. `{"dtype": "bfloat16", "attn_implementation": "kernels-community/flash-attn2"}`) instead of calling `from_pretrained` yourself. The tokenizer/processor is inferred from the model; pass `processing_class` only when it differs. For LoRA, pass `peft_config=LoraConfig(...)`.
+Pass `model` as a string and route loading kwargs through `model_init_kwargs` (e.g., `{"dtype": "bfloat16", "attn_implementation": "kernels-community/flash-attn2"}`) instead of calling `from_pretrained` yourself. The tokenizer/processor is inferred from the model; pass `processing_class` only when it differs. For LoRA, pass `peft_config=LoraConfig(...)`.
 
 ## Dataset formats
 
@@ -75,3 +75,5 @@ The generation batch is `per_device_train_batch_size × num_processes × steps_p
 ## CLI
 
 Flags mirror the config fields: `trl sft --model_name_or_path Qwen/Qwen2.5-0.5B --dataset_name trl-lib/Capybara`. YAML via `--config`; multi-GPU via `--nproc_per_node 8`, DeepSpeed via `--deepspeed examples/deepspeed_configs/zero3.json`, FSDP via `--fsdp` (Python scripts: `torchrun --nproc_per_node 8 train.py`).
+
+If you don't have access to a suitable local GPU, you can run TRL training scripts on [Hugging Face Jobs](https://huggingface.co/docs/trl/jobs_training).
