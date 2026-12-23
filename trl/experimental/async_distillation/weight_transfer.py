@@ -66,7 +66,7 @@ class WeightTransferClient:
         weight_update_info: dict,
     ):
         if not is_vllm_available():
-            raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
+            raise ImportError("vLLM is required to use `WeightTransferClient`. Install it with: `pip install vllm`")
         self.vllm = vllm_client
         self._weight_update_info = weight_update_info
         if not _HAS_STATEFUL_TRAINER_ENGINE:
@@ -75,9 +75,17 @@ class WeightTransferClient:
 
     def init_weight_transfer(self) -> None:
         self.vllm.wait_for_server_ready()
+        model_config = self.vllm.get_server_info()["model_config"]
+        # A quantized engine can't load the unquantized weights the sync sends (#9172)
+        if model_config["quantization"] is not None:
+            raise RuntimeError(
+                f"The vLLM server at {self.vllm.server_url} serves a quantized engine ({model_config['quantization']}), "
+                "but the weight sync sends unquantized weights, which a quantized engine can't load. Serve an "
+                "unquantized checkpoint of the model."
+            )
         # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
         # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
-        preserved = self.vllm.get_server_info()["model_config"].get("sleep_preserve_parameter_names") or []
+        preserved = model_config.get("sleep_preserve_parameter_names") or []
         info = self._weight_update_info
         self._sent = [not any(fnmatchcase(name, pattern) for pattern in preserved) for name in info["names"]]
         self._update_info = {
@@ -122,7 +130,7 @@ class WeightTransferClient:
                 '`--weight-transfer-config \'{"backend":"nccl"}\'`, and that the trainer can reach it on the '
                 "port it advertises."
             ) from exc
-        logger.info("Initialised weight-transfer NCCL group with vLLM")
+        logger.info("Initialized weight-transfer NCCL group with vLLM")
 
     def send_weights(self, iterator) -> None:
         if self.model_update_group is None:

@@ -35,12 +35,11 @@ from accelerate.utils import (
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback, is_wandb_available
 from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -61,7 +60,7 @@ from ...extras.profiling import profiling_decorator
 from ...generation.vllm_generation import VLLMGeneration
 from ...import_utils import is_vllm_available
 from ...models import prepare_deepspeed
-from ...models.utils import unwrap_model_for_generation
+from ...models.utils import prepare_fsdp_teacher, unwrap_model_for_generation
 from ...trainer.sft_trainer import SFTTrainer
 from ...trainer.utils import (
     RepeatSampler,
@@ -195,7 +194,7 @@ def build_teacher_inputs_from_texts(
     prompt_token_ids = tokenizer(prompt_texts, add_special_tokens=True)["input_ids"]
     if use_extended_uld:
         # Only the extended path needs the fast tokenizer's byte offsets; positional ULD works with slow
-        # (e.g. SentencePiece) tokenizers that have no `backend_tokenizer`.
+        # (e.g., SentencePiece) tokenizers that have no `backend_tokenizer`.
         completion_encs = encode_with_byte_offsets(
             tokenizer.backend_tokenizer, completion_texts, add_special_tokens=False
         )
@@ -500,7 +499,7 @@ class ULDLoss(nn.Module):
                 teacher_answer_logits = teacher_logits[i, teacher_start : teacher_start + teacher_size]
 
             # Convert to probabilities
-            student_probs = F.softmax(student_answer_logits / self.student_temperature, dim=-1)
+            student_probs = F.softmax(student_answer_logits.float() / self.student_temperature, dim=-1)
             teacher_probs = F.softmax(teacher_answer_logits / self.teacher_temperature, dim=-1)
 
             # Pass actual input_ids so split-token groups can multiply conditional probabilities.
@@ -515,7 +514,7 @@ class ULDLoss(nn.Module):
                 s_answer = student_byte_offsets[i, student_start : student_start + student_size].tolist()
                 t_answer = teacher_byte_offsets[i, teacher_start : teacher_start + teacher_size].tolist()
                 student_groups, teacher_groups = self._align_by_byte_offsets(s_answer, t_answer)
-                # Drop degenerate pairs where either side is empty — e.g. teacher's trailing zero-width EOS at
+                # Drop degenerate pairs where either side is empty — e.g., teacher's trailing zero-width EOS at
                 # ``(content_len, content_len)`` paired with an empty student group merges to a zero distribution
                 # and inflates the loss (only reachable when ``skip_teacher_eos=False``).
                 paired = [(sg, tg) for sg, tg in zip(student_groups, teacher_groups, strict=False) if sg and tg]
@@ -626,7 +625,7 @@ class ULDLoss(nn.Module):
                 # Multiple tokens map to this group - merge by multiplying in the scalar probabilities of the tokens
                 if token_ids is None:
                     raise ValueError(
-                        "token_ids must be provided when merging multi-token groups. "
+                        "`token_ids` must be provided when merging multi-token groups. "
                         "They are needed to extract the scalar probabilities of the actually generated tokens."
                     )
 
@@ -836,7 +835,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     - Dense top-k: ``dict["indices"]`` / ``dict["likelihoods"]`` tensors.
     - Sparse multi-token: ``dict[(s_id, t_id)] -> count``.
 
-    Both are normalised to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
+    Both are normalized to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
     https://huggingface.co/papers/2605.21699.
     """
     key = (str(path), str(device), int(student_vocab_size), int(teacher_vocab_size))
@@ -867,8 +866,8 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         normalize_rows = True
     else:
         raise ValueError(
-            f"Unrecognised projection matrix format at {path}. Expected dict with "
-            "'indices'/'likelihoods' tensors or dict[(s_id, t_id)] -> count."
+            f"Unrecognized projection matrix format at {path}. Expected dict with "
+            "`'indices'`/`'likelihoods'` tensors or `dict[(s_id, t_id)] -> count`."
         )
 
     # Drop sentinels and entries outside the model vocabularies.
@@ -910,7 +909,7 @@ def _load_exact_token_map(path, device, *, student_vocab_size, teacher_vocab_siz
         raise FileNotFoundError(f"Projection matrix not found: {path}")
     data = torch.load(path, map_location="cpu", weights_only=True)
     if not (isinstance(data, dict) and "indices" in data and "likelihoods" in data):
-        raise ValueError(f"H-KL requires the dense top-k projection format ('indices'/'likelihoods'). Got: {path}")
+        raise ValueError(f"H-KL requires the dense top-k projection format (`'indices'`/`'likelihoods'`). Got: {path}")
 
     top_indices = data["indices"].long().to(device)
     top_likelihoods = data["likelihoods"].float().to(device)
@@ -1347,8 +1346,8 @@ class GOLDTrainer(SFTTrainer):
             self._is_cross_architecture_vlm = is_cross_architecture
             if is_cross_architecture:
                 warnings.warn(
-                    f"Cross-architecture VLM distillation detected: student is '{student_model_type}', "
-                    f"teacher is '{teacher_model_type}'. Images will be processed separately through each "
+                    f"Cross-architecture VLM distillation detected: student is `'{student_model_type}'`, "
+                    f"teacher is `'{teacher_model_type}'`. Images will be processed separately through each "
                     "model's processor, which may increase memory usage and computation time.",
                     stacklevel=2,
                 )
@@ -1371,15 +1370,15 @@ class GOLDTrainer(SFTTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         if self._is_vlm and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision-language models. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `keep_end` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
 
         # Respect a user-provided data_collator for text; otherwise, pick the right collator based on modality.
@@ -1405,7 +1404,8 @@ class GOLDTrainer(SFTTrainer):
         teacher_model_init_kwargs = dict(args.teacher_model_init_kwargs or {})
         if not isinstance(teacher_model, str) and args.teacher_model_init_kwargs is not None:
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GOLDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GOLDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         dtype = teacher_model_init_kwargs.get("dtype")
         teacher_model_init_kwargs["dtype"] = dtype if dtype in ["auto", None] else getattr(torch, dtype)
@@ -1450,7 +1450,7 @@ class GOLDTrainer(SFTTrainer):
             if self.teacher_tokenizer.pad_token is None:
                 self.teacher_tokenizer.pad_token = self.teacher_tokenizer.eos_token
 
-        # Initialise to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
+        # Initialize to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
         self.xtoken_loss_fn = None
 
         super().__init__(
@@ -1481,7 +1481,7 @@ class GOLDTrainer(SFTTrainer):
             else None
         )
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vision_dataset
             and "flash" in teacher_model.config.get_text_config()._attn_implementation
@@ -1494,14 +1494,16 @@ class GOLDTrainer(SFTTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
                 f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
-                "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                 "`teacher_model_init_kwargs` instead."
             )
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
+        elif self.is_fsdp_enabled:
+            self.teacher_model = prepare_fsdp_teacher(teacher_model, self.accelerator)
         else:
             self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
 
@@ -1611,7 +1613,7 @@ class GOLDTrainer(SFTTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and use_vllm is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -1625,6 +1627,7 @@ class GOLDTrainer(SFTTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 max_model_length=args.vllm_max_model_length or args.max_length,
@@ -1848,7 +1851,7 @@ class GOLDTrainer(SFTTrainer):
                 updated_slice[k] = torch.cat([prompt_part, comp_part], dim=1)
         if "original_prompt_text" not in updated_slice:
             updated_slice["original_prompt_text"] = prompt_texts
-        # Keep special tokens (e.g. EOS) so the teacher inputs are built from text covering the same generated
+        # Keep special tokens (e.g., EOS) so the teacher inputs are built from text covering the same generated
         # content as the supervised `labels != -100` tokens. The alignment itself remains byte-offset based.
         updated_slice["original_completion_text"] = completion_texts
         self._maybe_add_completion_byte_offsets(updated_slice)
@@ -1869,9 +1872,9 @@ class GOLDTrainer(SFTTrainer):
             slice_inputs = self._ensure_original_text_fields(slice_inputs)
             if "original_prompt_text" not in slice_inputs or "original_completion_text" not in slice_inputs:
                 raise ValueError(
-                    "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
+                    "Off-policy batch missing `'original_prompt_text'` or `'original_completion_text'` fields. "
                     "When using ULD loss with cross-tokenizer alignment, datasets must be prepared with "
-                    "_prepare_dataset_with_original_text(). Ensure your dataset includes these fields."
+                    "`_prepare_dataset_with_original_text()`. Ensure your dataset includes these fields."
                 )
 
         if self._teacher_processor is not None:
@@ -2061,8 +2064,8 @@ class GOLDTrainer(SFTTrainer):
         )
         if batch_len % buffer_steps != 0:
             raise ValueError(
-                "The generation batch size must be divisible by gradient_accumulation_steps. Set "
-                "dataloader_drop_last=True or adjust per_device_train_batch_size / gradient_accumulation_steps."
+                "The generation batch size must be divisible by `gradient_accumulation_steps`. Set "
+                "`dataloader_drop_last=True` or adjust `per_device_train_batch_size` / `gradient_accumulation_steps`."
             )
 
         if self._vlm_collator is not None:
@@ -2109,8 +2112,8 @@ class GOLDTrainer(SFTTrainer):
                     "original_prompt_text" not in slice_inputs or "original_completion_text" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
-                        "Use the default DataCollatorForChatML (or a collator that emits these fields) so the "
+                        "Off-policy batch missing `'original_prompt_text'` or `'original_completion_text'` fields. "
+                        "Use the default `DataCollatorForChatML` (or a collator that emits these fields) so the "
                         "teacher tokenizer has source text to align against."
                     )
                 if (
@@ -2120,7 +2123,7 @@ class GOLDTrainer(SFTTrainer):
                     and "byte_offsets" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing `byte_offsets`. Use the default DataCollatorForChatML or set "
+                        "Off-policy batch missing `byte_offsets`. Use the default `DataCollatorForChatML` or set "
                         "`use_extended_uld=False`."
                     )
                 if (
@@ -2130,7 +2133,7 @@ class GOLDTrainer(SFTTrainer):
                 ):
                     raise ValueError(
                         "Off-policy batch missing `byte_offsets`. X-Token loss requires byte offsets for "
-                        "token-span alignment. Use the default DataCollatorForChatML."
+                        "token-span alignment. Use the default `DataCollatorForChatML`."
                     )
 
                 self._buffered_inputs[i] = slice_inputs
@@ -2185,6 +2188,7 @@ class GOLDTrainer(SFTTrainer):
             images=None,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         self._process_completions_to_buffer(
             slices,
@@ -2292,10 +2296,10 @@ class GOLDTrainer(SFTTrainer):
                 continue
 
             # TODO: add self.tools support
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
@@ -2303,6 +2307,7 @@ class GOLDTrainer(SFTTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
             )
             if needs_padding_workaround:
                 # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
@@ -2321,7 +2326,7 @@ class GOLDTrainer(SFTTrainer):
                     if len(prompt_ids) > prompt_max_length:
                         raise ValueError(
                             f"A tokenized VLM prompt has {len(prompt_ids)} tokens (including expanded image "
-                            f"tokens), exceeding the prompt budget of max_length - max_completion_length = "
+                            f"tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
                             f"{self.args.max_length} - {max_completion_length} = {prompt_max_length}. Increase `max_length` or set it to `None`."
                         )
 
@@ -2362,6 +2367,7 @@ class GOLDTrainer(SFTTrainer):
             images=generate_images,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         all_completion_texts = []
         for comp_ids in completion_ids:
@@ -2400,7 +2406,7 @@ class GOLDTrainer(SFTTrainer):
             synthetic_examples = []
             for i, example in enumerate(raw_for_slice):
                 synthetic = dict(example)
-                # Wrap as content blocks so VLM chat templates (e.g. SmolVLM) that index
+                # Wrap as content blocks so VLM chat templates (e.g., SmolVLM) that index
                 # `message.content[0]` can render the synthetic assistant turn.
                 synthetic["completion"] = [
                     {
@@ -2614,7 +2620,7 @@ class GOLDTrainer(SFTTrainer):
             prompt, add_generation_prompt=True, tokenize=False, **chat_template_kwargs
         )
         full_text = processing_class.apply_chat_template(prompt + completion, tokenize=False, **chat_template_kwargs)
-        # The generation prompt is not always a prefix of the full render (e.g. templates that open a `<think>` block
+        # The generation prompt is not always a prefix of the full render (e.g., templates that open a `<think>` block
         # in the generation prompt but strip it from rendered assistant turns), so split at the common prefix.
         prompt_text = "".join(
             x for x, _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, full_text, strict=False))
@@ -2630,7 +2636,7 @@ class GOLDTrainer(SFTTrainer):
     ) -> str | list[dict[str, Any]]:
         """Build the teacher prompt by enriching the final user turn with privileged context."""
         if privileged_context is None:
-            raise ValueError(f"`{privileged_context_column}` must not be None when `use_privileged_context=True`.")
+            raise ValueError(f"`{privileged_context_column}` must not be `None` when `use_privileged_context=True`.")
 
         privileged_context = str(privileged_context)
         if isinstance(prompt, list):
@@ -2644,7 +2650,7 @@ class GOLDTrainer(SFTTrainer):
             if last_message.get("role") != "user":
                 raise ValueError(
                     "Privileged-context teacher prompt construction expects the conversation to end with a user turn, "
-                    f"but the last message has role '{last_message.get('role')}'."
+                    f"but the last message has role `'{last_message.get('role')}'`."
                 )
             teacher_content = teacher_prompt_template.format(
                 prompt=GOLDTrainer._extract_text_content(last_message.get("content", "")),
@@ -2829,7 +2835,7 @@ class GOLDTrainer(SFTTrainer):
                         (max(0, s - prompt_byte_len), e - prompt_byte_len) for s, e in full_offs[completion_start:]
                     ]
                 else:
-                    # Works with slow tokenizers too (e.g. SentencePiece): no `backend_tokenizer` needed.
+                    # Works with slow tokenizers too (e.g., SentencePiece): no `backend_tokenizer` needed.
                     encoding = processing_class(full_text, add_special_tokens=False, return_offsets_mapping=True)
                     input_ids = encoding["input_ids"]
                     # Same boundary rule as extended ULD: a leading space at the seam is normally attached to
@@ -2959,6 +2965,9 @@ class GOLDTrainer(SFTTrainer):
             loss: Scalar tensor with the generalized JSD loss
         """
 
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         if logits_are_probs:
             student_log_probs = torch.log(student_logits.clamp_min(1e-8))
             teacher_log_probs = torch.log(teacher_logits.clamp_min(1e-8))
@@ -3010,7 +3019,7 @@ class GOLDTrainer(SFTTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -3049,7 +3058,7 @@ class GOLDTrainer(SFTTrainer):
         use_byte_offsets = self.uld_loss_fn is None or self.uld_loss_fn.use_extended_uld
         if use_byte_offsets:
             # Only the extended path needs the fast tokenizer's byte offsets; positional ULD works with slow
-            # (e.g. SentencePiece) tokenizers that have no `backend_tokenizer`.
+            # (e.g., SentencePiece) tokenizers that have no `backend_tokenizer`.
             backend = self.teacher_tokenizer.backend_tokenizer
             completion_encs = encode_with_byte_offsets(backend, completion_texts, add_special_tokens=False)
         else:
@@ -3090,7 +3099,7 @@ class GOLDTrainer(SFTTrainer):
             labels[: len(prompt_ids)] = -100
             labels_list.append(labels)
 
-            # Sequence-aligned multimodal keys (e.g. token_type_ids for Gemma): keep the prompt values
+            # Sequence-aligned multimodal keys (e.g., token_type_ids for Gemma): keep the prompt values
             # and zero-fill the completion span.
             for key in self._SEQUENCE_KEYS:
                 if key in teacher_prompt_processed:
@@ -3291,7 +3300,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.uld_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=student_labels,
                 teacher_labels=teacher_labels,
                 student_input_ids=inputs["input_ids"],
@@ -3326,7 +3335,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.xtoken_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=inputs["labels"],
                 teacher_labels=teacher_labels,
                 student_byte_offsets=xtoken_student_byte_offsets,
@@ -3385,7 +3394,7 @@ class GOLDTrainer(SFTTrainer):
     def generate_on_policy_outputs(self, model, inputs, generation_config):
         # Generate output with respect to the prompt only
         # Drop sequence-aligned multimodal keys (token_type_ids, mm_token_type_ids): generate recomputes them from
-        # `input_ids` as it extends the sequence, and some models (e.g. Qwen3-VL) reject them as unknown
+        # `input_ids` as it extends the sequence, and some models (e.g., Qwen3-VL) reject them as unknown
         # `generate` kwargs.
         generate_kwargs = self._get_model_forward_kwargs(inputs, exclude=self._SEQUENCE_KEYS)
         generated_outputs = model.generate(
@@ -3594,10 +3603,14 @@ class GOLDTrainer(SFTTrainer):
             self._xtoken_accuracy_num = self._xtoken_accuracy_den = 0.0
             self._xtoken_projection_num = self._xtoken_projection_den = 0.0
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
