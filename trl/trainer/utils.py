@@ -1448,6 +1448,8 @@ def create_model_from_path(
     dequantizers = {"mxfp4": Mxfp4Config, "fp8": FineGrainedFP8Config, "mxfp8": FineGrainedFP8Config}
     quant_method = config.to_dict().get("quantization_config", {}).get("quant_method")
     if quant_method in dequantizers and "quantization_config" not in kwargs:
+        if quant_method == "mxfp8" and Version(transformers.__version__) < Version("5.12.0"):
+            raise ValueError(f"`{model_id}` is quantized in MXFP8, and dequantizing it needs transformers>=5.12.0.")
         if quant_method == "fp8" and Version(transformers.__version__) < Version("5.0.0"):
             raise ValueError(f"`{model_id}` is quantized in FP8, and dequantizing it needs transformers>=5.0.0.")
         kwargs["quantization_config"] = dequantizers[quant_method](dequantize=True)
