@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import tempfile
+
 import torch
+from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer, GenerationConfig, NemotronHConfig, NemotronHForCausalLM
 from transformers.utils import is_kernels_available
 
@@ -21,7 +25,7 @@ from .._common import (
     check_transformers_version,
     init_weights_tiny_model,
     print_config_diff,
-    push_to_hub,
+    push_dir_to_hub,
     set_seed,
     smoke_test,
 )
@@ -71,4 +75,11 @@ init_weights_tiny_model(model)
 smoke_test(model, tokenizer)
 check_dtype_pattern(MODEL_ID, model)
 print_config_diff(MODEL_ID, model)
-push_to_hub(model, tokenizer, generation_config, "tiny", "3.5-lightning")
+with tempfile.TemporaryDirectory() as tmp_dir:
+    model.save_pretrained(tmp_dir)
+    # transformers 5.16.0+ doesn't load the singular embedding key that 5.3.0 saves (#9208)
+    path = os.path.join(tmp_dir, "model.safetensors")
+    state_dict = load_file(path)
+    state_dict["backbone.embeddings.weight"] = state_dict.pop("backbone.embedding.weight")
+    save_file(state_dict, path, metadata={"format": "pt"})
+    push_dir_to_hub(tmp_dir, model, tokenizer, generation_config, "tiny", "3.5-lightning")
