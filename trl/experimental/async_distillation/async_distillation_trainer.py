@@ -1565,7 +1565,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
 
             self.rollout_worker = AsyncRolloutWorker(
-                enable_metrics_queue=False,
                 model_name=get_config_model_id(model.config),
                 lora_name=self._lora_name if self._lora_sync else None,
                 dataset=train_dataset,
