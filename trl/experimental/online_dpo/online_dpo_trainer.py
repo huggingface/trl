@@ -218,7 +218,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
 
         if ref_model is model:
             raise ValueError(
@@ -283,7 +283,7 @@ class OnlineDPOTrainer(_BaseTrainer):
             if len(args.reward_weights) != len(self.reward_funcs):
                 raise ValueError(
                     f"Number of reward weights ({len(args.reward_weights)}) must match number of reward "
-                    f"functions ({len(self.reward_funcs)})"
+                    f"functions ({len(self.reward_funcs)})."
                 )
             self.reward_weights = torch.tensor(args.reward_weights, dtype=torch.float32)
         else:
@@ -405,7 +405,7 @@ class OnlineDPOTrainer(_BaseTrainer):
         elif isinstance(processing_class, PreTrainedTokenizerBase):
             self._tokenizer = processing_class
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
