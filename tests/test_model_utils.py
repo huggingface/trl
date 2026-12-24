@@ -24,11 +24,15 @@ from transformers import AutoModelForCausalLM
 from transformers.testing_utils import torch_device
 
 from trl.import_utils import is_deepspeed_available
-from trl.models.utils import disable_gradient_checkpointing, prepare_deepspeed, unwrap_model_for_generation
+from trl.models.utils import (
+    disable_gradient_checkpointing,
+    prepare_deepspeed,
+    unwrap_model_for_generation,
+)
 
 
-@pytest.mark.skipif(not is_deepspeed_available(), reason="deepspeed is not installed")
 @pytest.mark.parametrize("stage", [1, 2, 3])
+@pytest.mark.skipif(not is_deepspeed_available(), reason="deepspeed is not installed")
 def test_prepare_deepspeed_strips_optimizer_for_cpu_offload(stage):
     pytest.importorskip("deepspeed")
     # prepare_deepspeed initializes eval-only models without an optimizer. If the deep-copied config still carries the

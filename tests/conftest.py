@@ -18,10 +18,13 @@ import logging
 import os
 import sys
 import traceback
+import types
 from functools import wraps
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 from transformers.utils import is_peft_available, is_torch_xpu_available
 
 from trl.import_utils import is_vllm_available
@@ -43,6 +46,16 @@ class _DropLoadReport(logging.Filter):
 
 for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layers", "transformers.integrations.peft"):
     logging.getLogger(_logger_name).addFilter(_DropLoadReport())
+
+
+# transformers < 5.28 logs a length conflict when only the checkpoint's generation config sets `max_length` (#9040)
+class _DropMaxLengthConflict(logging.Filter):
+    def filter(self, record):
+        return "seem to have been set. `max_new_tokens` will take precedence" not in record.getMessage()
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    logging.getLogger("transformers.generation.utils").addFilter(_DropMaxLengthConflict())
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -74,6 +87,10 @@ def pytest_runtest_makereport(item, call):
                 exc.__traceback__ = None
             stack.append(exc.__context__)
             stack.append(exc.__cause__)
+        # torch<2.13 keeps the hooks of a failed checkpoint active until its generator is closed (#8302)
+        for obj in gc.get_objects():
+            if type(obj) is types.GeneratorType and obj.__name__ == "_checkpoint_without_reentrant_generator":
+                obj.close()
 
 
 # ============================================================================
@@ -111,6 +128,7 @@ def apply_model_revisions(monkeypatch):
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         AutoProcessor,
         AutoTokenizer,
@@ -156,6 +174,7 @@ def apply_model_revisions(monkeypatch):
     for cls in [
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         # `AutoTokenizer`/`AutoProcessor` resolve the chat template before dispatching, so patching only the base
         # classes loads it from the default branch.
@@ -239,6 +258,19 @@ def restore_mixed_precision_env(monkeypatch):
     explicitly and never writes the variable.
     """
     monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", os.environ.get("ACCELERATE_MIXED_PRECISION", "no"))
+
+
+def pytest_collection_finish(session):
+    # `cleanup_gpu` runs a full garbage collection after each test, and its cost grows with the number of tracked
+    # objects: ~0.25 s with the ~650k that importing the test modules leaves behind. The collector skips frozen
+    # objects, so freezing them here leaves each collection with what the tests themselves allocate.
+    gc.freeze()
+
+
+def pytest_unconfigure(config):
+    # Left running, the NCCL watchdog can query CUDA events while the driver shuts down, which crashes the process
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
 
 
 @pytest.fixture(autouse=True)

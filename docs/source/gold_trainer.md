@@ -108,6 +108,22 @@ GOLD requires a [conversational](dataset_formats#conversational) [language model
 
 `GOLDTrainer` keeps the raw messages so the ChatML collator can construct prompts and completions with the correct boundaries.
 
+## Logged metrics
+
+While training and evaluating, we record the following metrics:
+
+- `on_policy_loss`: The average loss over the batches of student-generated completions. Logged only during training, when `lmbda` is nonzero.
+- `off_policy_loss`: The average loss over the batches of dataset completions. Logged only during training, when `lmbda` is below `1.0`.
+- `matched_loss`: The generalized JSD loss over the vocabulary tokens shared by the student and the teacher, before weighting, for the last example of each batch. Logged only during training, when `use_uld_loss=True` and `uld_use_hybrid_loss=True`.
+- `unmatched_loss`: The sorted-probability ULD loss over the other vocabulary tokens, before weighting, for the last example of each batch. Logged under the same conditions as `matched_loss`.
+- `xtoken/kl_loss`: The X-Token distillation loss, before it is combined with the cross-entropy loss.
+- `xtoken/ce_loss`: The cross-entropy loss of the student on the completion tokens, before it is combined with the distillation loss.
+- `xtoken/num_valid_pairs`: The average number of aligned student-teacher token groups per example.
+- `xtoken/accuracy`: The proportion of completion tokens for which the student's top-1 prediction matches the label.
+- `xtoken/proj_accuracy`: The proportion of aligned token groups for which the top-1 token of the student distribution, projected to the teacher vocabulary, matches the teacher's. Logged only when `xtoken_loss_type="p_kl"`.
+
+The `xtoken/*` metrics are logged only when `xtoken_loss_type` is not `"none"`.
+
 ## Privileged context
 
 Privileged-context distillation gives the teacher extra information that is unavailable to the student at inference
@@ -157,7 +173,7 @@ GOLD aligns these sequences and merges the teacher's multi-token probabilities i
 
 For a teacher sequence of tokens `[token₀, token₁, ..., tokenₖ]` that maps to a single student token, GOLD computes:
 
-```
+```text
 P_merged(y) = P(y | context) × P(token₁ | token₀, context) × ... × P(tokenₖ | ..., context)
 ```
 
@@ -175,13 +191,13 @@ This ensures:
 ### Example
 
 Given:
-```
+```text
 P(x₀):         ["HF": 0.6,  "is": 0.3,  "cool": 0.1]
 P(x₁ | "HF"):  ["HF": 0.05, "is": 0.9,  "cool": 0.05]
 ```
 
 If tokens 0 and 1 are merged, and the actual sequence was `["HF", "is"]`:
-```
+```text
 P_merged("HF")   = 0.6 × 0.9 = 0.54  ✓ (correct joint probability)
 P_merged("is")   = 0.3 × 0.9 = 0.27
 P_merged("cool") = 0.1 × 0.9 = 0.09
