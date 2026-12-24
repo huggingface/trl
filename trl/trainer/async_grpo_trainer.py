@@ -70,6 +70,7 @@ from torch.utils.data import DataLoader
 from transformers import (
     AttentionInterface,
     AutoTokenizer,
+    BitsAndBytesConfig,
     PreTrainedModel,
     PreTrainedTokenizerBase,
     TrainerCallback,
@@ -80,7 +81,7 @@ from transformers.integrations.flash_attention import get_target_dtype
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
-from transformers.utils import is_peft_available
+from transformers.utils import is_bitsandbytes_available, is_peft_available
 
 from ..chat_template_utils import (
     _SUPPORTS_RESPONSE_TEMPLATE,
@@ -119,6 +120,9 @@ if is_aiohttp_available():
     import aiohttp
 
     _RETRYABLE_HTTP_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ConnectionResetError)
+
+if is_bitsandbytes_available():
+    import bitsandbytes as bnb
 
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
@@ -3265,6 +3269,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
         optimizers (`tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None]`, *optional*, defaults to `(None, None)`):
             A tuple containing the optimizer and the scheduler to use. Will default to an instance of `AdamW` on your
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
+        quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
+            Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped. When the vLLM server was
             started with `--enable-lora`, a LoRA adapter is synced to it as an adapter rather than as merged weights;
@@ -3332,6 +3339,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         processing_class: PreTrainedTokenizerBase | None = None,
         callbacks: list[TrainerCallback] | None = None,
         optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (None, None),
+        quantization_config: "BitsAndBytesConfig | None" = None,
         peft_config: "PeftConfig | None" = None,
         tools: list[Callable] | None = None,
         environment_factory: EnvironmentFactory | dict[str, EnvironmentFactory] | None = None,
@@ -3355,6 +3363,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
         set_seed(args.seed)
         if isinstance(model, str):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
+            if quantization_config is not None:
+                if "quantization_config" in model_init_kwargs:
+                    raise ValueError(
+                        "You set `quantization_config` both as a trainer argument and in `args.model_init_kwargs`. "
+                        "Please set it in only one place, preferably as a trainer argument."
+                    )
+                model_init_kwargs["quantization_config"] = quantization_config
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
             model_init_kwargs.setdefault("dtype", args.dtype)
             if "attn_implementation" in model_init_kwargs:
@@ -3382,6 +3397,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "You passed `model_init_kwargs` to the `AsyncGRPOConfig`, but your model is already instantiated. "
                     "The `model_init_kwargs` will be ignored."
                 )
+            if quantization_config is not None:
+                raise ValueError(
+                    "You passed `quantization_config` to the trainer, but your model is already instantiated. "
+                    "Quantization can only be applied when the model is loaded from a model identifier (`str`). "
+                    "Either pass the model as a model identifier, or omit `quantization_config`."
+                )
+        # Non-quantized models do not have the `is_loaded_in_{8,4}bit` attributes, whereas quantized models do
+        _is_quantized_model = getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False)
 
         if args.use_liger_kernel:
             raise NotImplementedError("`use_liger_kernel` is not supported yet.")
@@ -3577,6 +3600,18 @@ class AsyncGRPOTrainer(_BaseTrainer):
             )
         ):
             model.enable_input_require_grads()
+
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # quantized models. See: https://github.com/huggingface/peft/issues/2889
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
+        # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
+        # represent, silently freezing it, see #7268.
+        if _is_quantized_model and args.bf16:
+            for name, param in model.named_parameters():
+                if param.requires_grad and "lora_magnitude_vector" not in name:
+                    param.data = param.data.to(torch.bfloat16)
 
         if tools or environment_factory:
             # jmespath is only needed by the legacy `response_schema` parser, which is all transformers < 5.13 ships.
@@ -3815,9 +3850,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # DTensor.shape returns the global shape without triggering any all-gather.
                 weight_names, weight_dtype_names, weight_shapes = [], [], []
                 for name, param in _iter_vllm_named_params(model):
+                    # vLLM holds the model unquantized, so a bitsandbytes 4-bit weight is sent dequantized, in the
+                    # shape and dtype it was loaded in
+                    if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
+                        dtype, shape = param.quant_state.dtype, param.quant_state.shape
+                    else:
+                        dtype, shape = param.dtype, param.shape
                     weight_names.append(name)
-                    weight_dtype_names.append(str(param.dtype).split(".")[-1])
-                    weight_shapes.append(list(param.shape))
+                    weight_dtype_names.append(str(dtype).split(".")[-1])
+                    weight_shapes.append(list(shape))
                 self.weight_transfer = WeightTransferClient(
                     vllm_client=self.vllm_client,
                     weight_update_info={
@@ -4238,15 +4279,20 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 if isinstance(module, LoraLayer)
             }
         for name, param in _iter_vllm_named_params(model):
+            weight = param
+            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather and the dequantization need it
+            # on device.
+            if weight.is_cpu:
+                weight = weight.to(device)
+            # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
+            if is_bitsandbytes_available() and isinstance(weight, bnb.nn.Params4bit):
+                weight = bnb.functional.dequantize_4bit(weight.data, weight.quant_state)
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
                 # is treated as replicated. No-op without DTensors.
                 with implicit_replication():
-                    param = _merge_lora(lora_layers[param], param)
-            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
-            if param.is_cpu:
-                param = param.to(device)
-            full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
+                    weight = _merge_lora(lora_layers[param], weight)
+            full = weight.full_tensor() if isinstance(weight, DTensor) else weight.detach()
             yield name, full
 
     def _sync_weight(self):

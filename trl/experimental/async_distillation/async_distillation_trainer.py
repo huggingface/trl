@@ -49,7 +49,7 @@ from transformers import (
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
-from transformers.utils import is_peft_available
+from transformers.utils import is_bitsandbytes_available, is_peft_available
 
 from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import is_conversational
@@ -70,6 +70,9 @@ from .weight_transfer import WeightTransferClient
 
 
 logger = get_logger(__name__)
+
+if is_bitsandbytes_available():
+    import bitsandbytes as bnb
 
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
@@ -1541,9 +1544,15 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # DTensor.shape returns the global shape without triggering any all-gather.
                 weight_names, weight_dtype_names, weight_shapes = [], [], []
                 for name, param in _iter_vllm_named_params(model):
+                    # vLLM holds the model unquantized, so a bitsandbytes 4-bit weight is sent dequantized, in the
+                    # shape and dtype it was loaded in
+                    if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
+                        dtype, shape = param.quant_state.dtype, param.quant_state.shape
+                    else:
+                        dtype, shape = param.dtype, param.shape
                     weight_names.append(name)
-                    weight_dtype_names.append(str(param.dtype).split(".")[-1])
-                    weight_shapes.append(list(param.shape))
+                    weight_dtype_names.append(str(dtype).split(".")[-1])
+                    weight_shapes.append(list(shape))
                 self.weight_transfer = WeightTransferClient(
                     vllm_client=self.vllm_client,
                     weight_update_info={
@@ -2070,15 +2079,20 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 if isinstance(module, LoraLayer)
             }
         for name, param in _iter_vllm_named_params(model):
+            weight = param
+            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather and the dequantization need it
+            # on device.
+            if weight.is_cpu:
+                weight = weight.to(device)
+            # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
+            if is_bitsandbytes_available() and isinstance(weight, bnb.nn.Params4bit):
+                weight = bnb.functional.dequantize_4bit(weight.data, weight.quant_state)
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
                 # is treated as replicated. No-op without DTensors.
                 with implicit_replication():
-                    param = _merge_lora(lora_layers[param], param)
-            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
-            if param.is_cpu:
-                param = param.to(device)
-            full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
+                    weight = _merge_lora(lora_layers[param], weight)
+            full = weight.full_tensor() if isinstance(weight, DTensor) else weight.detach()
             yield name, full
 
     def _sync_weight(self):
