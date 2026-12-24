@@ -496,7 +496,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     transformers 5.28.0, the selection is called by an indexer selector layer, whose call is wrapped too. `"hybrid"`
     layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and `dynamic_causal_conv1d_fn`, and
     their relative bias reads the distances of `get_relative_distance`. The functions of the model's family are
-    wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise they run unchanged.
+    wrapped: given the tree of [`TreeRow.pack`] they run their tree version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -772,15 +772,15 @@ class _SampleBuilder:
         """Append tokens with a uniform or per-token supervision mask."""
         masks = [mask] * len(ids) if isinstance(mask, int) else mask
         if len(masks) != len(ids):
-            raise ValueError("loss mask must contain one entry per token")
+            raise ValueError("loss mask must contain one entry per token.")
         if any(masks) and logprobs is None:
-            raise ValueError("trainable tokens require one sampled logprob per token")
+            raise ValueError("trainable tokens require one sampled logprob per token.")
         if logprobs is not None and len(logprobs) != len(ids):
-            raise ValueError("logprobs must contain one entry per token")
+            raise ValueError("logprobs must contain one entry per token.")
         if sampling_mask is not None and len(sampling_mask) != len(ids):
-            raise ValueError("sampling mask must contain one entry per token")
+            raise ValueError("sampling mask must contain one entry per token.")
         if np.shape(sampler_ids) != np.shape(sampler_logprobs):
-            raise ValueError("sampler ids and sampler logprobs must have the same shape")
+            raise ValueError("sampler ids and sampler logprobs must have the same shape.")
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
@@ -1357,7 +1357,7 @@ class AsyncRolloutLoop:
             return
         kv_matches = re.findall(r'^vllm:cache_config_info\{.*kv_cache_size_tokens="(\d+)"', text, re.M)
         if not kv_matches:
-            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`")
+            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`.")
             return
         kv_tokens = sum(map(int, kv_matches))
         max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
@@ -1393,7 +1393,7 @@ class AsyncRolloutLoop:
                 # An empty match looks identical to a genuinely idle server (usage=0.0, queued=0), which is exactly
                 # the condition that grows the cap -- so a metrics rename/reformat must not fall through to that
                 # arithmetic silently.
-                logger.warning("vLLM /metrics missing KV usage or queue depth, KV cap unchanged")
+                logger.warning("vLLM /metrics missing KV usage or queue depth, KV cap unchanged.")
                 continue
             usage = max(map(float, usage_matches))
             running = sum(map(float, re.findall(r"^vllm:num_requests_running\{.*\} (\S+)", text, re.M)))
@@ -1749,7 +1749,7 @@ class AsyncRolloutLoop:
                 self._counters["rollout/vllm_retry_count"] += 1
                 sleep = min(2 ** min(attempt, 4), 16)
                 logger.warning(
-                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s"
+                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s."
                 )
                 await asyncio.sleep(sleep)
 
@@ -2804,7 +2804,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     the batch stays rectangular for `DataLoaderDispatcher` to scatter row `i` -> rank `i`; this inter-rank padding is
     stripped per-rank in `compute_loss`.
 
-    Each row is a [`~packing.TreeRow`], so a token shared by several of its samples is forwarded once.
+    Each row is a [`TreeRow`], so a token shared by several of its samples is forwarded once.
 
     The micro-batch arrives already partitioned into `num_processes` rows by the upstream planner
     ([`TokenBudgetBatcher`]) — which balances each row's attention cost to avoid stragglers at the gradient all-reduce
@@ -4219,10 +4219,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             valid = [v for v in val if isinstance(v, tuple) or not math.isnan(v)]
             metrics[key] = _reduce_metric(key, valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

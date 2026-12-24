@@ -82,8 +82,8 @@ test = [
     "pytest-cov",
     "pytest-datadir>=1.7.0",  # lazy datadirs
     "pytest-rerunfailures>=16.7",  # only_rerun matches wrapped exceptions
-    "pytest-xdist",
-    "pytest<9.2",  # pytest-xdist 3.8 ignores xdist_group on pytest 9.2 (#8798)
+    "pytest-xdist>=3.9.0",  # first release that groups xdist_group on pytest 9.2 (#8798)
+    "pytest",
 ]
 vllm = [
     "vllm>=0.23.0,<0.36.0",
@@ -116,8 +116,8 @@ dev = [
     "pytest-cov",
     "pytest-datadir>=1.7.0",  # lazy datadirs
     "pytest-rerunfailures>=16.7",  # only_rerun matches wrapped exceptions
-    "pytest-xdist",
-    "pytest<9.2",  # pytest-xdist 3.8 ignores xdist_group on pytest 9.2 (#8798)
+    "pytest-xdist>=3.9.0",  # first release that groups xdist_group on pytest 9.2 (#8798)
+    "pytest",
     # vllm: not included in dev by default due to CUDA error; see GH-4228. The async rollout workers only need aiohttp
     "aiohttp>=3.13.3",
     # vlm
@@ -283,4 +283,12 @@ filterwarnings = [
     # Upstream issue: https://github.com/wandb/wandb/issues/13680
     # Remove once: wandb no longer imports `opentelemetry._logs`
     "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+
+    # The GLM-4V processors (GLM-4.1V, GLM-4.6V, GLM-5.3) pass torch tensor rows to `np.array`, and torch's
+    # `Tensor.__array__` doesn't accept NumPy 2's `copy` keyword (upstream, not actionable in TRL)
+    # Triggered by the GLM-5.3-Flash cases of the VLM tests, whose processors return torch tensors
+    # Tracking issue: https://github.com/huggingface/trl/issues/9165
+    # Upstream issue: https://github.com/huggingface/transformers/issues/52299
+    # Remove once: no supported transformers version emits it
+    "ignore:__array__ implementation doesn't accept a copy keyword:DeprecationWarning:transformers.models.glm",
 ]

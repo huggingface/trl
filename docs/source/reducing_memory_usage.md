@@ -200,7 +200,7 @@ training_args = RewardConfig(..., pad_to_multiple_of=2048)
 
 ## PyTorch caching allocator
 
-On long runs, especially online RL (GRPO, RLOO, Online DPO), GPU memory can fragment. Setting [`expandable_segments:True`](https://docs.pytorch.org/docs/stable/notes/cuda.html) lets PyTorch's caching allocator grow existing segments instead, which reduces the gap between allocated and reserved memory:
+On long runs, especially online RL (GRPO, RLOO), GPU memory can fragment. Setting [`expandable_segments:True`](https://docs.pytorch.org/docs/stable/notes/cuda.html) lets PyTorch's caching allocator grow existing segments instead, which reduces the gap between allocated and reserved memory:
 
 ```bash
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -231,15 +231,6 @@ If you encounter this issue, you can disable the gathering of model weights for 
 from trl import GRPOConfig
 
 training_args = GRPOConfig(..., ds3_gather_for_generation=False)
-```
-
-</hfoption>
-<hfoption id="Online DPO">
-
-```python
-from trl.experimental.online_dpo import OnlineDPOConfig
-
-training_args = OnlineDPOConfig(..., ds3_gather_for_generation=False)
 ```
 
 </hfoption>

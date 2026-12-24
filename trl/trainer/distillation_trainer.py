@@ -66,7 +66,7 @@ from ..import_utils import is_jmespath_available, is_vllm_available
 from ..kernels.chunked_divergence import ChunkedDivergenceFunction
 from ..kernels.chunked_logprob import _use_triton
 from ..models import prepare_deepspeed
-from ..models.utils import _ForwardRedirection, unwrap_model_for_generation
+from ..models.utils import _ForwardRedirection, prepare_fsdp_teacher, unwrap_model_for_generation
 from .base_trainer import _BaseTrainer
 from .distillation_config import DistillationConfig
 from .utils import (
@@ -441,7 +441,7 @@ class DistillationTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
         # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
@@ -808,6 +808,7 @@ class DistillationTrainer(_BaseTrainer):
             teacher_models_init_kwargs = (
                 {None: teacher_model_init_kwargs} if args.teacher_model_init_kwargs is not None else {}
             )
+        loaded = []  # (model id, init kwargs, model): a teacher repeated under several IDs is loaded once
         for teacher_id, teacher in teacher_models.items():
             if isinstance(teacher, str):
                 init_kwargs = dict(teacher_models_init_kwargs.get(teacher_id, {}))
@@ -819,7 +820,11 @@ class DistillationTrainer(_BaseTrainer):
                 if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                     init_kwargs["device_map"] = None
                 init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
-                teacher_models[teacher_id] = create_model_from_path(teacher, **init_kwargs)
+                loaded_teacher = next((m for path, kw, m in loaded if path == teacher and kw == init_kwargs), None)
+                if loaded_teacher is None:
+                    loaded_teacher = create_model_from_path(teacher, **init_kwargs)
+                    loaded.append((teacher, init_kwargs, loaded_teacher))
+                teacher_models[teacher_id] = loaded_teacher
             elif teacher_id in teacher_models_init_kwargs:
                 raise ValueError(
                     "You passed `teacher_model_init_kwargs` to the config, but your `teacher_model` is already "
@@ -920,6 +925,11 @@ class DistillationTrainer(_BaseTrainer):
             )
         self.teacher_models = {}
         for teacher_id, teacher in teacher_models.items():
+            # A teacher shared by several IDs is prepared once
+            shared_ids = [i for i in self.teacher_models if teacher_models[i] is teacher]
+            if shared_ids:
+                self.teacher_models[teacher_id] = self.teacher_models[shared_ids[0]]
+                continue
             # The divergence compares the full next-token distribution of the student against the teacher's, so both
             # must be defined over the same vocabulary.
             student_vocab_size = self.model.config.get_text_config().vocab_size
@@ -951,8 +961,16 @@ class DistillationTrainer(_BaseTrainer):
                 )
             if self.is_deepspeed_enabled:
                 self.teacher_models[teacher_id] = prepare_deepspeed(teacher, self.accelerator)
+            # The head is read outside the redirected forward: FSDP2 can gather its DTensor, while FSDP1
+            # exposes a flat shard there.
+            elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
+                self.teacher_models[teacher_id] = prepare_fsdp_teacher(
+                    teacher, self.accelerator, device_placement=True
+                )
             else:
-                self.teacher_models[teacher_id] = self.accelerator.prepare_model(teacher, evaluation_mode=True)
+                self.teacher_models[teacher_id] = self.accelerator.prepare_model(
+                    teacher, evaluation_mode=True, device_placement=True
+                )
 
         if args.disable_dropout:
             disable_dropout_in_model(self.model)
@@ -1082,6 +1100,7 @@ class DistillationTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 # Colocate mode configuration
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
@@ -1267,6 +1286,7 @@ class DistillationTrainer(_BaseTrainer):
                         add_generation_prompt=True,
                         tokenize=True,
                         return_dict=True,
+                        return_tensors=None,  # Pixtral defaults to tensors, which the tool loop can't extend (#9106)
                         **self.chat_template_kwargs,
                     )
                     prompt_ids.append(tokenized["input_ids"][0])
@@ -1310,9 +1330,16 @@ class DistillationTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
             # Some processors pad by default (huggingface/transformers#52162)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None, padding=False)["input_ids"]
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -2340,6 +2367,12 @@ class DistillationTrainer(_BaseTrainer):
             "image_position_ids",
         )
         multimodal_inputs = {k: inputs[k] for k in multimodal_keys if k in inputs}
+        if inputs.get("num_images") is not None and not any(inputs["num_images"]):
+            # A micro-batch whose rows hold no image does not take the visual tower, and an empty `pixel_values`
+            # crashes it. Drop the visual fields, keeping the per-token ones.
+            multimodal_inputs = {
+                k: v for k, v in multimodal_inputs.items() if k in ("token_type_ids", "mm_token_type_ids")
+            }
 
         student_hidden_states = self._get_last_hidden_state(
             unwrapped_student, input_ids, attention_mask, logits_to_keep, **multimodal_inputs
@@ -2393,7 +2426,7 @@ class DistillationTrainer(_BaseTrainer):
                 }
                 batch = unsplit_pixel_values_by_grid(batch)
                 teacher_multimodal_inputs = {k: v for k, v in batch.items() if k in multimodal_keys}
-                if "num_images" in inputs and not any(inputs["num_images"][i] for i in scored):
+                if inputs.get("num_images") is not None and not any(inputs["num_images"][i] for i in scored):
                     # A teacher whose rows hold no image does not take the visual tower, and an empty `pixel_values`
                     # crashes it. Drop the visual fields, keeping the per-token ones.
                     teacher_multimodal_inputs = {
@@ -2509,10 +2542,14 @@ class DistillationTrainer(_BaseTrainer):
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
