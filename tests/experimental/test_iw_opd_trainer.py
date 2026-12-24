@@ -14,8 +14,6 @@
 
 import math
 import os
-from collections import defaultdict
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -32,11 +30,11 @@ from trl.experimental.iw_opd.iw_opd_trainer import (
     build_teacher_request_inputs,
 )
 
-from ..testing_utils import TrlTestCase, require_liger_kernel, require_torch_accelerator
+from ..testing_utils import TrlTestCase
 
 
 def _make_distillation_config_kwargs(tmp_path):
-    return {"output_dir": str(tmp_path), "report_to": "none", "use_cpu": True, "bf16": False}
+    return {"output_dir": str(tmp_path), "report_to": "none"}
 
 
 def _build_server_result(teacher_logits, inputs, temperature=1.0):
@@ -138,49 +136,28 @@ def _variable_length_dataset():
     )
 
 
-def test_distillation_config_rejects_liger_with_teacher_server(tmp_path):
-    with pytest.raises(ValueError, match="use_liger_kernel=True is not supported with use_teacher_server=True"):
-        IWOPDConfig(
-            **_make_distillation_config_kwargs(tmp_path),
-            use_teacher_server=True,
-            teacher_model_server_url="http://localhost:8000",
-            use_liger_kernel=True,
-        )
-
-
 def test_distillation_config_rejects_invalid_reverse_kl_top_1_mode(tmp_path):
-    with pytest.raises(ValueError, match="reverse_kl_top_1_mode must be one of"):
+    with pytest.raises(ValueError, match="`reverse_kl_top_1_mode` must be one of"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), reverse_kl_top_1_mode="invalid")
 
 
 def test_distillation_config_rejects_invalid_distillation_objective(tmp_path):
-    with pytest.raises(ValueError, match="distillation_objective must be one of"):
+    with pytest.raises(ValueError, match="`distillation_objective` must be one of"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), distillation_objective="invalid")
 
 
 def test_distillation_config_rejects_invalid_iw_opd_gamma(tmp_path):
-    with pytest.raises(ValueError, match="iw_opd_gamma must be non-negative"):
+    with pytest.raises(ValueError, match="`iw_opd_gamma` must be non-negative"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), iw_opd_gamma=-0.1)
 
 
 def test_distillation_config_rejects_invalid_iw_opd_epsilon(tmp_path):
-    with pytest.raises(ValueError, match="iw_opd_epsilon must be positive"):
+    with pytest.raises(ValueError, match="`iw_opd_epsilon` must be positive"):
         IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), iw_opd_epsilon=0.0)
 
 
-def test_distillation_config_rejects_iw_opd_with_liger(tmp_path):
-    with pytest.raises(
-        ValueError, match="use_liger_kernel=True is not supported with distillation_objective='iw_opd'"
-    ):
-        IWOPDConfig(
-            **_make_distillation_config_kwargs(tmp_path),
-            distillation_objective="iw_opd",
-            use_liger_kernel=True,
-        )
-
-
 def test_distillation_config_rejects_iw_opd_when_not_fully_on_policy(tmp_path):
-    with pytest.raises(ValueError, match="distillation_objective='iw_opd' requires lmbda=1.0"):
+    with pytest.raises(ValueError, match="`distillation_objective='iw_opd'` requires `lmbda=1.0`"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             distillation_objective="iw_opd",
@@ -189,7 +166,9 @@ def test_distillation_config_rejects_iw_opd_when_not_fully_on_policy(tmp_path):
 
 
 def test_distillation_config_rejects_iw_opd_with_argmax_top_1_mode(tmp_path):
-    with pytest.raises(ValueError, match="distillation_objective='iw_opd' requires reverse_kl_top_1_mode='sampled'"):
+    with pytest.raises(
+        ValueError, match="`distillation_objective='iw_opd'` requires `reverse_kl_top_1_mode='sampled'`"
+    ):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             distillation_objective="iw_opd",
@@ -198,7 +177,7 @@ def test_distillation_config_rejects_iw_opd_with_argmax_top_1_mode(tmp_path):
 
 
 def test_distillation_config_rejects_teacher_server_with_reverse_kl_argmax(tmp_path):
-    with pytest.raises(ValueError, match="reverse_kl_top_1_mode='argmax' is not supported"):
+    with pytest.raises(ValueError, match="`reverse_kl_top_1_mode='argmax'` is not supported"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             distillation_objective="jsd",
@@ -209,7 +188,7 @@ def test_distillation_config_rejects_teacher_server_with_reverse_kl_argmax(tmp_p
 
 
 def test_distillation_config_rejects_teacher_server_mixed_loss_without_top_1(tmp_path):
-    with pytest.raises(ValueError, match="loss_top_k must be 1 when using use_teacher_server=True with beta>0"):
+    with pytest.raises(ValueError, match="`loss_top_k` must be 1 when using `use_teacher_server=True` with `beta>0`"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             use_teacher_server=True,
@@ -220,7 +199,7 @@ def test_distillation_config_rejects_teacher_server_mixed_loss_without_top_1(tmp
 
 
 def test_distillation_config_requires_teacher_server_url(tmp_path):
-    with pytest.raises(ValueError, match="teacher_model_server_url must be set when use_teacher_server=True"):
+    with pytest.raises(ValueError, match="`teacher_model_server_url` must be set when `use_teacher_server=True`"):
         IWOPDConfig(
             **_make_distillation_config_kwargs(tmp_path),
             use_teacher_server=True,
@@ -309,11 +288,23 @@ def test_build_teacher_request_inputs(
 
 
 class TestGetTeacherTokenLogprobsFromServer(TrlTestCase):
-    def test_variable_lengths_use_neg_inf_sentinel_at_padding(self):
-        mock_self = MagicMock()
-        mock_self.teacher_client.get_sequence_logprobs = MagicMock(return_value=_ragged_server_response())
-        mock_self.loss_top_k = 1
-        mock_self.temperature = 1.0
+    def test_variable_lengths_use_neg_inf_sentinel_at_padding(self, monkeypatch):
+        from trl.generation import vllm_client as vllm_client_module
+
+        # Stand in for the teacher server, which cannot run here
+        teacher_client = MagicMock()
+        teacher_client.get_sequence_logprobs.return_value = _ragged_server_response()
+        monkeypatch.setattr(vllm_client_module, "VLLMClient", lambda *args, **kwargs: teacher_client)
+        trainer = IWOPDTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=IWOPDConfig(
+                output_dir=self.tmp_dir,
+                report_to="none",
+                use_teacher_server=True,
+                teacher_model_server_url="http://localhost:8000",
+            ),
+            train_dataset=_variable_length_dataset(),
+        )
 
         inputs = {
             "input_ids": torch.tensor([[10, 11, 90, 0, 0], [10, 11, 90, 9217, 100]]),
@@ -321,7 +312,7 @@ class TestGetTeacherTokenLogprobsFromServer(TrlTestCase):
             "labels": torch.tensor([[-100, -100, 90, -100, -100], [-100, -100, 90, 9217, 100]]),
         }
 
-        out = IWOPDTrainer._get_teacher_token_logprobs_from_server(mock_self, inputs, aligned_prompt_length=2)
+        out = trainer._get_teacher_token_logprobs_from_server(inputs, aligned_prompt_length=2)
 
         assert out["actual_logprobs"].shape == (2, 3)
         assert out["topk_logprobs"].shape == (2, 3, 1)
@@ -441,6 +432,18 @@ class TestGeneralizedJSDLoss(TrlTestCase):
         identical_logits = torch.randn(self.batch_size, self.seq_length, self.vocab_size)
         loss = IWOPDTrainer.generalized_jsd_loss(identical_logits, identical_logits)
         assert round(abs(loss.item() - 0), 6) == 0
+
+
+def test_generalized_jsd_loss_with_bfloat16_student_and_teacher():
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 2, 151936, generator=generator).to(torch.bfloat16).requires_grad_()
+    teacher = (student.detach().float() + 0.05 * torch.randn(1, 2, 151936, generator=generator)).to(torch.bfloat16)
+    loss = IWOPDTrainer.generalized_jsd_loss(student, teacher, beta=0.5)
+    expected = IWOPDTrainer.generalized_jsd_loss(student.float(), teacher.float(), beta=0.5)
+    assert loss.item() >= 0
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-8)
+    loss.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
 
 
 class TestIWOPDTrainer(TrlTestCase):
@@ -576,6 +579,66 @@ class TestIWOPDTrainer(TrlTestCase):
         else:
             assert trainer.eval_dataset is eval_dataset
 
+    @pytest.mark.parametrize("objective", ["iw_opd", "jsd"])
+    def test_loss_with_bfloat16_student_logits(self, objective):
+        trainer = self._make_local_trainer(
+            distillation_objective=objective,
+            lmbda=1.0 if objective == "iw_opd" else 0.0,
+            beta=0.5,
+            loss_top_k=1,
+            model_init_kwargs={"dtype": "bfloat16", "device_map": None},
+        )
+        batch = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits.float()
+            assert student_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(batch)
+            student_logits = student_logits[:, prompt_length - 1 : -1, :].float()
+            teacher_logits = teacher_logits[:, prompt_length - 1 : -1, :]
+            labels = batch["labels"][:, prompt_length:]
+            completion_tokens = batch["input_ids"][:, prompt_length:]
+            if objective == "iw_opd":
+                teacher_log_probs = F.log_softmax(teacher_logits / trainer.temperature, dim=-1)
+                teacher_actual_logprobs = teacher_log_probs.gather(-1, completion_tokens.unsqueeze(-1)).squeeze(-1)
+                expected = trainer._compute_iw_opd_loss(
+                    student_logits, completion_tokens, labels, teacher_actual_logprobs
+                )
+            else:
+                expected = trainer._compute_local_sparse_top_1_divergence_loss(
+                    student_logits, teacher_logits, completion_tokens, labels
+                )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
+
+    def test_loss_with_bfloat16_teacher_logits(self):
+        trainer = self._make_local_trainer(
+            beta=0.5, loss_top_k=0, teacher_model_init_kwargs={"dtype": "bfloat16", "device_map": None}
+        )
+        batch = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(batch)
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, prompt_length - 1 : -1, :],
+                teacher_logits=teacher_logits[:, prompt_length - 1 : -1, :].float(),
+                labels=batch["labels"][:, prompt_length:],
+                beta=trainer.beta,
+                temperature=trainer.temperature,
+                top_k=trainer.loss_top_k,
+                add_tail=trainer.loss_add_tail,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
+
     @pytest.mark.parametrize("loss_top_k", [0, 1])
     def test_loss_normalizes_by_num_items_in_batch(self, loss_top_k):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the divergence loss must be reduced as
@@ -606,29 +669,6 @@ class TestIWOPDTrainer(TrlTestCase):
         torch.testing.assert_close(loss_global, loss_mean, rtol=1e-4, atol=1e-6)
         # Doubling the global count exactly halves the loss (sum / num_items is linear in 1/num_items).
         torch.testing.assert_close(loss_double, loss_mean / 2, rtol=1e-4, atol=1e-6)
-
-    @require_liger_kernel
-    @require_torch_accelerator
-    def test_distillation_trainer_with_liger(self):
-        import importlib
-
-        training_args = self._make_args(use_liger_kernel=True, use_cpu=False)
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-
-        trainer = IWOPDTrainer(
-            model=self.model_id,
-            teacher_model=self.model_id,
-            args=training_args,
-            train_dataset=dataset,
-            processing_class=self.tokenizer,
-        )
-
-        try:
-            assert trainer.use_liger_loss is True
-            trainer.train()
-            assert trainer.state.log_history[-1]["train_loss"] is not None
-        finally:
-            importlib.reload(importlib.import_module(trainer.model.__module__))
 
     def test_sampled_mode_matches_between_local_and_external_teachers(self, monkeypatch):
         import trl.generation.vllm_client as vllm_client_module
@@ -670,12 +710,8 @@ class TestIWOPDTrainer(TrlTestCase):
         torch.testing.assert_close(local_loss, server_loss)
 
     def test_iw_opd_prefix_weights_and_loss(self):
-        trainer = IWOPDTrainer.__new__(IWOPDTrainer)
-        trainer.temperature = 1.0
-        trainer.iw_opd_gamma = 0.5
-        trainer.iw_opd_epsilon = 1e-8
-        trainer._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
-        trainer.model = SimpleNamespace(training=True)
+        trainer = self._make_local_trainer(distillation_objective="iw_opd", lmbda=1.0, iw_opd_gamma=0.5)
+        trainer.model.train()
 
         student_logits = torch.zeros(2, 3, 4, requires_grad=True)
         completion_tokens = torch.tensor([[0, 1, 2], [1, 2, 3]])
@@ -718,12 +754,10 @@ class TestIWOPDTrainer(TrlTestCase):
         assert torch.isfinite(student_logits.grad).all()
 
     def test_iw_opd_uses_cached_rollout_logprobs(self):
-        trainer = IWOPDTrainer.__new__(IWOPDTrainer)
-        trainer.temperature = 1.0
-        trainer.iw_opd_gamma = 0.0
-        trainer.iw_opd_epsilon = 1e-8
-        trainer._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
-        trainer.model = SimpleNamespace(training=True)
+        trainer = self._make_local_trainer(
+            distillation_objective="iw_opd", lmbda=1.0, iw_opd_gamma=0.0, max_completion_length=3
+        )
+        trainer.model.train()
 
         student_logits = torch.zeros(1, 2, 4, requires_grad=True)
         completion_tokens = torch.tensor([[0, 1]])
@@ -747,17 +781,6 @@ class TestIWOPDTrainer(TrlTestCase):
         # Buffer layout: with mixed prompt lengths, prompt_length (shortest real prompt) is smaller than the
         # padded prompt width, so rollout logprobs must be stored at full sequence width to survive the
         # labels-style slice in compute_loss.
-        class _Tok:
-            pad_token_id = 0
-
-            @staticmethod
-            def batch_decode(sequences, skip_special_tokens=False, clean_up_tokenization_spaces=False):
-                return [" ".join(str(int(t)) for t in seq) for seq in sequences]
-
-        trainer = IWOPDTrainer.__new__(IWOPDTrainer)
-        trainer.accelerator = SimpleNamespace(device=torch.device("cpu"))
-        trainer.processing_class = _Tok()
-        trainer.generation_config = SimpleNamespace(max_new_tokens=3)
         trainer._buffered_inputs = [None]
         trainer._buffered_text_logs = [None]
 
@@ -799,6 +822,39 @@ class TestIWOPDTrainer(TrlTestCase):
         assert train_result.metrics["train_loss"] is not None
         assert math.isfinite(train_result.metrics["train_loss"])
         assert any("iw_opd/mean_weight" in record for record in trainer.state.log_history)
+
+    def test_server_loss_with_bfloat16_student_logits(self, monkeypatch):
+        import trl.generation.vllm_client as vllm_client_module
+
+        teacher_client = RecordingTeacherClient()
+        monkeypatch.setattr(vllm_client_module, "VLLMClient", lambda *args, **kwargs: teacher_client)
+        trainer = self._make_server_trainer(beta=0.0, model_init_kwargs={"dtype": "bfloat16", "device_map": None})
+        inputs = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        sequences, prompt_lengths, _ = build_teacher_request_inputs(
+            inputs["input_ids"],
+            inputs["attention_mask"],
+            prompt_attention_mask=inputs["prompt_attention_mask"],
+            labels=inputs["labels"],
+        )
+        teacher_client.result = _canned_teacher_logprobs(
+            sequences=sequences, prompt_lengths=prompt_lengths, top_logprobs=1
+        )
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(
+                input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"]
+            ).logits
+            assert student_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(inputs)
+            teacher_result = trainer._get_teacher_token_logprobs_from_server(inputs, prompt_length)
+            comp_len = teacher_result["actual_logprobs"].shape[1]
+            student_logits = student_logits[:, prompt_length - 1 : -1, :].float()
+            student_log_probs = F.log_softmax(student_logits / trainer.temperature, dim=-1)
+            expected = trainer._compute_server_forward_kl_loss(
+                teacher_result, student_log_probs[:, :comp_len, :], inputs["labels"][:, prompt_length:][:, :comp_len]
+            )
+            actual = trainer.compute_loss(trainer.model, inputs)
+        torch.testing.assert_close(actual, expected)
 
     def test_iw_opd_server_path_uses_actual_logprobs(self, monkeypatch):
         import trl.generation.vllm_client as vllm_client_module
@@ -878,7 +934,6 @@ class TestIWOPDTrainerServerPath(TrlTestCase):
             save_strategy="no",
             report_to="none",
             logging_steps=1,
-            use_cpu=not torch.cuda.is_available(),
             bf16=False,
         )
         model = AutoModelForCausalLM.from_pretrained(self.model_id, dtype=torch.float32).to(self.device)

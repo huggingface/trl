@@ -10,9 +10,9 @@
 TRL is a full stack library where we provide a set of tools to train transformer language models with methods like Supervised Fine-Tuning (SFT), Group Relative Policy Optimization (GRPO), Direct Preference Optimization (DPO), Reward Modeling, and more.
 The library is integrated with 🤗 [transformers](https://github.com/huggingface/transformers).
 
-## 🎉 What's New
+## 🎉 What's new
 
-**📜 Training beyond 1M tokens:** A new [long context guide](long_context_training) walks through the four things that break as sequences grow — the loss, the positions, the activations and the memory of a single GPU — and ends on an example that trains Qwen3-8B on million-token sequences on one 8-GPU node.
+**⚡ AsyncGRPOTrainer is now stable:** [`AsyncGRPOTrainer`] graduates to the stable API. It runs GRPO much faster by decoupling generation from training: a vLLM server streams rollouts while the trainer updates the model.
 
 ## Taxonomy
 
@@ -23,6 +23,7 @@ Below is an overview of TRL trainers, organized by maturity and method type.
 
 #### Online methods
 
+- [`AsyncGRPOTrainer`](async_grpo_trainer)
 - [`GRPOTrainer`](grpo_trainer)
 - [`RLOOTrainer`](rloo_trainer)
 
@@ -53,11 +54,7 @@ Below is an overview of TRL trainers, organized by maturity and method type.
 
 #### Online methods
 
-- [`A2POTrainer`](a2po_trainer)
-- [`AsyncGRPOTrainer`](async_grpo_trainer)
 - [`GMPOTrainer`](gmpo)
-- [GSPO-token](gspo_token)
-- [`OnlineDPOTrainer`](online_dpo_trainer)
 
 </div>
 <div style="flex: 1; min-width: 0;">
@@ -67,7 +64,6 @@ Below is an overview of TRL trainers, organized by maturity and method type.
 - [BEMA for Reference Model](bema_for_reference_model)
 - [`CPOTrainer`](cpo_trainer)
 - [`ORPOTrainer`](orpo_trainer)
-- [`TPOTrainer`](tpo_trainer)
 
 #### Knowledge distillation
 
@@ -75,10 +71,8 @@ Below is an overview of TRL trainers, organized by maturity and method type.
 - [`GKDTrainer`](gkd_trainer)
 - [`GOLDTrainer`](gold_trainer)
 - [`IWOPDTrainer`](iw_opd_trainer)
-- [`MiniLLMTrainer`](minillm_trainer)
 - [`SDFTTrainer`](sdft_trainer)
 - [`SDPOTrainer`](sdpo_trainer)
-- [`SSDTrainer`](ssd_trainer)
 
 </div>
 </div>
@@ -93,26 +87,43 @@ Learn post-training with TRL and other libraries in 🤗 [smol course](https://g
 
 The documentation is organized into the following sections:
 
-- **Getting Started**: installation and quickstart guide.
-- **Conceptual Guides**: dataset formats, training FAQ, and understanding logs.
-- **How-to Guides**: reducing memory usage, speeding up training, distributing training, etc.
-- **Integrations**: DeepSpeed, Liger Kernel, PEFT, etc.
+- **Getting started**: installation and quickstart guide.
+- **Conceptual guides**: chat templates, dataset formats, and the paper index.
+- **Trainers**: one page per trainer, from SFT to GRPO.
+- **How-to guides**: reducing memory usage, speeding up training, distributing training, etc.
+- **Integrations**: DeepSpeed, PEFT, etc.
 - **Examples**: example overview, community tutorials, etc.
-- **API**: trainers, utils, etc.
+- **API**: utilities, callbacks, reward functions, etc.
+- **Experimental**: trainers and features that may change or be removed.
 
 ## Blog posts
 
 <div class="mt-10">
   <div class="w-full flex flex-col space-y-4 md:space-y-0 md:grid md:grid-cols-2 md:gap-y-4 md:gap-x-5">
+    <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/spaces/trl-lib/async-grpo-stable">
+      <img src="https://huggingface.co/spaces/trl-lib/async-grpo-stable/resolve/main/app/public/thumb.png" alt="thumbnail" class="mt-0">
+      <p class="text-gray-500 text-sm">Published on November 13, 2026</p>
+      <p class="text-gray-700">AsyncGRPOTrainer is stable: async RL in TRL</p>
+    </a>
+    <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/blog/asyncgrpo-lora-hfjobs">
+      <img src="https://raw.githubusercontent.com/huggingface/blog/main/assets/asyncgrpo-lora-hfjobs/thumbnail.png" alt="thumbnail" class="mt-0">
+      <p class="text-gray-500 text-sm">Published on September 10, 2026</p>
+      <p class="text-gray-700">Async GRPO with LoRA across HF Jobs: a bucket, a proxy, and no NCCL</p>
+    </a>
     <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/blog/delta-weight-sync">
       <img src="https://raw.githubusercontent.com/huggingface/blog/main/assets/delta-weight-sync/thumbnail.png" alt="thumbnail" class="mt-0">
       <p class="text-gray-500 text-sm">Published on May 27, 2026</p>
       <p class="text-gray-700">Shipping a Trillion Parameters With a Hub Bucket: Delta Weight Sync in TRL</p>
     </a>
+    <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/spaces/HuggingFaceTB/trl-distillation-trainer">
+      <img src="https://huggingface.co/spaces/HuggingFaceTB/trl-distillation-trainer/resolve/main/app/public/thumb.png" alt="thumbnail" class="mt-0">
+      <p class="text-gray-500 text-sm">Published on April 12, 2026</p>
+      <p class="text-gray-700">Distilling 100B+ Models 40x Faster with TRL</p>
+    </a>
     <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/blog/trl-v1">
       <img src="https://raw.githubusercontent.com/huggingface/blog/main/assets/trl-v1/thumbnail.png" alt="thumbnail" class="mt-0">
       <p class="text-gray-500 text-sm">Published on March 31, 2026</p>
-      <p class="text-gray-700">TRL v1: Post-Training Library That Holds When the Field Invalidates Its Own Assumptions</p>
+      <p class="text-gray-700">TRL v1.0: Post-Training Library Built to Move with the Field</p>
     </a>
     <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/blog/async-rl-training-landscape">
       <img src="https://raw.githubusercontent.com/huggingface/blog/main/assets/async-rl-landscape/thumbnail.png" alt="thumbnail" class="mt-0">
@@ -123,6 +134,11 @@ The documentation is organized into the following sections:
       <img src="https://raw.githubusercontent.com/huggingface/blog/main/assets/ulysses/thumbnail.png" alt="thumbnail" class="mt-0">
       <p class="text-gray-500 text-sm">Published on March 9, 2026</p>
       <p class="text-gray-700">Ulysses Sequence Parallelism: Training with Million-Token Contexts</p>
+    </a>
+    <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/spaces/HuggingFaceH4/on-policy-distillation">
+      <img src="https://huggingface.co/spaces/HuggingFaceH4/on-policy-distillation/resolve/main/app/public/thumb.png" alt="thumbnail" class="mt-0">
+      <p class="text-gray-500 text-sm">Published on October 29, 2025</p>
+      <p class="text-gray-700">Unlocking On-Policy Distillation for Any Model Family</p>
     </a>
     <a class="!no-underline border dark:border-gray-700 p-5 rounded-lg shadow hover:shadow-lg" href="https://huggingface.co/blog/openenv">
       <img src="https://raw.githubusercontent.com/huggingface/blog/main/assets/openenv/thumbnail.png" alt="thumbnail" class="mt-0">

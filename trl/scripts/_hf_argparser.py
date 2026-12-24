@@ -102,7 +102,7 @@ def HfArg(
 
     Args:
         aliases (Union[str, list[str]], *optional*):
-            Single string or list of strings of aliases to pass on to argparse, e.g. `aliases=["--example", "-e"]`.
+            Single string or list of strings of aliases to pass on to argparse, e.g., `aliases=["--example", "-e"]`.
             Defaults to None.
         help (str, *optional*):
             Help string to pass on to argparse that can be displayed with --help. Defaults to None.
@@ -111,7 +111,7 @@ def HfArg(
             Defaults to dataclasses.MISSING.
         default_factory (Callable[[], Any], *optional*):
             The default_factory is a 0-argument function called to initialize a field's value. It is useful to provide
-            default values for mutable types, e.g. lists: `default_factory=list`. Mutually exclusive with `default=`.
+            default values for mutable types, e.g., lists: `default_factory=list`. Mutually exclusive with `default=`.
             Defaults to dataclasses.MISSING.
         metadata (dict, *optional*): Further metadata to pass on to `dataclasses.field`. Defaults to None.
 
@@ -173,7 +173,7 @@ class HfArgumentParser(ArgumentParser):
         if "_" in field.name:
             long_options.append(f"--{field.name.replace('_', '-')}")
 
-        kwargs = field.metadata.copy()
+        kwargs = dict(field.metadata)
         # field.metadata is not used at all by Data Classes,
         # it is provided as a third-party extension mechanism.
         if isinstance(field.type, str):
@@ -195,7 +195,7 @@ class HfArgumentParser(ArgumentParser):
                 raise ValueError(
                     "Only `Union[X, NoneType]` (i.e., `Optional[X]`) is allowed for `Union` because"
                     " the argument parser only supports one type per argument."
-                    f" Problem encountered in field '{field.name}'."
+                    f" Problem encountered in field `{field.name}`."
                 )
             if type(None) not in field.type.__args__:
                 # filter `str` in Union
@@ -208,8 +208,8 @@ class HfArgumentParser(ArgumentParser):
                 )
                 origin_type = getattr(field.type, "__origin__", field.type)
                 # Enable the `'none'`/`'null'` sentinel only when the inner type can't possibly accept those as
-                # legitimate string values (i.e. anything non-str). For str-typed fields, `'none'` may be a real
-                # value — e.g. `report_to`, whose CLI string `'none'` means "no integrations" downstream.
+                # legitimate string values (i.e., anything non-str). For str-typed fields, `'none'` may be a real
+                # value — e.g., `report_to`, whose CLI string `'none'` means "no integrations" downstream.
                 accepts_none = field.type is not str
 
         # A variable to store kwargs for a boolean field, if needed
@@ -356,7 +356,7 @@ class HfArgumentParser(ArgumentParser):
             file_args = []
             for args_file in args_files:
                 if args_file.exists():
-                    file_args += args_file.read_text().split()
+                    file_args += args_file.read_text(encoding="utf-8").split()
 
             # in case of duplicate arguments the last one has precedence
             # args specified via the command line should overwrite args from files, so we add them last
@@ -377,7 +377,7 @@ class HfArgumentParser(ArgumentParser):
             return (*outputs, remaining_args)
         else:
             if remaining_args:
-                raise ValueError(f"Some specified arguments are not used by the HfArgumentParser: {remaining_args}")
+                raise ValueError(f"Some specified arguments are not used by the `HfArgumentParser`: {remaining_args}")
 
             return (*outputs,)
 
@@ -406,7 +406,7 @@ class HfArgumentParser(ArgumentParser):
             obj = dtype(**inputs)
             outputs.append(obj)
         if not allow_extra_keys and unused_keys:
-            raise ValueError(f"Some keys are not used by the HfArgumentParser: {sorted(unused_keys)}")
+            raise ValueError(f"Some keys are not used by the `HfArgumentParser`: {sorted(unused_keys)}")
         return tuple(outputs)
 
     def parse_json_file(self, json_file: str | os.PathLike, allow_extra_keys: bool = False) -> tuple[DataClass, ...]:
@@ -450,5 +450,7 @@ class HfArgumentParser(ArgumentParser):
         """
         import yaml
 
-        outputs = self.parse_dict(yaml.safe_load(Path(yaml_file).read_text()), allow_extra_keys=allow_extra_keys)
+        outputs = self.parse_dict(
+            yaml.safe_load(Path(yaml_file).read_text(encoding="utf-8")), allow_extra_keys=allow_extra_keys
+        )
         return tuple(outputs)

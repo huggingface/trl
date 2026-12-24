@@ -26,16 +26,18 @@ import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 import torch.utils.data
 import transformers
 from accelerate.logging import get_logger
-from accelerate.utils import gather, gather_object, is_peft_model, set_seed
+from accelerate.utils import broadcast_object_list, gather, gather_object, is_peft_model, set_seed
 from datasets import Dataset, DatasetDict, IterableDataset, IterableDatasetDict
 from huggingface_hub import CommitScheduler, DatasetCard, DatasetCardData, create_repo
 from packaging.version import Version
@@ -60,6 +62,7 @@ from transformers.utils import is_peft_available, is_rich_available
 from ..chat_template_utils import (
     _SUPPORTS_RESPONSE_TEMPLATE,
     add_response_schema,
+    get_chat_template_end_of_turn_token_id,
     get_training_chat_template,
     is_chat_template_prefix_preserving,
     parse_response,
@@ -69,43 +72,49 @@ from ..data_utils import apply_chat_template, is_conversational, prepare_multimo
 from ..distributed import DistributedBackend
 from ..extras.profiling import profiling_context, profiling_decorator
 from ..generation.vllm_generation import VLLMGeneration
-from ..import_utils import is_jmespath_available, is_liger_kernel_available
+from ..import_utils import is_jmespath_available, is_vllm_available
 from ..models import prepare_deepspeed, prepare_fsdp, unwrap_model_for_generation
-from ..models.utils import _ForwardRedirection, disable_gradient_checkpointing
+from ..models.utils import disable_gradient_checkpointing
 from .base_trainer import _BaseTrainer
 from .callbacks import SyncRefModelCallback
 from .grpo_config import GRPOConfig
 from .utils import (
     RepeatSampler,
-    _ChunkedLogProbFunction,
+    add_fused_lm_head,
     create_model_from_path,
     disable_dropout_in_model,
-    entropy_from_logits,
     get_callable_name,
     get_config_model_id,
     identity,
+    is_adapter_zero_initialized,
     is_async_callable,
-    maybe_gather_lm_head_ctx,
+    model_accepts_images,
     nanmax,
     nanmin,
     nanstd,
     pad,
+    permute_sequence_dict,
     print_prompt_completions_sample,
+    redact_secrets,
     repeat_iterable_dataset,
-    selective_log_softmax,
     shuffle_sequence_dict,
     shutdown_event_loop_in_daemon,
     split_pixel_values_by_grid,
     split_tensor_dict,
     start_event_loop_in_daemon,
+    strip_images_from_messages,
     unsplit_pixel_values_by_grid,
     use_adapter,
 )
 
 
+# peft<0.22 remaps MoE LoRA `target_modules` only for Mixtral and models mapped to it or to Qwen2-MoE (#8427)
+if Version(transformers.__version__) >= Version("5.0.0"):
+    from transformers.conversion_mapping import _MODEL_TO_CONVERSION_PATTERN
+
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
+    from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
     from peft.tuners.tuners_utils import BaseTunerLayer
 
 
@@ -119,8 +128,6 @@ if is_wandb_available():
 
 logger = get_logger(__name__)
 
-
-_CHUNKED_LOGPROB_CHUNK_SIZE = 8192
 
 # A reward function can be a string, interpreted as a model ID and loaded as a pretrained model, a pretrained model, or
 # a callable that returns a list of floats (the rewards). The callable receives prompts, completions, and additional
@@ -207,8 +214,8 @@ class GRPOTrainer(_BaseTrainer):
         args ([`GRPOConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
-            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset is
-            ignored. The format of the samples can be either:
+            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
+            passed to the reward functions as keyword arguments. The format of the samples can be either:
 
             - [Standard](dataset_formats#standard): Each sample contains plain text.
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
@@ -218,12 +225,12 @@ class GRPOTrainer(_BaseTrainer):
             generates) the data, returning the prompt from its `reset()` method. In that case, `max_steps` must be set
             to define the training length.
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`):
+        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
             Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
-        processing_class ([`~transformers.PreTrainedTokenizerBase`], [`~transformers.ProcessorMixin`], *optional*):
+        processing_class ([`~transformers.PreTrainedTokenizerBase`] or [`~transformers.ProcessorMixin`], *optional*):
             Processing class used to process the data. The padding side must be set to "left". If `None`, the
             processing class is loaded from the model's name with [`~transformers.AutoProcessor.from_pretrained`]. A
             padding token, `tokenizer.pad_token`, must be set. If the processing class has not set a padding token,
@@ -249,7 +256,7 @@ class GRPOTrainer(_BaseTrainer):
             model and a scheduler given by [`~transformers.get_linear_schedule_with_warmup`] controlled by `args`.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
         tools (list of `Callable`, *optional*):
@@ -282,9 +289,11 @@ class GRPOTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
     """
+
+    loss_is_scaled_for_ga = True
 
     _tag_names = ["trl", "grpo"]
     _name = "GRPO"
@@ -330,6 +339,9 @@ class GRPOTrainer(_BaseTrainer):
             args = GRPOConfig(f"{model_name}-GRPO")
 
         # Model
+        # PEFT initializes the adapter weights randomly, so set_seed must be done before creating the model to ensure
+        # reproducibility.
+        set_seed(args.seed)
         if isinstance(model, str):
             model_init_kwargs = dict(args.model_init_kwargs or {})  # copy to avoid mutating model_init_kwargs
             if quantization_config is not None:
@@ -350,27 +362,22 @@ class GRPOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `GRPOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model and the reward models "
+                    "given as strings, if any."
                 )
             if quantization_config is not None:
-                logger.warning(
-                    "You passed `quantization_config` to the trainer, but your model is already instantiated. The "
-                    "`quantization_config` will be ignored."
+                raise ValueError(
+                    "You passed `quantization_config` to the trainer, but your model is already instantiated. "
+                    "Quantization can only be applied when the model is loaded from a model identifier (`str`). "
+                    "Either pass the model as a model identifier, or omit `quantization_config`."
                 )
         # Non-quantized models do not have the `is_loaded_in_{8,4}bit` attributes, whereas quantized models do
         _is_quantized_model = getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False)
 
-        # Some models (SmolVLM/Idefics3) don't support `logits_to_keep` argument and error out if we pass it
-        # Inspect the forward method before we wrap the model with PEFT
-        self.model_kwarg_keys = (
-            inspect.signature(model.forward).parameters.keys()
-            if not hasattr(model, "get_base_model")
-            else inspect.signature(model.get_base_model().forward).parameters.keys()
-        )
-
         # Processing class
         if processing_class is None:
-            processing_class = AutoProcessor.from_pretrained(
+            processor_class = AutoProcessor if model_accepts_images(model) else AutoTokenizer
+            processing_class = processor_class.from_pretrained(
                 get_config_model_id(model.config),
                 revision=model_revision,
                 truncation_side="left",
@@ -393,12 +400,41 @@ class GRPOTrainer(_BaseTrainer):
         else:
             raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
 
+        # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
+        # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
+        # this by default without gradient checkpointing, which TRL turns on by default
+        # (huggingface/transformers#49443). Reentrant checkpointing fails with it, so it stays off there.
+        if (
+            self._is_vlm
+            and args.ddp_find_unused_parameters is None
+            and not (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+        ):
+            args.ddp_find_unused_parameters = True
+
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        if (
+            self._is_vlm
+            and "flash" in model.config.get_text_config()._attn_implementation
+            and (
+                model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    model.config.model_type in ("gemma4", "gemma4_unified")
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
+        ):
+            raise ValueError(
+                "FlashAttention does not support the bidirectional attention over image tokens of "
+                f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
+            )
+
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
 
         # The model must agree with the tokenizer on the pad token from construction, so mirror it onto the model
         # configs.
-        model.config.pad_token_id = self._tokenizer.pad_token_id
+        model.config.get_text_config().pad_token_id = self._tokenizer.pad_token_id
         model.generation_config.pad_token_id = self._tokenizer.pad_token_id
 
         # Resolve vision placeholder token IDs once. Used by the forward pass to rebuild mm_token_type_ids
@@ -424,7 +460,7 @@ class GRPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -447,69 +483,157 @@ class GRPOTrainer(_BaseTrainer):
             get_peft_model_kwargs = {}
             if args.deepspeed_plugin is not None and args.deepspeed_plugin.zero_stage == 3 and not _is_quantized_model:
                 get_peft_model_kwargs["autocast_adapter_dtype"] = False
+            # With transformers v5, peft<0.19 doesn't apply `target_modules` to the fused MoE routed experts (#7765)
+            if (
+                isinstance(peft_config, LoraConfig)
+                and Version(transformers.__version__) >= Version("5.0.0")
+                and Version(peft.__version__) < Version("0.19.0")
+                and not peft_config.target_parameters
+                and (
+                    model.config.model_type == "mixtral"
+                    or _MODEL_TO_CONVERSION_PATTERN.get(model.config.model_type) in ("mixtral", "qwen2_moe")
+                )
+                and (
+                    peft_config.target_modules == "all-linear"
+                    or any(
+                        name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
+                        for name in peft_config.target_modules or []
+                    )
+                )
+            ):
+                raise ValueError(
+                    "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
+                    "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "https://github.com/huggingface/trl/issues/7765."
+                )
+            # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
+            if (
+                isinstance(peft_config, LoraConfig)
+                and Version(transformers.__version__) >= Version("5.0.0")
+                and Version("0.19.0") <= Version(peft.__version__) < Version("0.22.0")
+                and (
+                    model.config.model_type == "mixtral"
+                    or _MODEL_TO_CONVERSION_PATTERN.get(model.config.model_type) in ("mixtral", "qwen2_moe")
+                )
+                and any(
+                    isinstance(module, torch.nn.Linear)
+                    and name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
+                    for name, module in model.named_modules()
+                )
+                and (
+                    peft_config.target_modules == "all-linear"
+                    or any(
+                        name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
+                        for name in peft_config.target_modules or []
+                    )
+                )
+            ):
+                logger.warning(
+                    "With transformers v5 and peft>=0.19.0,<0.22.0, LoRA `target_modules` skip the dense and shared "
+                    "expert layers of MoE models, so only the routed experts are trained. This is fixed on peft main, "
+                    "not yet released. See https://github.com/huggingface/trl/issues/7767."
+                )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
-        elif is_peft_model(model) and args.beta != 0.0:
-            # If the model is a PEFT model with a pretrained adapter, we need to create a "ref" adapter that is a copy
-            # of the "default" adapter, so that we can use it as the reference model during GRPO training. Before PEFT
-            # 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters` (see
-            # peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-            # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
-            # parameters, which holds here since the "ref" adapter reuses the "default" config. `target_parameters`
-            # itself was only added in PEFT 0.17.0, so the version check is bounded on both sides.
+        # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
+        # adapter, a frozen copy of the "default" one, used as the reference model during GRPO training. Disabling falls
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
+        # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
+        # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
+        # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
+        # probs with adapters disabled, i.e., with the base model. The fix only allows adapters targeting the same
+        # parameters, which holds here since the "ref" adapter reuses the "default" config.
+        if (
+            is_peft_model(model)
+            and args.beta != 0.0
+            and (
+                (peft_config is None and not is_adapter_zero_initialized(model))
+                or (
+                    isinstance(peft_config, LoraConfig)
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
+                )
+            )
+        ):
             default_config = model.peft_config["default"]
             if (
                 isinstance(default_config, LoraConfig)
-                and Version("0.17.0") <= Version(peft.__version__) < Version("0.20.0")
+                and Version(peft.__version__) < Version("0.20.0")
                 and default_config.target_parameters
             ):
                 logger.warning(
                     "PEFT<0.20.0 can't add a frozen reference adapter alongside one that uses `target_parameters` "
-                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled). "
-                    "Upgrade to `peft>=0.20.0` to train against a copy of your adapter instead. If you wrapped the "
-                    "model only to apply LoRA, pass a `peft_config` to the trainer instead; if you wrapped it "
-                    "deliberately (pretrained adapter or custom init), note that the base model matches your adapter "
-                    "only when it's freshly zero-initialized. If it is, this warning is safe to ignore."
+                    "(peft#3340), so the reference log probs are computed from the base model (adapters disabled), "
+                    "which doesn't match your adapter at the start of training. Upgrade to `peft>=0.20.0` to train "
+                    "against a copy of your adapter instead."
                 )
             else:
-                model.add_adapter("ref", default_config)
+                ref_config = default_config
+                if isinstance(default_config, LoraConfig):
+                    # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
+                    ref_config = copy.copy(default_config)
+                    ref_config.init_lora_weights = True
+                model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
-                    if ".default." in name:
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
                         ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 
-        # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing. For more details, see
-        # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703.
-        # Can be removed once https://github.com/deepspeedai/DeepSpeed/pull/8130 is merged and released.
+        # PEFT + DeepSpeed ZeRO-3 requires reentrant checkpointing before DeepSpeed 0.19.3. For more details, see
+        # https://github.com/huggingface/trl/issues/2514#issuecomment-2692152703 and
+        # https://github.com/deepspeedai/DeepSpeed/pull/8148.
+        # Can be removed once the minimum supported DeepSpeed version is 0.19.3.
         if (
             is_peft_model(model)
             and args.deepspeed_plugin is not None
             and args.deepspeed_plugin.zero_stage == 3
             and args.gradient_checkpointing
+            and Version(version("deepspeed")) < Version("0.19.3")
         ):
             args.gradient_checkpointing_kwargs = args.gradient_checkpointing_kwargs or {}
             use_reentrant = args.gradient_checkpointing_kwargs.get("use_reentrant")
             if use_reentrant is False:
                 logger.warning(
                     "You are using PEFT with DeepSpeed ZeRO-3 and gradient checkpointing with `use_reentrant=False`. "
-                    "`use_reentrant` is forced to `True` in this configuration to ensure correct training. To remove "
-                    "this warning, unset `use_reentrant` in `gradient_checkpointing_kwargs` or set it to `True`."
+                    "`use_reentrant` is forced to `True` in this configuration to ensure correct training with "
+                    "DeepSpeed < 0.19.3. To remove this warning, upgrade DeepSpeed to 0.19.3 or later, unset "
+                    "`use_reentrant` in `gradient_checkpointing_kwargs`, or set it to `True`."
                 )
             args.gradient_checkpointing_kwargs["use_reentrant"] = True
+            # transformers 5.23 renamed `gradient_checkpointing_kwargs` to `activation_checkpointing_kwargs` and the
+            # Trainer reads the new name; the old one is only a mirror resolved in `TrainingArguments.__post_init__`
+            if Version(transformers.__version__) >= Version("5.23.0"):
+                args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs
 
-        # When using gradient checkpointing with PEFT, we need to enable input gradients. transformers.Trainer normally
-        # handles this, but a bug currently prevents it; see https://github.com/huggingface/transformers/issues/42489
-        if is_peft_model(model) and args.gradient_checkpointing:
+        # Reentrant checkpointing (default before transformers 5.0.0, see transformers#43203) needs input gradients
+        if (
+            is_peft_model(model)
+            and args.gradient_checkpointing
+            and (
+                Version(transformers.__version__) < Version("5.0.0")
+                or (args.gradient_checkpointing_kwargs or {}).get("use_reentrant")
+            )
+        ):
             model.enable_input_require_grads()
 
-        # When using QLoRA, the PEFT adapter weights are converted to bf16 to follow the recommendations from the
-        # original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be done by
-        # passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
+        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
+        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
+        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
         # quantized models. See: https://github.com/huggingface/peft/issues/2889
-        if _is_quantized_model:
-            for param in model.parameters():
-                if param.requires_grad:
+        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
+        # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
+        # represent, silently freezing it, see #7268.
+        if _is_quantized_model and args.bf16:
+            for name, param in model.named_parameters():
+                if param.requires_grad and "lora_magnitude_vector" not in name:
                     param.data = param.data.to(torch.bfloat16)
 
         # Reward functions
@@ -518,7 +642,6 @@ class GRPOTrainer(_BaseTrainer):
         elif not isinstance(reward_funcs, list):
             reward_funcs = [reward_funcs]
         self.reward_func_names = []
-        reward_model_revisions = [None] * len(reward_funcs)
         for i, reward_func in enumerate(reward_funcs):
             if isinstance(reward_func, str):
                 model_init_kwargs = args.model_init_kwargs or {}
@@ -526,9 +649,10 @@ class GRPOTrainer(_BaseTrainer):
                 if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                     model_init_kwargs["device_map"] = None
                 model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
-                reward_model_revisions[i] = model_init_kwargs.get("revision")
+                # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
+                reward_model_init_kwargs = {k: v for k, v in model_init_kwargs.items() if k != "revision"}
                 reward_funcs[i] = AutoModelForSequenceClassification.from_pretrained(
-                    reward_func, num_labels=1, **model_init_kwargs
+                    reward_func, num_labels=1, **reward_model_init_kwargs
                 )
             if isinstance(reward_funcs[i], nn.Module):  # Use Module over PretrainedModel for compat w/ compiled models
                 self.reward_func_names.append(get_config_model_id(reward_funcs[i].config).split("/")[-1])
@@ -565,14 +689,15 @@ class GRPOTrainer(_BaseTrainer):
                 if reward_processing_class is None:
                     reward_processing_class = AutoTokenizer.from_pretrained(
                         get_config_model_id(reward_func.config),
-                        revision=reward_model_revisions[i],
                         trust_remote_code=args.trust_remote_code,
                     )
                 if reward_processing_class.pad_token_id is None:
                     reward_processing_class.pad_token = reward_processing_class.eos_token
                 # The reward model computes the reward for the latest non-padded token in the input sequence.
                 # So it's important to set the pad token ID to the padding token ID of the processing class.
-                reward_func.config.pad_token_id = reward_processing_class.pad_token_id
+                reward_func.config.get_text_config().pad_token_id = reward_processing_class.pad_token_id
+                # The reward model only scores, so it doesn't need a KV cache
+                reward_func.config.get_text_config().use_cache = False
                 reward_processing_classes[i] = reward_processing_class
 
         self.reward_processing_classes = reward_processing_classes
@@ -580,18 +705,18 @@ class GRPOTrainer(_BaseTrainer):
         # Rollout function
         if rollout_func is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'rollout_func', which is an experimental feature. This API may change or be removed at "
+                "You are using `rollout_func`, which is an experimental feature. This API may change or be removed at "
                 "any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
         self.rollout_func = rollout_func
         if environment_factory is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'environment_factory', which is an experimental feature. This API may change or be "
+                "You are using `environment_factory`, which is an experimental feature. This API may change or be "
                 "removed at any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -600,29 +725,28 @@ class GRPOTrainer(_BaseTrainer):
         if tools:
             if not Version(transformers.__version__) >= Version("5.0.0"):
                 raise ImportError(
-                    "Using tools with GRPOTrainer requires transformers version 5.0.0 or higher. Please upgrade "
+                    "Using tools with `GRPOTrainer` requires transformers version 5.0.0 or higher. Please upgrade "
                     "transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if environment_factory:
             if not Version(transformers.__version__) >= Version("5.2.0"):
                 raise ImportError(
-                    "Using `environment_factory` with GRPOTrainer requires transformers version 5.2.0 or higher. "
-                    "Please install transformers from the main branch with `pip install "
-                    "git+https://github.com/huggingface/transformers.git@main` to use this feature."
+                    "Using `environment_factory` with `GRPOTrainer` requires transformers version 5.2.0 or higher. "
+                    "Please upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if tools or environment_factory:
             # jmespath is only needed by the legacy `response_schema` parser, which is all transformers < 5.13 ships.
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with GRPOTrainer on transformers below 5.13.0 requires the jmespath library for "
+                    "Using tools with `GRPOTrainer` on transformers below 5.13.0 requires the jmespath library for "
                     "response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
                     "5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # Set up the environments and extract their methods to be used as tools.
@@ -659,13 +783,14 @@ class GRPOTrainer(_BaseTrainer):
                 has_reset = False
                 has_reward = False
                 methods = []
-                for member_name, member in inspect.getmembers(instance, predicate=inspect.ismethod):
+                # List on the class: getmembers on the instance evaluates properties
+                for member_name, _ in inspect.getmembers(type(instance), predicate=inspect.isfunction):
                     if member_name == "reset":
                         has_reset = True
                     elif member_name == "get_reward":
                         has_reward = True
                     elif not member_name.startswith("_"):
-                        methods.append(member)
+                        methods.append(getattr(instance, member_name))
                 if not has_reset:
                     raise ValueError(
                         "Each environment instance returned by `environment_factory` must define a callable `reset`."
@@ -680,8 +805,8 @@ class GRPOTrainer(_BaseTrainer):
                 # exactly that class, so mixing an env that owns its reward with one that does not is safe (the latter's
                 # rollouts return `None`, turned into NaN and ignored). Exact-type match (not `isinstance`) keeps this
                 # consistent with the async worker and avoids double-counting when one registered env subclasses another.
-                # `get_reward` may be async (e.g. an LLM judge); wrap it accordingly so `_calculate_rewards` runs it on
-                # the daemon event loop like any other async reward func.
+                # `get_reward` may be async (e.g., an LLM judge); wrap it accordingly so `_calculate_rewards` runs it
+                # on the daemon event loop like any other async reward func.
                 if has_reward and type(instance) not in env_reward_types:
                     env_type = type(instance)
                     env_reward_types.append(env_type)
@@ -741,6 +866,7 @@ class GRPOTrainer(_BaseTrainer):
                     "transformers supports the new-style `response_template`; consider migrating, as `response_schema` "
                     "support will eventually be removed. See the Transformers response-parsing docs.",
                     FutureWarning,
+                    stacklevel=2,
                 )
         # In multi-turn training, the chat template *must* be prefix-preserving. If the tokenizer's original template
         # isn't, we replace it at initialization with a training-safe, prefix-preserving template.
@@ -778,7 +904,24 @@ class GRPOTrainer(_BaseTrainer):
             self.continuous_batching_config = ContinuousBatchingConfig(**cb_kwargs)
         else:
             self.continuous_batching_config = None
+        # cuDNN SDPA (H100, B200) caches a graph per input shape: padding bounds them (#8439)
+        if args.pad_to_multiple_of == "auto":
+            args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
@@ -787,43 +930,31 @@ class GRPOTrainer(_BaseTrainer):
         self.vllm_importance_sampling_mode = args.vllm_importance_sampling_mode
         self.vllm_importance_sampling_clip_max = args.vllm_importance_sampling_clip_max
         self.vllm_importance_sampling_clip_min = args.vllm_importance_sampling_clip_min
-        self.use_liger_kernel = args.use_liger_kernel
         self.loss_type = args.loss_type
         self.multi_objective_aggregation = args.multi_objective_aggregation
 
-        # MoE load-balancing auxiliary loss, applied to Mixture-of-Experts models (no effect otherwise)
+        # MoE load-balancing auxiliary loss. `output_router_logits` in the config means the model returns its router
+        # logits; `router_aux_loss_coef` is the architecture's own coefficient, 0.0 when the config declares none.
         text_config = model.config.get_text_config()
-        is_moe = getattr(text_config, "output_router_logits", None) is not None
-        self.aux_loss_enabled = is_moe and args.router_aux_loss_coef != 0.0
-        self.router_aux_loss_coef = args.router_aux_loss_coef
+        coef = args.router_aux_loss_coef
+        self.router_aux_loss_coef = getattr(text_config, "router_aux_loss_coef", 0.0) if coef is None else coef
+        if coef and not hasattr(text_config, "output_router_logits"):
+            raise ValueError(
+                f"`router_aux_loss_coef` is set to {coef} but {type(model).__name__} is not a Mixture-of-Experts model "
+                f"that returns its router logits, so there is no auxiliary loss to weight."
+            )
+        self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
         self.scale_rewards = args.scale_rewards
         self.importance_sampling_level = args.importance_sampling_level
         self.off_policy_mask_threshold = args.off_policy_mask_threshold
-        if self.use_liger_kernel and is_peft_model(model):
-            # The chunked projection multiplies the hidden states by `lm_head.weight` directly. When the LM head is
-            # targeted by a PEFT adapter (`"lm_head"` in `target_modules`), `lm_head.weight` is the frozen base weight
-            # and the trainable adapter parameters live in separate submodules that Liger never sees. The head adapter
-            # would silently receive no gradient, so the model trains as if `lm_head` were frozen. Fail loudly rather
-            # than train a silently-frozen head.
-            output_embeddings = model.get_output_embeddings()
-            if isinstance(output_embeddings, BaseTunerLayer):
-                raise ValueError(
-                    "`use_liger_kernel=True` is incompatible with applying a PEFT adapter to `lm_head`. The chunked "
-                    "projection reads `lm_head.weight` directly, so the adapter on the head is ignored and never "
-                    "trained. Either remove `'lm_head'` from your `target_modules`, or set `use_liger_kernel=False`."
-                )
-            # Prompt-learning methods (PromptTuning, PrefixTuning, P-Tuning) inject virtual tokens via
-            # `PeftModel.forward()`. The chunked path bypasses `PeftModel.forward()` by calling the backbone
-            # directly, so virtual tokens are never prepended and the loss is computed on the wrong sequence.
-            # Fail loudly rather than train on a silently corrupted input.
-            if any(isinstance(cfg, PromptLearningConfig) for cfg in model.peft_config.values()):
-                raise ValueError(
-                    "`use_liger_kernel=True` is incompatible with prompt-learning PEFT methods (PromptTuning, "
-                    "PrefixTuning, P-Tuning). The chunked path bypasses `PeftModel.forward()` by calling the "
-                    "backbone directly, so virtual tokens are never prepended and the loss is computed on the "
-                    "wrong sequence. Use a weight-based adapter such as LoRA instead, or set "
-                    "`use_liger_kernel=False`."
-                )
+        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
+            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
+            # adapter on the LM head would be ignored and never trained.
+            raise ValueError(
+                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                "`target_modules`."
+            )
         self.mask_truncated_completions = args.mask_truncated_completions
         self.top_entropy_quantile = args.top_entropy_quantile
         self.entropy_coef = args.entropy_coef
@@ -866,6 +997,27 @@ class GRPOTrainer(_BaseTrainer):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
             )
+
+        # The chat template's end-of-turn token also ends a completion (#8566)
+        if is_conversational(next(iter(train_dataset))):
+            end_of_turn_id = get_chat_template_end_of_turn_token_id(processing_class, chat_template=self.chat_template)
+            eos_token_ids = model.generation_config.eos_token_id
+            if eos_token_ids is None:
+                eos_token_ids = []
+            elif isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
+            if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
+                model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
+
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
+        eos_token_ids = model.generation_config.eos_token_id
+        if eos_token_ids is None:
+            eos_token_ids = []
+        elif isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if self._tokenizer.eos_token_id not in eos_token_ids:
+            eos_token_ids = [self._tokenizer.eos_token_id, *eos_token_ids]
+        self.eos_token_ids = eos_token_ids
 
         # Iterable datasets can't be indexed, so the RepeatSampler can't be attached to them. Instead, the sampler's
         # ordering is reproduced by streaming (see `get_train_dataloader`/`get_eval_dataloader` and
@@ -923,8 +1075,8 @@ class GRPOTrainer(_BaseTrainer):
         if self.loss_type == "vespo" and self.use_vllm and self.vllm_importance_sampling_correction:
             if self.vllm_importance_sampling_mode not in ["token_truncate", "token_mask"]:
                 raise ValueError(
-                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either 'token_truncate' or "
-                    f"'token_mask'. Got: {self.vllm_importance_sampling_mode}."
+                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either `'token_truncate'` or "
+                    f"`'token_mask'`. Got: {self.vllm_importance_sampling_mode}."
                 )
 
         # Multi-step
@@ -954,13 +1106,17 @@ class GRPOTrainer(_BaseTrainer):
             processing_class=processing_class,
             callbacks=callbacks,
             optimizers=optimizers,
-            # In Trainer, `training_step` scales the loss by `gradient_accumulation_steps` only if `compute_loss_func`
-            # is None. For DAPO, loss scaling instead depends on the total number of completions tokens across the
-            # global accumulated batch. To control scaling ourselves, we must disable Trainer's built-in scaling. The
-            # simplest (though a bit hacky) way is to set `compute_loss_func` to any non-None value, which bypasses
-            # that behavior without rewriting `training_step`.
-            compute_loss_func="non-None value to disable scaling",
         )
+
+        # With several GPUs visible and no distributed launcher, `Trainer` wraps the model in `nn.DataParallel`, whose
+        # replicas would all run the forward bound to the original model. Checked after `Trainer.__init__`, which sets
+        # `n_gpu` to 1 for a model split across devices with `device_map`.
+        if args.n_gpu > 1:
+            raise ValueError(
+                f"{type(self).__name__} does not support `nn.DataParallel`, which `Trainer` uses when several GPUs are "
+                "visible to a single process. Launch the script with `accelerate launch` or `torchrun`, or make a "
+                "single GPU visible with `CUDA_VISIBLE_DEVICES`."
+            )
 
         # Reference model
         self.beta = args.beta
@@ -980,6 +1136,9 @@ class GRPOTrainer(_BaseTrainer):
             if self.args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                 model_init_kwargs["device_map"] = None
             model_init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
+            # A policy passed as an instance wasn't loaded from `model_init_kwargs`, so build the reference like it
+            model_init_kwargs.setdefault("dtype", self.model.dtype)
+            model_init_kwargs.setdefault("attn_implementation", self.model.config._attn_implementation)
             self.ref_model = create_model_from_path(get_config_model_id(self.model.config), **model_init_kwargs)
 
         # Disable dropout in the models
@@ -996,8 +1155,8 @@ class GRPOTrainer(_BaseTrainer):
 
                 if is_peft_available() and isinstance(target_model.lm_head, BaseTunerLayer):
                     raise ValueError(
-                        "`cast_lm_head_to_fp32=True` is not supported when the lm_head carries a PEFT "
-                        "adapter (e.g. `target_modules` includes `lm_head`). Remove `lm_head` from the "
+                        "`cast_lm_head_to_fp32=True` is not supported when the `lm_head` carries a PEFT "
+                        "adapter (e.g., `target_modules` includes `lm_head`). Remove `lm_head` from the "
                         "adapter's target modules, or set `cast_lm_head_to_fp32=False`."
                     )
 
@@ -1026,15 +1185,35 @@ class GRPOTrainer(_BaseTrainer):
             if self.ref_model is not None:
                 _cast_lm_head_to_fp32(self.ref_model)
 
-        # Chunked log-probability path
-        if self.use_liger_kernel:
-            if not is_liger_kernel_available():
-                raise ImportError(
-                    "Liger is required to use `use_liger_kernel` as the GRPO loss. Run `pip install liger-kernel`."
+        # Liger's fused linear cross-entropy replaces `model.forward` when training starts, which would drop the fused
+        # LM head, so only its layer kernels are applied
+        if args.use_liger_kernel:
+            warnings.warn(
+                "`use_liger_kernel=True` is deprecated and will be removed in v2.0.0. Use the Hub kernels instead, "
+                'with `model_init_kwargs={"use_kernels": True}`.',
+                FutureWarning,
+                stacklevel=2,
+            )
+            liger_kernel_config = args.liger_kernel_config or {}
+            if liger_kernel_config.get("fused_linear_cross_entropy"):
+                raise ValueError(
+                    '`liger_kernel_config={"fused_linear_cross_entropy": True}` is not supported: it replaces the '
+                    "model's forward, which this trainer patches with a fused LM head."
                 )
-            # Redirect the model.module forward to the model forward to ensure pre-forward hooks are called, so that
-            # under ZeRO-3 the parameter coordinator gathers/reduces `lm_head.weight` around the chunked projection.
-            self._forward_redirection = _ForwardRedirection()
+            args.liger_kernel_config = {**liger_kernel_config, "fused_linear_cross_entropy": False}
+
+        # Compute the per-token log-probabilities in chunks, without materializing the full logits
+        # `entropy` feeds the `entropy` metric, the high-entropy token mask and the entropy bonus
+        add_fused_lm_head(
+            self.model.get_base_model() if is_peft_model(self.model) else self.model,
+            temperature=self.temperature,
+            cast_lm_head_to_fp32=args.cast_lm_head_to_fp32,
+            outputs=("log_probs", "entropy"),
+        )
+        if self.ref_model is not None:
+            add_fused_lm_head(
+                self.ref_model, temperature=self.temperature, cast_lm_head_to_fp32=args.cast_lm_head_to_fp32
+            )
 
         # Initialize the metrics
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
@@ -1057,12 +1236,38 @@ class GRPOTrainer(_BaseTrainer):
         self._pending_extra_logs = defaultdict(list)
         self._pending_metrics = defaultdict(list)
 
-        # Ensure each process receives a unique seed to prevent duplicate completions when generating with
-        # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
-        # it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+        # Rewards are gathered from every process, where the rows of a tensor parallel group appear once per rank, so
+        # each process must generate whole groups
+        generation_rows = args.per_device_train_batch_size * args.steps_per_generation
+        if self._tp_size > 1 and generation_rows % self.num_generations != 0:
+            raise ValueError(
+                f"With tensor parallelism, `per_device_train_batch_size * steps_per_generation` ({generation_rows}) "
+                f"must be divisible by `num_generations` ({self.num_generations}), so that each process generates "
+                "whole groups."
+            )
+
+        # Ensure each data-parallel group receives a unique seed to prevent duplicate completions when generating with
+        # transformers if num_generations exceeds per_device_train_batch_size, while the ranks of a tensor parallel group
+        # share one so they sample the same completions. We could skip it if we use vLLM, but it's safer to set it in all
+        # cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         if self.use_vllm:
+            # vLLM normalizes its log-probs over the top-k/top-p/min-p candidate set, so the trainer must too
+            filtered_sampling = self.top_p < 1.0 or self.top_k > 0 or (self.min_p or 0.0) > 0.0
+            # In server mode, the server's `--return-sampling-mask` flag also decides, checked below
+            return_sampling_mask = (
+                self.vllm_importance_sampling_correction
+                and filtered_sampling
+                and self.temperature > 0
+                and is_vllm_available(min_version="0.28.0")
+            )
             # Initialize vLLM generation backend
             self.vllm_generation = VLLMGeneration(
                 model=self.model,
@@ -1077,6 +1282,7 @@ class GRPOTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 # Colocate mode configuration
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
@@ -1095,16 +1301,64 @@ class GRPOTrainer(_BaseTrainer):
                 min_p=self.min_p,
                 max_completion_length=self.max_completion_length,
                 logprobs=0,  # we only need the generated token logprobs for the importance sampling correction
-                generation_kwargs=args.generation_kwargs,
+                generation_kwargs={"stop_token_ids": self.eos_token_ids, **(args.generation_kwargs or {})},
+                return_sampling_mask=return_sampling_mask,
             )
             self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
+            if (
+                self.vllm_mode == "server"
+                and self.vllm_importance_sampling_correction
+                and self.accelerator.is_main_process
+            ):
+                model_config = self.vllm_generation.vllm_client.get_server_info()["model_config"]
+                # The importance sampling correction needs logprobs after temperature scaling and logit processing.
+                if model_config["logprobs_mode"] != "processed_logprobs":
+                    logger.warning(
+                        f"The vLLM server runs with `--logprobs-mode {model_config['logprobs_mode']}`, which biases "
+                        "the importance sampling correction. Restart it with `--logprobs-mode processed_logprobs`, or "
+                        "set `vllm_importance_sampling_correction=False`."
+                    )
+                # Only a server started with `--return-sampling-mask` returns the candidate sets
+                if self.vllm_generation.return_sampling_mask and not model_config["return_sampling_mask"]:
+                    self.vllm_generation.return_sampling_mask = False
+            if self.vllm_mode == "server":
+                # Only the main process queries the server, so the other processes take its answer
+                return_sampling_mask = [self.vllm_generation.return_sampling_mask]
+                broadcast_object_list(return_sampling_mask, from_process=0)
+                self.vllm_generation.return_sampling_mask = return_sampling_mask[0]
+            structured_outputs = args.vllm_structured_outputs_regex is not None or "structured_outputs" in (
+                args.generation_kwargs or {}
+            )
+            if (
+                self.vllm_importance_sampling_correction
+                and structured_outputs
+                and not self.vllm_generation.return_sampling_mask
+            ):
+                # Without the candidate set the grammar leaves, the importance ratio is ~0 and training stalls: #7954
+                raise ValueError(
+                    "Structured outputs with the vLLM importance sampling correction need the candidate set of each "
+                    "sampled token, which takes vLLM >= 0.28 and, in server mode, a server started with "
+                    "`--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30). Alternatively, set "
+                    "`vllm_importance_sampling_correction=False`."
+                )
+            if (
+                self.vllm_importance_sampling_correction
+                and filtered_sampling
+                and not self.vllm_generation.return_sampling_mask
+            ):
+                logger.warning(
+                    "With top_k/top_p/min_p, the log-probabilities are normalized over the whole vocabulary and the "
+                    "importance ratio is biased. Normalizing them over the candidate set a token was sampled from "
+                    "takes vLLM >= 0.28 and, in server mode, a server started with "
+                    "`--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30)."
+                )
         else:
             generation_kwargs = {
                 "max_new_tokens": self.max_completion_length,
                 "do_sample": True,
                 "pad_token_id": self._tokenizer.pad_token_id,
                 "bos_token_id": self._tokenizer.bos_token_id,
-                "eos_token_id": self._tokenizer.eos_token_id,
+                "eos_token_id": self.eos_token_ids,
                 "temperature": self.temperature,
                 "top_p": self.top_p,
                 "top_k": self.top_k,
@@ -1112,16 +1366,26 @@ class GRPOTrainer(_BaseTrainer):
                 "repetition_penalty": self.repetition_penalty,
                 "cache_implementation": args.cache_implementation,
             }
+            if isinstance(processing_class, ProcessorMixin):
+                # A sampled image token would mismatch the image features
+                generation_kwargs["suppress_tokens"] = [model.config.image_token_id]
+                # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
+                if Version(transformers.__version__) < Version("5.3.0") and model.config.model_type in (
+                    "qwen2_vl",
+                    "qwen2_5_vl",
+                    "qwen3_vl",
+                    "qwen3_vl_moe",
+                    "qwen3_5",
+                    "qwen3_5_moe",
+                    "paddleocr_vl",
+                ):
+                    generation_kwargs["suppress_tokens"].append(model.config.vision_start_token_id)
             if args.generation_kwargs is not None:
                 generation_kwargs.update(args.generation_kwargs)
             self.generation_config = GenerationConfig(**generation_kwargs, disable_compile=True)
             # Keep training-specific generation kwargs to overwrite model's original generation config
             self.generation_kwargs = generation_kwargs
 
-        # Gradient accumulation requires scaled loss. Normally, loss scaling in the parent class depends on whether the
-        # model accepts loss-related kwargs. Since we compute our own loss, this check is irrelevant. We set
-        # self.model_accepts_loss_kwargs to False to enable scaling.
-        self.model_accepts_loss_kwargs = False
         self._dist = DistributedBackend(self.accelerator)
 
         # Add tags to the model
@@ -1139,17 +1403,17 @@ class GRPOTrainer(_BaseTrainer):
             if self.beta == 0.0:
                 raise ValueError(
                     "You passed `sync_ref_model=True` while `beta=0.0`, which means the reference model is not used "
-                    "during training. Consequently, GRPOTrainer does not create a `ref_model` instance, and there is "
-                    "nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
+                    "during training. Consequently, `GRPOTrainer` does not create a `ref_model` instance, and there "
+                    "is nothing to synchronize. Please set `sync_ref_model=False`, or set `beta` to a non-zero value."
                 )
             if is_peft_model(model):
                 raise NotImplementedError(
                     "You passed `sync_ref_model=True` while using a PEFT model, which is currently not supported. "
-                    "With PEFT, GRPOTrainer does not keep a separate reference model in memory; instead, it recovers "
-                    "reference behavior by temporarily disabling the adapter. As a result, there is no standalone "
-                    "`ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full fine-tuning if "
-                    "you need a synced reference model. If you need `sync_ref_model` to work with PEFT, please open a "
-                    "feature request at https://github.com/huggingface/trl/issues."
+                    "With PEFT, `GRPOTrainer` does not keep a separate reference model in memory; instead, it "
+                    "recovers reference behavior by temporarily disabling the adapter. As a result, there is no "
+                    "standalone `ref_model` instance to synchronize. Use `sync_ref_model=False`, or opt for full "
+                    "fine-tuning if you need a synced reference model. If you need `sync_ref_model` to work with "
+                    "PEFT, please open a feature request at https://github.com/huggingface/trl/issues."
                 )
             self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
 
@@ -1175,7 +1439,7 @@ class GRPOTrainer(_BaseTrainer):
                 )
                 card = DatasetCard.from_template(
                     card_data=card_data,
-                    template_path=str(template_path),
+                    template_str=template_path.read_text(encoding="utf-8"),
                     repo_id=repo_id,
                     hub_model_id=self.args.hub_model_id,
                 )
@@ -1194,7 +1458,7 @@ class GRPOTrainer(_BaseTrainer):
         # and "attention_mask"). In GRPOTrainer, we preprocess data, so using the model's signature columns doesn't
         # work. Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
-            self._signature_columns = ["prompt", "image", "images"]
+            self._signature_columns = ["prompt", "image", "images", "environment"]
 
     # This method overrides `Trainer.get_train_dataloader` to support our custom batching strategy.
     # Instead of returning a standard per-step batch (i.e., `per_device_batch_size), our dataloader loads an
@@ -1214,7 +1478,8 @@ class GRPOTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=self.num_generations,
-                batch_size=self.args.generation_batch_size // self.num_generations,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
                 repeat_count=self.num_iterations * self.args.steps_per_generation,
             )
         return self._get_dataloader(
@@ -1257,7 +1522,8 @@ class GRPOTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
-            batch_size=self.args.generation_batch_size // self.num_generations,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
             repeat_count=self.num_iterations * self.args.steps_per_generation,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -1370,118 +1636,7 @@ class GRPOTrainer(_BaseTrainer):
         return entropy_mask & mask.bool()  # ensure padding tokens are always masked out
 
     @profiling_decorator
-    def _get_per_token_logps_and_entropies(self, model, *args, batch_size=None, compute_aux_loss=False, **kwargs):
-        """Compute log-probs, (optionally) entropies, and (optionally) the MoE load-balancing aux loss."""
-        if not self.use_liger_kernel or compute_aux_loss:
-            return self._full_logits_logps(
-                model, *args, batch_size=batch_size, compute_aux_loss=compute_aux_loss, **kwargs
-            )
-        # `batch_size` caps the rows the full-logits path sends through the model at once. The chunked path bounds
-        # both the backbone and the projection on its own, so callers may pass it and it is dropped here.
-        # The chunked path reads the backbone and the LM head directly rather than calling the model, so it has to
-        # enter through any distributed wrapper first. Scoring runs outside `compute_loss`, which would otherwise
-        # have done that.
-        unwrapped_model = self.accelerator.unwrap_model(model)
-        if model is not unwrapped_model or self.is_fsdp_enabled:
-            return self._forward_redirection(
-                model, unwrapped_model, self._chunked_logps, unwrapped_model, *args, **kwargs
-            )
-        return self._chunked_logps(unwrapped_model, *args, **kwargs)
-
-    def _chunked_logps(
-        self,
-        model,
-        input_ids,
-        attention_mask,
-        logits_to_keep,
-        compute_entropy=False,
-        pixel_values=None,
-        image_grid_thw=None,
-        num_images=None,
-        pixel_attention_mask=None,
-        spatial_shapes=None,
-        num_tiles=None,
-        image_sizes=None,
-        token_type_ids=None,
-        mm_token_type_ids=None,
-        image_position_ids=None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        model_inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
-        if pixel_values is not None:
-            model_inputs["pixel_values"] = pixel_values
-        if image_grid_thw is not None:
-            model_inputs["image_grid_thw"] = image_grid_thw
-        if pixel_attention_mask is not None:
-            model_inputs["pixel_attention_mask"] = pixel_attention_mask
-        if spatial_shapes is not None:
-            model_inputs["spatial_shapes"] = spatial_shapes
-        if image_sizes is not None:
-            model_inputs["image_sizes"] = image_sizes
-        if token_type_ids is not None:
-            model_inputs["token_type_ids"] = token_type_ids
-        if mm_token_type_ids is not None:
-            model_inputs["mm_token_type_ids"] = mm_token_type_ids
-        if image_position_ids is not None:
-            model_inputs["image_position_ids"] = image_position_ids
-        model_inputs["use_cache"] = False
-
-        inner_model = model.base_model.model if is_peft_model(model) else model
-        if self._is_vlm and Version(transformers.__version__) < Version("5.0.0"):
-            backbone = inner_model.model
-        else:
-            backbone = inner_model.base_model
-        with self.accelerator.autocast():
-            outputs = backbone(**model_inputs)
-        hidden_states = outputs.last_hidden_state[:, :-1]
-        hidden_states = hidden_states[:, -logits_to_keep:]
-        completion_ids = input_ids[:, -logits_to_keep:]
-        completion_mask = attention_mask[:, -logits_to_keep:].bool()
-
-        hidden_states = hidden_states[completion_mask]
-        labels = completion_ids[completion_mask]
-        lm_head = inner_model.get_output_embeddings()
-        text_config = inner_model.config.get_text_config()
-        final_logit_softcapping = getattr(text_config, "final_logit_softcapping", None)
-        # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real
-        # 0.0 is kept as-is. Muse Glimmer applies the same pre-softcap multiplier as `output_multiplier`.
-        logit_scale = getattr(text_config, "logit_scale", None)
-        if logit_scale is None:
-            logit_scale = getattr(text_config, "output_multiplier", None)
-        logit_scale = 1.0 if logit_scale is None else logit_scale
-
-        lm_head_weight = lm_head.weight
-        lm_head_bias = lm_head.bias
-        # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor.
-        # Gather the head once before splitting tokens so every projection uses compatible tensor types.
-        if isinstance(lm_head_weight, torch.distributed.tensor.DTensor):
-            lm_head_weight = lm_head_weight.full_tensor()
-            if lm_head_bias is not None:
-                lm_head_bias = lm_head_bias.full_tensor()
-
-        with self.accelerator.autocast(), maybe_gather_lm_head_ctx(lm_head_weight, lm_head_bias):
-            valid_logps, valid_entropies = _ChunkedLogProbFunction.apply(
-                hidden_states,
-                lm_head_weight,
-                lm_head_bias,
-                labels,
-                self.temperature,
-                _CHUNKED_LOGPROB_CHUNK_SIZE,
-                final_logit_softcapping,
-                logit_scale,
-            )
-
-        # `masked_scatter` keeps the output connected to the model even when no completion token is valid. This
-        # lets an all-masked microbatch contribute a differentiable zero instead of failing in `backward()`.
-        logps = valid_logps.new_zeros(completion_mask.shape).masked_scatter(completion_mask, valid_logps)
-        if compute_entropy:
-            entropies = valid_entropies.new_zeros(completion_mask.shape).masked_scatter(
-                completion_mask, valid_entropies
-            )
-        else:
-            entropies = None
-        return logps, entropies, None
-
-    def _full_logits_logps(
+    def _get_per_token_logps_and_entropies(
         self,
         model,
         input_ids,
@@ -1496,11 +1651,14 @@ class GRPOTrainer(_BaseTrainer):
         pixel_attention_mask=None,
         spatial_shapes=None,
         num_tiles=None,
+        target_sizes=None,
         image_sizes=None,
         token_type_ids=None,
         mm_token_type_ids=None,
         image_position_ids=None,
+        sampling_mask=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Compute log-probs, (optionally) entropies, and (optionally) the MoE load-balancing aux loss."""
         batch_size = batch_size or input_ids.size(0)  # Chunk inputs into smaller batches to reduce memory peak
         all_logps = []
         all_entropies = []
@@ -1515,78 +1673,69 @@ class GRPOTrainer(_BaseTrainer):
             if num_images is not None:
                 cum_imgs = torch.tensor([0] + num_images).cumsum(0)
                 img_start, img_end = cum_imgs[start], cum_imgs[end]
-            if image_grid_thw is not None and pixel_values is not None:
-                rows_per_image = image_grid_thw.prod(dim=-1)
-                rows_per_sample = torch.split(rows_per_image, num_images)
-                rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
-                cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
-                row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
-                model_inputs["pixel_values"] = pixel_values[row_start:row_end]
-                model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
-            elif image_position_ids is not None and pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-                model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
-            elif spatial_shapes is not None and pixel_values is not None:
-                # LFM2-VL tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
-                model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
-            elif num_tiles is not None and pixel_values is not None:
-                # InternVL tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-            elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-            elif pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[start:end]
-            if pixel_attention_mask is not None and spatial_shapes is None:
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
-            if image_sizes is not None:
-                model_inputs["image_sizes"] = image_sizes[img_start:img_end]
+            # A chunk of text-only rows gets no image inputs: the vision tower rejects empty ones
+            if pixel_values is not None and img_end > img_start:
+                if image_grid_thw is not None:
+                    rows_per_image = image_grid_thw.prod(dim=-1)
+                    rows_per_sample = torch.split(rows_per_image, num_images)
+                    rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
+                    cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
+                    row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
+                    model_inputs["pixel_values"] = pixel_values[row_start:row_end]
+                    model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
+                elif image_position_ids is not None:
+                    model_inputs["pixel_values"] = pixel_values[img_start:img_end]
+                    model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
+                elif spatial_shapes is not None:
+                    # LFM2-VL tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
+                    model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
+                    model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
+                elif target_sizes is not None:
+                    # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per
+                    # patch (#8900)
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
+                    model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
+                    model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
+                elif num_tiles is not None:
+                    # InternVL and Inkling tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
+                elif pixel_values.size(0) == sum(num_images):
+                    model_inputs["pixel_values"] = pixel_values[img_start:img_end]
+                else:
+                    model_inputs["pixel_values"] = pixel_values[start:end]
+                if pixel_attention_mask is not None and spatial_shapes is None:
+                    model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
+                if image_sizes is not None:
+                    model_inputs["image_sizes"] = image_sizes[img_start:img_end]
             if token_type_ids is not None:
                 model_inputs["token_type_ids"] = token_type_ids[start:end]
             if mm_token_type_ids is not None:
                 model_inputs["mm_token_type_ids"] = mm_token_type_ids[start:end]
 
-            # Only add logits_to_keep if the model supports it
-            if "logits_to_keep" in self.model_kwarg_keys:
-                # We add 1 to `logits_to_keep` because the last logits of the sequence is later excluded
-                model_inputs["logits_to_keep"] = logits_to_keep + 1
-
-            model_inputs["use_cache"] = False  # only used in generation; set False to suppress warnings
-
-            # MoE models: request router logits so the model returns `outputs.aux_loss`. VLM wrappers honor this only
-            # as a forward kwarg (not from the model config), so it must be passed here.
+            # MoE models: request router logits so the model returns the load-balancing loss
             if compute_aux_loss:
                 model_inputs["output_router_logits"] = True
+            # Normalize the log-probs over the candidate set each token was sampled from, as vLLM's are
+            if sampling_mask is not None:
+                support_ids = sampling_mask.new_full((*input_ids_batch.shape, sampling_mask.size(-1)), -1)
+                support_ids[:, -logits_to_keep:] = sampling_mask[start:end]
+                model_inputs["support_ids"] = support_ids
 
-            completion_ids = input_ids_batch[:, -logits_to_keep:]
-            outputs = model(**model_inputs)
-            logits = outputs.logits
-            # Exclude the last value: it corresponds to the next token pred
-            logits = logits[:, :-1, :]  # (B, L-1, H)
-            # Only keep the last logits_to_keep. For model that support logits_to_keep, this is a no-op.
-            logits = logits[:, -logits_to_keep:, :]  # (B, logits_to_keep, H)
-            # Divide logits by sampling temperature.
-            # See https://huggingface.co/blog/the_n_implementation_details_of_rlhf_with_ppo#policy-training-implementation-details
-            logits = logits / self.temperature
-            logps = selective_log_softmax(logits, completion_ids)  # compute logprobs
-            all_logps.append(logps)
-
+            # Only the completion tokens are scored
+            labels = input_ids_batch.masked_fill(attention_mask_batch == 0, -100)
+            labels[:, :-logits_to_keep] = -100
+            with self.accelerator.autocast():
+                outputs = model(**model_inputs, labels=labels, fused_lm_head=True)
+            all_logps.append(outputs.log_probs[:, -logits_to_keep:])
             if compute_entropy:
-                # The entropy bonus is a differentiable loss term, so entropies must carry grad when it is
-                # active. Otherwise they only feed logging and the top_entropy_quantile mask (neither
-                # differentiable), so we skip grad to avoid retaining the memory-heavy full-vocab softmax.
-                if self._entropy_bonus_enabled:
-                    entropies = entropy_from_logits(logits)
-                else:
-                    with torch.no_grad():
-                        entropies = entropy_from_logits(logits)
-                all_entropies.append(entropies)
-
+                all_entropies.append(outputs.entropy[:, -logits_to_keep:])
             if compute_aux_loss:
                 all_aux_losses.append(outputs.aux_loss)
 
@@ -1624,13 +1773,56 @@ class GRPOTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         if mode == "train":
             generate_every = self.args.steps_per_generation * self.num_iterations
+            # On resume, the Trainer skips the batches already trained on, so start at the same point of the block
+            if self._buffered_inputs is None and not self.args.ignore_data_skip:
+                self._step = self.state.global_step * self.args.gradient_accumulation_steps
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 # self._buffered_inputs=None can occur when resuming from a checkpoint
                 generation_batch = self._generate_and_score_completions(generation_batch)
                 generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
+                # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
+                # holds similar lengths, so the trim below drops most of its padding. Rows only move between batches
+                # that train in the same optimizer step on every iteration over the buffer, so each optimizer step
+                # still trains on the same rows. Batch `b` trains at micro-step `start + i * steps_per_generation + b`
+                # on iteration `i`: two batches get the same sum of optimizer steps only when they share all of them,
+                # since a later batch never trains in an earlier optimizer step
+                lengths = generation_batch["completion_mask"].sum(dim=1)
+                batch_index = (
+                    torch.arange(len(lengths), device=lengths.device) // self.args.per_device_train_batch_size
+                )
+                start = self._step - self._step % generate_every
+                steps = sum(
+                    (start + i * self.args.steps_per_generation + batch_index) // self.args.gradient_accumulation_steps
+                    for i in range(self.num_iterations)
+                )
+                keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
+                generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
                 generation_batches = split_tensor_dict(generation_batch, self.args.steps_per_generation)
                 self._buffered_inputs = [unsplit_pixel_values_by_grid(batch) for batch in generation_batches]
+                # The generation batch is padded to its longest completion: drop each batch's trailing completion
+                # columns that are padding in all its rows, so that a batch is sized by its own longest completion
+                for batch in self._buffered_inputs:
+                    used = batch["completion_mask"].any(dim=0).nonzero()
+                    length = int(used[-1]) + 1 if len(used) else 1
+                    if self.pad_to_multiple_of is not None:
+                        length = -(-length // self.pad_to_multiple_of) * self.pad_to_multiple_of
+                    excess = batch["completion_ids"].size(1) - length
+                    if excess > 0:
+                        for key in (
+                            "completion_ids",
+                            "completion_mask",
+                            "old_per_token_logps",
+                            "sampling_per_token_logps",
+                            "sampling_mask",
+                            "ref_per_token_logps",
+                            "tool_mask",
+                        ):
+                            if key in batch:
+                                batch[key] = batch[key][:, :length]
+                        for key in ("token_type_ids", "mm_token_type_ids"):  # span the prompt and the completion
+                            if key in batch:
+                                batch[key] = batch[key][:, :-excess]
             inputs = self._buffered_inputs[self._step % self.args.steps_per_generation]
         else:
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
@@ -1685,7 +1877,7 @@ class GRPOTrainer(_BaseTrainer):
         if self.environments is not None:
             reward_kwargs["environments"] = self.environments
 
-        async_funcs_info = []  # async custom functions for asyncio.gather
+        async_reward_funcs = []  # async custom functions for asyncio.gather
 
         for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names, strict=True)
@@ -1707,47 +1899,51 @@ class GRPOTrainer(_BaseTrainer):
                     with torch.inference_mode():
                         rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             elif is_async_callable(reward_func):  # Separate async reward funcs to run them in parallel later
-                async_funcs_info.append((i, reward_func, reward_func_name))
+                async_reward_funcs.append((i, reward_func, reward_func_name))
             else:
                 # Run synchronous reward function
                 with profiling_context(self, reward_func_name):
-                    output_reward_func = reward_func(
+                    rewards = reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
                     # Convert None values to NaN
-                    output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-                    if len(output_reward_func) != len(prompts):
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{reward_func_name}' returned {len(output_reward_func)} rewards, but "
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
                             f"function returns exactly one reward per completion."
                         )
-                    rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                    rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # Execute async custom functions in parallel using asyncio.gather
-        if async_funcs_info:
+        if async_reward_funcs:
 
-            async def _invoke_async(index, func, func_name):
-                with profiling_context(self, func_name):
-                    output = await func(
+            async def _invoke_async(i, reward_func, reward_func_name):
+                with profiling_context(self, reward_func_name):
+                    rewards = await reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
-                    output = [r if r is not None else torch.nan for r in output]
-                    if len(output) != len(prompts):
+                    # Convert None values to NaN
+                    rewards = [reward if reward is not None else torch.nan for reward in rewards]
+                    if len(rewards) != len(prompts):
                         raise ValueError(
-                            f"The reward function '{func_name}' returned {len(output)} rewards, but {len(prompts)} "
-                            f"were expected (one per prompt-completion pair). Make sure the reward function returns "
-                            f"exactly one reward per completion."
+                            f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
+                            f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
+                            f"function returns exactly one reward per completion."
                         )
-                    return index, output
+                    return i, rewards
 
             async def _run_async_funcs():
-                coros = [_invoke_async(i, func, func_name) for (i, func, func_name) in async_funcs_info]
+                coros = [
+                    _invoke_async(i, reward_func, reward_func_name)
+                    for i, reward_func, reward_func_name in async_reward_funcs
+                ]
                 return await asyncio.gather(*coros)
 
             async_results = asyncio.run_coroutine_threadsafe(_run_async_funcs(), self.async_loop).result()
-            for idx, output_reward_func in async_results:
-                rewards_per_func[:, idx] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+            for i, rewards in async_results:
+                rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
         # If all reward functions return None for a given row, issue a detailed warning
         if torch.isnan(rewards_per_func).all(dim=1).any():
@@ -1760,7 +1956,7 @@ class GRPOTrainer(_BaseTrainer):
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
             row_reward_kwargs["completion"] = completions[nan_row_idx]
             logger.warning(
-                f"All reward functions returned None for the following kwargs:\n{row_reward_kwargs}\n"
+                f"All reward functions returned `None` for the following kwargs:\n{row_reward_kwargs}\n"
                 "Please ensure that at least one reward function returns a valid reward."
             )
 
@@ -1787,7 +1983,7 @@ class GRPOTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             if self.environment_factories is not None:
@@ -1802,6 +1998,7 @@ class GRPOTrainer(_BaseTrainer):
                         add_generation_prompt=True,
                         tokenize=True,
                         return_dict=True,
+                        return_tensors=None,  # Pixtral defaults to tensors, which the tool loop can't extend (#9106)
                         **self.chat_template_kwargs,
                     )
                     prompt_ids.append(tokenized["input_ids"][0])
@@ -1811,17 +2008,17 @@ class GRPOTrainer(_BaseTrainer):
                             multimodal_fields.setdefault(k, []).append(v)
                 # Merge the per-prompt fields so the result matches the single batched `apply_chat_template` call used
                 # when there are no environments: image fields (pixel_values, image_grid_thw, ...) are flattened over
-                # patches/images and concatenated; per-token fields (e.g. token_type_ids) stay batched per prompt.
+                # patches/images and concatenated; per-token fields (e.g., token_type_ids) stay batched per prompt.
                 multimodal_fields = {
                     k: torch.cat(v) if isinstance(v[0], torch.Tensor) else [row for prompt_v in v for row in prompt_v]
                     for k, v in multimodal_fields.items()
                 }
                 return prompt_ids, images, multimodal_fields
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
@@ -1829,7 +2026,9 @@ class GRPOTrainer(_BaseTrainer):
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
@@ -1843,14 +2042,22 @@ class GRPOTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
-            prompt_ids = self.processing_class(text=prompts)["input_ids"]
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
+            # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
 
-    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, has_tool_images=False):
+    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, num_generations, has_tool_images=False):
         device = self.accelerator.device
-        mode = "train" if self.model.training else "eval"
 
         # Generate completions using either vLLM or regular generation
         if self.use_vllm:
@@ -1861,8 +2068,7 @@ class GRPOTrainer(_BaseTrainer):
                 self._last_loaded_step = self.state.global_step
 
             # Generate using vLLM with raw token IDs
-            num_generations = self.num_generations if mode == "train" else self.num_generations_eval
-            _, completion_ids, logprobs, _ = self.vllm_generation.generate(
+            _, completion_ids, logprobs, _, sampling_mask = self.vllm_generation.generate(
                 prompts=prompt_ids,
                 images=images,
                 num_generations=num_generations,
@@ -1875,7 +2081,10 @@ class GRPOTrainer(_BaseTrainer):
             with (
                 profiling_context(self, "transformers.generate_batch"),
                 unwrap_model_for_generation(
-                    self.model_wrapped, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
+                    self.model_wrapped,
+                    self.accelerator,
+                    gather_deepspeed3_params=self.args.ds3_gather_for_generation,
+                    gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
                 ) as unwrapped_model,
                 torch.no_grad(),
                 self._dist.summon_full_params(self.model_wrapped, recurse=False),
@@ -1896,12 +2105,23 @@ class GRPOTrainer(_BaseTrainer):
                 unwrapped_model.train()
             completion_ids = [output.generated_tokens for output in all_outputs.values()]
             logprobs = None
+            sampling_mask = None
 
         else:
             # Regular generation path: left-pad token IDs into tensors
             prompt_tensors = [torch.tensor(ids) for ids in prompt_ids]
-            padded_ids = pad(prompt_tensors, padding_value=self._tokenizer.pad_token_id, padding_side="left")
-            attention_mask = pad([torch.ones_like(t) for t in prompt_tensors], padding_value=0, padding_side="left")
+            padded_ids = pad(
+                prompt_tensors,
+                padding_value=self._tokenizer.pad_token_id,
+                padding_side="left",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
+            attention_mask = pad(
+                [torch.ones_like(t) for t in prompt_tensors],
+                padding_value=0,
+                padding_side="left",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
             generate_inputs = {"input_ids": padded_ids, "attention_mask": attention_mask}
             # For VLMs, include multimodal fields as tensors (pixel_values, image_grid_thw, etc.)
             for k, v in multimodal_fields.items():
@@ -1909,7 +2129,12 @@ class GRPOTrainer(_BaseTrainer):
                     generate_inputs[k] = v
                 elif isinstance(v, list) and v and isinstance(v[0], list):
                     # Per-token field (e.g., token_type_ids): left-pad like input_ids
-                    generate_inputs[k] = pad([torch.tensor(x) for x in v], padding_value=0, padding_side="left")
+                    generate_inputs[k] = pad(
+                        [torch.tensor(np.array(x)) for x in v],
+                        padding_value=0,
+                        padding_side="left",
+                        pad_to_multiple_of=self.pad_to_multiple_of,
+                    )
                 else:
                     generate_inputs[k] = torch.tensor(np.array(v))
 
@@ -1937,6 +2162,7 @@ class GRPOTrainer(_BaseTrainer):
                     self.accelerator,
                     gather_deepspeed3_params=self.args.ds3_gather_for_generation,
                     generation_kwargs=self.generation_kwargs,  # Override model.generation_config with generation_kwargs to fix transformers#42762
+                    gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs,
                 ) as unwrapped_model,
                 torch.no_grad(),
                 self._dist.summon_full_params(self.model_wrapped, recurse=False),
@@ -1949,7 +2175,7 @@ class GRPOTrainer(_BaseTrainer):
             completion_ids = prompt_completion_ids[:, prompt_length:]
 
             # Mask everything after the first EOS token
-            is_eos = completion_ids == self._tokenizer.eos_token_id
+            is_eos = torch.isin(completion_ids, torch.tensor(self.eos_token_ids, device=device))
             eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
             eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
             sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
@@ -1958,12 +2184,13 @@ class GRPOTrainer(_BaseTrainer):
                 c[m].tolist() for c, m in zip(completion_ids.cpu(), completion_mask.bool().cpu(), strict=True)
             ]
             logprobs = None  # not used in this case
+            sampling_mask = None
 
-        return completion_ids, logprobs
+        return completion_ids, logprobs, sampling_mask
 
     def _get_tool_suffix_ids(self, tool_messages):
         """Get token IDs for tool result formatting by using a minimal dummy conversation."""
-        # Use the real tool name instead of a dummy: some templates (e.g. GPT-OSS) derive the tool response
+        # Use the real tool name instead of a dummy: some templates (e.g., GPT-OSS) derive the tool response
         # header from the assistant's tool call name.
         dummy_tool_calls = [{"type": "function", "function": {"name": tool_messages[0]["name"], "arguments": {}}}]
         dummy_messages = [
@@ -2000,20 +2227,30 @@ class GRPOTrainer(_BaseTrainer):
         if self._is_vlm:
             prefix_ids = prefix_ids[0]
             full_ids = full_ids[0]
+            # Special case for Mistral: its processor (Pixtral) returns tensors even with `return_tensors=None`
+            # (huggingface/transformers#50094)
+            if isinstance(prefix_ids, torch.Tensor):
+                prefix_ids = prefix_ids.tolist()
+                full_ids = full_ids.tolist()
 
-        # Some chat templates (notably Qwen3/Qwen3.5) render "...<|im_end|>\n" after an assistant/tool block.
-        # When we compute `suffix_ids` by slicing `full_ids`, we must align the slicing boundary to
-        # EOS (not EOS + newline). Templates that don't use EOS as end-of-turn (e.g. Gemma uses
-        # <turn|>) skip this trimming.
-        eos_positions = [i for i, tok_id in enumerate(prefix_ids) if tok_id == self._tokenizer.eos_token_id]
-        if eos_positions:
-            prefix_ids = prefix_ids[: eos_positions[-1] + 1]
+        # Some chat templates render whitespace after the token that ends the assistant turn (e.g., Qwen3 renders
+        # "<|im_end|>\n"). The model stops generating at that token, so drop the whitespace to start the suffix right
+        # after it.
+        while not self._tokenizer.decode(prefix_ids[-1:]).strip():
+            prefix_ids = prefix_ids[:-1]
 
         if full_ids[: len(prefix_ids)] != prefix_ids:
-            raise ValueError("Unexpected tokenization: the EOS-trimmed prefix IDs are not a prefix of the full IDs.")
-        return full_ids[len(prefix_ids) :]
+            raise ValueError("Unexpected tokenization: the trimmed prefix IDs are not a prefix of the full IDs.")
+        suffix_ids = full_ids[len(prefix_ids) :]
+        # Some chat templates (e.g., GLM) open the tool result with the token the model stops on. The completion
+        # already ends with it, so drop it.
+        if suffix_ids[0] in self.eos_token_ids:
+            suffix_ids = suffix_ids[1:]
+        return suffix_ids
 
-    def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, logprobs, images, multimodal_fields):
+    def _tool_call_loop(
+        self, prompts, prompt_ids, completion_ids, completions, logprobs, sampling_mask, images, multimodal_fields
+    ):
         # Tool execution loop: execute tools, then regenerate completions with tool results appended to the prompt
         tool_calls = [completion[0].get("tool_calls") for completion in completions]
         idxs_with_tool = [idx for idx, tool_call in enumerate(tool_calls) if tool_call]
@@ -2024,25 +2261,27 @@ class GRPOTrainer(_BaseTrainer):
         tool_call_count = 0
         tool_failure_count = 0
         iteration_num = 0
+        # In vLLM server mode, and in colocate mode with tensor parallelism, generation gathers the prompts of several
+        # processes, so every process stays in the loop until no process has tool calls left. A process with no tool
+        # calls left generates from an empty list.
+        sync_processes = self.use_vllm and (self.vllm_mode == "server" or self.args.vllm_tensor_parallel_size > 1)
 
-        while idxs_with_tool and iteration_num < self.max_tool_calling_iterations:
+        while (idxs_with_tool or sync_processes) and iteration_num < self.max_tool_calling_iterations:
             prompt_completion_tools = [prompts[i] for i in idxs_with_tool]  # select only prompts that need tool calls
             # Snapshot state so we can rollback tool results that would exceed max_completion_length
             completions_len_before = [len(completions[i]) for i in idxs_with_tool]
             tool_images_len_before = [len(tool_images[i]) for i in idxs_with_tool]
             prompts_len_before = [len(prompts[i]) for i in idxs_with_tool]
 
-            # Call the tools, and build the new prompt for generation
+            # Call the tools. The sync tools run one after the other, and the async tools of every sample run together.
+            tool_call_results = []
+            async_coros = []
             for idx in range(len(idxs_with_tool)):
                 idx_with_tool = idxs_with_tool[idx]
                 tool_call_list = tool_calls[idx]
-                prompt_completion_tool = prompt_completion_tools[idx]
                 sync_tool_dict = self._sync_tool_dicts[idx_with_tool]
                 async_tool_dict = self._async_tool_dicts[idx_with_tool]
-                # Append the last assistant message (which triggered tool_calls) to the prompt
-                prompt_completion_tool.append(completions[idx_with_tool][-1])
-                async_coros = []
-                tool_call_results = []
+                tool_call_results.append([])
                 for tool_call in tool_call_list:
                     tool_call_count += 1
                     if tool_call["type"] == "function":
@@ -2050,39 +2289,46 @@ class GRPOTrainer(_BaseTrainer):
                         name = function["name"]
                         try:
                             if name in sync_tool_dict:
-                                tool_call_results.append((name, sync_tool_dict[name](**function["arguments"])))
+                                tool_call_results[idx].append((name, sync_tool_dict[name](**function["arguments"])))
                             elif name in async_tool_dict:
-                                async_coros.append((name, async_tool_dict[name](**function["arguments"])))
+                                async_coros.append((idx, name, async_tool_dict[name](**function["arguments"])))
                             else:
                                 raise ValueError(f"Tool {name} not found.")
                         except Exception as e:
                             tool_failure_count += 1
                             result = {"error": str(e)}
-                            tool_call_results.append((name, result))
+                            tool_call_results[idx].append((name, result))
                     else:
                         tool_failure_count += 1
                         name = tool_call.get("name", "unknown")
-                        tool_call_results.append((name, {"error": f"Unsupported tool call type: {tool_call['type']}"}))
+                        tool_call_results[idx].append(
+                            (name, {"error": f"Unsupported tool call type: {tool_call['type']}"})
+                        )
 
-                if async_coros:
+            if async_coros:
 
-                    async def _run_async_tools(async_coros):
-                        coros = [coro for _, coro in async_coros]
-                        results = await asyncio.gather(*coros, return_exceptions=True)
-                        return [(name, result) for (name, _), result in zip(async_coros, results, strict=False)]
+                async def _run_async_tools(async_coros):
+                    coros = [coro for _, _, coro in async_coros]
+                    return await asyncio.gather(*coros, return_exceptions=True)
 
-                    async_results = asyncio.run_coroutine_threadsafe(
-                        _run_async_tools(async_coros), self.async_loop
-                    ).result()
+                async_results = asyncio.run_coroutine_threadsafe(
+                    _run_async_tools(async_coros), self.async_loop
+                ).result()
 
-                    for name, result in async_results:
-                        if isinstance(result, Exception):
-                            tool_failure_count += 1
-                            tool_call_results.append((name, {"error": str(result)}))
-                        else:
-                            tool_call_results.append((name, result))
+                for (idx, name, _), result in zip(async_coros, async_results, strict=True):
+                    if isinstance(result, Exception):
+                        tool_failure_count += 1
+                        tool_call_results[idx].append((name, {"error": str(result)}))
+                    else:
+                        tool_call_results[idx].append((name, result))
 
-                for name, result in tool_call_results:
+            # Build the new prompt for generation
+            for idx in range(len(idxs_with_tool)):
+                idx_with_tool = idxs_with_tool[idx]
+                prompt_completion_tool = prompt_completion_tools[idx]
+                # Append the last assistant message (which triggered tool_calls) to the prompt
+                prompt_completion_tool.append(completions[idx_with_tool][-1])
+                for name, result in tool_call_results[idx]:
                     # Support multimodal tool responses: if the tool returns a list of content blocks
                     # (e.g., [{"type": "image", "image": ...}, {"type": "text", "text": "..."}]),
                     # pass them through directly so _tokenize_prompts can extract images for VLMs.
@@ -2137,7 +2383,11 @@ class GRPOTrainer(_BaseTrainer):
             prompt_completion_tool_ids = [
                 pct for pct, o in zip(prompt_completion_tool_ids, overlong, strict=True) if not o
             ]
-            if not idxs_with_tool:
+            # Checked after dropping the overlong tool results, which can empty every process
+            if sync_processes:
+                if not any(gather_object([bool(idxs_with_tool)])):
+                    break  # no process has tool calls left
+            elif not idxs_with_tool:
                 break  # all overlong, exit tool loop
 
             # Filter images and multimodal fields to match the current subset (index into full batch).
@@ -2159,22 +2409,33 @@ class GRPOTrainer(_BaseTrainer):
                     loop_multimodal_fields = dict(image_inputs)
                 else:
                     loop_multimodal_fields = {}
-            elif multimodal_fields:
+            elif multimodal_fields and idxs_with_tool:
                 if "num_images" not in multimodal_fields and images is not None:
                     multimodal_fields = {
                         **multimodal_fields,
                         "num_images": [len(img_list) if img_list else 0 for img_list in images],
                     }
+                # LFM2-VL needs its tile counts to split pixel_values per sample (#8935)
+                if images is not None and "spatial_shapes" in multimodal_fields:
+                    num_images = multimodal_fields["num_images"]
+                    image_info = self.processing_class.image_processor(
+                        images=images, return_tensors="pt", return_row_col_info=True
+                    )
+                    tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
+                    if self.processing_class.image_processor.use_thumbnail:
+                        tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
+                    num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
                 split_fields = split_pixel_values_by_grid(multimodal_fields)
                 loop_multimodal_fields = {}
                 for k, v in split_fields.items():
                     selected = [v[i] for i in idxs_with_tool]
-                    # Per-token type-id fields may arrive as tensors (e.g. via the padding workaround);
+                    # Per-token type-id fields may arrive as tensors (e.g., via the padding workaround);
                     # convert them to lists so they follow the same left-padding path as list-valued
                     # per-token fields below, keeping them aligned with the left-padded input_ids.
                     if k in ("token_type_ids", "mm_token_type_ids") and isinstance(selected[0], torch.Tensor):
                         selected = [s.tolist() for s in selected]
-                    # Per-token fields (e.g. token_type_ids) need zero-padding to match extended prompt length
+                    # Per-token fields (e.g., token_type_ids) need zero-padding to match extended prompt length
                     if isinstance(selected[0], list):
                         selected = [
                             s + [0] * (len(pct) - len(s))
@@ -2185,6 +2446,7 @@ class GRPOTrainer(_BaseTrainer):
                     loop_multimodal_fields[k] = selected
                 loop_multimodal_fields = unsplit_pixel_values_by_grid(loop_multimodal_fields)
                 loop_multimodal_fields.pop("num_images", None)
+                loop_multimodal_fields.pop("num_tiles", None)
                 if "pixel_values" in loop_multimodal_fields and loop_multimodal_fields["pixel_values"].numel() == 0:
                     for key in ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]:
                         loop_multimodal_fields.pop(key, None)
@@ -2192,10 +2454,11 @@ class GRPOTrainer(_BaseTrainer):
                 loop_multimodal_fields = {}
 
             # Generate new completions after tool execution (using concatenated IDs, no re-tokenization)
-            post_tool_ids, post_tool_logprobs = self._generate_single_turn(
+            post_tool_ids, post_tool_logprobs, post_tool_sampling_mask = self._generate_single_turn(
                 prompt_completion_tool_ids,
                 loop_images,
                 loop_multimodal_fields,
+                num_generations=1,  # each sample has its own history, so generate one completion per sample
                 has_tool_images=any(imgs for imgs in tool_images),
             )
 
@@ -2212,6 +2475,8 @@ class GRPOTrainer(_BaseTrainer):
                     post_tool_ids[idx] = post_tool_ids[idx][:new_len]
                     if logprobs is not None:
                         post_tool_logprobs[idx] = post_tool_logprobs[idx][:new_len]
+                    if sampling_mask is not None:
+                        post_tool_sampling_mask[idx] = post_tool_sampling_mask[idx][:new_len]
 
             # Update tool_mask: the tool result should be 0 and the post-tool 1
             for idx in range(len(idxs_with_tool)):
@@ -2224,6 +2489,10 @@ class GRPOTrainer(_BaseTrainer):
                 tool_mask[idx_with_tool] += [0] * tool_length + [1] * post_tool_length
                 if logprobs is not None:
                     logprobs[idx_with_tool] += [0.0] * tool_length + post_tool_logprobs[idx]
+                if sampling_mask is not None:
+                    # Tool tokens weren't sampled: each is its own candidate set, which keeps its log-prob finite
+                    tool_ids = prompt_completion_tool_ids[idx][prompt_length + completion_length :]
+                    sampling_mask[idx_with_tool] += [[t] for t in tool_ids] + post_tool_sampling_mask[idx]
 
             # Update completion_ids with the new completions (after tool execution)
             for idx in range(len(idxs_with_tool)):
@@ -2232,9 +2501,17 @@ class GRPOTrainer(_BaseTrainer):
                 pct = prompt_completion_tool_ids[idx]  # = prompt-completion-tool
                 completion_ids[idx_with_tool] = pct[prompt_length:] + post_tool_ids[idx]
 
-            # Decode post-tool completions
+            # Decode post-tool completions, each with the tools its prompt was rendered with
+            if self.environment_factories is not None:
+                per_prompt_tools = [self._env_tools[self._batch_environments[i]] for i in idxs_with_tool]
+            else:
+                per_prompt_tools = [self.tools] * len(idxs_with_tool)
             post_tool_completions = [
-                parse_response(self._tokenizer, ids, prefix=prompt_completion_tool_ids[idx]) if ids else {}
+                parse_response(
+                    self._tokenizer, ids, prefix=prompt_completion_tool_ids[idx], tools=per_prompt_tools[idx]
+                )
+                if ids
+                else {}
                 for idx, ids in enumerate(post_tool_ids)
             ]
 
@@ -2250,7 +2527,16 @@ class GRPOTrainer(_BaseTrainer):
             tool_calls = [tool_call for tool_call in tool_calls if tool_call]
             iteration_num += 1
 
-        return tool_mask, completions, completion_ids, logprobs, tool_call_count, tool_failure_count, tool_images
+        return (
+            tool_mask,
+            completions,
+            completion_ids,
+            logprobs,
+            sampling_mask,
+            tool_call_count,
+            tool_failure_count,
+            tool_images,
+        )
 
     def _generate(self, prompts: list):
         device = self.accelerator.device
@@ -2274,14 +2560,18 @@ class GRPOTrainer(_BaseTrainer):
             missing_keys = required_keys - output.keys()
             if missing_keys:
                 missing_keys_list = sorted(missing_keys)
-                raise ValueError(f"rollout_func must return keys {missing_keys_list} in its output dict.")
+                raise ValueError(f"`rollout_func` must return keys {missing_keys_list} in its output dict.")
             extra_fields = {k: v for k, v in output.items() if k not in required_keys}
             prompt_ids, completion_ids, logprobs = output["prompt_ids"], output["completion_ids"], output["logprobs"]
+            sampling_mask = None
             images = None
             multimodal_fields = {}
         else:
             prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
-            completion_ids, logprobs = self._generate_single_turn(prompt_ids, images, multimodal_fields)
+            num_generations = self.num_generations if mode == "train" else self.num_generations_eval
+            completion_ids, logprobs, sampling_mask = self._generate_single_turn(
+                prompt_ids, images, multimodal_fields, num_generations
+            )
             extra_fields = {}
 
         # Decode completions. It's important to use `parse_response` when possible, because it handles tool calls.
@@ -2290,8 +2580,13 @@ class GRPOTrainer(_BaseTrainer):
                 getattr(self._tokenizer, "response_template", None) is not None  # new-style
                 or getattr(self._tokenizer, "response_schema", None) is not None  # old-style
             ):
+                # Parse each completion with the tools its prompt was rendered with
+                if self.environment_factories is not None:
+                    per_prompt_tools = [self._env_tools[name] for name in self._batch_environments]
+                else:
+                    per_prompt_tools = [self.tools] * len(prompts)
                 completions = [
-                    [parse_response(self._tokenizer, ids, prefix=prompt_ids[i])]
+                    [parse_response(self._tokenizer, ids, prefix=prompt_ids[i], tools=per_prompt_tools[i])]
                     for i, ids in enumerate(completion_ids)
                 ]
             else:
@@ -2308,11 +2603,12 @@ class GRPOTrainer(_BaseTrainer):
                 completions,
                 completion_ids,
                 logprobs,
+                sampling_mask,
                 tool_call_count,
                 tool_failure_count,
                 tool_images,
             ) = self._tool_call_loop(
-                prompts, prompt_ids, completion_ids, completions, logprobs, images, multimodal_fields
+                prompts, prompt_ids, completion_ids, completions, logprobs, sampling_mask, images, multimodal_fields
             )
             # Merge tool response images into the images list for the forward pass
             if any(imgs for imgs in tool_images):
@@ -2324,6 +2620,10 @@ class GRPOTrainer(_BaseTrainer):
             # Support custom env_mask from rollout_func (e.g., for environment feedback masking)
             # Internally treated as tool_mask - marks model tokens (1) vs external tokens (0)
             tool_mask = extra_fields.pop("env_mask", None)
+
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
 
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -2352,7 +2652,7 @@ class GRPOTrainer(_BaseTrainer):
         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
         # Identify sequences that terminated with EOS and log their lengths
-        eos_and_pad = [self._tokenizer.eos_token_id, self._tokenizer.pad_token_id]
+        eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
         is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids], device=device)
         agg_is_truncated = self.accelerator.gather(is_truncated)
         self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
@@ -2373,7 +2673,17 @@ class GRPOTrainer(_BaseTrainer):
             )
             self._metrics[mode]["tools/failure_frequency"].append(failure_frequency)
 
-        return prompt_ids, completion_ids, tool_mask, completions, logprobs, extra_fields, images, tool_images
+        return (
+            prompt_ids,
+            completion_ids,
+            tool_mask,
+            completions,
+            logprobs,
+            sampling_mask,
+            extra_fields,
+            images,
+            tool_images,
+        )
 
     def _generate_and_score_completions(
         self, inputs: list[dict[str, torch.Tensor | Any]]
@@ -2381,7 +2691,7 @@ class GRPOTrainer(_BaseTrainer):
         device = self.accelerator.device
         mode = "train" if self.model.training else "eval"
 
-        # `prompt` is optional only when an environment owns the data (e.g. a multi-environment routing dataset that
+        # `prompt` is optional only when an environment owns the data (e.g., a multi-environment routing dataset that
         # carries only an `environment` column); each rollout's `reset()` then supplies it. Default it here rather than
         # writing it back onto the row, so the placeholder stays out of the `reset()` kwargs built below, while every
         # prompt-derived check downstream (conversational detection, multimodal handling) stays consistent. Without an
@@ -2421,9 +2731,10 @@ class GRPOTrainer(_BaseTrainer):
             for i in range(len(inputs)):
                 methods = []
                 if self.environments:
+                    environment = self.environments[i]
                     methods = [
-                        member
-                        for member_name, member in inspect.getmembers(self.environments[i], predicate=inspect.ismethod)
+                        getattr(environment, member_name)
+                        for member_name, _ in inspect.getmembers(type(environment), predicate=inspect.isfunction)
                         if member_name not in ("reset", "get_reward") and not member_name.startswith("_")
                     ]
                 sync_tool_dict, async_tool_dict = {}, {}
@@ -2483,6 +2794,7 @@ class GRPOTrainer(_BaseTrainer):
             tool_mask_list,
             completions,
             sampling_per_token_logps_list,
+            sampling_mask_list,
             extra_fields,
             images,
             tool_images,
@@ -2529,6 +2841,16 @@ class GRPOTrainer(_BaseTrainer):
             ).to(device=device)
         else:
             sampling_per_token_logps = None
+        if sampling_mask_list is not None:
+            # Candidate set each completion token was sampled from, padded with -1: (B, T, K)
+            sampling_mask = [
+                pad([torch.tensor(candidates) for candidates in mask], padding_value=-1) for mask in sampling_mask_list
+            ]
+            sampling_mask = pad(
+                sampling_mask, padding_value=-1, padding_side="right", pad_to_multiple_of=self.pad_to_multiple_of
+            ).to(device=device)
+        else:
+            sampling_mask = None
         if tool_mask_list is not None:
             tool_mask = [torch.tensor(mask) for mask in tool_mask_list]
             tool_mask = pad(
@@ -2539,7 +2861,7 @@ class GRPOTrainer(_BaseTrainer):
 
         # If mask_truncated_completions is enabled, zero out truncated completions for attention and loss masking
         if self.mask_truncated_completions:
-            eos_and_pad = [self._tokenizer.eos_token_id, self._tokenizer.pad_token_id]
+            eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
             is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
             # Mask completion_mask for attention masking
             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
@@ -2579,7 +2901,18 @@ class GRPOTrainer(_BaseTrainer):
                 )["prompt"]
                 for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
             ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
+            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
+            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
+            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
+            prompt_inputs = self.processing_class(
+                images=images,
+                text=prompts_text,
+                padding=True,
+                return_tensors="pt",
+                add_special_tokens=add_special_tokens,
+            )
             prompt_inputs = super()._prepare_inputs(prompt_inputs)
             forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
         else:
@@ -2595,15 +2928,30 @@ class GRPOTrainer(_BaseTrainer):
             if self.processing_class.image_processor.use_thumbnail:
                 tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
             num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
-        # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]).
+        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
+        elif images is not None and "target_sizes" in forward_kwargs:
+            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
+        # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
+        # `image_grid_thw` (e.g., Inkling 2) also return more rows than images, but their grid splits them.
         elif (
             images is not None
+            and "image_grid_thw" not in forward_kwargs
             and forward_kwargs["pixel_values"].ndim == 4
             and forward_kwargs["pixel_values"].size(0) != sum(num_images)
         ):
             num_patches = self.processing_class.image_processor(
                 images=images, crop_to_patches=True, return_tensors="pt"
             )["num_patches"]
+            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
+        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
+        elif (
+            images is not None
+            and forward_kwargs["pixel_values"].ndim == 5
+            and "pixel_attention_mask" not in forward_kwargs
+            and "image_sizes" not in forward_kwargs
+        ):
+            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
             num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
 
         # If token_type_ids are used, extend them with zeros for the completion part
@@ -2690,12 +3038,8 @@ class GRPOTrainer(_BaseTrainer):
             # samples may come from an earlier version of the model. In that case, we need to track old_per_token_logps
             # for importance sampling. If the steps are aligned, importance sampling isn't necessary and we set
             # old_per_token_logps to None.
-            # When using vLLM, we always compute old_per_token_logps for importance sampling, it was shown that the
-            # distribution mismatch between vLLM and the training model can be large and harm the training.
             generate_every = self.args.steps_per_generation * self.num_iterations  # generation frequency
-            if self.args.gradient_accumulation_steps % generate_every != 0 or (
-                self.use_vllm and self.vllm_importance_sampling_correction
-            ):
+            if self.args.gradient_accumulation_steps % generate_every != 0:
                 old_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
                     self.model,
                     prompt_completion_ids,
@@ -2704,60 +3048,11 @@ class GRPOTrainer(_BaseTrainer):
                     batch_size=batch_size,
                     num_images=num_images,
                     num_tiles=num_tiles,
+                    sampling_mask=sampling_mask,
                     **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                 )
             else:
                 old_per_token_logps = None
-
-            # Compute the importance sampling ratio when using vLLM, to correct for potential distribution mismatch
-            if self.use_vllm and self.vllm_importance_sampling_correction:
-                mask = completion_mask if tool_mask is None else completion_mask * tool_mask
-                per_token_logps_diff = (old_per_token_logps - sampling_per_token_logps) * mask
-                # Tokens whose sampling logprob was NaN (unavailable from vLLM) get a zero difference, so their
-                # importance ratio is exactly 1 (no correction) rather than propagating NaN through the loss.
-                per_token_logps_diff = torch.nan_to_num(per_token_logps_diff, nan=0.0)
-
-                sequence_level_is = self.vllm_importance_sampling_mode in ["sequence_mask", "sequence_truncate"]
-                if sequence_level_is:
-                    per_sequence_logps_diff = per_token_logps_diff.sum(dim=-1, keepdim=True)
-                    logps_diff = per_sequence_logps_diff
-                else:
-                    logps_diff = per_token_logps_diff
-
-                vllm_importance_sampling_ratio = torch.exp(logps_diff)
-
-                # vllm_importance_sampling_ratio.shape:
-                #   token_* modes:     (B, T)  (per-token ratio)
-                #   sequence_* modes:  (B, 1)  (per-sequence ratio)
-
-                if self.vllm_importance_sampling_mode in ["sequence_truncate", "token_truncate"]:
-                    vllm_importance_sampling_ratio = torch.clamp(
-                        vllm_importance_sampling_ratio,
-                        min=self.vllm_importance_sampling_clip_min,
-                        max=self.vllm_importance_sampling_clip_max,
-                    )
-                elif self.vllm_importance_sampling_mode in ["sequence_mask", "token_mask"]:
-                    min_val = (
-                        self.vllm_importance_sampling_clip_min
-                        if self.vllm_importance_sampling_clip_min is not None
-                        else -math.inf
-                    )
-                    max_val = (
-                        self.vllm_importance_sampling_clip_max
-                        if self.vllm_importance_sampling_clip_max is not None
-                        else math.inf
-                    )
-
-                    invalid_mis_mask = (vllm_importance_sampling_ratio < min_val) | (
-                        vllm_importance_sampling_ratio > max_val
-                    )
-                    vllm_importance_sampling_ratio = vllm_importance_sampling_ratio.masked_fill(
-                        invalid_mis_mask, value=0.0
-                    )
-                else:
-                    raise ValueError(
-                        f"Unknown vLLM importance sampling level: {self.vllm_importance_sampling_mode}. Possible values are 'token_truncate', 'token_mask', 'sequence_truncate', and 'sequence_mask'."
-                    )
 
             # Compute the per-token log probabilities for the reference model
             if self.beta != 0.0:
@@ -2770,12 +3065,13 @@ class GRPOTrainer(_BaseTrainer):
                         batch_size=batch_size,
                         num_images=num_images,
                         num_tiles=num_tiles,
+                        sampling_mask=sampling_mask,
                         **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                     )
                 else:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
-                    # - New adapter: disabling adapters yields the base model.
-                    # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
+                    # - Adapter that starts as the base model: disabling adapters yields it.
+                    # - Otherwise (pretrained adapter, PiSSA, ...): an initial copy is loaded under the name "ref".
                     model = self.accelerator.unwrap_model(self.model)
                     with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
                         ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
@@ -2786,14 +3082,11 @@ class GRPOTrainer(_BaseTrainer):
                             batch_size=batch_size,
                             num_images=num_images,
                             num_tiles=num_tiles,
+                            sampling_mask=sampling_mask,
                             **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                         )
             else:
                 ref_per_token_logps = None
-
-        # Decode
-        prompts_text = self.processing_class.batch_decode(prompt_ids, skip_special_tokens=True)
-        completions_text = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
 
         # Merge extra_fields from rollout_func into inputs for reward functions
         if extra_fields:
@@ -2836,7 +3129,8 @@ class GRPOTrainer(_BaseTrainer):
                     std_rewards = torch.zeros_like(rewards)
             else:
                 raise ValueError(
-                    f"Invalid value for scale_rewards: {self.scale_rewards}. Must be one of 'batch', 'group', or 'none'."
+                    f"Invalid value for `scale_rewards`: {self.scale_rewards}. Must be one of `'batch'`, `'group'`, "
+                    "or `'none'`."
                 )
 
             advantages = rewards - mean_grouped_rewards
@@ -2849,6 +3143,12 @@ class GRPOTrainer(_BaseTrainer):
             mean_k = torch.nanmean(grouped, dim=1, keepdim=True)
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
+            # A constant reward has a `nanstd` residue instead of 0, which the two divisions below turn into an
+            # order-one advantage. Zero it. NaN maps to -inf/+inf in `amax`/`amin`, so a group that is constant apart
+            # from a missing reward counts as constant too.
+            group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1, keepdim=True)
+            group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1, keepdim=True)
+            reward_k = torch.where(group_max == group_min, torch.zeros_like(reward_k), reward_k)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
             rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
             rewards[unscorable_mask] = torch.nan
@@ -2858,8 +3158,8 @@ class GRPOTrainer(_BaseTrainer):
 
         else:
             raise ValueError(
-                f"Invalid multi_objective_aggregation: {self.multi_objective_aggregation}. Must be "
-                "'sum_then_normalize' or 'normalize_then_sum'."
+                f"Invalid `multi_objective_aggregation`: {self.multi_objective_aggregation}. Must be "
+                "`'sum_then_normalize'` or `'normalize_then_sum'`."
             )
 
         # Unscorable completions (every reward func returned None) carry no learning signal: their reward is NaN here,
@@ -2886,9 +3186,9 @@ class GRPOTrainer(_BaseTrainer):
         self._metrics[mode]["reward_std"].append(nanstd(rewards).item())
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
 
-        # Log prompt and completion texts
-        self._logs["prompt"].extend(gather_object(prompts_text))
-        self._logs["completion"].extend(gather_object(completions_text))
+        # Log prompts and completions
+        self._logs["prompt"].extend(gather_object(redact_secrets(prompts)))
+        self._logs["completion"].extend(gather_object(redact_secrets(completions)))
         for i, name in enumerate(self.reward_func_names):
             self._logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
         self._logs["advantages"].extend(all_process_advantages.tolist())
@@ -2896,60 +3196,23 @@ class GRPOTrainer(_BaseTrainer):
         # Flush user-logged extra columns (from log_extra), gathering across processes.
         # Keys must be sorted so that all ranks call gather_object in the same order, otherwise values
         # get mis-attributed across columns (dict insertion order may differ between processes).
-        for column in sorted(self._pending_extra_logs):
-            self._logs["extra"][column].extend(gather_object(self._pending_extra_logs[column]))
+        for column in sorted(set(gather_object(list(self._pending_extra_logs)))):
+            values = self._pending_extra_logs.get(column, [None] * len(prompts))
+            self._logs["extra"][column].extend(gather_object(redact_secrets(values)))
         self._pending_extra_logs.clear()
 
         # Flush user-logged metrics (from log_metric), averaging across processes.
         # Keys must be sorted so that all ranks call accelerator.gather in the same order, otherwise values
         # get mis-attributed across metrics (dict insertion order may differ between processes).
-        for name in sorted(self._pending_metrics):
-            values = self._pending_metrics[name]
-            local_mean = sum(values) / len(values)
-            global_mean = self.accelerator.gather(torch.tensor(local_mean, device=device)).mean().item()
-            self._metrics[mode][name].append(global_mean)
+        for name in sorted(set(gather_object(list(self._pending_metrics)))):
+            values = self._pending_metrics.get(name, [])
+            local_stats = torch.tensor([sum(values), len(values)], dtype=torch.float32, device=device)
+            total, count = self.accelerator.gather(local_stats).view(-1, 2).sum(dim=0).tolist()
+            self._metrics[mode][name].append(total / count)
         self._pending_metrics.clear()
 
         if images is not None and self.log_multimodal:
             self._logs["images"].extend(gather_object(images))
-
-        if self.use_vllm and self.vllm_importance_sampling_correction:
-            delta = torch.abs(old_per_token_logps - sampling_per_token_logps)
-            mask = completion_mask.bool() if tool_mask is None else (completion_mask * tool_mask).bool()
-            # Tokens vLLM could not score carry NaN, so exclude them rather than let them turn the reported
-            # divergence into NaN. Counting them as zero instead would understate the divergence.
-            delta = delta[mask & ~torch.isnan(delta)]
-            mean_delta = torch.mean(delta) if delta.numel() > 0 else torch.tensor(0.0, device=device)
-            max_delta = torch.max(delta) if delta.numel() > 0 else torch.tensor(0.0, device=device)
-            self._metrics[mode]["sampling/sampling_logp_difference/mean"].append(
-                self.accelerator.gather(mean_delta).mean().item()
-            )
-            self._metrics[mode]["sampling/sampling_logp_difference/max"].append(
-                self.accelerator.gather(max_delta).max().item()
-            )
-            if sequence_level_is:
-                flat_is_ratio = vllm_importance_sampling_ratio.flatten()
-            else:
-                flat_is_ratio = vllm_importance_sampling_ratio[mask]
-
-            min_importance_sampling_ratio = (
-                torch.min(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
-            )
-            mean_importance_sampling_ratio = (
-                torch.mean(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
-            )
-            max_importance_sampling_ratio = (
-                torch.max(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
-            )
-            self._metrics[mode]["sampling/importance_sampling_ratio/min"].append(
-                nanmin(self.accelerator.gather(min_importance_sampling_ratio)).item()
-            )
-            self._metrics[mode]["sampling/importance_sampling_ratio/mean"].append(
-                self.accelerator.gather(mean_importance_sampling_ratio).nanmean().item()
-            )
-            self._metrics[mode]["sampling/importance_sampling_ratio/max"].append(
-                nanmax(self.accelerator.gather(max_importance_sampling_ratio)).item()
-            )
 
         output = {
             "prompt_ids": prompt_ids,
@@ -2961,10 +3224,10 @@ class GRPOTrainer(_BaseTrainer):
         }
         if old_per_token_logps is not None:
             output["old_per_token_logps"] = old_per_token_logps
-        if self.use_vllm and self.vllm_importance_sampling_correction:
-            output["importance_sampling_ratio"] = vllm_importance_sampling_ratio
         if sampling_per_token_logps is not None:
             output["sampling_per_token_logps"] = sampling_per_token_logps
+        if sampling_mask is not None:
+            output["sampling_mask"] = sampling_mask
         if ref_per_token_logps is not None:
             output["ref_per_token_logps"] = ref_per_token_logps
         if "pixel_values" in forward_kwargs:
@@ -2975,6 +3238,8 @@ class GRPOTrainer(_BaseTrainer):
             output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
         if "spatial_shapes" in forward_kwargs:
             output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
+        if "target_sizes" in forward_kwargs:
+            output["target_sizes"] = forward_kwargs["target_sizes"]
         if "image_sizes" in forward_kwargs:
             output["image_sizes"] = forward_kwargs["image_sizes"]
         if "token_type_ids" in forward_kwargs:
@@ -2994,12 +3259,7 @@ class GRPOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The GRPOTrainer does not support returning outputs")
-        if self.use_liger_kernel:
-            unwrapped_model = self.accelerator.unwrap_model(model)
-            if model is not unwrapped_model or self.is_fsdp_enabled:
-                return self._forward_redirection(model, unwrapped_model, self._compute_loss, unwrapped_model, inputs)
-            model = unwrapped_model
+            raise ValueError("The `GRPOTrainer` does not support returning outputs")
         return self._compute_loss(model, inputs)
 
     @staticmethod
@@ -3062,7 +3322,7 @@ class GRPOTrainer(_BaseTrainer):
         if importance_sampling_ratio is not None:
             log_is_ratio = torch.clamp(torch.log(importance_sampling_ratio), lower_clamp, 20.0)
             # log(w) = log(π_θ/π_old) + log(π_old/π_sampler)
-            seq_log_ratio += torch.sum(log_is_ratio, dim=-1, keepdim=True)
+            seq_log_ratio += torch.sum(log_is_ratio * mask, dim=-1, keepdim=True)
 
         log_w_seq = torch.clamp(seq_log_ratio, lower_clamp, 20.0)
         w_seq = torch.exp(log_w_seq)
@@ -3101,10 +3361,12 @@ class GRPOTrainer(_BaseTrainer):
             pixel_attention_mask=inputs.get("pixel_attention_mask"),
             spatial_shapes=inputs.get("spatial_shapes"),
             num_tiles=inputs.get("num_tiles"),
+            target_sizes=inputs.get("target_sizes"),
             image_sizes=inputs.get("image_sizes"),
             token_type_ids=inputs.get("token_type_ids"),
             mm_token_type_ids=inputs.get("mm_token_type_ids"),
             image_position_ids=inputs.get("image_position_ids"),
+            sampling_mask=inputs.get("sampling_mask"),
         )
 
         if self.top_entropy_quantile < 1.0:
@@ -3115,16 +3377,68 @@ class GRPOTrainer(_BaseTrainer):
         # Compute the loss
         advantages = inputs["advantages"]
         # In the base GRPO implementation, advantages are expected to have shape (B,). To support subclasses that
-        # provide advantages with shape (B, T) (e.g., MiniLLM), we *conditionally* unsqueeze the tensor.
+        # provide advantages with shape (B, T), we *conditionally* unsqueeze the tensor.
         if advantages.dim() == 1:
             advantages = advantages.unsqueeze(1)
         # When num_iterations == 1 and steps_per_generation <= gradient_accumulation_steps,
         # old_per_token_logps == per_token_logps. In this case we can skip its computation
         # (see _generate_and_score_completions) and instead use per_token_logps.detach().
-        # The exception is when using vLLM, where we always compute old_per_token_logps
-        # for importance sampling
         old_per_token_logps = inputs.get("old_per_token_logps")
         old_per_token_logps = per_token_logps.detach() if old_per_token_logps is None else old_per_token_logps
+
+        # Compute the importance sampling ratio when using vLLM, to correct for potential distribution mismatch
+        vllm_importance_sampling_ratio = None
+        if self.use_vllm and self.vllm_importance_sampling_correction:
+            sampling_per_token_logps = inputs["sampling_per_token_logps"]
+            per_token_logps_diff = (old_per_token_logps - sampling_per_token_logps) * mask
+            # Tokens whose sampling logprob was NaN (unavailable from vLLM) get a zero difference, so their
+            # importance ratio is exactly 1 (no correction) rather than propagating NaN through the loss.
+            per_token_logps_diff = torch.nan_to_num(per_token_logps_diff, nan=0.0)
+
+            sequence_level_is = self.vllm_importance_sampling_mode in ["sequence_mask", "sequence_truncate"]
+            if sequence_level_is:
+                per_sequence_logps_diff = per_token_logps_diff.sum(dim=-1, keepdim=True)
+                logps_diff = per_sequence_logps_diff
+            else:
+                logps_diff = per_token_logps_diff
+
+            raw_vllm_importance_sampling_ratio = torch.exp(logps_diff)
+
+            # vllm_importance_sampling_ratio.shape:
+            #   token_* modes:     (B, T)  (per-token ratio)
+            #   sequence_* modes:  (B, 1)  (per-sequence ratio)
+
+            min_val = (
+                self.vllm_importance_sampling_clip_min
+                if self.vllm_importance_sampling_clip_min is not None
+                else -math.inf
+            )
+            max_val = (
+                self.vllm_importance_sampling_clip_max
+                if self.vllm_importance_sampling_clip_max is not None
+                else math.inf
+            )
+
+            # Ratios outside [C_min, C_max], which are clipped (truncate modes) or masked (mask modes)
+            invalid_mis_mask = (raw_vllm_importance_sampling_ratio < min_val) | (
+                raw_vllm_importance_sampling_ratio > max_val
+            )
+
+            if self.vllm_importance_sampling_mode in ["sequence_truncate", "token_truncate"]:
+                vllm_importance_sampling_ratio = torch.clamp(
+                    raw_vllm_importance_sampling_ratio,
+                    min=self.vllm_importance_sampling_clip_min,
+                    max=self.vllm_importance_sampling_clip_max,
+                )
+            elif self.vllm_importance_sampling_mode in ["sequence_mask", "token_mask"]:
+                vllm_importance_sampling_ratio = raw_vllm_importance_sampling_ratio.masked_fill(
+                    invalid_mis_mask, value=0.0
+                )
+            else:
+                raise ValueError(
+                    f"Unknown vLLM importance sampling level: {self.vllm_importance_sampling_mode}. Possible values "
+                    "are `'token_truncate'`, `'token_mask'`, `'sequence_truncate'`, and `'sequence_mask'`."
+                )
 
         if self.off_policy_mask_threshold is not None:
             # OPSM should use inference-time logprobs to detect both sources of off-policyness:
@@ -3149,8 +3463,8 @@ class GRPOTrainer(_BaseTrainer):
             log_importance_weights = log_importance_weights.unsqueeze(-1)
         else:
             raise ValueError(
-                f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are 'token' "
-                "and 'sequence'."
+                f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are `'token'` "
+                "and `'sequence'`."
             )
 
         coef_1 = torch.exp(log_importance_weights)
@@ -3161,9 +3475,10 @@ class GRPOTrainer(_BaseTrainer):
             per_token_kl = (
                 torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
             )
-            # Importance sampling correction for the KL divergence
+            # Importance sampling correction for the KL divergence. The KL is per-token, so it is weighted by the
+            # per-token ratio whatever `importance_sampling_level` is.
             if self.args.use_bias_correction_kl:
-                per_token_kl = per_token_kl * coef_1
+                per_token_kl = per_token_kl * torch.exp(log_ratio)
 
         # From here, log_importance_weights (and all subsequent tensors, coef_1, coef_2, etc.) shape depends on
         # importance_sampling_level: "token" level: (B, T); "sequence" level: (B, 1)
@@ -3184,17 +3499,21 @@ class GRPOTrainer(_BaseTrainer):
             soft_coef_1 = torch.sigmoid(temperatures * (coef_1 - 1)) * 4 / temperatures
             per_token_loss = -soft_coef_1 * advantages
         elif self.loss_type == "vespo":
+            # `token_mask` drops a token by zeroing its ratio: exclude it from the sequence weight and from the loss
+            vespo_mask = (
+                mask if vllm_importance_sampling_ratio is None else mask * (vllm_importance_sampling_ratio > 0)
+            )
             phi_seq = self.get_gamma_weights(
                 advantages=advantages,
                 log_ratio_per_token=log_ratio,
-                mask=mask,
-                importance_sampling_ratio=inputs.get("importance_sampling_ratio"),
+                mask=vespo_mask,
+                importance_sampling_ratio=vllm_importance_sampling_ratio,
                 k_pos=self.args.vespo_k_pos,
                 lambda_pos=self.args.vespo_lambda_pos,
                 k_neg=self.args.vespo_k_neg,
                 lambda_neg=self.args.vespo_lambda_neg,
             )
-            per_token_loss = -phi_seq * advantages * per_token_logps
+            per_token_loss = -phi_seq * advantages * per_token_logps * vespo_mask
         else:
             raise ValueError(f"Unknown loss type: {self.loss_type}")
 
@@ -3205,7 +3524,7 @@ class GRPOTrainer(_BaseTrainer):
             per_token_loss = per_token_loss * entropy_mask
 
         if self.use_vllm and self.vllm_importance_sampling_correction and self.loss_type != "vespo":
-            per_token_loss = per_token_loss * inputs["importance_sampling_ratio"]
+            per_token_loss = per_token_loss * vllm_importance_sampling_ratio
 
         if self.beta != 0.0:
             per_token_loss = per_token_loss + self.beta * per_token_kl
@@ -3348,6 +3667,74 @@ class GRPOTrainer(_BaseTrainer):
         elif self.loss_type == "vespo":
             self._metrics[mode]["vespo/phi_seq_mean"].append(global_masked_mean(phi_seq))
 
+        if self.use_vllm and self.vllm_importance_sampling_correction:
+            device = self.accelerator.device
+            delta = torch.abs(old_per_token_logps - sampling_per_token_logps)
+            # Tokens vLLM could not score carry NaN, so exclude them rather than let them turn the reported
+            # divergence into NaN. Counting them as zero instead would understate the divergence.
+            delta = delta[mask.bool() & ~torch.isnan(delta)]
+            mean_delta = torch.mean(delta) if delta.numel() > 0 else torch.tensor(0.0, device=device)
+            max_delta = torch.max(delta) if delta.numel() > 0 else torch.tensor(0.0, device=device)
+            self._metrics[mode]["sampling/sampling_logp_difference/mean"].append(
+                self.accelerator.gather(mean_delta).mean().item()
+            )
+            self._metrics[mode]["sampling/sampling_logp_difference/max"].append(
+                self.accelerator.gather(max_delta).max().item()
+            )
+            if sequence_level_is:
+                flat_is_ratio = vllm_importance_sampling_ratio.flatten()
+                raw_flat_is_ratio = raw_vllm_importance_sampling_ratio.flatten()
+                flat_invalid_mis_mask = invalid_mis_mask.flatten()
+            else:
+                flat_is_ratio = vllm_importance_sampling_ratio[mask.bool()]
+                raw_flat_is_ratio = raw_vllm_importance_sampling_ratio[mask.bool()]
+                flat_invalid_mis_mask = invalid_mis_mask[mask.bool()]
+
+            # Stats related to importance sampling ratio after masking/truncation
+            min_importance_sampling_ratio = (
+                torch.min(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            mean_importance_sampling_ratio = (
+                torch.mean(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            max_importance_sampling_ratio = (
+                torch.max(flat_is_ratio) if flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            self._metrics[mode]["sampling/importance_sampling_ratio/min"].append(
+                nanmin(self.accelerator.gather(min_importance_sampling_ratio)).item()
+            )
+            self._metrics[mode]["sampling/importance_sampling_ratio/mean"].append(
+                self.accelerator.gather(mean_importance_sampling_ratio).nanmean().item()
+            )
+            self._metrics[mode]["sampling/importance_sampling_ratio/max"].append(
+                nanmax(self.accelerator.gather(max_importance_sampling_ratio)).item()
+            )
+
+            # Stats related to importance sampling ratio before masking/truncation
+            min_raw_importance_sampling_ratio = (
+                torch.min(raw_flat_is_ratio) if raw_flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            mean_raw_importance_sampling_ratio = (
+                torch.mean(raw_flat_is_ratio) if raw_flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            max_raw_importance_sampling_ratio = (
+                torch.max(raw_flat_is_ratio) if raw_flat_is_ratio.numel() > 0 else torch.tensor(0.0, device=device)
+            )
+            self._metrics[mode]["sampling/raw_importance_sampling_ratio/min"].append(
+                nanmin(self.accelerator.gather(min_raw_importance_sampling_ratio)).item()
+            )
+            self._metrics[mode]["sampling/raw_importance_sampling_ratio/mean"].append(
+                self.accelerator.gather(mean_raw_importance_sampling_ratio).nanmean().item()
+            )
+            self._metrics[mode]["sampling/raw_importance_sampling_ratio/max"].append(
+                nanmax(self.accelerator.gather(max_raw_importance_sampling_ratio)).item()
+            )
+            num_modified_is_ratios = self.accelerator.gather(flat_invalid_mis_mask.sum()).sum().item()
+            num_is_ratios = self.accelerator.gather(torch.tensor(flat_is_ratio.numel(), device=device)).sum().item()
+            self._metrics[mode]["sampling/frac_modified_importance_sampling_ratio"].append(
+                num_modified_is_ratios / num_is_ratios if num_is_ratios > 0 else 0.0
+            )
+
         return loss
 
     # During eval, Trainer calls prediction_step. If no labels are present in the inputs, it only runs forward and
@@ -3368,14 +3755,18 @@ class GRPOTrainer(_BaseTrainer):
             # Filter out NaN values before averaging. A reward function that returns None for all samples
             # in a batch produces NaN for that batch's metric. With logging_steps > 1, a naive sum()/len()
             # would let a single NaN contaminate valid data from other batches. Only return None when no
-            # valid values remain (e.g. JSON loggers crash on float NaN).
+            # valid values remain (e.g., JSON loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
@@ -3401,20 +3792,21 @@ class GRPOTrainer(_BaseTrainer):
 
             table = {
                 "step": [self.state.global_step] * len(self._logs["prompt"]),
-                "prompt": self._logs["prompt"],
-                "completion": self._logs["completion"],
+                "prompt": [strip_images_from_messages(messages) for messages in self._logs["prompt"]],
+                "completion": [strip_images_from_messages(messages) for messages in self._logs["completion"]],
                 **self._logs["rewards"],
                 **self._logs["extra"],
                 "advantage": self._logs["advantages"],
             }
 
             df_base = pd.DataFrame(table)
-            df_base.to_parquet(
+            pq.write_table(
+                Dataset.from_dict(table, on_mixed_types="use_json").data.table,
                 os.path.join(
                     self.args.output_dir,
                     "completions",
                     f"completions_{self.state.global_step:05d}.parquet",
-                )
+                ),
             )
 
             images_raw = self._logs["images"] or []
@@ -3430,13 +3822,22 @@ class GRPOTrainer(_BaseTrainer):
                     df = pd.concat(
                         [df_base, pd.Series(images, name="image")],
                         axis=1,
-                        copy=False,
                     )
                 else:
                     df = df_base
 
+                if logging_backend.__name__ == "wandb":
+                    # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
+                    df = df.copy()
+                    for column in ["prompt", "completion"]:
+                        df[column] = [
+                            messages if isinstance(messages, str) else json.dumps(messages, ensure_ascii=False)
+                            for messages in df[column]
+                        ]
+
                 if self.log_unique_prompts:
-                    df = df.drop_duplicates(subset=["prompt"])
+                    # Prompts are conversations (lists of dicts), so compare them by their text
+                    df = df[~df["prompt"].astype(str).duplicated()]
 
                 logging_backend.log({"completions": logging_backend.Table(dataframe=df)})
 
@@ -3451,7 +3852,7 @@ class GRPOTrainer(_BaseTrainer):
         if self.use_adaptive_entropy and self.args.should_save:
             checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
             output_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
-            with open(os.path.join(output_dir, "entropy_ctrl_state.json"), "w") as f:
+            with open(os.path.join(output_dir, "entropy_ctrl_state.json"), "w", encoding="utf-8") as f:
                 json.dump({"entropy_coef": self.entropy_coef, "last_world_entropy": self._last_world_entropy}, f)
 
     def _load_optimizer_and_scheduler(self, checkpoint):
@@ -3459,7 +3860,7 @@ class GRPOTrainer(_BaseTrainer):
         if self.use_adaptive_entropy and checkpoint is not None:
             path = os.path.join(checkpoint, "entropy_ctrl_state.json")
             if os.path.exists(path):
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     state = json.load(f)
                 self.entropy_coef = state["entropy_coef"]
                 self._last_world_entropy = state["last_world_entropy"]

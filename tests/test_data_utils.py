@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import textwrap
 from time import strftime
 
@@ -33,7 +32,6 @@ from trl.data_utils import (
     maybe_unpair_preference_dataset,
     pack_dataset,
     prepare_multimodal_messages,
-    prepare_multimodal_messages_vllm,
     unpair_preference_dataset,
 )
 
@@ -268,98 +266,6 @@ class TestPrepareMultimodalMessages:
         assert messages == expected
 
 
-@require_vision
-class TestPrepareMultimodalMessagesVLLM:
-    def test_single_image_conversion(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": Image.new("RGB", (10, 10), color="blue")},
-                    {"type": "text", "text": "What color is the sky?"},
-                ],
-            }
-        ]
-
-        result = prepare_multimodal_messages_vllm(messages)
-
-        # Original should remain unchanged (deepcopy test)
-        assert messages[0]["content"][0]["type"] == "image"
-
-        # Converted version should have correct structure
-        assert result[0]["content"][0]["type"] == "image_pil"
-        assert "image_pil" in result[0]["content"][0]
-        assert "image" not in result[0]["content"][0]
-        assert isinstance(result[0]["content"][0]["image_pil"], Image.Image)
-        assert result[0]["content"][1]["type"] == "text"
-
-    def test_mixed_content_conversion(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What color is the sky?"},
-                    {"type": "image", "image": Image.new("RGB", (10, 10), color="blue")},
-                ],
-            }
-        ]
-
-        result = prepare_multimodal_messages_vllm(messages)
-
-        # The image part should be converted, text should be unchanged
-        assert result[0]["content"][0]["type"] == "text"
-        assert result[0]["content"][1]["type"] == "image_pil"
-
-    def test_no_images(self):
-        messages = [{"role": "user", "content": [{"type": "text", "text": "What color is the sky?"}]}]
-
-        result = prepare_multimodal_messages_vllm(messages)
-
-        # Should be identical since there are no images
-        assert result == messages
-        # And a deepcopy — not the same object
-        assert result is not messages
-        assert result[0] is not messages[0]
-
-    def test_multiple_messages(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What color is the sky?"},
-                    {"type": "image", "image": Image.new("RGB", (10, 10), color="blue")},
-                ],
-            },
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "It is blue."}],
-            },
-        ]
-
-        result = prepare_multimodal_messages_vllm(messages)
-
-        assert result[0]["content"][1]["type"] == "image_pil"
-        assert result[1]["content"][0]["type"] == "text"
-        assert result[1]["content"][0]["text"] == "It is blue."
-
-    def test_deepcopy_integrity(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What color is the sky?"},
-                    {"type": "image", "image": Image.new("RGB", (10, 10), color="blue")},
-                ],
-            },
-        ]
-        original = copy.deepcopy(messages)
-
-        _ = prepare_multimodal_messages_vllm(messages)
-
-        # Original should not be mutated
-        assert messages == original
-
-
 class TestIsConversational(TrlTestCase):
     # fmt: off
     conversational_examples = [
@@ -522,36 +428,78 @@ class TestIsConversationalFromValue(TrlTestCase):
 
 class TestApplyChatTemplate(TrlTestCase):
     tokenizers = [
-        "trl-internal-testing/tiny-CohereForCausalLM",
-        "trl-internal-testing/tiny-Cohere2ForCausalLM",
-        "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
-        "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
-        "trl-internal-testing/tiny-FalconMambaForCausalLM",
-        "trl-internal-testing/tiny-Gemma2ForCausalLM",
-        "trl-internal-testing/tiny-GemmaForCausalLM",
-        "trl-internal-testing/tiny-GptOssForCausalLM",
         pytest.param(
-            "trl-internal-testing/tiny-Glm4MoeForCausalLM",
+            "trl-internal-testing/tiny-BeamForCausalLM",
+            id="beam",
             marks=pytest.mark.skipif(
-                Version(transformers.__version__) < Version("5.0.0"),
-                reason="GLM4 tokenizer requires transformers>=5.0.0",
+                Version(transformers.__version__) < Version("5.20.1"),
+                reason="Beam was introduced in transformers-5.20.1",
             ),
         ),
-        "trl-internal-testing/tiny-Lfm2ForCausalLM",
+        pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
+        pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
+        pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM", id="deepseek-v3"),
+        pytest.param("trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528", id="deepseek-v3-0528"),
+        pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
+        pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+        pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
+        pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
+        pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
+        pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(
+            "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+            id="glm-moe-dsa",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.9.0"),
+                reason="Loading the Laguna config requires transformers>=5.9.0 (see transformers#45887)",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
         pytest.param(
             "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+            id="lfm2.5",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
                 reason="LFM2.5 tokenizer requires transformers>=5.0.0",
             ),
         ),
-        "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
-        "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
-        "trl-internal-testing/tiny-LlamaForCausalLM-3",
-        "trl-internal-testing/tiny-MistralForCausalLM-0.1",
-        "trl-internal-testing/tiny-MistralForCausalLM-0.2",
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+            id="lfm2.5-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
+        pytest.param("trl-internal-testing/tiny-MistralForCausalLM-Nemo", id="mistral-nemo"),
         pytest.param(
             "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+            id="nemotron3-nano",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.3.0"),
                 reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
@@ -559,6 +507,7 @@ class TestApplyChatTemplate(TrlTestCase):
         ),
         pytest.param(
             "trl-internal-testing/tiny-NemotronHForCausalLM-super",
+            id="nemotron3-super",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.3.0"),
                 reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
@@ -566,6 +515,7 @@ class TestApplyChatTemplate(TrlTestCase):
         ),
         pytest.param(
             "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
+            id="nemotron3-ultra",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.3.0"),
                 reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
@@ -573,6 +523,7 @@ class TestApplyChatTemplate(TrlTestCase):
         ),
         pytest.param(
             "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
+            id="nemotron3.5-lightning",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.3.0"),
                 reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
@@ -580,35 +531,78 @@ class TestApplyChatTemplate(TrlTestCase):
         ),
         pytest.param(
             "trl-internal-testing/tiny-Olmo3ForCausalLM",
+            id="olmo3",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("4.57.0"),
                 reason="Olmo 3 requires transformers>=4.57.0",
             ),
         ),
-        "trl-internal-testing/tiny-Phi3ForCausalLM-3",
-        "trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
-        "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-        "trl-internal-testing/tiny-Qwen3ForCausalLM",
-        "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
+        pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", id="phi3"),
+        pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", id="phi3.5"),
+        pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", id="phimoe"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
+        pytest.param("trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next", id="qwen3-coder-next"),
+        pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
+            id="qwen3.5-nothink",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
-                reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
             ),
         ),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
+            id="qwen3.6-moe",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
-                reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+            id="qwen4-exp",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.16.0"),
+                reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            id="minicpm-v4.7",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.18.0"),
+                reason="MiniCPM-V 4.7 was introduced in transformers-5.18.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+            id="qwen4-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.26.0"),
+                reason="Qwen4 models were introduced in transformers-5.26.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+            id="glm5.3-flash",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.18.0"),
+                reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
             ),
         ),
         pytest.param(
             "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+            id="qwen3.8",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.0.0"),
-                reason="Qwen3.5 tokenizer requires transformers>=5.0.0",
+                reason="The tiny Qwen3.5 tokenizers are saved as TokenizersBackend, introduced in transformers-5.0.0",
             ),
         ),
     ]
@@ -735,7 +729,7 @@ class TestApplyChatTemplate(TrlTestCase):
         assert result["prompt"] == expected
 
     def test_apply_chat_template_preference_round_trips_with_generation_prompt_insertion(self):
-        # Regression test: when the generation prompt inserts extra tokens (e.g. an opening `<think>` tag, as in
+        # Regression test: when the generation prompt inserts extra tokens (e.g., an opening `<think>` tag, as in
         # DeepSeek-R1-style templates), the prompt is reduced to the common prefix of the rendered prompt+chosen and
         # prompt+rejected strings. The completions must be sliced against the *final* prompt; slicing `chosen` before
         # the prompt shrinks again against `rejected` used to silently drop the leading `<think>` tag from `chosen`.

@@ -16,6 +16,8 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 from .base_config import _BaseConfig
 
 
@@ -61,8 +63,11 @@ class RewardConfig(_BaseConfig):
         max_length (`int` or `None`, *optional*, defaults to `1024`):
             Maximum length of the tokenized sequence. Samples are filtered out if either chosen or rejected sequence
             exceeds this value. If `None`, no filtering is applied.
-        pad_to_multiple_of (`int`, *optional*):
-            If set, the sequences will be padded to a multiple of this value.
+        pad_to_multiple_of (`int` or `str`, *optional*, defaults to `"auto"`):
+            If set, the sequences will be padded to a multiple of this value. `"auto"` pads to a multiple of 128 on
+            Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA GPUs of
+            compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in host memory. It
+            does not pad elsewhere.
 
         > Parameters that control the training
 
@@ -78,8 +83,8 @@ class RewardConfig(_BaseConfig):
 
             <Deprecated version="1.1.0">
 
-            Parameter `pad_token` is deprecated and will be removed in version v2.0.0. Set `tokenizer.pad_token`
-            directly and pass it as `processing_class` to the trainer instead.
+            Parameter `pad_token` is deprecated and will be removed in v2.0.0. Set `tokenizer.pad_token` directly and
+            pass it as `processing_class` to the trainer instead.
 
             </Deprecated>
 
@@ -147,9 +152,14 @@ class RewardConfig(_BaseConfig):
             "sequence exceeds this value. If `None`, no filtering is applied."
         },
     )
-    pad_to_multiple_of: int | None = field(
-        default=None,
-        metadata={"help": "If set, the sequences will be padded to a multiple of this value."},
+    pad_to_multiple_of: int | str | None = field(
+        default="auto",
+        metadata={
+            "help": "If set, the sequences will be padded to a multiple of this value. `'auto'` pads to a multiple "
+            "of 128 on Neuron (AWS Trainium), which compiles once per input shape, and with SDPA attention on NVIDIA "
+            "GPUs of compute capability 9.x or 10.x (H100, B200), where cuDNN keeps a graph per input shape in host "
+            "memory. It does not pad elsewhere."
+        },
     )
 
     # Parameters that control the training
@@ -175,6 +185,20 @@ class RewardConfig(_BaseConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        # The CLI passes the value as a string
+        if isinstance(self.pad_to_multiple_of, str) and self.pad_to_multiple_of != "auto":
+            self.pad_to_multiple_of = (
+                None if self.pad_to_multiple_of.lower() in ("none", "null") else int(self.pad_to_multiple_of)
+            )
+        # Neuron compiles once per input shape, so padding bounds the number of compilations. On GPUs where SDPA uses
+        # cuDNN, the trainer resolves "auto" once it knows the model's attention implementation (#8439)
+        cudnn_sdpa_gpu = (
+            torch.version.cuda is not None
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] in (9, 10)
+        )
+        if self.pad_to_multiple_of == "auto" and not cudnn_sdpa_gpu:
+            self.pad_to_multiple_of = 128 if self.device.type == "neuron" else None
         if self.pad_token is not None:
             warnings.warn(
                 "`pad_token` is deprecated and will be removed in v2.0.0. "

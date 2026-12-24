@@ -1,6 +1,6 @@
 # ORPO Trainer
 
-[![model badge](https://img.shields.io/badge/All_models-ORPO-blue)](https://huggingface.co/models?other=orpo,trl) [![model badge](https://img.shields.io/badge/smol_course-Chapter_2-yellow)](https://github.com/huggingface/smol-course/tree/main/2_preference_alignment)
+[![model badge](https://img.shields.io/badge/All_models-ORPO-blue)](https://huggingface.co/models?other=orpo,trl)
 
 ## Overview
 
@@ -49,7 +49,7 @@ trainer.train()
 Execute the script using the following command:
 
 ```bash
-accelerate launch train_orpo.py
+torchrun --nproc_per_node 8 train_orpo.py
 ```
 
 Distributed across 8 GPUs, the training takes approximately 30 minutes. You can verify the training progress by checking the reward graph. An increasing trend in the reward margin indicates that the model is improving and generating better responses over time.
@@ -85,12 +85,12 @@ Although the [`experimental.orpo.ORPOTrainer`] supports both explicit and implic
 
 ## Usage tips
 
-### For Mixture of Experts Models: Enabling the auxiliary loss
+### For mixture of experts models: Enabling the auxiliary loss
 
 MOEs are the most efficient if the load is about equally distributed between experts.  
 To ensure that we train MOEs similarly during preference-tuning, it is beneficial to add the auxiliary loss from the load balancer to the final loss.
 
-This option is enabled by setting `output_router_logits=True` in the model config (e.g. [`~transformers.MixtralConfig`]).  
+This option is enabled by setting `output_router_logits=True` in the model config (e.g., [`~transformers.MixtralConfig`]).  
 To scale how much the auxiliary loss contributes to the total loss, use the hyperparameter `router_aux_loss_coef=...` (default: `0.001`) in the model config.
 
 ## Logged metrics
@@ -101,6 +101,10 @@ While training and evaluating, we record the following metrics:
 - `rewards/rejected`: the mean log probabilities of the policy model for the rejected responses scaled by beta
 - `rewards/accuracies`: mean of how often the chosen rewards are > than the corresponding rejected rewards
 - `rewards/margins`: the mean difference between the chosen and corresponding rejected rewards
+- `logps/chosen`: the mean log probabilities of the policy model for the chosen responses, averaged over the response tokens
+- `logps/rejected`: the same for the rejected responses
+- `logits/chosen`: the mean logits of the policy model over the chosen sequences, prompt and padding included
+- `logits/rejected`: the same for the rejected sequences
 - `log_odds_chosen`: the mean log odds ratio of the chosen responses over the rejected responses
 - `log_odds_ratio`: the mean of the `log(sigmoid(log_odds_chosen))`
 - `nll_loss`: the mean negative log likelihood loss from the SFT part of the loss over chosen responses

@@ -39,7 +39,7 @@ trainer.train()
 Execute the script using the following command:
 
 ```bash
-accelerate launch train_cpo.py
+torchrun --nproc_per_node 8 train_cpo.py
 ```
 
 ## Expected dataset type
@@ -54,6 +54,10 @@ While training and evaluating, we record the following metrics:
 * `rewards/rejected`: the mean log probabilities of the policy model for the rejected responses scaled by beta
 * `rewards/accuracies`: mean of how often the chosen rewards are > than the corresponding rejected rewards
 * `rewards/margins`: the mean difference between the chosen and corresponding rejected rewards
+* `logps/chosen`: the mean log probabilities of the policy model for the chosen responses, summed over the response tokens (averaged over them with `loss_type="ipo"` or `loss_type="simpo"`)
+* `logps/rejected`: the same for the rejected responses
+* `logits/chosen`: the mean logits of the policy model over the chosen sequences, prompt and padding included
+* `logits/rejected`: the same for the rejected sequences
 * `nll_loss`: the mean negative log likelihood loss of the policy model for the chosen responses
 
 ## CPO variants
@@ -92,7 +96,7 @@ The CPO algorithm supports several loss functions. The loss function can be set 
 | `"simpo"` | The [SimPO](https://huggingface.co/papers/2405.14734) method is also implemented in the [`experimental.cpo.CPOTrainer`]. SimPO is an alternative loss that adds a reward margin, allows for length normalization, and does not use BC regularization. To use this loss, simply set `loss_type="simpo"` and `cpo_alpha=0.0` in the [`experimental.cpo.CPOConfig`] and `simpo_gamma` to a recommended value. |
 | `"alphapo"` | The [AlphaPO](https://huggingface.co/papers/2501.03884) method is also implemented in the [`experimental.cpo.CPOTrainer`]. This is syntactic sugar that automatically sets `loss_type="simpo"` and `cpo_alpha=0.0`. AlphaPO applies a transformation to the reward function shape in the context of SimPO loss when the `alpha` parameter is non-zero. |
 
-### For Mixture of Experts Models: Enabling the auxiliary loss
+### For mixture of experts models: Enabling the auxiliary loss
 
 MOEs are the most efficient if the load is about equally distributed between experts.  
 To ensure that we train MOEs similarly during preference-tuning, it is beneficial to add the auxiliary loss from the load balancer to the final loss.

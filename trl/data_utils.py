@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from itertools import takewhile
@@ -40,7 +39,7 @@ def prepare_multimodal_messages(messages: list[dict[str, Any]], images: list | N
             Messages with `"role"`, `"content"` (or `"tool_calls"`). Content may be a raw string before transformation.
             List of messages with a `"role"` key (`"system"`, `"user"`, `"assistant"`, or `"tool"`) and a `"content"` key containing
             either a string or a list of structured blocks if already prepared. Optionally, the `"content"` might
-            be `None` or not provided in favour of `"tool_calls"` in the `"assistant"` turns if applicable.
+            be `None` or not provided in favor of `"tool_calls"` in the `"assistant"` turns if applicable.
         images (`list`, *optional*):
             List of image objects to insert in the messages.
 
@@ -91,7 +90,8 @@ def prepare_multimodal_messages(messages: list[dict[str, Any]], images: list | N
                 message = {**message, "content": [{"type": "text", "text": message["content"]}]}
         else:
             raise ValueError(
-                f"Invalid role in message: {message['role']}. Expected 'system', 'user', 'assistant', or 'tool'."
+                f"Invalid role in message: {message['role']}. Expected `'system'`, `'user'`, `'assistant'`, or "
+                "`'tool'`."
             )
         new_messages.append(message)
 
@@ -122,39 +122,6 @@ def prepare_multimodal_messages(messages: list[dict[str, Any]], images: list | N
             new_messages[i] = {**message, "content": new_content}
 
     return new_messages
-
-
-def prepare_multimodal_messages_vllm(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # docstyle-ignore  # because <Image> is not parsable in the code block
-    """
-    Convert structured multimodal messages into a format compatible with vLLM. Replaces `"type": "image"` blocks with
-    `"type": "image_pil"` blocks, and `"image": Image` with `"image_pil": Image`.
-
-    Args:
-        messages (`list[dict[str, Any]]`):
-            Messages with `"role"` and `"content"`. Content is expected to be a list of structured blocks.
-
-    Returns:
-        `list[dict[str, Any]]`:
-            A deep-copied list of messages compatible with vLLM's expected input format.
-
-    Example:
-    ```python
-    # Input
-    [{"role": "user", "content": [{"type": "image", "image": <PIL.Image.Image>}, {"type": "text", "text": "What's in this image?"}]}]
-
-    # Output
-    [{"role": "user", "content": [{"type": "image_pil", "image_pil": <PIL.Image.Image>}, {"type": "text", "text": "What's in this image?"}]}]
-    ```
-    """
-    messages = copy.deepcopy(messages)  # avoid modifying the original messages
-    for message in messages:
-        if isinstance(message["content"], list):
-            for part in message["content"]:
-                if part["type"] == "image":
-                    part["type"] = "image_pil"  # vLLM expects 'image_pil' key for images
-                    part["image_pil"] = part.pop("image")
-    return messages
 
 
 def is_conversational(example: dict[str, Any]) -> bool:
@@ -416,7 +383,7 @@ def _tokenize(
         input (`str` or `list`):
             A string for non-conversational input, or a list of message dicts for conversational input.
         **apply_chat_template_kwargs:
-            Forwarded to `apply_chat_template` (e.g. `chat_template`, `tools`, `add_generation_prompt`,
+            Forwarded to `apply_chat_template` (e.g., `chat_template`, `tools`, `add_generation_prompt`,
             `return_assistant_tokens_mask`,...).
 
     Returns:
@@ -426,15 +393,46 @@ def _tokenize(
     if isinstance(input, list):  # conversational: list of message dicts
         if is_vlm:
             input = prepare_multimodal_messages(input)
+        # Pixtral defaults to tensors, which the collators add instead of concatenating (#9105)
         result = processing_class.apply_chat_template(
-            input, tokenize=True, return_dict=True, **apply_chat_template_kwargs
+            input, tokenize=True, return_dict=True, return_tensors=None, **apply_chat_template_kwargs
         )
     else:  # non-conversational: plain text string
-        result = processing_class(text=input)
+        # Chat data should come as messages, but some templates lack what training needs (see the chat templates docs),
+        # so text is sometimes rendered with the chat template beforehand. It then already starts with the BOS token:
+        # don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+        bos_token = (processing_class.tokenizer if is_vlm else processing_class).bos_token
+        add_special_tokens = bos_token is None or not input.startswith(bos_token)
+        result = processing_class(text=input, add_special_tokens=add_special_tokens, return_tensors=None)
     # VLMs emit a batch dimension even for single examples; unwrap it
     if is_vlm:
         return {k: v[0] for k, v in result.items()}
     return result
+
+
+def common_prefix_length(ids: list[int], other_ids: list[int]) -> int:
+    """
+    Number of leading tokens `ids` and `other_ids` have in common.
+
+    Some chat templates render the prompt differently alone (with the generation prompt) than followed by a completion,
+    e.g., Gemma 4 12B ends the generation prompt with an empty thought block that the full conversation drops. The
+    completion then starts after this common prefix rather than after the tokenized prompt.
+
+    Args:
+        ids (`list[int]`):
+            First sequence of token ids.
+        other_ids (`list[int]`):
+            Second sequence of token ids.
+
+    Returns:
+        `int`: Length of the longest common prefix of the two sequences.
+    """
+    length = 0
+    for token, other_token in zip(ids, other_ids, strict=False):
+        if token != other_token:
+            break
+        length += 1
+    return length
 
 
 def _unpair_row(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
@@ -768,7 +766,7 @@ def _pack_bfd(
             for column in columns
         ]
     else:
-        raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use 'truncate' or 'split'.")
+        raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use `'truncate'` or `'split'`.")
 
     examples = pa.Table.from_arrays(columns, names=examples.column_names)
     lengths = pc.list_value_length(columns[0])
@@ -904,7 +902,7 @@ def pack_dataset(
 
     valid_strategies = ("bfd", "bfd_split", "wrapped")
     if strategy not in valid_strategies:
-        raise ValueError(f"Invalid packing strategy '{strategy}', must be one of {valid_strategies}.")
+        raise ValueError(f"Invalid packing strategy `'{strategy}'`, must be one of {valid_strategies}.")
     format = _get_dataset_format(dataset)
     dataset = dataset.with_format("arrow")
     if strategy == "bfd":
@@ -924,7 +922,7 @@ def pack_dataset(
     elif strategy == "wrapped":
         dataset = dataset.map(_pack_wrapped, batched=True, fn_kwargs={"seq_length": seq_length}, **map_kwargs)
     else:
-        raise ValueError(f"Invalid packing strategy '{strategy}', must be one of {valid_strategies}.")
+        raise ValueError(f"Invalid packing strategy `'{strategy}'`, must be one of {valid_strategies}.")
 
     if strategy in {"bfd", "bfd_split"} and "columns" in format:
         format["columns"] = format["columns"] + ["seq_lengths"]
