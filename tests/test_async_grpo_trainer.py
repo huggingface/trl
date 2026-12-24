@@ -4973,10 +4973,10 @@ class TestTreePacking(TrlTestCase):
 
         seen = []
         for q_start, q_end, k_start, k_end in zip(
-            row["tree_cu_seqlens_q"][:-1],
-            row["tree_cu_seqlens_q"][1:],
-            row["tree_cu_seqlens_k"][:-1],
-            row["tree_cu_seqlens_k"][1:],
+            row["tree_cu_chains_q"][:-1],
+            row["tree_cu_chains_q"][1:],
+            row["tree_cu_chains_k"][:-1],
+            row["tree_cu_chains_k"][1:],
             strict=True,
         ):
             path = row["tree_kv_index"][k_start:k_end]
@@ -5000,10 +5000,11 @@ class TestTreePacking(TrlTestCase):
         ]
         assert batch["attention_mask"].tolist() == [[1] * 10, [1] * 5 + [0] * 5]
         assert batch["tree_cu_seqlens_q"].tolist() == [[0, 2, 4, 5, 7, 10], [0, 5, 0, 0, 0, 0]]
-        assert batch["tree_cu_seqlens_k"].tolist() == [[0, 2, 6, 11, 17, 22], [0, 5, 0, 0, 0, 0]]
+        assert batch["tree_cu_chains_q"].tolist() == [[0, 5, 7, 10], [0, 5, 0, 0]]
+        assert batch["tree_cu_chains_k"].tolist() == [[0, 5, 11, 16], [0, 5, 0, 0]]
         assert batch["tree_segment_parents"][0].tolist() == [-1, 0, 1, 1, 0]
         assert batch["tree_segment_depths"][0].tolist() == [0, 1, 2, 2, 1]
-        assert batch["tree_sizes"].tolist() == [[3, 6, 22, 5, 1, 2, 2], [5, 5, 5, 1, 1, 0, 0]]
+        assert batch["tree_sizes"].tolist() == [[5, 6, 16, 3, 5, 1, 2, 2], [5, 5, 5, 1, 1, 1, 0, 0]]
         assert batch["shift_labels"][1].tolist() == [-100, -100, 201, 202] + [-100] * 6
         assert collator.metrics["batch/packing_ratio"] == [(21, 15)]  # 21 raw tokens forwarded as 15
 
@@ -5039,6 +5040,15 @@ class TestTreePacking(TrlTestCase):
         assert packed["position_ids"].tolist() == [0, 1, 2, 3, 4, 2, 3, 4, 3, 4]
         assert packed["tree_cu_seqlens_q"].tolist() == [0, 2, 5, 6, 8, 10]
         assert packed["tree_segment_parents"].tolist() == [-1, 0, 0, 2, 2]
+
+    def test_kv_rows_are_the_tokens_of_the_distinct_samples(self):
+        # The least K/V a varlen call can hold: one contiguous root-to-leaf path per leaf
+        samples = [_tree_sample(forked, n_prompt=1) for forked in self.FORKS]
+        packed = _tree_row([*samples, samples[0]]).pack()  # a copy adds no leaf
+
+        assert len(packed["tree_kv_index"]) == sum(len(forked) for forked in self.FORKS)
+        assert packed["tree_cu_chains_q"].tolist() == [0, 5, 8, 10]
+        assert packed["tree_cu_chains_k"].tolist() == [0, 5, 10, 15]
 
     def test_groups_share_a_common_prefix(self):
         rows = [_tree_sample([1, 2, 3, last], n_prompt=1, group_id=g) for g, last in ((0, 4), (1, 5))]
@@ -5152,9 +5162,10 @@ class TestTreeIndexedAttention(TrlTestCase):
         paths = tree["tree_paths"]
         # Each token's path as packed positions, from its root to itself
         token_paths = []
-        for segment in range(len(paths.parents)):
-            path = tree["tree_kv_index"][paths.cu_k[segment] : paths.cu_k[segment + 1]].tolist()
-            own = int(paths.cu_q[segment + 1] - paths.cu_q[segment])
+        cu_q, cu_k = tree["tree_cu_chains_q"].tolist(), tree["tree_cu_chains_k"].tolist()
+        for chain in range(len(cu_q) - 1):
+            path = tree["tree_kv_index"][cu_k[chain] : cu_k[chain + 1]].tolist()
+            own = cu_q[chain + 1] - cu_q[chain]
             token_paths += [path[: len(path) - own + k + 1] for k in range(own)]
         return batch["input_ids"][:, : paths.n_tokens], tree, token_paths
 
