@@ -1297,11 +1297,17 @@ class DistillationTrainer(_BaseTrainer):
                 # Merge the per-prompt fields so the result matches the single batched `apply_chat_template` call used
                 # when there are no environments: image fields (pixel_values, image_grid_thw, ...) are flattened over
                 # patches/images and concatenated; per-token fields (e.g., token_type_ids) stay batched per prompt.
-                multimodal_fields = {
-                    k: torch.cat(v) if isinstance(v[0], torch.Tensor) else [row for prompt_v in v for row in prompt_v]
-                    for k, v in multimodal_fields.items()
-                }
-                return prompt_ids, images, multimodal_fields
+                merged_fields = {}
+                for k, v in multimodal_fields.items():
+                    if not isinstance(v[0], torch.Tensor):
+                        merged_fields[k] = [row for prompt_v in v for row in prompt_v]
+                    elif k == "pixel_values" and "target_sizes" in multimodal_fields:
+                        # MiniCPM-V packs pixel_values along the last dim (#8900)
+                        merged_fields[k] = torch.cat(v, dim=-1)
+                    else:
+                        # Pixtral sizes pixel_values to the images of each prompt (#9218)
+                        merged_fields[k] = pad([row for prompt_v in v for row in prompt_v], padding_value=0)
+                return prompt_ids, images, merged_fields
 
             # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
             needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
