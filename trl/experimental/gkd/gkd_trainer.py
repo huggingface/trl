@@ -37,7 +37,7 @@ from transformers.trainer_utils import EvalPrediction
 from transformers.utils import is_peft_available
 
 from ...models import prepare_deepspeed
-from ...models.utils import unwrap_model_for_generation
+from ...models.utils import prepare_fsdp_teacher, unwrap_model_for_generation
 from ...trainer.sft_trainer import SFTTrainer
 from ...trainer.utils import disable_dropout_in_model
 from ..utils import DataCollatorForChatML, empty_cache
@@ -191,8 +191,13 @@ class GKDTrainer(SFTTrainer):
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
+        elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
+            self.teacher_model = prepare_fsdp_teacher(teacher_model, self.accelerator, device_placement=True)
         else:
-            self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
+            # FSDP1 generation bypasses the root wrapper, so keep the teacher as a device-placed replica.
+            self.teacher_model = self.accelerator.prepare_model(
+                teacher_model, evaluation_mode=True, device_placement=True
+            )
 
         self.lmbda = args.lmbda
         self.beta = args.beta
@@ -267,6 +272,9 @@ class GKDTrainer(SFTTrainer):
         Returns:
             loss: Scalar tensor with the generalized JSD loss
         """
+
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
 
         # Apply temperature scaling
         student_logits = student_logits / temperature

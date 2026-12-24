@@ -79,7 +79,7 @@ from .testing_utils import (
 
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft import IA3Config, LoraConfig, PromptTuningConfig, get_peft_model
     from peft.tuners.lora.config import CordaConfig
     from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
@@ -1804,9 +1804,9 @@ class TestGRPOTrainer(TrlTestCase):
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,
-            per_device_train_batch_size=3,
-            num_generations=3,
-            max_completion_length=8,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
 
@@ -1833,6 +1833,134 @@ class TestGRPOTrainer(TrlTestCase):
                 ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
         torch.testing.assert_close(ref_logits.cpu(), expected_logits)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_embedding_lora_weights(self):
+        # Embedding LoRA parameters end with `.default` (ParameterDict), not `.default.weight`; verify the frozen
+        # `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(r=4, target_modules=["embed_tokens", "q_proj"], task_type=TaskType.CAUSAL_LM)
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_embedding_A.default" in name or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert "ref" in trainer.model.peft_config
+        params = dict(trainer.model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_A.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_A.ref"],
+        )
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_B.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_B.ref"],
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_trainable_token_indices_weights(self):
+        # `trainable_token_indices` stores deltas in `trainable_tokens_delta.default` (ParameterDict); verify the
+        # frozen `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(
+            r=4, target_modules=["q_proj"], trainable_token_indices=[1, 2], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith("trainable_tokens_delta.default") or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert "ref" in trainer.model.peft_config
+        params = dict(trainer.model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.default"],
+            params["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.ref"],
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_ia3_weights(self):
+        # IA3 parameters (`ia3_l.default`) are stored in a ParameterDict; verify the frozen `ref` copy matches.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        ia3_config = IA3Config(
+            target_modules=["q_proj", "v_proj"], feedforward_modules=[], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, ia3_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith(".default"):
+                    param.fill_(2.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert "ref" in trainer.model.peft_config
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
@@ -7341,3 +7469,40 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,
+            max_completion_length=128,
+            max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=['[TOOL_CALLS]increment[ARGS]{"step": 1}</s>'],
+            after_tool="Done!</s>",
+            tool_response_marker="[TOOL_RESULTS]",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 2  # both rollouts continue after their tool call

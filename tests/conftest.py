@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import traceback
+import types
 from functools import wraps
 
 import pytest
@@ -55,6 +56,17 @@ class _DropMaxLengthConflict(logging.Filter):
 
 if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
     logging.getLogger("transformers.generation.utils").addFilter(_DropMaxLengthConflict())
+
+
+# transformers < 5.28 logs PhiMoE's `short_mscale` and `long_mscale` RoPE keys as unrecognized (#9043)
+class _DropPhiMoEMscaleKeys(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        return not (message.startswith("Unrecognized keys in `rope_") and "mscale" in message)
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    logging.getLogger("transformers.modeling_rope_utils").addFilter(_DropPhiMoEMscaleKeys())
 
 
 # transformers 5.20 to 5.27 log RoPE warnings for Qwen2-VL and Qwen2.5-VL configs saved with v4 (#9063)
@@ -101,6 +113,10 @@ def pytest_runtest_makereport(item, call):
                 exc.__traceback__ = None
             stack.append(exc.__context__)
             stack.append(exc.__cause__)
+        # torch<2.13 keeps the hooks of a failed checkpoint active until its generator is closed (#8302)
+        for obj in gc.get_objects():
+            if type(obj) is types.GeneratorType and obj.__name__ == "_checkpoint_without_reentrant_generator":
+                obj.close()
 
 
 # ============================================================================
@@ -138,6 +154,7 @@ def apply_model_revisions(monkeypatch):
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         AutoProcessor,
         AutoTokenizer,
@@ -183,6 +200,7 @@ def apply_model_revisions(monkeypatch):
     for cls in [
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         # `AutoTokenizer`/`AutoProcessor` resolve the chat template before dispatching, so patching only the base
         # classes loads it from the default branch.

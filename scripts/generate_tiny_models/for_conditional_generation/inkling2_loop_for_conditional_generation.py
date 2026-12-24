@@ -57,6 +57,7 @@ text_config = {
     "swa_num_key_value_heads": 2,
     "swa_head_dim": 8,
     "sliding_window_size": 16,
+    "local_layer_ids": [0, 2, 4, 6],  # the "hybrid_sliding" layers, read by vLLM
     "d_rel": 4,
     "rel_extent": 32,
     "moe_intermediate_size": 32,
@@ -67,6 +68,7 @@ vision_config = {
     "num_hidden_layers": 2,
     "hidden_size": 32,
     "num_attention_heads": 2,
+    "intermediate_size": 128,  # derived from hidden_size * mlp_ratio when the config is built
     "projection_hidden_dim": 64,
     "text_hidden_size": text_config["hidden_size"],
 }

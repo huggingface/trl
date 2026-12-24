@@ -454,7 +454,7 @@ class WeaveCallback(TrainerCallback):
         """Initialize Weave and EvaluationLogger if not already initialized."""
         if not self._weave_initialized:
             if not is_weave_available():
-                logger.warning("Weave is not available. Please install weave to enable logging: `pip install weave`")
+                logger.warning("Weave is not available. Please install weave to enable logging: `pip install weave`.")
                 return
 
             if wc := weave_client_context.get_weave_client():
