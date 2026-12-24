@@ -26,7 +26,6 @@ import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
-from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
@@ -363,7 +362,8 @@ class GRPOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `GRPOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model and the reward models "
+                    "given as strings, if any."
                 )
             if quantization_config is not None:
                 raise ValueError(
@@ -539,7 +539,7 @@ class GRPOTrainer(_BaseTrainer):
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during GRPO training. Disabling falls
         # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
-        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
@@ -552,7 +552,9 @@ class GRPOTrainer(_BaseTrainer):
                 (peft_config is None and not is_adapter_zero_initialized(model))
                 or (
                     isinstance(peft_config, LoraConfig)
-                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
                 )
             )
         ):
@@ -572,11 +574,16 @@ class GRPOTrainer(_BaseTrainer):
                 ref_config = default_config
                 if isinstance(default_config, LoraConfig):
                     # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
-                    ref_config = replace(default_config, init_lora_weights=True)
+                    ref_config = copy.copy(default_config)
+                    ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
-                    if ".default." in name:
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
                         ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 
@@ -901,6 +908,20 @@ class GRPOTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
@@ -1211,10 +1232,27 @@ class GRPOTrainer(_BaseTrainer):
         self._pending_extra_logs = defaultdict(list)
         self._pending_metrics = defaultdict(list)
 
-        # Ensure each process receives a unique seed to prevent duplicate completions when generating with
-        # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
-        # it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+        # Rewards are gathered from every process, where the rows of a tensor parallel group appear once per rank, so
+        # each process must generate whole groups
+        generation_rows = args.per_device_train_batch_size * args.steps_per_generation
+        if self._tp_size > 1 and generation_rows % self.num_generations != 0:
+            raise ValueError(
+                f"With tensor parallelism, `per_device_train_batch_size * steps_per_generation` ({generation_rows}) "
+                f"must be divisible by `num_generations` ({self.num_generations}), so that each process generates "
+                "whole groups."
+            )
+
+        # Ensure each data-parallel group receives a unique seed to prevent duplicate completions when generating with
+        # transformers if num_generations exceeds per_device_train_batch_size, while the ranks of a tensor parallel group
+        # share one so they sample the same completions. We could skip it if we use vLLM, but it's safer to set it in all
+        # cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         if self.use_vllm:
             # vLLM normalizes its log-probs over the top-k/top-p/min-p candidate set, so the trainer must too
@@ -1240,6 +1278,7 @@ class GRPOTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 # Colocate mode configuration
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
@@ -1435,7 +1474,8 @@ class GRPOTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=self.num_generations,
-                batch_size=self.args.generation_batch_size // self.num_generations,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
                 repeat_count=self.num_iterations * self.args.steps_per_generation,
             )
         return self._get_dataloader(
@@ -1478,7 +1518,8 @@ class GRPOTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
-            batch_size=self.args.generation_batch_size // self.num_generations,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
             repeat_count=self.num_iterations * self.args.steps_per_generation,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -1622,44 +1663,47 @@ class GRPOTrainer(_BaseTrainer):
             if num_images is not None:
                 cum_imgs = torch.tensor([0] + num_images).cumsum(0)
                 img_start, img_end = cum_imgs[start], cum_imgs[end]
-            if image_grid_thw is not None and pixel_values is not None:
-                rows_per_image = image_grid_thw.prod(dim=-1)
-                rows_per_sample = torch.split(rows_per_image, num_images)
-                rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
-                cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
-                row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
-                model_inputs["pixel_values"] = pixel_values[row_start:row_end]
-                model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
-            elif image_position_ids is not None and pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-                model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
-            elif spatial_shapes is not None and pixel_values is not None:
-                # LFM2-VL tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
-                model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
-            elif target_sizes is not None and pixel_values is not None:
-                # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
-                model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
-                model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
-            elif num_tiles is not None and pixel_values is not None:
-                # InternVL and Inkling tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-            elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-            elif pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[start:end]
-            if pixel_attention_mask is not None and spatial_shapes is None:
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
-            if image_sizes is not None:
-                model_inputs["image_sizes"] = image_sizes[img_start:img_end]
+            # A chunk of text-only rows gets no image inputs: the vision tower rejects empty ones
+            if pixel_values is not None and img_end > img_start:
+                if image_grid_thw is not None:
+                    rows_per_image = image_grid_thw.prod(dim=-1)
+                    rows_per_sample = torch.split(rows_per_image, num_images)
+                    rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
+                    cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
+                    row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
+                    model_inputs["pixel_values"] = pixel_values[row_start:row_end]
+                    model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
+                elif image_position_ids is not None:
+                    model_inputs["pixel_values"] = pixel_values[img_start:img_end]
+                    model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
+                elif spatial_shapes is not None:
+                    # LFM2-VL tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
+                    model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
+                    model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
+                elif target_sizes is not None:
+                    # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per
+                    # patch (#8900)
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
+                    model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
+                    model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
+                elif num_tiles is not None:
+                    # InternVL and Inkling tensors are tile-indexed.
+                    cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
+                    tile_start, tile_end = cum_tiles[start], cum_tiles[end]
+                    model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
+                elif pixel_values.size(0) == sum(num_images):
+                    model_inputs["pixel_values"] = pixel_values[img_start:img_end]
+                else:
+                    model_inputs["pixel_values"] = pixel_values[start:end]
+                if pixel_attention_mask is not None and spatial_shapes is None:
+                    model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
+                if image_sizes is not None:
+                    model_inputs["image_sizes"] = image_sizes[img_start:img_end]
             if token_type_ids is not None:
                 model_inputs["token_type_ids"] = token_type_ids[start:end]
             if mm_token_type_ids is not None:
@@ -1944,6 +1988,7 @@ class GRPOTrainer(_BaseTrainer):
                         add_generation_prompt=True,
                         tokenize=True,
                         return_dict=True,
+                        return_tensors=None,  # Pixtral defaults to tensors, which the tool loop can't extend (#9106)
                         **self.chat_template_kwargs,
                     )
                     prompt_ids.append(tokenized["input_ids"][0])
@@ -1973,6 +2018,7 @@ class GRPOTrainer(_BaseTrainer):
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
                 **self.chat_template_kwargs,
             )
             if needs_padding_workaround:
@@ -1986,8 +2032,16 @@ class GRPOTrainer(_BaseTrainer):
             # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
             multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
         else:
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
             images = None
             multimodal_fields = {}
         return prompt_ids, images, multimodal_fields
@@ -2837,7 +2891,18 @@ class GRPOTrainer(_BaseTrainer):
                 )["prompt"]
                 for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
             ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
+            # Prompts rendered with the chat template already start with the BOS token: don't add it twice, as
+            # `apply_chat_template` didn't for `prompt_ids`, or per-token fields such as Gemma 3's token_type_ids shift by
+            # one, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts_text[0].startswith(bos_token)
+            prompt_inputs = self.processing_class(
+                images=images,
+                text=prompts_text,
+                padding=True,
+                return_tensors="pt",
+                add_special_tokens=add_special_tokens,
+            )
             prompt_inputs = super()._prepare_inputs(prompt_inputs)
             forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
         else:
@@ -3684,10 +3749,14 @@ class GRPOTrainer(_BaseTrainer):
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
@@ -3743,14 +3812,18 @@ class GRPOTrainer(_BaseTrainer):
                     df = pd.concat(
                         [df_base, pd.Series(images, name="image")],
                         axis=1,
-                        copy=False,
                     )
                 else:
                     df = df_base
 
                 if logging_backend.__name__ == "wandb":
                     # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
-                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
+                    df = df.copy()
+                    for column in ["prompt", "completion"]:
+                        df[column] = [
+                            messages if isinstance(messages, str) else json.dumps(messages, ensure_ascii=False)
+                            for messages in df[column]
+                        ]
 
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text
