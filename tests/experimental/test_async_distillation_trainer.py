@@ -1647,6 +1647,52 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             first, second = [trainer.compute_loss(trainer.model, batch) for batch in batches]
         torch.testing.assert_close(loss, (2 * first + 3 * second) / 5)
 
+    @pytest.mark.skipif("TRL_TEST_CSD_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_csd_across_ranks_body(self, csd_mixed_teachers):
+        # Splitting the samples across two ranks gives the loss and metrics of one row holding them all, including when
+        # a rank has no token to train on
+        _, _, samples = csd_mixed_teachers
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        trainer = AsyncDistillationTrainer(
+            model=model_id,
+            args=AsyncDistillationConfig(
+                output_dir=os.environ["TRL_TEST_CSD_OUTPUT_DIR"],
+                distillation_method="csd",
+                teacher_server_urls={"0": "http://localhost:8001", "1": "http://localhost:8002"},
+                teacher_tokenizers={"0": model_id, "1": model_id},
+                teacher_top_k=4,
+                beta=0.5,
+                report_to="none",
+            ),
+            train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
+        )
+        accelerator = trainer.accelerator
+        assert accelerator.num_processes == 2
+        trainer.model.eval()
+
+        def run(rows):
+            collator = DataCollatorForRollout(0, len(rows), {"0": 0, "1": 1})
+            row = accelerator.process_index % len(rows)
+            batch = {key: value[row : row + 1].to(accelerator.device) for key, value in collator([rows]).items()}
+            trainer._metrics["train"].clear()
+            with torch.no_grad():
+                loss = trainer.compute_loss(trainer.model, batch)
+            metrics = trainer._metrics["train"]
+            metrics = {key: value[0] for key, value in metrics.items() if "jsd" in key or "entropy" in key}
+            return accelerator.reduce(loss, reduction="sum"), metrics
+
+        untrained = {
+            **samples[0],
+            "completion_mask": np.zeros_like(samples[0]["completion_mask"]),
+            "csd_weights": np.zeros_like(samples[0]["csd_weights"]),
+        }
+        loss, metrics = run([samples])  # both ranks hold every sample, so the reduced loss counts them twice
+        assert "teacher/1/jsd" in metrics
+        for rows in ([samples[:2], samples[2:]], [samples, [untrained]]):
+            split_loss, split_metrics = run(rows)
+            torch.testing.assert_close(split_loss, loss / 2)
+            assert split_metrics == pytest.approx(metrics, rel=1e-4)
+
     def test_loss_weighs_every_token_of_the_step_equally(self):
         # Two micro-batches of different sizes accumulate into one step: every token weighs the same, as in one batch
         # holding them all, rather than each micro-batch's mean weighing the same

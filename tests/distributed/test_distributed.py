@@ -254,6 +254,25 @@ class TestDistributed(TrlTestCase):
         master = torch.load(os.path.join(checkpoint, "pytorch_model_fsdp.bin"), map_location="cpu", weights_only=True)
         assert {tensor.dtype for tensor in master.values() if tensor.is_floating_point()} == {torch.float32}
 
+    def test_async_distillation_csd_across_ranks(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/experimental/test_async_distillation_trainer.py",
+                "-k",
+                "test_csd_across_ranks_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_CSD_OUTPUT_DIR": self.tmp_dir},
+        )
+
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.19.0"), reason="expert parallelism needs transformers>=5.19.0"
     )
