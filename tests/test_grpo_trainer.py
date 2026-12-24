@@ -1267,27 +1267,31 @@ class TestGRPOTrainer(TrlTestCase):
         Version(transformers.__version__) < Version("5.15.0"),
         reason="dataloader_multiprocessing_context was added in transformers 5.15.0",
     )
-    def test_iterable_dataset_clears_multiprocessing_context(self):
-        # A start method is only valid with workers, so forcing `dataloader_num_workers=0` for an iterable train set
-        # must also clear `dataloader_multiprocessing_context`, otherwise the DataLoader raises (transformers sets it
-        # to "fork" on MPS when `dataloader_num_workers > 1`).
-        dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="train", streaming=True)
+    def test_iterable_dataset_clears_worker_only_settings(self):
+        # Worker-only settings are invalid with 0 workers, so forcing `dataloader_num_workers=0` for an iterable train
+        # set must also reset them, otherwise the DataLoader raises (transformers sets the context to "fork" on MPS
+        # when `dataloader_num_workers > 1`).
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             dataloader_num_workers=4,
+            dataloader_persistent_workers=True,
+            dataloader_prefetch_factor=2,
             dataloader_multiprocessing_context="fork",
-            max_steps=1,
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
+            reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
         )
 
         assert trainer.args.dataloader_num_workers == 0
+        assert trainer.args.dataloader_persistent_workers is False
+        assert trainer.args.dataloader_prefetch_factor is None
         assert trainer.args.dataloader_multiprocessing_context is None
         assert trainer.get_train_dataloader().num_workers == 0  # builds without raising
 
@@ -1295,24 +1299,28 @@ class TestGRPOTrainer(TrlTestCase):
         Version(transformers.__version__) < Version("5.15.0"),
         reason="dataloader_multiprocessing_context was added in transformers 5.15.0",
     )
-    def test_iterable_eval_restores_multiprocessing_context(self):
-        # The context is cleared only while building the iterable eval loader and restored afterwards, so the
-        # map-style train loader keeps both its workers and its start method.
-        train_dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="train")
-        eval_dataset = load_dataset("trl-internal-testing/zen", "standard_prompt_only", split="test", streaming=True)
+    def test_iterable_eval_restores_worker_only_settings(self):
+        # Worker-only settings are cleared only while building the iterable eval loader and restored afterwards, so
+        # the map-style train loader keeps both its workers and its worker-only settings.
+        train_dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        eval_dataset = load_dataset(
+            "trl-internal-testing/zen", "conversational_prompt_only", split="test", streaming=True
+        )
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=3,
-            per_device_eval_batch_size=3,
-            num_generations=3,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
             dataloader_num_workers=4,
+            dataloader_persistent_workers=True,
+            dataloader_prefetch_factor=2,
             dataloader_multiprocessing_context="fork",
             report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
+            reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
@@ -1321,6 +1329,8 @@ class TestGRPOTrainer(TrlTestCase):
         assert trainer.get_train_dataloader().num_workers == 4
         assert trainer.get_eval_dataloader().num_workers == 0
         assert trainer.args.dataloader_num_workers == 4
+        assert trainer.args.dataloader_persistent_workers is True
+        assert trainer.args.dataloader_prefetch_factor == 2
         assert trainer.args.dataloader_multiprocessing_context == "fork"  # restored after the eval loader
 
     @pytest.mark.parametrize(
