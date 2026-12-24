@@ -7479,6 +7479,25 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
                 msg=f"Parameter {name} has changed.",
             )
 
+    def test_merged_sync_with_offloaded_weights(self, server):
+        # With `fsdp_offload_params`, the model's parameters live on CPU while the accelerator reports the GPU. The
+        # merge has to happen where the base and the adapter both are, before the merged weight moves to the device.
+        sent = {}
+
+        class _RecordingWeightTransfer(_StubWeightTransfer):
+            def send_weights(self, iterator):
+                sent.update((name, tensor.clone()) for name, tensor in iterator)
+
+        trainer = self._build(
+            server, self._lora_config(init_lora_weights=False), weight_transfer=_RecordingWeightTransfer
+        )
+        trainer.model.to(torch.device("cpu"))
+        trainer._sync_weight()
+
+        assert sent
+        for tensor in sent.values():
+            assert tensor.device.type == torch.device(torch_device).type
+
     @require_peft
     @require_bitsandbytes
     def test_merged_sync_sends_dequantized_qlora_weights(self, server):

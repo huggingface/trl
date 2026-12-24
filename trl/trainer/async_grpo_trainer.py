@@ -4280,10 +4280,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
             }
         for name, param in _iter_vllm_named_params(model):
             weight = param
-            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather and the dequantization need it
-            # on device.
-            if weight.is_cpu:
-                weight = weight.to(device)
             # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
             if is_bitsandbytes_available() and isinstance(weight, bnb.nn.Params4bit):
                 weight = bnb.functional.dequantize_4bit(weight.data, weight.quant_state)
@@ -4292,6 +4288,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # is treated as replicated. No-op without DTensors.
                 with implicit_replication():
                     weight = _merge_lora(lora_layers[param], weight)
+            # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
+            if weight.is_cpu:
+                weight = weight.to(device)
             full = weight.full_tensor() if isinstance(weight, DTensor) else weight.detach()
             yield name, full
 
