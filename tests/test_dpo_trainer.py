@@ -53,7 +53,8 @@ from .testing_utils import (
 
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft import IA3Config, LoraConfig, PromptTuningConfig, get_peft_model
+    from peft.tuners.lora.config import CordaConfig
     from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
 
@@ -1079,7 +1080,10 @@ class TestDPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
 
-        peft_config = LoraConfig(r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights)
+        corda_config = CordaConfig() if init_lora_weights == "corda" else None
+        peft_config = LoraConfig(
+            r=2, target_modules=["q_proj", "v_proj"], init_lora_weights=init_lora_weights, corda_config=corda_config
+        )
         if init_lora_weights == "corda":
             sample_ids = torch.randint(0, 1000, (1, 64))
             preprocess_corda(model, peft_config, run_model=lambda: model(sample_ids))
@@ -1098,6 +1102,98 @@ class TestDPOTrainer(TrlTestCase):
                 ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
         torch.testing.assert_close(ref_logits.cpu(), expected_logits)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_embedding_lora_weights(self):
+        # Embedding LoRA parameters end with `.default` (ParameterDict), not `.default.weight`; verify the frozen
+        # `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(r=4, target_modules=["embed_tokens", "q_proj"], task_type=TaskType.CAUSAL_LM)
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_embedding_A.default" in name or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
+
+        assert "ref" in trainer.model.peft_config
+        params = dict(trainer.model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_A.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_A.ref"],
+        )
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_B.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_B.ref"],
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_trainable_token_indices_weights(self):
+        # `trainable_token_indices` stores deltas in `trainable_tokens_delta.default` (ParameterDict); verify the
+        # frozen `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(
+            r=4, target_modules=["q_proj"], trainable_token_indices=[1, 2], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith("trainable_tokens_delta.default") or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
+
+        assert "ref" in trainer.model.peft_config
+        params = dict(trainer.model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.default"],
+            params["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.ref"],
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_ia3_weights(self):
+        # IA3 parameters (`ia3_l.default`) are stored in a ParameterDict; verify the frozen `ref` copy matches.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        ia3_config = IA3Config(
+            target_modules=["q_proj", "v_proj"], feedforward_modules=[], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, ia3_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith(".default"):
+                    param.fill_(2.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
+
+        assert "ref" in trainer.model.peft_config
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
 
     @require_peft
     def test_train_peft_model(self):
@@ -2443,3 +2539,45 @@ class TestDPOTrainerVLM(TrlTestCase):
         assert trainer.processing_class.tokenizer.pad_token_id == pad_token_id
         assert trainer.model.config.get_text_config().pad_token_id == pad_token_id
         assert trainer.model.generation_config.pad_token_id == pad_token_id
+
+    @pytest.mark.parametrize(
+        "dataset_config",
+        [
+            pytest.param(
+                "conversational_preference",
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                "standard_preference",
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    def test_train_vlm_with_iterable_dataset(self, dataset_config):
+        dataset = load_dataset("trl-internal-testing/zen", dataset_config, split="train", streaming=True)
+
+        # Iterable (streaming) datasets have no length, so `max_steps` is required.
+        training_args = DPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_steps=3,
+            report_to="none",
+        )
+        trainer = DPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None

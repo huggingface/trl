@@ -285,10 +285,20 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
     return model
 
 
+def prepare_fsdp_teacher(model, accelerator: Accelerator, **prepare_model_kwargs):
+    """Keep quantized teachers on the evaluation preparation path used without FSDP."""
+    if getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False):
+        return accelerator.prepare_model(model, evaluation_mode=True, **prepare_model_kwargs)
+    return prepare_fsdp(model, accelerator)
+
+
 def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
     # Check if the model is already an FSDP model due to `Manual Wrapping` and if so, don't wrap it again
     if not isinstance(model, (FSDP, FSDPModule)):
         fsdp_plugin = accelerator.state.fsdp_plugin
+        # Wrapping this model can change the shared policy; preserve it for the student.
+        auto_wrap_policy = fsdp_plugin.auto_wrap_policy
+        transformer_cls_names_to_wrap = fsdp_plugin.transformer_cls_names_to_wrap
         if fsdp_plugin.fsdp_version == 1:
             accelerator.state.fsdp_plugin.set_auto_wrap_policy(model)
             kwargs = {
@@ -312,13 +322,7 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
             if Version(accelerate.__version__) >= Version("1.13.0"):
                 # Frozen, otherwise accelerate upcasts the parameters to fp32 as it does for a trained model
                 model.requires_grad_(False)
-                # `fsdp2_prepare_model` writes this model's layer classes into the shared plugin, restored for the
-                # models prepared after it
-                auto_wrap_policy = fsdp_plugin.auto_wrap_policy
-                transformer_cls_names_to_wrap = fsdp_plugin.transformer_cls_names_to_wrap
                 model = fsdp2_prepare_model(accelerator, model)
-                fsdp_plugin.auto_wrap_policy = auto_wrap_policy
-                fsdp_plugin.transformer_cls_names_to_wrap = transformer_cls_names_to_wrap
             else:
                 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
@@ -338,6 +342,8 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
                 fully_shard(model, **fsdp2_kwargs)
         else:
             raise ValueError(f"FSDP version {fsdp_plugin.fsdp_version} is not supported.")
+        fsdp_plugin.auto_wrap_policy = auto_wrap_policy
+        fsdp_plugin.transformer_cls_names_to_wrap = transformer_cls_names_to_wrap
     model.eval()
     return model
 
