@@ -128,6 +128,7 @@ def apply_model_revisions(monkeypatch):
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         AutoProcessor,
         AutoTokenizer,
@@ -173,6 +174,7 @@ def apply_model_revisions(monkeypatch):
     for cls in [
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         # `AutoTokenizer`/`AutoProcessor` resolve the chat template before dispatching, so patching only the base
         # classes loads it from the default branch.
