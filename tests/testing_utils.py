@@ -75,7 +75,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-GPTNeoXForSequenceClassification": "24554e9fc0c179af69687fbb447a75598f2ee448",
     "trl-internal-testing/tiny-Gemma2ForCausalLM": "5b25f835b5ed059c0c282e79f7227f4a929ab235",
     "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "82a229b52bdddb50c4d1d79d723e48579a9b79f7",
-    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "0dc1746b7f9f623b748e735ed5a4302eb4baf346",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "refs/pr/7",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "dc158b424cdfd51c8ac42fef90e81cf47cd47b7d",
     "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "e6819c4484603f2eaa6922e16c051f2b4fceea25",
     "trl-internal-testing/tiny-GemmaForCausalLM": "08058fb469384b006af92d452849b0371f593a9a",

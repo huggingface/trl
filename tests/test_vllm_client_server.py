@@ -1129,7 +1129,8 @@ class TestVLLMClientServerPEFT(TrlTestCase):
 )
 @pytest.mark.xdist_group("vllm_server")
 class TestVLLMClientServerPersistentBuffers(TrlTestCase):
-    model_id = "google/gemma-4-E2B-it"  # its decoder layers hold `layer_scalar` in a persistent buffer
+    # Its decoder layers hold `layer_scalar` in a persistent buffer
+    model_id = "trl-internal-testing/tiny-Gemma4ForConditionalGeneration"
 
     @classmethod
     def setup_class(cls):
