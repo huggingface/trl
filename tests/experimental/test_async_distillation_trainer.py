@@ -2484,6 +2484,17 @@ class TestCSDTargetBuilder:
         assert ids[:, 0].tolist() == [-1, -1, s]
         assert weights.tolist() == [0.0, 0.0, 1.0]
 
+    def test_same_spelling_does_not_replace_the_student_eos(self):
+        # The student has an unrelated special token spelled like the teacher's EOS, as SmolLM3 does for Granite
+        student, teacher = _csd_tokenizer(), _csd_tokenizer(teacher=True)
+        student.add_tokens(["<end>"], special_tokens=True)
+        teacher.add_special_tokens({"eos_token": "<end>", "pad_token": "<end>"})
+        builder = CSDTargetBuilder(student, teacher, top_k=1)
+        s, t = student.eos_token_id, teacher.eos_token_id
+        teacher_ids, chunks = builder.prepare_completion([s], [s])
+        ids, _, _, _ = builder.build([s], teacher_ids, chunks, [[t]], [[-0.1]], 5.0)
+        assert ids[0, 0] == s
+
     def test_ignores_padded_teacher_ids_and_nonfinite_scores(self, csd_builder):
         student, teacher = csd_builder.student_tokenizer, csd_builder.teacher_tokenizer
         s = student.convert_tokens_to_ids(["b", "c", "a"])
@@ -2704,6 +2715,8 @@ class TestCSDLoss:
             if name in actual_grads:
                 assert torch.isfinite(actual_grads[name]).all()
                 torch.testing.assert_close(actual_grads[name], param.grad, atol=2e-6, rtol=3e-4)
+        # Ranks without trained tokens report fp32 zeros, and all ranks reduce these together
+        assert all(value.dtype == torch.float32 for value in result)
         assert result[4][::3].tolist() == [2.0, 3.0]
         torch.testing.assert_close(result[4].double(), expected_stats.flatten(), atol=2e-7, rtol=1e-4)
 

@@ -456,7 +456,14 @@ def _chunked_csd_loss(
         if teacher_id_idx is not None:
             values = torch.stack((torch.ones_like(divergence), divergence, teacher_entropy), dim=1)
             stats.index_add_(0, teacher_id_idx[anchor], values)
-    return loss, divergence.detach().sum(), torch.cat(entropies)[anchor].sum(), teacher_entropy.sum(), stats.flatten()
+    # The prefix sums make these fp64, but a rank without trained tokens reports fp32 zeros and all are reduced together
+    return (
+        loss,
+        divergence.detach().sum().float(),
+        torch.cat(entropies)[anchor].sum(),
+        teacher_entropy.sum().float(),
+        stats.flatten().float(),
+    )
 
 
 class TokenBudgetBatcher(torch.utils.data.IterableDataset):

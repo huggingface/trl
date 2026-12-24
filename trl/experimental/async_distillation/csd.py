@@ -146,7 +146,10 @@ def role_mapping(source: PreTrainedTokenizerFast, destination: PreTrainedTokeniz
         destination_id = destination_roles[role]
         if source_id is not None and destination_id is not None:
             candidates.setdefault(source_id, set()).add(destination_id)
-    return {source_id: next(iter(targets)) for source_id, targets in candidates.items() if len(targets) == 1}
+    unique = {source_id: next(iter(targets)) for source_id, targets in candidates.items() if len(targets) == 1}
+    # Two source tokens can also claim one destination token, e.g., one that is both BOS and EOS. Map neither.
+    claimed = list(unique.values())
+    return {source_id: target for source_id, target in unique.items() if claimed.count(target) == 1}
 
 
 def special_match_is_valid(
@@ -171,6 +174,7 @@ def _token_chains(source: PreTrainedTokenizerFast, destination: PreTrainedTokeni
     source_added = source.added_tokens_decoder
     destination_added = destination.added_tokens_decoder
     roles = role_mapping(source, destination)
+    reserved = set(roles.values())  # a spelling match must not give these a second source token
     destination_vocab = destination.get_vocab()
     destination_bpe = destination.backend_tokenizer.model
 
@@ -199,6 +203,7 @@ def _token_chains(source: PreTrainedTokenizerFast, destination: PreTrainedTokeni
             elif (
                 exact_id is not None
                 and exact_id in destination_specials
+                and exact_id not in reserved
                 and special_match_is_valid(source, destination, source_id=source_id, destination_id=exact_id)
             ):
                 destination_ids = [exact_id]
