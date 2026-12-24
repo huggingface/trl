@@ -23,7 +23,7 @@ import shutil
 import textwrap
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -549,9 +549,8 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
         self.model_version_fn = model_version_fn
         self.check_health_fn = check_health_fn
         self.stale_after_s = stale_after_s
-        # The trainer's metric sink, shared by reference. This dataset lives in the main process (`num_workers=0`,
-        # `dispatch_batches=True`), which is also the only process where the queue wait is real, so its metrics need no
-        # communication at all — they are appended straight into the sink the trainer reduces in `log()`.
+        # The trainer's metric sink, for the drop counter below. The per-sample metrics travel with each sample to the
+        # collator instead, so they are logged with the step that trains the sample.
         self.metrics = metrics
         # Blocking-get time, accumulated here and flushed by `_log_step_metrics` at the optimizer-step boundary — the
         # only place that knows when a step's worth of waiting is done.
@@ -621,12 +620,14 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
             # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
             # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
-            self.metrics["rollout/queue_size"].append(float(self.queue.qsize()))
+            metrics = {
+                **sample.metrics,
+                "rollout/queue_size": float(self.queue.qsize()),
+                "sample/staleness_mean": float(staleness),
+                "sample/staleness_max": float(staleness),
+            }
             if sample.enqueued_at is not None:
-                self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
-            # Freshness
-            self.metrics["sample/staleness_mean"].append(float(staleness))
-            self.metrics["sample/staleness_max"].append(float(staleness))
+                metrics["sample/time_in_queue_s"] = now - sample.enqueued_at
 
             if version % self._trace_log_interval == 0 and version != self._last_traced_version:
                 self._trace_buf.append(sample)
@@ -646,7 +647,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "teacher_topk_logprobs": sample.teacher_topk_logprobs,
                 "teacher_id": sample.teacher_id,
                 "prompt_id": sample.prompt_id,  # counted by the collator, never sent to the model
-                "metrics": sample.metrics,  # per-sample scalars, none for distillation; aggregated by the collator
+                "metrics": metrics,  # aggregated by the collator, never sent to the model
             }
 
 
@@ -679,8 +680,9 @@ class DataCollatorForRollout(DataCollatorMixin):
             Maps each configured `teacher_server_urls` key to a stable integer index, packed per-position (like every
             other per-token field) as `teacher_id_idx` so `compute_loss` can break `jsd`/`entropy`/ `teacher_entropy`
             down per teacher (MOPD). `None` when there's only one teacher (no breakdown needed).
-        metrics (`dict[str, list]`, *optional*):
-            The trainer's metric sink, appended to with this micro-batch's sample and packing metrics.
+        metrics (`deque`, *optional*):
+            Receives one dict of sample and packing metrics per micro-batch, in collate order. The trainer adds each to
+            its metric sink when it trains that micro-batch, since the dataloader collates ahead of training.
         token_budget (`int`, *optional*, defaults to `0`):
             Per-row token cap of the planner, or `0` when batching by fixed sample count.
     """
@@ -689,8 +691,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     num_processes: int = 1
     teacher_id_to_idx: dict[str, int] | None = None
     return_tensors: str = "pt"
-    # The trainer's metric sink, shared by reference.
-    metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
+    metrics: deque = field(default_factory=deque)
     token_budget: int = 0
 
     def torch_call(self, examples: list[Any]) -> dict[str, Any]:
@@ -775,7 +776,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     def _log_metrics(
         self, groups: list[list[dict[str, Any]]], all_examples: list[dict[str, Any]], padded: torch.Tensor
     ) -> None:
-        """Append this micro-batch's sample and packing metrics straight into the trainer's sink.
+        """Queue this micro-batch's sample and packing metrics for the trainer.
 
         Rank 0 holds the whole micro-batch, so anything that is a property of the batch rather than of the model can be
         aggregated here instead of being packed into NaN-padded tensors, broadcast to every rank and reduced back —
@@ -784,34 +785,33 @@ class DataCollatorForRollout(DataCollatorMixin):
         # A training row's tokens split in two: those the loss is taken over (`completion_mask == 1`) and those merely
         # forwarded — the prompt, and any completion position the teacher scored no candidate for. FLOPs are spent on
         # both, so both are worth a number, and their ratio is what says how much of the forward earns no gradient.
+        metrics = defaultdict(list)
         forwarded = [len(example["input_ids"]) for example in all_examples]
         trained = [int(example["completion_mask"].sum()) for example in all_examples]
-        self.metrics["sample/forwarded_tokens_mean"].append(sum(forwarded) / len(forwarded))
-        self.metrics["sample/forwarded_tokens_max"].append(float(max(forwarded)))
-        self.metrics["sample/trained_tokens_mean"].append(sum(trained) / len(trained))
-        self.metrics["batch/masked_token_frac"].append((sum(forwarded) - sum(trained), sum(forwarded)))
+        metrics["sample/forwarded_tokens_mean"].extend(forwarded)
+        metrics["sample/forwarded_tokens_max"].append(float(max(forwarded)))
+        metrics["sample/trained_tokens_mean"].extend(trained)
+        metrics["batch/masked_token_frac"].append((sum(forwarded) - sum(trained), sum(forwarded)))
 
-        # Per-sample scalars, nan-aware: each key averages over the samples that carry it rather than over the whole
-        # micro-batch. Always empty for now, since distillation has no reward function and measures nothing per sample.
-        keys = dict.fromkeys(key for example in all_examples for key in example["metrics"])
-        for key in keys:
-            values = [example["metrics"][key] for example in all_examples if key in example["metrics"]]
-            valid = [v for v in values if not math.isnan(v)]
-            self.metrics[key].append(sum(valid) / len(valid) if valid else float("nan"))
+        # Per-sample scalars, reduced over the samples trained in the logging window by `log()`
+        for example in all_examples:
+            for key, value in example["metrics"].items():
+                metrics[key].append(value)
 
         # Packing quality. `row_imbalance` is what the Σ Lᵢ²-balancing planner exists to keep near 1.0: attention is
         # O(L²), so it is Σ Lᵢ² and not the token count that predicts which rank stalls the gradient all-reduce.
         row_tokens = [sum(len(example["input_ids"]) for example in group) for group in groups]
         squared_loads = [sum(len(example["input_ids"]) ** 2 for example in group) for group in groups]
-        self.metrics["batch/samples_per_row"].append(len(all_examples) / len(groups))
-        self.metrics["batch/row_tokens_mean"].append(sum(row_tokens) / len(row_tokens))
-        self.metrics["batch/row_tokens_max"].append(float(max(row_tokens)))
-        self.metrics["batch/row_imbalance"].append(max(squared_loads) / (sum(squared_loads) / len(squared_loads)))
+        metrics["batch/samples_per_row"].append(len(all_examples) / len(groups))
+        metrics["batch/row_tokens_mean"].append(sum(row_tokens) / len(row_tokens))
+        metrics["batch/row_tokens_max"].append(float(max(row_tokens)))
+        metrics["batch/row_imbalance"].append(max(squared_loads) / (sum(squared_loads) / len(squared_loads)))
         if self.token_budget:
-            self.metrics["batch/row_fill_frac"].append((sum(row_tokens), self.token_budget * len(row_tokens)))
+            metrics["batch/row_fill_frac"].append((sum(row_tokens), self.token_budget * len(row_tokens)))
         # Inter-rank padding, added so the batch is rectangular for the dispatcher. It costs broadcast bytes only:
         # `compute_loss` strips it before the forward, so no FLOPs are spent on it.
-        self.metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
+        metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
+        self.metrics.append(metrics)
 
 
 @torch.no_grad()
@@ -1628,6 +1628,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
         else:
             dataset = _EmptyIterableDataset()
 
+        self._batch_metrics = deque()
         return self.accelerator.prepare(
             DataLoader(
                 dataset,
@@ -1636,7 +1637,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     self.processing_class.pad_token_id,
                     num_processes,
                     self._teacher_id_to_idx if len(self._teacher_ids) > 1 else None,
-                    metrics=self._metrics["train"],
+                    metrics=self._batch_metrics,
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
                     token_budget=self.args.token_budget or 0,
@@ -1879,18 +1880,13 @@ class AsyncDistillationTrainer(_BaseTrainer):
             local_count = token_mask_1d.sum().float()
             stats = torch.stack([local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_count])
             stats = self.accelerator.reduce(stats, reduction="sum")
-            global_jsd_sum, global_entropy_sum, global_teacher_entropy_sum, global_count = stats.unbind(0)
+            global_jsd_sum, global_entropy_sum, global_teacher_entropy_sum, global_count = stats.tolist()
             # A micro-batch can have completion tokens but zero usable teacher signal across every rank (see
-            # `has_teacher_signal` above), making `global_count` 0; NaN then marks the window as having no measurement
-            # rather than reporting a divergence of zero, and `log` drops it before reducing.
-            if global_count > 0:
-                self._metrics["train"]["jsd"].append((global_jsd_sum / global_count).item())
-                self._metrics["train"]["entropy"].append((global_entropy_sum / global_count).item())
-                self._metrics["train"]["teacher_entropy"].append((global_teacher_entropy_sum / global_count).item())
-            else:
-                self._metrics["train"]["jsd"].append(float("nan"))
-                self._metrics["train"]["entropy"].append(float("nan"))
-                self._metrics["train"]["teacher_entropy"].append(float("nan"))
+            # `has_teacher_signal` above), making `global_count` 0; its `(sum, count)` pairs then add nothing to the
+            # window, and a window with no measurement reduces to NaN rather than a divergence of zero.
+            self._metrics["train"]["jsd"].append((global_jsd_sum, global_count))
+            self._metrics["train"]["entropy"].append((global_entropy_sum, global_count))
+            self._metrics["train"]["teacher_entropy"].append((global_teacher_entropy_sum, global_count))
 
             # MOPD (multi-teacher on-policy distillation): break jsd/teacher_entropy down per teacher, since the
             # blended versions above conflate teachers that can behave very differently (e.g., a "math" and a "code"
@@ -1903,24 +1899,15 @@ class AsyncDistillationTrainer(_BaseTrainer):
             # `self.args.teacher_server_urls`, identical config on all ranks), so every rank takes this branch
             # together or skips it together — required for `accelerator.reduce` below to stay in sync across ranks.
             if teacher_id_idx is not None:
-                per_teacher_stats = self.accelerator.reduce(local_per_teacher_stats, reduction="sum")
+                per_teacher_stats = self.accelerator.reduce(local_per_teacher_stats, reduction="sum").tolist()
                 for i, teacher_id in enumerate(self._teacher_ids):
                     t_count, t_jsd_sum, t_teacher_entropy_sum = per_teacher_stats[3 * i : 3 * i + 3]
-                    # Logged as a `(numerator, denominator)` rate so the window reduces to the true share of tokens
-                    # each teacher scored, rather than a mean of per-step shares that micro-batches of unequal size
-                    # would skew. A teacher that scored nothing this step gets a real 0 share, not the NaN the
-                    # averages below use, since zero tokens is itself the answer here.
-                    self._metrics["train"][f"teacher/{teacher_id}/token_frac"].append(
-                        (t_count.item(), global_count.item())
-                    )
-                    if t_count > 0:
-                        self._metrics["train"][f"teacher/{teacher_id}/jsd"].append((t_jsd_sum / t_count).item())
-                        self._metrics["train"][f"teacher/{teacher_id}/entropy"].append(
-                            (t_teacher_entropy_sum / t_count).item()
-                        )
-                    else:
-                        self._metrics["train"][f"teacher/{teacher_id}/jsd"].append(float("nan"))
-                        self._metrics["train"][f"teacher/{teacher_id}/entropy"].append(float("nan"))
+                    # Logged as `(numerator, denominator)` rates so the window reduces to the true share of tokens
+                    # each teacher scored and to its token-weighted averages, rather than a mean of per-micro-batch
+                    # values that micro-batches of unequal size would skew.
+                    self._metrics["train"][f"teacher/{teacher_id}/token_frac"].append((t_count, global_count))
+                    self._metrics["train"][f"teacher/{teacher_id}/jsd"].append((t_jsd_sum, t_count))
+                    self._metrics["train"][f"teacher/{teacher_id}/entropy"].append((t_teacher_entropy_sum, t_count))
 
             if self.aux_loss_enabled:
                 gathered_aux = self.accelerator.reduce(aux_loss.detach().to(torch.float32), reduction="sum")
@@ -1944,6 +1931,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
         output = super().training_step(model, inputs, num_items_in_batch)
         if self.accelerator.is_main_process:
             self._trained_prompts.update(inputs["global_prompt_ids"][0].tolist())
+            for key, values in self._batch_metrics.popleft().items():
+                self._metrics["train"][key].extend(values)
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
