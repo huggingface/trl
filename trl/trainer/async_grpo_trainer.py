@@ -403,7 +403,7 @@ def _flash_attn(fa4: bool = False):
 @cache
 def _blackwell_fa4_available() -> bool:
     # FlashAttention-4 raises with older nvidia-cutlass-dsl versions and hangs with 4.6.0 and 4.6.1 (#9153)
-    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10):
+    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10):
         return False
     try:
         return Version(importlib.metadata.version("nvidia-cutlass-dsl")) >= Version("4.6.2")
@@ -471,7 +471,7 @@ def tree_attention(
         query, key, value = (x.to(dtype) for x in (query, key, value))
         return sparse_attention(query, key, value, indices, scaling), None
     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
-    # FlashAttention-4 is faster than FlashAttention-2 on Blackwell, but only reliable on these shapes (#9153)
+    # FlashAttention-4 is faster than FlashAttention-2 on B200 and B300, but only reliable on these shapes (#9153)
     head_dim = query.shape[-1]
     fa4 = _blackwell_fa4_available() and (
         head_dim in (64, 128) or (head_dim == 256 and not sliding_window and not softcap)
