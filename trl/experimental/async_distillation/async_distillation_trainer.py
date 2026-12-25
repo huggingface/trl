@@ -1951,7 +1951,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
         output = super().training_step(model, inputs, num_items_in_batch)
         if self.accelerator.is_main_process:
             self._trained_prompts.update(inputs["global_prompt_ids"][0].tolist())
-            # Not measured at the pull: the dataloader fetches one micro-batch ahead of the sync (#9196)
             for version in inputs["global_model_versions"][0].tolist():
                 self._metrics["train"]["sample/staleness_mean"].append(float(self.model_version - version))
                 self._metrics["train"]["sample/staleness_max"].append(float(self.model_version - version))
