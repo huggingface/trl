@@ -123,7 +123,6 @@ if is_aiohttp_available():
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
-    from peft.tuners.tuners_utils import BaseTunerLayer
 
 if is_trackio_available():
     import trackio
@@ -3547,15 +3546,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "Prompt-learning PEFT methods (PromptTuning, PrefixTuning, P-Tuning) are not supported. The trainer "
                 "syncs weights to the vLLM server, and these methods add virtual tokens instead, so the server would "
                 "generate without them. Use a weight-based adapter such as LoRA instead."
-            )
-
-        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
-            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
-            # adapter on the LM head would be ignored and never trained.
-            raise ValueError(
-                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
-                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
-                "`target_modules`."
             )
 
         # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the

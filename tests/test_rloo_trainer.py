@@ -1082,12 +1082,18 @@ class TestRLOOTrainer(TrlTestCase):
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
-    def test_peft_lm_head_raises(self):
-        # The chunked projection reads `lm_head.weight` directly, so a LoRA adapter on `lm_head` is silently
-        # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head (#4612).
+    def test_train_peft_lm_head(self):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            max_steps=3,
+            learning_rate=0.1,
+            report_to="none",
+        )
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1097,14 +1103,22 @@ class TestRLOOTrainer(TrlTestCase):
             target_modules=["q_proj", "v_proj", "lm_head"],
             **({"ensure_weight_tying": True} if needs_ensure_weight_tying else {}),
         )
-        with pytest.raises(ValueError, match="lm_head"):
-            RLOOTrainer(
-                model=model,
-                reward_funcs=str_length_reward,
-                args=training_args,
-                train_dataset=dataset,
-                peft_config=lora_config,
-            )
+        trainer = RLOOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=lora_config,
+        )
+        lm_head = trainer.model.get_output_embeddings()
+        before = {k: p.detach().clone() for k, p in lm_head.named_parameters() if p.requires_grad}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert any("lora_A" in k for k in before) and any("lora_B" in k for k in before)
+        for name, prev in before.items():
+            assert not torch.equal(prev, lm_head.get_parameter(name)), f"lm_head.{name} did not update."
 
     @require_peft
     def test_peft_ref_adapter_is_skipped_for_a_fresh_adapter(self):

@@ -851,6 +851,49 @@ class TestSFTTrainer(TrlTestCase):
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize(
+        "target_modules",
+        [
+            pytest.param(["q_proj", "v_proj", "embed_tokens", "lm_head"], id="attn+embed+lm_head"),
+            pytest.param(["lm_head"], id="lm_head_only"),
+        ],
+    )
+    @require_peft
+    def test_train_with_peft_lm_head(self, target_modules):
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            max_steps=3,
+            learning_rate=5e-2,
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model=model_id,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(r=4, lora_alpha=8, target_modules=target_modules),
+        )
+
+        previous_params = {n: param.detach().clone() for n, param in trainer.model.named_parameters()}
+        trainer.train()
+
+        train_loss = trainer.state.log_history[-1]["train_loss"]
+        assert train_loss is not None and torch.isfinite(torch.tensor(train_loss))
+
+        lm_head_lora_names = []
+        for name, prev in previous_params.items():
+            curr = trainer.model.get_parameter(name)
+            if not curr.requires_grad:
+                torch.testing.assert_close(prev, curr, rtol=0, atol=0, msg=f"Frozen parameter {name} changed.")
+            else:
+                assert not torch.equal(prev, curr), f"Trainable parameter {name} did not update."
+                if "lm_head" in name:
+                    lm_head_lora_names.append(name)
+        assert any("lora_A" in n for n in lm_head_lora_names)
+        assert any("lora_B" in n for n in lm_head_lora_names)
+
+    @pytest.mark.parametrize(
         "peft_type",
         [
             "prompt_tuning",

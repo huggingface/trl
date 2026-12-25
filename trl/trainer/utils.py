@@ -44,6 +44,8 @@ from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
 from torch.distributed.tensor import DTensor
+from torch.func import functional_call
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import Sampler
 from transformers import (
     AutoConfig,
@@ -75,6 +77,7 @@ if is_triton_available():
 
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 
 if is_rich_available():
@@ -1680,6 +1683,116 @@ def shutdown_event_loop_in_daemon(
 
 
 _CHUNKED_LOGPROB_CHUNK_SIZE = 32768
+_ADAPTER_LOGPROB_CHUNK_SIZE = 512
+
+
+def _chunked_adapter_logprobs(
+    hidden: torch.Tensor,
+    lm_head: torch.nn.Module,
+    targets: torch.Tensor,
+    temperature: float,
+    chunk_size: int,
+    final_logit_softcapping: float | None,
+    logit_scale: float,
+    outputs: tuple[str, ...],
+    support_ids: torch.Tensor | None,
+    score_ids: torch.Tensor | None,
+    vocab_size: int | None,
+    cast_lm_head_to_fp32: bool,
+) -> tuple[torch.Tensor | None, ...]:
+    """
+    Chunked per-token log-probabilities through a PEFT `BaseTunerLayer` `lm_head`, preserving `O(chunk_size * vocab)`
+    memory via token-chunked gradient checkpointing.
+    """
+    lm_head_params = tuple(lm_head.parameters())
+    # Gather FSDP2 DTensors once before the token-chunk loop so every rank runs the same collective regardless of
+    # per-rank valid token counts.
+    has_dtensor = any(isinstance(p, DTensor) for p in lm_head_params)
+    full_params = (
+        {name: (p.full_tensor() if isinstance(p, DTensor) else p) for name, p in lm_head.named_parameters()}
+        if has_dtensor
+        else None
+    )
+    needs_fp32_cast = cast_lm_head_to_fp32 and any(
+        p.is_floating_point() and p.dtype != torch.float32 for p in lm_head_params
+    )
+
+    def _chunk_fn(chunk_hidden, chunk_targets, chunk_support_ids, chunk_score_ids):
+        with align_module_device(lm_head), maybe_gather_lm_head_ctx(*lm_head_params):
+            if full_params is not None or needs_fp32_cast:
+                call_params = full_params if full_params is not None else dict(lm_head.named_parameters())
+                if needs_fp32_cast:
+                    call_params = {k: (v.float() if v.is_floating_point() else v) for k, v in call_params.items()}
+                logits = functional_call(lm_head, call_params, (chunk_hidden,))
+            else:
+                logits = lm_head(chunk_hidden)
+        if vocab_size is not None:
+            logits = logits[:, :vocab_size]
+        z = logits.float() * logit_scale
+        if final_logit_softcapping is not None:
+            z = final_logit_softcapping * torch.tanh(z / final_logit_softcapping)
+        z = z * (1.0 / temperature)
+
+        log_z = torch.logsumexp(z, dim=-1)
+        if chunk_support_ids is not None:
+            vocab = z.shape[-1]
+            valid = (chunk_support_ids >= 0) & (chunk_support_ids < vocab)
+            in_support = torch.zeros((z.shape[0], vocab), device=z.device, dtype=torch.int8)
+            in_support.scatter_add_(1, chunk_support_ids.clamp(0, vocab - 1), valid.to(torch.int8))
+            norm_log_z = torch.logsumexp(z.masked_fill(in_support == 0, float("-inf")), dim=-1)
+        else:
+            norm_log_z = log_z
+
+        chunk_log_probs = z.gather(-1, chunk_targets.unsqueeze(-1)).squeeze(-1) - norm_log_z
+
+        chunk_entropy = None
+        if "entropy" in outputs:
+            p = (z - log_z.unsqueeze(-1)).exp()
+            chunk_entropy = log_z - (p * z).sum(dim=-1)
+
+        with torch.no_grad():
+            chunk_log_sum_sq_probs = (
+                torch.logsumexp(2.0 * z, dim=-1) - 2.0 * log_z if "log_sum_sq_probs" in outputs else None
+            )
+            chunk_mean_logits = z.mean(dim=-1) if "mean_logits" in outputs else None
+            chunk_is_top1 = z.argmax(dim=-1) == chunk_targets if "is_top1" in outputs else None
+
+        chunk_score_log_probs = None
+        if chunk_score_ids is not None:
+            chunk_score_log_probs = (
+                z.gather(-1, chunk_score_ids.clamp(min=0)) - norm_log_z.unsqueeze(-1)
+            ).masked_fill(chunk_score_ids < 0, 0.0)
+
+        return (
+            chunk_log_probs,
+            chunk_entropy,
+            chunk_log_sum_sq_probs,
+            chunk_mean_logits,
+            chunk_is_top1,
+            chunk_score_log_probs,
+        )
+
+    use_checkpoint = torch.is_grad_enabled() and (hidden.requires_grad or any(p.requires_grad for p in lm_head_params))
+    num_tokens = hidden.shape[0]
+    # Run at least once when `num_tokens == 0` so an all-masked microbatch stays connected to `lm_head`'s parameters.
+    chunks = []
+    with maybe_gather_lm_head_ctx(*lm_head_params):
+        for start in range(0, max(num_tokens, 1), chunk_size):
+            end = min(start + chunk_size, num_tokens)
+            chunk_args = (
+                hidden[start:end],
+                targets[start:end],
+                support_ids[start:end] if support_ids is not None else None,
+                score_ids[start:end] if score_ids is not None else None,
+            )
+            if use_checkpoint:
+                chunks.append(checkpoint(_chunk_fn, *chunk_args, use_reentrant=False))
+            else:
+                chunks.append(_chunk_fn(*chunk_args))
+
+    if len(chunks) == 1:
+        return chunks[0]
+    return tuple(None if chunks[0][i] is None else torch.cat([c[i] for c in chunks], dim=0) for i in range(6))
 
 
 @dataclass
@@ -1841,13 +1954,20 @@ def add_fused_lm_head(
                 hidden_states = hidden_states.float()
                 autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
 
-            weight, bias = lm_head.weight, lm_head.bias
-            # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
-            # head once before splitting tokens so every projection uses compatible tensor types.
-            if isinstance(weight, DTensor):
-                weight = weight.full_tensor()
-                if bias is not None:
-                    bias = bias.full_tensor()
+            if (
+                is_peft_available()
+                and isinstance(lm_head, BaseTunerLayer)
+                and lm_head.disable_adapters
+                and lm_head.merged
+            ):
+                lm_head.unmerge()
+            use_adapter_path = (
+                is_peft_available()
+                and isinstance(lm_head, BaseTunerLayer)
+                and not lm_head.disable_adapters
+                and not lm_head.merged
+                and bool(lm_head.active_adapters)
+            )
             # On Triton devices, only the valid positions are scored. Elsewhere (e.g., Neuron), the number of valid positions
             # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
             compact = _use_triton(hidden_states.device)
@@ -1859,21 +1979,47 @@ def add_fused_lm_head(
             if score_ids is not None:
                 score_ids = score_ids.to(lm_head.weight.device)
                 score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-            with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
-                per_token = _ChunkedLogProbFunction.apply(
-                    hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
-                    weight,
-                    bias,
-                    labels[mask] if compact else labels.clamp(min=0).reshape(-1),
-                    temperature,
-                    _CHUNKED_LOGPROB_CHUNK_SIZE,
-                    final_logit_softcapping,
-                    logit_scale,
-                    outputs,
-                    support_ids,
-                    score_ids,
-                    vocab_size,
-                )
+            flat_hidden = hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1))
+            flat_labels = labels[mask] if compact else labels.clamp(min=0).reshape(-1)
+            if use_adapter_path:
+                with autocast_ctx:
+                    per_token = _chunked_adapter_logprobs(
+                        flat_hidden,
+                        lm_head,
+                        flat_labels,
+                        temperature,
+                        _ADAPTER_LOGPROB_CHUNK_SIZE,
+                        final_logit_softcapping,
+                        logit_scale,
+                        outputs,
+                        support_ids,
+                        score_ids,
+                        vocab_size,
+                        cast_lm_head_to_fp32,
+                    )
+            else:
+                weight, bias = lm_head.weight, lm_head.bias
+                # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
+                # head once before splitting tokens so every projection uses compatible tensor types.
+                if isinstance(weight, DTensor):
+                    weight = weight.full_tensor()
+                    if bias is not None:
+                        bias = bias.full_tensor()
+                with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
+                    per_token = _ChunkedLogProbFunction.apply(
+                        flat_hidden,
+                        weight,
+                        bias,
+                        flat_labels,
+                        temperature,
+                        _CHUNKED_LOGPROB_CHUNK_SIZE,
+                        final_logit_softcapping,
+                        logit_scale,
+                        outputs,
+                        support_ids,
+                        score_ids,
+                        vocab_size,
+                    )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an
             # all-masked microbatch contribute a differentiable zero instead of failing in `backward()`.
