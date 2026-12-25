@@ -1212,11 +1212,11 @@ class AsyncDistillationTrainer(_BaseTrainer):
         # candidate token ids per position (the teacher's top-k + tail), not just the realized token's logprob, which
         # is all that head supports. `compute_loss` chunks the lm_head projection itself instead (`_jsd_loss_chunk`),
         # a different mechanism that does support multiple candidate ids per position.
-        # FlashAttention-3 has no kernels for Blackwell GPUs (compute capability 10 and above), FlashAttention-4 does
+        # FlashAttention-3 has no Blackwell kernels, and FlashAttention-4 crashes or hangs on some setups (#9153)
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-            attn_implementation = "kernels-community/flash-attn4"
+            attn_implementation = "kernels-community/flash-attn2@v4"
         else:
             attn_implementation = "kernels-community/flash-attn3"
         if isinstance(model, str):
@@ -2043,10 +2043,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
             valid = [v for v in val if isinstance(v, tuple) or not math.isnan(v)]
             metrics[key] = _reduce_metric(key, valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

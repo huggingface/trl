@@ -317,6 +317,9 @@ class TestRewardTrainer(TrlTestCase):
         else:
             assert metrics["eval_data1_loss"] is not None
             assert metrics["eval_data2_loss"] is not None
+            # Each dataset's trainer metrics keep its name, see https://github.com/huggingface/trl/issues/8307
+            assert "eval_data1_accuracy" in metrics
+            assert "eval_data2_accuracy" in metrics
 
     def test_trust_remote_code(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
