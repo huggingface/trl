@@ -92,6 +92,12 @@ def prepare_dataset(dataset, decision_config):
     )
 
 
+def soft_cross_entropy(logits, labels, option_mask, **kwargs):
+    # CLM pools candidates across the batch. Normalize over each question's own options.
+    log_probs = logits.float().masked_fill(~option_mask, -torch.inf).log_softmax(-1)
+    return -(labels * log_probs.masked_fill(~option_mask, 0.0)).sum(-1).mean()
+
+
 def compute_metrics(prediction):
     return {"accuracy": float(np.mean(prediction.predictions.argmax(-1) == prediction.label_ids.argmax(-1)))}
 
@@ -126,6 +132,7 @@ def main(script_args, training_args, model_args):
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.truncation_side = "left"
     if is_swe_decision:
+        model.loss_function = soft_cross_entropy
         dataset = load_swe_decision()
         train_dataset = dataset[script_args.dataset_train_split].shuffle(seed=training_args.seed, buffer_size=128)
         if script_args.max_train_samples is not None:

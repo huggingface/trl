@@ -60,8 +60,9 @@ python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B \
     --activation_checkpointing false
 ```
 
-The CLM recipe trains the projection heads and logit scale over a frozen encoder. Use validation loss to select
-a checkpoint based on agreement with the soft targets.
+For SWE-Decision, CLM trains the projection heads and logit scale over a frozen encoder using soft cross-entropy
+over each question's options. This matches the [official CLM trainer](https://github.com/Contrastive-LM/CLM/blob/458fa3d/src/clm/trainer.py)
+with `--loss softce --targets soft`. The typed-decisions recipe uses CLM's default bidirectional InfoNCE.
 
 ```bash
 python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm_typed_decisions.yaml \
