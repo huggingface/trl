@@ -71,7 +71,7 @@ Some argument combinations are intentionally restricted in the current [`AsyncGR
 - Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
 - Images are not supported, see [Training vision language models](#training-vision-language-models).
 
-Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn4`](https://huggingface.co/kernels-community/flash-attn4) on NVIDIA Blackwell GPUs and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs or on NVIDIA Blackwell GPUs.
+Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn2`](https://huggingface.co/kernels-community/flash-attn2) on NVIDIA Blackwell GPUs and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs.
 
 ## Looking deeper into the Asynchronous GRPO method
 
@@ -742,6 +742,8 @@ class CurriculumTrainer(AsyncGRPOTrainer):
 For a larger example, [`async_grpo_s3_aggregation`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_s3_aggregation) trains a multi-agent team: its `generate_one` runs a whole team episode (several agents sampling through `generate_one_turn` and messaging each other) as one rollout, and its `compute_advantages` and `compute_loss` make every team count equally in the loss.
 
 Rewards are summed over `reward_funcs`, environments that define `get_reward`, and the `reward` a custom `generate_one` sets on its [`~trainer.async_grpo_trainer.Rollout`]: to score with a judge, pass an async reward function, or score inside `generate_one`. `compute_advantages` runs for every group, including one that is then dropped because all its scored rewards are equal; the drop looks at the rewards, not at the advantages. The loop is built in a spawned process, so define the subclass at module level and keep the training code under `if __name__ == "__main__":`. Create clients in `setup`, which runs on the loop's event loop, rather than overriding `__init__`. A prompt that `filter_prompt` rejects is skipped for that epoch and counts toward it, like a dropped group. If it rejects every prompt of an epoch, the loop raises.
+
+Score centering (on by default) needs the sampler's top log-probabilities of every sampled token. A custom `generate_one` that doesn't sample through `generate_one_turn` must set `output_sampler_ids` and `output_sampler_logprobs` on each [`~trainer.async_grpo_trainer.TurnRecord`], or the config must set `score_centering=False`.
 
 ### Resuming from a checkpoint
 
