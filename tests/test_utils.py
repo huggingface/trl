@@ -3793,6 +3793,86 @@ class TestAddFusedLMHeadPeft:
             for handle in handles:
                 handle.remove()
 
+    def test_non_lora_fallback_pads_symmetric_forward_and_backward_hooks(self, monkeypatch):
+        """Non-LoRA `BaseTunerLayer` fallback (e.g., IA3) pads shorter ranks with zero-token forward+backward calls so
+        every rank fires the exact same forward and backward submodule hooks without altering gradients or touching
+        inactive trainable adapters."""
+        from peft import IA3Config
+
+        torch.manual_seed(11)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 10)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = IA3Config(target_modules=["q_proj", "lm_head"], feedforward_modules=[])
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        ref_model.add_adapter("inactive", cfg)
+        ref_model.set_adapter("default")
+        for name, param in ref_model.named_parameters():
+            if "inactive" in name:
+                param.requires_grad_(True)
+            elif "ia3_l" in name:
+                torch.nn.init.normal_(param, mean=1.0, std=0.1)
+
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        # Simulate a peer rank holding 3 chunks while this rank holds 1 chunk (6 valid tokens with chunk_size=10)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+        def fake_all_reduce(tensor, op=None):
+            tensor.fill_(3)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+        lm_head = fused_model.get_output_embeddings()
+        fwd_hooks = 0
+        bwd_hooks = 0
+
+        def on_fwd(*_args, **_kwargs):
+            nonlocal fwd_hooks
+            fwd_hooks += 1
+
+        def on_bwd(*_args, **_kwargs):
+            nonlocal bwd_hooks
+            bwd_hooks += 1
+
+        h_fwd = lm_head.register_forward_hook(on_fwd)
+        h_bwd = lm_head.register_full_backward_hook(on_bwd)
+        try:
+            input_ids = torch.randint(0, base.config.vocab_size, (1, 10), device=torch_device)
+            labels = torch.full_like(input_ids, -100)
+            labels[:, 1:7] = input_ids[:, 1:7]  # 6 valid tokens -> 1 local chunk, padded to 3
+            num_items = 6
+
+            ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+            ref_out.loss.backward()
+
+            out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+            assert fwd_hooks == 3
+            assert bwd_hooks == 0
+
+            out.loss.backward()
+            # 3 forward calls during forward + 3 recomputed forward calls during backward; 3 backward hook calls
+            assert fwd_hooks == 6
+            assert bwd_hooks == 3
+        finally:
+            h_fwd.remove()
+            h_bwd.remove()
+
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+        ref_params = dict(ref_model.named_parameters())
+        for name, param in fused_model.get_output_embeddings().named_parameters():
+            if "inactive" in name:
+                assert param.requires_grad
+                assert param.grad is None, f"Inactive IA3 param {name} unexpectedly got non-None grad"
+            elif param.requires_grad:
+                torch.testing.assert_close(
+                    param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
+                )
+
 
 class TestComputeFlopsPerToken(TrlTestCase):
     DENSE_MODEL_ID = "trl-internal-testing/tiny-Qwen3ForCausalLM"

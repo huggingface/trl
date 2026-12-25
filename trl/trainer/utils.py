@@ -2079,13 +2079,29 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                                             grad_params[i].add_(g.float())
 
             if not ctx.is_functional_lora and bwd_calls < ctx.max_chunks:
-                pad_params = {
+                pad_active_indices = [i for i, need in enumerate(needs_param_grads) if need]
+                pad_base_params = {
                     name: (p.detach().float() if ctx.cast_lm_head_to_fp32 and p.is_floating_point() else p.detach())
-                    for name, p in zip(param_names, param_tensors, strict=True)
+                    for name, p, need in zip(param_names, param_tensors, needs_param_grads, strict=True)
+                    if not need
                 }
-                with torch.no_grad(), autocast_ctx:
-                    for _ in range(ctx.max_chunks - bwd_calls):
-                        _project_adapter_chunk(lm_head, pad_params, hidden[:0].detach(), is_functional_lora=False)
+                # Run padded zero-token chunks with `enable_grad` + `autograd.grad` so shorter ranks execute the exact
+                # same forward-and-backward submodule hook schedule as longer ranks without mutating `grad_params`.
+                for _ in range(ctx.max_chunks - bwd_calls):
+                    with torch.enable_grad(), autocast_ctx:
+                        dummy_hidden = hidden[:0].detach().requires_grad_(needs_hidden_grad)
+                        diff_params = [param_tensors[i].detach().requires_grad_(True) for i in pad_active_indices]
+                        call_params = dict(pad_base_params)
+                        for i, p_leaf in zip(pad_active_indices, diff_params, strict=True):
+                            call_params[param_names[i]] = (
+                                p_leaf.float() if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point() else p_leaf
+                            )
+                        dummy_logits = _project_adapter_chunk(
+                            lm_head, call_params, dummy_hidden, is_functional_lora=False
+                        )
+                        if dummy_logits.requires_grad:
+                            diff_inputs = ([dummy_hidden] if needs_hidden_grad else []) + diff_params
+                            torch.autograd.grad(dummy_logits.sum(), diff_inputs, allow_unused=True)
 
             out_grad_hidden = grad_hidden.to(hidden.dtype) if grad_hidden is not None else None
             out_grad_params = tuple(
