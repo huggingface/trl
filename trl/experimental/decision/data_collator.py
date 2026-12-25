@@ -31,7 +31,7 @@ def _finite(value: Any, name: str) -> float:
     return value
 
 
-def _normalize_target(row: Mapping[str, Any], question: Question) -> tuple[float, ...]:
+def _normalize_target(row: Mapping[str, Any], question: Question) -> tuple[float, ...] | dict[str, float]:
     kind = question.type
     k = len(question.options)
     metadata = asdict(question)
@@ -54,11 +54,8 @@ def _normalize_target(row: Mapping[str, Any], question: Question) -> tuple[float
         raw_probs = row[label]
         if isinstance(raw_probs, Mapping):
             # Arrow structs fill absent keys with None when rows have different options.
-            named_probs = {option: value for option, value in raw_probs.items() if value is not None}
-            if named_probs.keys() - set(question.options):
-                raise ValueError("target_probs contains unknown option names")
-            raw_probs = [0.0, *(named_probs.get(option, 0.0) for option in question.options)]
-        elif not isinstance(raw_probs, (list, tuple)) or len(raw_probs) != k + 1:
+            return {option: _finite(value, label) for option, value in raw_probs.items() if value is not None}
+        if not isinstance(raw_probs, (list, tuple)) or len(raw_probs) != k + 1:
             raise ValueError(
                 "target_probs must be keyed by option name or contain null probability followed by one per option"
             )

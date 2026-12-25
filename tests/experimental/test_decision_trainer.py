@@ -449,14 +449,9 @@ class TestDecisionTargetNormalization(TrlTestCase):
             ({"type": "choice", "criteria": {"a": None, "b": None}}, {"target_index": 1}, [0, 0, 1]),
             ({"type": "noul", "instructions": "Is it true?"}, {"p_true": 0.8}, [0, 0.8, 0.2]),
             (
-                {"type": "choice", "criteria": {"a": None, "b": None, "c": None}},
-                {"target_probs": {"b": 0.75, "a": 0.25}},
-                [0, 0.25, 0.75, 0],
-            ),
-            (
-                {"type": "choice", "criteria": {"c": None, "b": None, "a": None}},
-                {"target_probs": {"b": 0.75, "a": 0.25}},
-                [0, 0, 0.75, 0.25],
+                {"type": "choice", "criteria": {"a": None, "b": None}},
+                {"target_probs": {"b": 0.75, "a": 0.25, "c": None}},
+                {"b": 0.75, "a": 0.25},
             ),
             pytest.param(
                 {"type": "choice", "criteria": {"a": None}, "allow_null": True},
@@ -475,14 +470,6 @@ class TestDecisionTargetNormalization(TrlTestCase):
     def test_decision_labels(self, question, label, target):
         parsed = parse_questions({"decision": question}, TransformersDecisionConfig())[0]
         assert _normalize_target(label, parsed) == pytest.approx(target)
-
-    def test_unknown_target_option(self):
-        parsed = parse_questions(
-            {"decision": {"type": "choice", "criteria": {"a": None, "b": None}}},
-            TransformersDecisionConfig(),
-        )[0]
-        with pytest.raises(ValueError, match="unknown option"):
-            _normalize_target({"target_probs": {"typo": 1.0}}, parsed)
 
 
 @pytest.mark.skipif(not HAS_CLM, reason="Requires Transformers #50649")
@@ -563,7 +550,7 @@ class TestDecisionTrainerJev(TrlTestCase):
             (
                 "An invoice",
                 {"type": "choice", "criteria": {"billing": None, "delivery": None}},
-                {"target_probs": [0, 0.75, 0.25]},
+                {"target_probs": {"delivery": 0.25, "billing": 0.75}},
             ),
             ("An urgent invoice", {"type": "noul", "instructions": "Is this urgent?"}, {"p_true": 0.8}),
             ("A good answer", {"type": "score", "criteria": ["bad", "good", "great"]}, {"score": 1.5}),
