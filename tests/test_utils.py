@@ -3873,6 +3873,63 @@ class TestAddFusedLMHeadPeft:
                     param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
                 )
 
+    @pytest.mark.parametrize("use_dora", [False, True])
+    def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self, use_dora, monkeypatch):
+        """Simulates FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` without `torch.autocast`: `hidden_states` arrives
+        in bf16 while gathered master `lm_head` base and adapter weights are fp32."""
+        torch.manual_seed(12)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        base.lm_head.bias = torch.nn.Parameter(torch.randn(base.config.vocab_size, device=torch_device) * 0.05)
+        cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
+        model = get_peft_model(base, cfg)
+        self._init_nonzero_lora_b(model)
+        lm_head = model.get_output_embeddings()
+
+        # Reference: cast base weight/bias to bf16 (like FSDP2 param_dtype) and keep fp32 LoRA adapter weights
+        ref_lm_head = copy.deepcopy(lm_head)
+        ref_lm_head.base_layer.weight.data = ref_lm_head.base_layer.weight.data.to(torch.bfloat16)
+        ref_lm_head.base_layer.bias.data = ref_lm_head.base_layer.bias.data.to(torch.bfloat16)
+
+        hidden_bf16 = torch.randn(14, base.config.hidden_size, device=torch_device, dtype=torch.bfloat16)
+        hidden_fused = hidden_bf16.clone().requires_grad_(True)
+        hidden_ref = hidden_bf16.clone().requires_grad_(True)
+        targets = torch.randint(0, base.config.vocab_size, (14,), device=torch_device)
+
+        assert not torch.is_autocast_enabled(hidden_fused.device.type)
+        out = trainer_utils._chunked_adapter_logprobs(
+            hidden_fused,
+            lm_head,
+            targets,
+            temperature=1.0,
+            chunk_size=6,
+            final_logit_softcapping=None,
+            logit_scale=1.0,
+            outputs=("log_probs", "entropy"),
+            support_ids=None,
+            score_ids=None,
+            vocab_size=None,
+            cast_lm_head_to_fp32=False,
+        )
+        out[0].sum().backward()
+
+        ref_logits = ref_lm_head(hidden_ref).float()
+        ref_log_probs = F.log_softmax(ref_logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        ref_log_probs.sum().backward()
+
+        torch.testing.assert_close(out[0], ref_log_probs, atol=1e-4, rtol=1e-4)
+        assert hidden_fused.grad is not None and torch.isfinite(hidden_fused.grad).all()
+        torch.testing.assert_close(hidden_fused.grad, hidden_ref.grad, atol=1e-3, rtol=1e-2)
+        ref_params = dict(ref_lm_head.named_parameters())
+        for name, param in lm_head.named_parameters():
+            if param.requires_grad:
+                assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
+                assert param.grad.dtype == torch.float32
+                torch.testing.assert_close(param.grad, ref_params[name].grad, atol=1e-3, rtol=1e-2, msg=name)
+
 
 class TestComputeFlopsPerToken(TrlTestCase):
     DENSE_MODEL_ID = "trl-internal-testing/tiny-Qwen3ForCausalLM"

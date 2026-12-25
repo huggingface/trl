@@ -234,7 +234,13 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
 
     # Deduplicate by identity: with a shared reference (e.g., PEFT with no separate `ref_model`, or tied embeddings)
     # the same parameter is passed more than once, and ZeRO-3 mishandles duplicate entries in the gather list.
-    to_gather = {id(p): p for p in params if p is not None and p.ds_status != ZeroParamStatus.AVAILABLE}
+    # Parameters created outside `deepspeed.zero.Init()` (e.g., PEFT adapters before `deepspeed.initialize()`) have no
+    # `ds_status` attribute yet and are already locally available.
+    to_gather = {
+        id(p): p
+        for p in params
+        if p is not None and getattr(p, "ds_status", ZeroParamStatus.AVAILABLE) != ZeroParamStatus.AVAILABLE
+    }
     if not to_gather:
         return nullcontext()
     return deepspeed.zero.GatheredParameters(list(to_gather.values()))
@@ -1715,13 +1721,28 @@ def _project_adapter_chunk(
     chunk_hidden: torch.Tensor,
     is_functional_lora: bool,
 ) -> torch.Tensor:
+    autocast_enabled = torch.is_autocast_enabled(chunk_hidden.device.type)
     if not is_functional_lora:
+        if not autocast_enabled:
+            base_w = call_params.get("base_layer.weight")
+            if base_w is not None and base_w.is_floating_point() and base_w.dtype != chunk_hidden.dtype:
+                call_params = {
+                    k: (v.to(chunk_hidden.dtype) if v.is_floating_point() and v.dtype != chunk_hidden.dtype else v)
+                    for k, v in call_params.items()
+                }
         return functional_call(lm_head, call_params, (chunk_hidden,))
 
     base_weight = call_params["base_layer.weight"]
     base_bias = call_params.get("base_layer.bias")
     if getattr(lm_head, "fan_in_fan_out", False):
         base_weight = base_weight.T
+    # Under FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` (no `torch.autocast`), `chunk_hidden` is bf16 while
+    # `full_tensor()` returns fp32 master weights; cast base weights to `chunk_hidden.dtype` like `_ChunkedLogProbFunction`.
+    if not autocast_enabled:
+        if base_weight.dtype != chunk_hidden.dtype:
+            base_weight = base_weight.to(chunk_hidden.dtype)
+        if base_bias is not None and base_bias.dtype != chunk_hidden.dtype:
+            base_bias = base_bias.to(chunk_hidden.dtype)
     result = F.linear(chunk_hidden, base_weight, base_bias)
     result_dtype = result.dtype
 
@@ -1737,6 +1758,15 @@ def _project_adapter_chunk(
         scaling = lm_head.scaling[adapter]
         dropout = lm_head.lora_dropout[adapter]
         x = lm_head._cast_input_dtype(x, lora_a_weight.dtype)
+        if not autocast_enabled:
+            if lora_a_weight.dtype != x.dtype:
+                lora_a_weight = lora_a_weight.to(x.dtype)
+            if lora_a_bias is not None and lora_a_bias.dtype != x.dtype:
+                lora_a_bias = lora_a_bias.to(x.dtype)
+            if lora_b_weight.dtype != x.dtype:
+                lora_b_weight = lora_b_weight.to(x.dtype)
+            if lora_b_bias is not None and lora_b_bias.dtype != x.dtype:
+                lora_b_bias = lora_b_bias.to(x.dtype)
 
         if use_dora.get(adapter, False):
             if isinstance(dropout, torch.nn.Dropout) and dropout.p > 0 and lm_head.training:
