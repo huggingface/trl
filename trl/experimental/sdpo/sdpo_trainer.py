@@ -364,7 +364,7 @@ class SDPOTrainer(_BaseTrainer):
         if reward_funcs is None or (isinstance(reward_funcs, list) and len(reward_funcs) == 0):
             raise ValueError("`reward_funcs` is required for `SDPOTrainer` because SDPO must score rollouts.")
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         if not isinstance(train_dataset, (Dataset, IterableDataset)):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
@@ -435,7 +435,7 @@ class SDPOTrainer(_BaseTrainer):
         elif isinstance(processing_class, PreTrainedTokenizerBase):
             self._tokenizer = processing_class
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token

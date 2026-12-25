@@ -332,7 +332,7 @@ class RLOOTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
         # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
@@ -592,7 +592,7 @@ class RLOOTrainer(_BaseTrainer):
             if len(args.reward_weights) != len(reward_funcs):
                 raise ValueError(
                     f"Number of reward weights ({len(args.reward_weights)}) must match number of reward "
-                    f"functions ({len(reward_funcs)})"
+                    f"functions ({len(reward_funcs)})."
                 )
             self.reward_weights = torch.tensor(args.reward_weights, dtype=torch.float32)
         else:
@@ -685,7 +685,7 @@ class RLOOTrainer(_BaseTrainer):
         self.shuffle_dataset = args.shuffle_dataset
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif not isinstance(train_dataset, (Dataset, IterableDataset)):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
@@ -2050,7 +2050,7 @@ class RLOOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The `RLOOTrainer` does not support returning outputs")
+            raise ValueError("The `RLOOTrainer` does not support returning outputs.")
         return self._compute_loss(model, inputs)
 
     def _compute_loss(self, model, inputs):

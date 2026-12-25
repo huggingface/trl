@@ -488,4 +488,4 @@ def get_dataset(mixture_config: DatasetMixtureConfig) -> "DatasetDict":
         else:
             return datasets.DatasetDict({"train": combined_dataset})
     else:
-        raise ValueError("No datasets were loaded from the mixture configuration")
+        raise ValueError("No datasets were loaded from the mixture configuration.")
