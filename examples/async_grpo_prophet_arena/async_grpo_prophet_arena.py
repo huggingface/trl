@@ -53,7 +53,7 @@ from data import load_prophet_arena_split, parse_probability, render_prompt
 from datasets import Dataset
 from peft import LoraConfig
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 
 
 def format_reward(completions: list[list[dict[str, str]]], **kwargs) -> list[float]:

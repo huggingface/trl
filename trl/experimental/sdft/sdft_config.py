@@ -63,8 +63,8 @@ class SDFTConfig(_BaseConfig):
 
         model_init_kwargs (`dict[str, Any]`, *optional*):
             Keyword arguments for `transformers.AutoModelForCausalLM.from_pretrained`, used when the `model` argument
-            of the `SDFTTrainer` is provided as a string. The `revision` value is also used when loading the processing
-            class.
+            of the `SDFTTrainer` is provided as a string, and to load the teacher model. The `revision` value is also
+            used when loading the processing class.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             Whether to allow loading models and tokenizers that ship custom Python code from the Hub. Forwarded to
             [`~transformers.AutoModelForCausalLM.from_pretrained`] and [`~transformers.AutoProcessor.from_pretrained`],
@@ -85,8 +85,7 @@ class SDFTConfig(_BaseConfig):
         > Parameters that control generation
 
         num_generations (`int`, *optional*, defaults to `8`):
-            Number of generations to sample. The effective batch size (num_processes * per_device_batch_size *
-            gradient_accumulation_steps) must be evenly divisible by this value.
+            Number of generations to sample. `generation_batch_size` must be divisible by this value.
         num_generations_eval (`int`, *optional*):
             Number of generations to sample during evaluation. This allows using fewer generations during evaluation to
             save computation. If `None`, uses the value of `num_generations`.
@@ -214,9 +213,7 @@ class SDFTConfig(_BaseConfig):
     )
     num_generations: int = field(
         default=8,
-        metadata={
-            "help": "Number of generations to sample. The effective batch size (num_processes * per_device_batch_size * gradient_accumulation_steps) must be evenly divisible by this value."
-        },
+        metadata={"help": "Number of generations to sample. `generation_batch_size` must be divisible by this value."},
     )
     num_generations_eval: int | None = field(
         default=None,
@@ -445,17 +442,19 @@ class SDFTConfig(_BaseConfig):
             global_batch_size = self.per_device_train_batch_size * num_processes
             if self.generation_batch_size % global_batch_size != 0:
                 raise ValueError(
-                    f"generation_batch_size ({self.generation_batch_size}) must be divisible by the global batch size ({global_batch_size})."
+                    f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by the global batch "
+                    f"size ({global_batch_size})."
                 )
             self.steps_per_generation = self.generation_batch_size // global_batch_size
         elif self.generation_batch_size is None and self.steps_per_generation is not None:
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
-            raise ValueError("'generation_batch_size' and 'steps_per_generation' can not both be configured")
+            raise ValueError("`generation_batch_size` and `steps_per_generation` can not both be configured")
 
         if self.generation_batch_size % self.num_generations != 0:
             raise ValueError(
-                f"generation_batch_size ({self.generation_batch_size}) must be divisible by num_generations ({self.num_generations})."
+                f"`generation_batch_size` ({self.generation_batch_size}) must be divisible by `num_generations` "
+                f"({self.num_generations})."
             )
 
         if self.do_eval and self.eval_strategy != "no":
@@ -471,5 +470,5 @@ class SDFTConfig(_BaseConfig):
             or "{privileged_context}" not in self.teacher_prompt_template
         ):
             raise ValueError(
-                "teacher_prompt_template must contain both `{prompt}` and `{privileged_context}` placeholders"
+                "`teacher_prompt_template` must contain both `{prompt}` and `{privileged_context}` placeholders"
             )

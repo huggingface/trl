@@ -57,7 +57,7 @@ import re
 from data import DEFAULT_DOMAIN, load_timesx_split, render_prompt
 from datasets import Dataset
 
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 
 
 def parse_forecast(text: str, expected_length: int) -> list[float] | None:

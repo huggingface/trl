@@ -20,7 +20,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from functools import partial
 from itertools import takewhile
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -35,12 +35,11 @@ from accelerate.utils import (
 from datasets import Dataset, IterableDataset
 from packaging.version import Version
 from torch.utils.data import DataLoader
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, TrainerCallback, is_wandb_available
 from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -61,7 +60,7 @@ from ...extras.profiling import profiling_decorator
 from ...generation.vllm_generation import VLLMGeneration
 from ...import_utils import is_vllm_available
 from ...models import prepare_deepspeed
-from ...models.utils import unwrap_model_for_generation
+from ...models.utils import prepare_fsdp_teacher, unwrap_model_for_generation
 from ...trainer.sft_trainer import SFTTrainer
 from ...trainer.utils import (
     RepeatSampler,
@@ -71,6 +70,7 @@ from ...trainer.utils import (
     global_then_local_main_first,
     identity,
     pad,
+    redact_secrets,
     split_tensor_dict,
 )
 from ..utils import (
@@ -119,7 +119,7 @@ def print_prompt_completions_sample_uld(
             List of completions corresponding to the prompts.
         step (`int`):
             Current training step number, used in the output title.
-        num_samples (`int` or `None`, *optional*, defaults to `None`):
+        num_samples (`int`, *optional*):
             Number of random samples to display. If `None` (default), all items will be displayed.
 
     Example:
@@ -194,7 +194,7 @@ def build_teacher_inputs_from_texts(
     prompt_token_ids = tokenizer(prompt_texts, add_special_tokens=True)["input_ids"]
     if use_extended_uld:
         # Only the extended path needs the fast tokenizer's byte offsets; positional ULD works with slow
-        # (e.g. SentencePiece) tokenizers that have no `backend_tokenizer`.
+        # (e.g., SentencePiece) tokenizers that have no `backend_tokenizer`.
         completion_encs = encode_with_byte_offsets(
             tokenizer.backend_tokenizer, completion_texts, add_special_tokens=False
         )
@@ -252,6 +252,36 @@ def build_teacher_inputs_from_texts(
         teacher_labels,
         teacher_attention_mask,
         teacher_byte_offsets,
+    )
+
+
+def build_teacher_inputs_from_completion_ids(
+    tokenizer: PreTrainedTokenizerBase,
+    prompt_texts: list[str],
+    completion_ids: list[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tokenize teacher prompts and append the student's completion token IDs unchanged."""
+    pad_token_id = tokenizer.pad_token_id
+    eos_token_id = tokenizer.eos_token_id
+    prompt_token_ids = tokenizer(prompt_texts, add_special_tokens=False)["input_ids"]
+
+    sequences: list[torch.Tensor] = []
+    attention_masks: list[torch.Tensor] = []
+    labels_list: list[torch.Tensor] = []
+    for prompt_ids, row_completion_ids in zip(prompt_token_ids, completion_ids, strict=True):
+        if eos_token_id is not None and prompt_ids and prompt_ids[-1] == eos_token_id:
+            prompt_ids = prompt_ids[:-1]
+        sequence = torch.tensor(prompt_ids + row_completion_ids.tolist(), dtype=torch.long)
+        labels = sequence.clone()
+        labels[: len(prompt_ids)] = -100
+        sequences.append(sequence)
+        attention_masks.append(torch.ones_like(sequence))
+        labels_list.append(labels)
+
+    return (
+        pad(sequences, padding_side="right", padding_value=pad_token_id if pad_token_id is not None else 0),
+        pad(labels_list, padding_side="right", padding_value=-100),
+        pad(attention_masks, padding_side="right", padding_value=0).bool(),
     )
 
 
@@ -469,7 +499,7 @@ class ULDLoss(nn.Module):
                 teacher_answer_logits = teacher_logits[i, teacher_start : teacher_start + teacher_size]
 
             # Convert to probabilities
-            student_probs = F.softmax(student_answer_logits / self.student_temperature, dim=-1)
+            student_probs = F.softmax(student_answer_logits.float() / self.student_temperature, dim=-1)
             teacher_probs = F.softmax(teacher_answer_logits / self.teacher_temperature, dim=-1)
 
             # Pass actual input_ids so split-token groups can multiply conditional probabilities.
@@ -484,7 +514,7 @@ class ULDLoss(nn.Module):
                 s_answer = student_byte_offsets[i, student_start : student_start + student_size].tolist()
                 t_answer = teacher_byte_offsets[i, teacher_start : teacher_start + teacher_size].tolist()
                 student_groups, teacher_groups = self._align_by_byte_offsets(s_answer, t_answer)
-                # Drop degenerate pairs where either side is empty — e.g. teacher's trailing zero-width EOS at
+                # Drop degenerate pairs where either side is empty — e.g., teacher's trailing zero-width EOS at
                 # ``(content_len, content_len)`` paired with an empty student group merges to a zero distribution
                 # and inflates the loss (only reachable when ``skip_teacher_eos=False``).
                 paired = [(sg, tg) for sg, tg in zip(student_groups, teacher_groups, strict=False) if sg and tg]
@@ -595,7 +625,7 @@ class ULDLoss(nn.Module):
                 # Multiple tokens map to this group - merge by multiplying in the scalar probabilities of the tokens
                 if token_ids is None:
                     raise ValueError(
-                        "token_ids must be provided when merging multi-token groups. "
+                        "`token_ids` must be provided when merging multi-token groups. "
                         "They are needed to extract the scalar probabilities of the actually generated tokens."
                     )
 
@@ -734,7 +764,7 @@ class ULDLoss(nn.Module):
             JSD loss for matched tokens
         """
         # Reshape to [batch_size * seq_len, vocab_size] format expected by generalized_jsd_loss
-        batch_seq_len, num_matched = student_logits.shape
+        num_matched = student_logits.shape[1]
 
         student_logits_reshaped = student_logits.view(-1, num_matched)
         teacher_logits_reshaped = teacher_logits.view(-1, num_matched)
@@ -805,7 +835,7 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
     - Dense top-k: ``dict["indices"]`` / ``dict["likelihoods"]`` tensors.
     - Sparse multi-token: ``dict[(s_id, t_id)] -> count``.
 
-    Both are normalised to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
+    Both are normalized to a coalesced float32 sparse COO tensor of shape ``(V_s, V_t)``. See Algorithm 2 in
     https://huggingface.co/papers/2605.21699.
     """
     key = (str(path), str(device), int(student_vocab_size), int(teacher_vocab_size))
@@ -836,8 +866,8 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         normalize_rows = True
     else:
         raise ValueError(
-            f"Unrecognised projection matrix format at {path}. Expected dict with "
-            "'indices'/'likelihoods' tensors or dict[(s_id, t_id)] -> count."
+            f"Unrecognized projection matrix format at {path}. Expected dict with "
+            "`'indices'`/`'likelihoods'` tensors or `dict[(s_id, t_id)] -> count`."
         )
 
     # Drop sentinels and entries outside the model vocabularies.
@@ -851,8 +881,14 @@ def _load_sparse_projection_matrix(path, device, *, student_vocab_size, teacher_
         row_sums.scatter_add_(0, indices[0], vals)
         vals = vals / row_sums[indices[0]].clamp_min(torch.finfo(vals.dtype).eps)
 
+    # Indices are bounds-filtered above, so skip torch's invariant checks (see #8384)
     sparse = torch.sparse_coo_tensor(
-        indices, vals, (student_vocab_size, teacher_vocab_size), device=device, dtype=torch.float32
+        indices,
+        vals,
+        (student_vocab_size, teacher_vocab_size),
+        device=device,
+        dtype=torch.float32,
+        check_invariants=False,
     ).coalesce()
     _SPARSE_PROJ_CACHE[key] = sparse
     return sparse
@@ -873,7 +909,7 @@ def _load_exact_token_map(path, device, *, student_vocab_size, teacher_vocab_siz
         raise FileNotFoundError(f"Projection matrix not found: {path}")
     data = torch.load(path, map_location="cpu", weights_only=True)
     if not (isinstance(data, dict) and "indices" in data and "likelihoods" in data):
-        raise ValueError(f"H-KL requires the dense top-k projection format ('indices'/'likelihoods'). Got: {path}")
+        raise ValueError(f"H-KL requires the dense top-k projection format (`'indices'`/`'likelihoods'`). Got: {path}")
 
     top_indices = data["indices"].long().to(device)
     top_likelihoods = data["likelihoods"].float().to(device)
@@ -1035,6 +1071,7 @@ class XTokenLoss(nn.Module):
                     projection.values()[keep],
                     (self.student_vocab_size, top_idx.numel()),
                     device=device,
+                    check_invariants=False,
                 ).coalesce()
 
         kd_terms = []
@@ -1237,7 +1274,7 @@ class GOLDTrainer(SFTTrainer):
             None,
         ),
         preprocess_logits_for_metrics: (Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None) = None,
-        peft_config: Optional["PeftConfig"] = None,
+        peft_config: "PeftConfig | None" = None,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = (args.model_init_kwargs or {}).get("revision") if isinstance(model, str) else None
@@ -1264,6 +1301,12 @@ class GOLDTrainer(SFTTrainer):
             self._is_vlm = False
 
         self.pad_token_id = self._tokenizer.pad_token_id
+        self.use_privileged_context = args.use_privileged_context
+        self.teacher_prompt_template = args.teacher_prompt_template or "{prompt}\n\n{privileged_context}"
+        self.privileged_context_column = args.privileged_context_column
+
+        if self.use_privileged_context and self._is_vlm:
+            raise ValueError("`use_privileged_context=True` is currently supported only for text models.")
 
         # VLM distillation: only VLM-to-VLM is supported. Both student and teacher must be
         # VLMs so that both receive images and multimodal inputs.
@@ -1303,9 +1346,10 @@ class GOLDTrainer(SFTTrainer):
             self._is_cross_architecture_vlm = is_cross_architecture
             if is_cross_architecture:
                 warnings.warn(
-                    f"Cross-architecture VLM distillation detected: student is '{student_model_type}', "
-                    f"teacher is '{teacher_model_type}'. Images will be processed separately through each "
-                    "model's processor, which may increase memory usage and computation time."
+                    f"Cross-architecture VLM distillation detected: student is `'{student_model_type}'`, "
+                    f"teacher is `'{teacher_model_type}'`. Images will be processed separately through each "
+                    "model's processor, which may increase memory usage and computation time.",
+                    stacklevel=2,
                 )
             if is_cross_architecture or args.use_uld_loss or args.xtoken_loss_type != "none":
                 self._teacher_processor = (
@@ -1326,15 +1370,15 @@ class GOLDTrainer(SFTTrainer):
         self._is_vision_dataset = "image" in dataset_sample or "images" in dataset_sample
         if self._is_vision_dataset and not self._is_vlm:
             raise ValueError(
-                "The dataset appears to be vision-related (contains 'image' or 'images' keys), but the provided "
+                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but the provided "
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
         if self._is_vlm and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
-                "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
-                "inside the prompt portion of the sequence; depending on the example, keep_end may silently "
-                "drop them, causing pixel_values to be forwarded to the model with no corresponding visual "
-                "tokens in input_ids. Use truncation_mode='keep_start' (the default) or set max_length=None."
+                "`truncation_mode='keep_end'` is not supported for vision-language models. Image tokens reside "
+                "inside the prompt portion of the sequence; depending on the example, `keep_end` may silently "
+                "drop them, causing `pixel_values` to be forwarded to the model with no corresponding visual "
+                "tokens in `input_ids`. Use `truncation_mode='keep_start'` (the default) or set `max_length=None`."
             )
 
         # Respect a user-provided data_collator for text; otherwise, pick the right collator based on modality.
@@ -1360,7 +1404,8 @@ class GOLDTrainer(SFTTrainer):
         teacher_model_init_kwargs = dict(args.teacher_model_init_kwargs or {})
         if not isinstance(teacher_model, str) and args.teacher_model_init_kwargs is not None:
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GOLDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GOLDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         dtype = teacher_model_init_kwargs.get("dtype")
         teacher_model_init_kwargs["dtype"] = dtype if dtype in ["auto", None] else getattr(torch, dtype)
@@ -1405,7 +1450,7 @@ class GOLDTrainer(SFTTrainer):
             if self.teacher_tokenizer.pad_token is None:
                 self.teacher_tokenizer.pad_token = self.teacher_tokenizer.eos_token
 
-        # Initialise to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
+        # Initialize to None so _prepare_dataset (called by super().__init__) can safely read this attribute.
         self.xtoken_loss_fn = None
 
         super().__init__(
@@ -1436,8 +1481,29 @@ class GOLDTrainer(SFTTrainer):
             else None
         )
 
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        if (
+            self._is_vision_dataset
+            and "flash" in teacher_model.config.get_text_config()._attn_implementation
+            and (
+                teacher_model.config.model_type in ("gemma3", "paligemma", "molmo2", "diffusion_gemma", "pi0")
+                or (
+                    teacher_model.config.model_type in ("gemma4", "gemma4_unified")
+                    and teacher_model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
+        ):
+            raise ValueError(
+                "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
+                f"{teacher_model.__class__.__name__}, so the teacher would score image tokens with causal attention. "
+                "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
+                "`teacher_model_init_kwargs` instead."
+            )
+
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
+        elif self.is_fsdp_enabled:
+            self.teacher_model = prepare_fsdp_teacher(teacher_model, self.accelerator)
         else:
             self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
 
@@ -1506,6 +1572,17 @@ class GOLDTrainer(SFTTrainer):
         if isinstance(processing_class, ProcessorMixin):
             # A sampled image token would mismatch the image features
             generation_kwargs["suppress_tokens"] = [self.model.config.image_token_id]
+            # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
+            if Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type in (
+                "qwen2_vl",
+                "qwen2_5_vl",
+                "qwen3_vl",
+                "qwen3_vl_moe",
+                "qwen3_5",
+                "qwen3_5_moe",
+                "paddleocr_vl",
+            ):
+                generation_kwargs["suppress_tokens"].append(self.model.config.vision_start_token_id)
         self.generation_config = GenerationConfig(**generation_kwargs)
         # Keep training-specific generation kwargs to overwrite model's original generation config
         self.generation_kwargs = generation_kwargs
@@ -1536,7 +1613,7 @@ class GOLDTrainer(SFTTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and use_vllm is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install vllm` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -1550,6 +1627,7 @@ class GOLDTrainer(SFTTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 max_model_length=args.vllm_max_model_length or args.max_length,
@@ -1580,6 +1658,7 @@ class GOLDTrainer(SFTTrainer):
             "tools",
             "original_prompt_text",
             "original_completion_text",
+            "teacher_prompt_text",
             "byte_offsets",
             "completion_mask",
             "images",
@@ -1772,7 +1851,7 @@ class GOLDTrainer(SFTTrainer):
                 updated_slice[k] = torch.cat([prompt_part, comp_part], dim=1)
         if "original_prompt_text" not in updated_slice:
             updated_slice["original_prompt_text"] = prompt_texts
-        # Keep special tokens (e.g. EOS) so the teacher inputs are built from text covering the same generated
+        # Keep special tokens (e.g., EOS) so the teacher inputs are built from text covering the same generated
         # content as the supervised `labels != -100` tokens. The alignment itself remains byte-offset based.
         updated_slice["original_completion_text"] = completion_texts
         self._maybe_add_completion_byte_offsets(updated_slice)
@@ -1793,9 +1872,9 @@ class GOLDTrainer(SFTTrainer):
             slice_inputs = self._ensure_original_text_fields(slice_inputs)
             if "original_prompt_text" not in slice_inputs or "original_completion_text" not in slice_inputs:
                 raise ValueError(
-                    "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
+                    "Off-policy batch missing `'original_prompt_text'` or `'original_completion_text'` fields. "
                     "When using ULD loss with cross-tokenizer alignment, datasets must be prepared with "
-                    "_prepare_dataset_with_original_text(). Ensure your dataset includes these fields."
+                    "`_prepare_dataset_with_original_text()`. Ensure your dataset includes these fields."
                 )
 
         if self._teacher_processor is not None:
@@ -1920,6 +1999,7 @@ class GOLDTrainer(SFTTrainer):
             "assistant_masks",
             "original_prompt_text",
             "original_completion_text",
+            "teacher_prompt_text",
             "byte_offsets",
         )
     )
@@ -1984,8 +2064,8 @@ class GOLDTrainer(SFTTrainer):
         )
         if batch_len % buffer_steps != 0:
             raise ValueError(
-                "The generation batch size must be divisible by gradient_accumulation_steps. Set "
-                "dataloader_drop_last=True or adjust per_device_train_batch_size / gradient_accumulation_steps."
+                "The generation batch size must be divisible by `gradient_accumulation_steps`. Set "
+                "`dataloader_drop_last=True` or adjust `per_device_train_batch_size` / `gradient_accumulation_steps`."
             )
 
         if self._vlm_collator is not None:
@@ -2032,8 +2112,8 @@ class GOLDTrainer(SFTTrainer):
                     "original_prompt_text" not in slice_inputs or "original_completion_text" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing 'original_prompt_text' or 'original_completion_text' fields. "
-                        "Use the default DataCollatorForChatML (or a collator that emits these fields) so the "
+                        "Off-policy batch missing `'original_prompt_text'` or `'original_completion_text'` fields. "
+                        "Use the default `DataCollatorForChatML` (or a collator that emits these fields) so the "
                         "teacher tokenizer has source text to align against."
                     )
                 if (
@@ -2043,7 +2123,7 @@ class GOLDTrainer(SFTTrainer):
                     and "byte_offsets" not in slice_inputs
                 ):
                     raise ValueError(
-                        "Off-policy batch missing `byte_offsets`. Use the default DataCollatorForChatML or set "
+                        "Off-policy batch missing `byte_offsets`. Use the default `DataCollatorForChatML` or set "
                         "`use_extended_uld=False`."
                     )
                 if (
@@ -2053,7 +2133,7 @@ class GOLDTrainer(SFTTrainer):
                 ):
                     raise ValueError(
                         "Off-policy batch missing `byte_offsets`. X-Token loss requires byte offsets for "
-                        "token-span alignment. Use the default DataCollatorForChatML."
+                        "token-span alignment. Use the default `DataCollatorForChatML`."
                     )
 
                 self._buffered_inputs[i] = slice_inputs
@@ -2108,6 +2188,7 @@ class GOLDTrainer(SFTTrainer):
             images=None,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         self._process_completions_to_buffer(
             slices,
@@ -2215,16 +2296,18 @@ class GOLDTrainer(SFTTrainer):
                 continue
 
             # TODO: add self.tools support
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
+            )
             tokenized = self.processing_class.apply_chat_template(
                 conversation=prompts,
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
+                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                 **({"padding": True} if needs_padding_workaround else {}),
+                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
             )
             if needs_padding_workaround:
                 # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
@@ -2243,7 +2326,7 @@ class GOLDTrainer(SFTTrainer):
                     if len(prompt_ids) > prompt_max_length:
                         raise ValueError(
                             f"A tokenized VLM prompt has {len(prompt_ids)} tokens (including expanded image "
-                            f"tokens), exceeding the prompt budget of max_length - max_completion_length = "
+                            f"tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
                             f"{self.args.max_length} - {max_completion_length} = {prompt_max_length}. Increase `max_length` or set it to `None`."
                         )
 
@@ -2284,6 +2367,7 @@ class GOLDTrainer(SFTTrainer):
             images=generate_images,
             num_generations=self.num_generations,
         )
+        self.vllm_generation.sleep()
 
         all_completion_texts = []
         for comp_ids in completion_ids:
@@ -2322,7 +2406,7 @@ class GOLDTrainer(SFTTrainer):
             synthetic_examples = []
             for i, example in enumerate(raw_for_slice):
                 synthetic = dict(example)
-                # Wrap as content blocks so VLM chat templates (e.g. SmolVLM) that index
+                # Wrap as content blocks so VLM chat templates (e.g., SmolVLM) that index
                 # `message.content[0]` can render the synthetic assistant turn.
                 synthetic["completion"] = [
                     {
@@ -2488,7 +2572,7 @@ class GOLDTrainer(SFTTrainer):
         formatting_func: Callable[[dict], str] | None,
         dataset_name: str,
     ) -> Dataset | IterableDataset:
-        """Preserve original text fields for ULD when needed."""
+        """Preserve original text fields when the teacher needs separately constructed inputs."""
         # For VLM datasets, skip dataset preparation entirely — the VLM collator handles tokenization
         # and image processing on the fly, similar to how SFTTrainer skips prep for vision datasets.
         if self._is_vision_dataset:
@@ -2504,13 +2588,78 @@ class GOLDTrainer(SFTTrainer):
                 "Packing is not supported with cross-tokenizer KD (ULD or X-Token) because byte-offset alignment is "
                 "defined per prompt/completion example."
             )
+        if packing and self.use_privileged_context:
+            raise ValueError(
+                "Packing is not supported with privileged context because teacher prompts are constructed per "
+                "prompt/completion example."
+            )
 
-        if not is_processed or _cross_tok:
+        if not is_processed or _cross_tok or self.use_privileged_context:
             return self._prepare_dataset_with_original_text(
                 dataset, processing_class, args, packing, formatting_func, dataset_name
             )
 
         return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
+
+    @staticmethod
+    def _extract_text_content(content: Any) -> str:
+        """Extract text from a ChatML message content value."""
+        if isinstance(content, list):
+            return " ".join(part.get("text", "") for part in content if part.get("type") == "text")
+        return str(content)
+
+    @staticmethod
+    def _render_prompt_and_completion(
+        processing_class: PreTrainedTokenizerBase,
+        prompt: list[dict[str, Any]],
+        completion: list[dict[str, Any]],
+        chat_template_kwargs: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Render a conversation and split it into prompt and completion text."""
+        prompt_text = processing_class.apply_chat_template(
+            prompt, add_generation_prompt=True, tokenize=False, **chat_template_kwargs
+        )
+        full_text = processing_class.apply_chat_template(prompt + completion, tokenize=False, **chat_template_kwargs)
+        # The generation prompt is not always a prefix of the full render (e.g., templates that open a `<think>` block
+        # in the generation prompt but strip it from rendered assistant turns), so split at the common prefix.
+        prompt_text = "".join(
+            x for x, _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, full_text, strict=False))
+        )
+        return prompt_text, full_text[len(prompt_text) :]
+
+    @staticmethod
+    def _build_privileged_teacher_prompt(
+        prompt: str | list[dict[str, Any]],
+        privileged_context: Any,
+        teacher_prompt_template: str,
+        privileged_context_column: str,
+    ) -> str | list[dict[str, Any]]:
+        """Build the teacher prompt by enriching the final user turn with privileged context."""
+        if privileged_context is None:
+            raise ValueError(f"`{privileged_context_column}` must not be `None` when `use_privileged_context=True`.")
+
+        privileged_context = str(privileged_context)
+        if isinstance(prompt, list):
+            messages = [dict(message) for message in prompt]
+            if not messages:
+                raise ValueError(
+                    "Privileged-context teacher prompt construction expects the conversation to end with a user turn, "
+                    "but the prompt is empty."
+                )
+            last_message = messages[-1]
+            if last_message.get("role") != "user":
+                raise ValueError(
+                    "Privileged-context teacher prompt construction expects the conversation to end with a user turn, "
+                    f"but the last message has role `'{last_message.get('role')}'`."
+                )
+            teacher_content = teacher_prompt_template.format(
+                prompt=GOLDTrainer._extract_text_content(last_message.get("content", "")),
+                privileged_context=privileged_context,
+            )
+            messages[-1] = {**last_message, "content": teacher_content}
+            return messages
+
+        return teacher_prompt_template.format(prompt=prompt, privileged_context=privileged_context)
 
     def _prepare_dataset_with_original_text(
         self,
@@ -2522,7 +2671,7 @@ class GOLDTrainer(SFTTrainer):
         dataset_name: str,
     ) -> Dataset | IterableDataset:
         """
-        Prepare dataset while preserving original text for cross-tokenizer distillation.
+        Prepare dataset while preserving original text for separately constructed teacher inputs.
         """
         # Build the kwargs for the `map` function
         map_kwargs = {}
@@ -2555,38 +2704,33 @@ class GOLDTrainer(SFTTrainer):
                 map_kwargs["desc"] = f"Tokenizing {dataset_name} dataset (preserving original text)"
 
             def tokenize_with_original_text(
-                example, processing_class, dataset_text_field, max_length, use_extended_uld
+                example,
+                processing_class,
+                dataset_text_field,
+                max_length,
+                use_privileged_context,
+                teacher_prompt_template,
+                privileged_context_column,
+                use_extended_uld,
             ):
                 """Emit input_ids, attention_mask, byte_offsets, completion_mask, and the original prompt/completion
                 text.
                 """
                 result = {}
+                teacher_prompt_text = None
 
                 if "prompt" in example and "completion" in example:  # prompt-completion case
                     if is_conversational(example):
-                        prompt_text = processing_class.apply_chat_template(
+                        prompt_text, completion_text = GOLDTrainer._render_prompt_and_completion(
+                            processing_class,
                             example["prompt"],
-                            add_generation_prompt=True,
-                            tokenize=False,
-                            **example.get("chat_template_kwargs", {}),
+                            example["completion"],
+                            example.get("chat_template_kwargs", {}),
                         )
-                        full_text = processing_class.apply_chat_template(
-                            example["prompt"] + example["completion"],
-                            tokenize=False,
-                            **example.get("chat_template_kwargs", {}),
-                        )
-                        prompt_text = "".join(
-                            x
-                            for x, _ in takewhile(
-                                lambda x: x[0] == x[1],
-                                zip(prompt_text, full_text, strict=False),
-                            )
-                        )
-                        completion_text = full_text[len(prompt_text) :]
                     else:
                         prompt_text = example["prompt"]
                         completion_text = example["completion"]
-                        full_text = prompt_text + completion_text
+                    full_text = prompt_text + completion_text
                     result["original_prompt_text"] = prompt_text
                     result["original_completion_text"] = completion_text
                 elif is_conversational(example) or "messages" in example:
@@ -2597,28 +2741,21 @@ class GOLDTrainer(SFTTrainer):
                         prompt_messages = messages[:completion_idx]
                         full_messages = messages[: completion_idx + 1]
                         if prompt_messages:
-                            prompt_text = processing_class.apply_chat_template(
+                            prompt_text, completion_text = GOLDTrainer._render_prompt_and_completion(
+                                processing_class,
                                 prompt_messages,
-                                add_generation_prompt=True,
-                                tokenize=False,
-                                **example.get("chat_template_kwargs", {}),
+                                [messages[completion_idx]],
+                                example.get("chat_template_kwargs", {}),
                             )
                         else:
                             prompt_text = ""
-                        full_text = processing_class.apply_chat_template(
-                            full_messages,
-                            add_generation_prompt=False,
-                            tokenize=False,
-                            **example.get("chat_template_kwargs", {}),
-                        )
-                        prompt_text = "".join(
-                            x
-                            for x, _ in takewhile(
-                                lambda x: x[0] == x[1],
-                                zip(prompt_text, full_text, strict=False),
+                            completion_text = processing_class.apply_chat_template(
+                                full_messages,
+                                add_generation_prompt=False,
+                                tokenize=False,
+                                **example.get("chat_template_kwargs", {}),
                             )
-                        )
-                        completion_text = full_text[len(prompt_text) :]
+                        full_text = prompt_text + completion_text
                         result["original_prompt_text"] = prompt_text
                         result["original_completion_text"] = completion_text
                     else:
@@ -2638,6 +2775,48 @@ class GOLDTrainer(SFTTrainer):
                     result["original_prompt_text"] = ""
                     result["original_completion_text"] = text
 
+                if use_privileged_context:
+                    if privileged_context_column not in example:
+                        raise ValueError(
+                            f"Dataset is missing the `{privileged_context_column}` column required when "
+                            "`use_privileged_context=True`."
+                        )
+                    privileged_context = example[privileged_context_column]
+                    if "prompt" in example:
+                        teacher_prompt = example["prompt"]
+                        teacher_completion = example["completion"]
+                    elif is_conversational(example):
+                        messages = example["messages"]
+                        assistant_indices = [idx for idx, msg in enumerate(messages) if msg["role"] == "assistant"]
+                        if not assistant_indices:
+                            raise ValueError(
+                                "Privileged-context distillation requires a prompt/completion dataset or messages "
+                                "ending with an assistant completion."
+                            )
+                        teacher_prompt = messages[: assistant_indices[-1]]
+                        teacher_completion = [messages[assistant_indices[-1]]]
+                    else:
+                        raise ValueError(
+                            "Privileged-context distillation requires a prompt/completion dataset or conversational "
+                            "messages with an assistant completion."
+                        )
+                    teacher_prompt = GOLDTrainer._build_privileged_teacher_prompt(
+                        teacher_prompt,
+                        privileged_context,
+                        teacher_prompt_template,
+                        privileged_context_column,
+                    )
+                    if isinstance(teacher_prompt, list):
+                        # Render the teacher exactly like the student, so the prompts differ only by the privileged context.
+                        teacher_prompt_text, _ = GOLDTrainer._render_prompt_and_completion(
+                            processing_class,
+                            teacher_prompt,
+                            teacher_completion,
+                            example.get("chat_template_kwargs", {}),
+                        )
+                    else:
+                        teacher_prompt_text = teacher_prompt
+
                 if use_extended_uld:
                     # Single backend call: ids and char-derived byte offsets from the same encoding,
                     # so input_ids[i] is described by full_offs[i] without any boundary slop.
@@ -2656,7 +2835,7 @@ class GOLDTrainer(SFTTrainer):
                         (max(0, s - prompt_byte_len), e - prompt_byte_len) for s, e in full_offs[completion_start:]
                     ]
                 else:
-                    # Works with slow tokenizers too (e.g. SentencePiece): no `backend_tokenizer` needed.
+                    # Works with slow tokenizers too (e.g., SentencePiece): no `backend_tokenizer` needed.
                     encoding = processing_class(full_text, add_special_tokens=False, return_offsets_mapping=True)
                     input_ids = encoding["input_ids"]
                     # Same boundary rule as extended ULD: a leading space at the seam is normally attached to
@@ -2712,6 +2891,8 @@ class GOLDTrainer(SFTTrainer):
                 result["attention_mask"] = [1] * len(input_ids)
                 result["byte_offsets"] = byte_offsets
                 result["completion_mask"] = [0] * completion_start + [1] * (len(input_ids) - completion_start)
+                if teacher_prompt_text is not None:
+                    result["teacher_prompt_text"] = teacher_prompt_text
                 return result
 
             dataset = dataset.map(
@@ -2721,6 +2902,9 @@ class GOLDTrainer(SFTTrainer):
                     "dataset_text_field": args.dataset_text_field,
                     "max_length": args.max_length,
                     "use_extended_uld": args.use_extended_uld or args.xtoken_loss_type != "none",
+                    "use_privileged_context": self.use_privileged_context,
+                    "teacher_prompt_template": self.teacher_prompt_template,
+                    "privileged_context_column": self.privileged_context_column,
                 },
                 **map_kwargs,
             )
@@ -2781,6 +2965,9 @@ class GOLDTrainer(SFTTrainer):
             loss: Scalar tensor with the generalized JSD loss
         """
 
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         if logits_are_probs:
             student_log_probs = torch.log(student_logits.clamp_min(1e-8))
             teacher_log_probs = torch.log(teacher_logits.clamp_min(1e-8))
@@ -2832,7 +3019,7 @@ class GOLDTrainer(SFTTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -2871,7 +3058,7 @@ class GOLDTrainer(SFTTrainer):
         use_byte_offsets = self.uld_loss_fn is None or self.uld_loss_fn.use_extended_uld
         if use_byte_offsets:
             # Only the extended path needs the fast tokenizer's byte offsets; positional ULD works with slow
-            # (e.g. SentencePiece) tokenizers that have no `backend_tokenizer`.
+            # (e.g., SentencePiece) tokenizers that have no `backend_tokenizer`.
             backend = self.teacher_tokenizer.backend_tokenizer
             completion_encs = encode_with_byte_offsets(backend, completion_texts, add_special_tokens=False)
         else:
@@ -2912,7 +3099,7 @@ class GOLDTrainer(SFTTrainer):
             labels[: len(prompt_ids)] = -100
             labels_list.append(labels)
 
-            # Sequence-aligned multimodal keys (e.g. token_type_ids for Gemma): keep the prompt values
+            # Sequence-aligned multimodal keys (e.g., token_type_ids for Gemma): keep the prompt values
             # and zero-fill the completion span.
             for key in self._SEQUENCE_KEYS:
                 if key in teacher_prompt_processed:
@@ -2997,7 +3184,52 @@ class GOLDTrainer(SFTTrainer):
         # teacher inputs separately below.
         student_forward_kwargs = self._get_model_forward_kwargs(inputs)
         _cross_tok = (self.use_uld_loss or self.xtoken_loss_fn is not None) and self.teacher_tokenizer is not None
-        if _cross_tok:
+        if self.use_privileged_context:
+            if "teacher_prompt_text" not in inputs:
+                raise ValueError(
+                    "Privileged-context distillation requires `teacher_prompt_text` in the batch. Use the default "
+                    "data collator or preserve this field in a custom collator."
+                )
+
+            student_completion_ids = [
+                row_input_ids[row_labels != -100]
+                for row_input_ids, row_labels in zip(inputs["input_ids"], inputs["labels"], strict=True)
+            ]
+            teacher_input_ids, teacher_labels, teacher_attention_mask = build_teacher_inputs_from_completion_ids(
+                self._tokenizer,
+                inputs["teacher_prompt_text"],
+                student_completion_ids,
+            )
+            teacher_input_ids = teacher_input_ids.to(self.accelerator.device)
+            teacher_labels = teacher_labels.to(self.accelerator.device)
+            teacher_attention_mask = teacher_attention_mask.to(self.accelerator.device)
+
+            outputs_student = model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                use_cache=False,
+                **student_forward_kwargs,
+            )
+
+            self.teacher_model.eval()
+            with torch.no_grad():
+                outputs_teacher = self.teacher_model(
+                    input_ids=teacher_input_ids,
+                    attention_mask=teacher_attention_mask,
+                    use_cache=False,
+                )
+
+            student_completion_mask = inputs["labels"][:, 1:] != -100
+            teacher_completion_mask = teacher_labels[:, 1:] != -100
+
+            loss = self.generalized_jsd_loss(
+                student_logits=outputs_student.logits[:, :-1, :][student_completion_mask],
+                teacher_logits=outputs_teacher.logits[:, :-1, :][teacher_completion_mask],
+                beta=self.beta,
+                temperature=self.temperature,
+                num_items_in_batch=num_items_in_batch,
+            )
+        elif _cross_tok:
             # Both DataCollatorForChatML and the on-policy generation path attach these
             # fields, so cross-tokenizer ULD never has to round-trip through batch_decode.
             (
@@ -3068,7 +3300,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.uld_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=student_labels,
                 teacher_labels=teacher_labels,
                 student_input_ids=inputs["input_ids"],
@@ -3103,7 +3335,7 @@ class GOLDTrainer(SFTTrainer):
 
             loss = self.xtoken_loss_fn(
                 student_logits=outputs_student.logits,
-                teacher_logits=outputs_teacher.logits,
+                teacher_logits=outputs_teacher.logits.float(),
                 student_labels=inputs["labels"],
                 teacher_labels=teacher_labels,
                 student_byte_offsets=xtoken_student_byte_offsets,
@@ -3162,7 +3394,7 @@ class GOLDTrainer(SFTTrainer):
     def generate_on_policy_outputs(self, model, inputs, generation_config):
         # Generate output with respect to the prompt only
         # Drop sequence-aligned multimodal keys (token_type_ids, mm_token_type_ids): generate recomputes them from
-        # `input_ids` as it extends the sequence, and some models (e.g. Qwen3-VL) reject them as unknown
+        # `input_ids` as it extends the sequence, and some models (e.g., Qwen3-VL) reject them as unknown
         # `generate` kwargs.
         generate_kwargs = self._get_model_forward_kwargs(inputs, exclude=self._SEQUENCE_KEYS)
         generated_outputs = model.generate(
@@ -3276,8 +3508,8 @@ class GOLDTrainer(SFTTrainer):
 
         if on_policy and self._buffered_text_logs is not None and self._buffered_text_logs[slice_idx] is not None:
             prompt_texts, completion_texts = self._buffered_text_logs[slice_idx]
-            self._textual_logs["prompt"].extend(gather_object(prompt_texts))
-            self._textual_logs["completion"].extend(gather_object(completion_texts))
+            self._textual_logs["prompt"].extend(gather_object(redact_secrets(prompt_texts)))
+            self._textual_logs["completion"].extend(gather_object(redact_secrets(completion_texts)))
 
         loss_scalar = float(loss.detach())
         step_equiv = 1.0 / self.args.gradient_accumulation_steps
@@ -3371,10 +3603,14 @@ class GOLDTrainer(SFTTrainer):
             self._xtoken_accuracy_num = self._xtoken_accuracy_den = 0.0
             self._xtoken_projection_num = self._xtoken_projection_den = 0.0
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

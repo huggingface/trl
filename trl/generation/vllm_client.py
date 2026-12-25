@@ -15,6 +15,7 @@
 import atexit
 import base64
 import copy
+import itertools
 import logging
 import math
 import time
@@ -22,7 +23,9 @@ import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 from io import BytesIO
+from itertools import compress
 from urllib.parse import urlparse
 
 import torch
@@ -204,7 +207,7 @@ class VLLMClient:
 
         ```
         $ VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-7B --weight-transfer-config '{"backend": "nccl"}' \
-              --logprobs-mode processed_logprobs --max-logprobs -1
+              --logprobs-mode processed_logprobs
         ...
         INFO:     Application startup complete.
         INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
@@ -290,6 +293,7 @@ class VLLMClient:
         self.group_port = group_port
         self.communicator = None
         self._updating_weights = False  # set while inside `weight_update`
+        self._preserved = []  # the server's `--sleep-preserve-parameter-names`, read in `init_communicator`
         self.check_server(connection_timeout)  # check server and fail after timeout
         self.model = self._get(f"{self.base_url}/v1/models")["data"][0]["id"]
 
@@ -360,7 +364,7 @@ class VLLMClient:
 
     def get_world_size(self) -> int:
         """
-        Returns the number of workers of the vLLM server, i.e. `tensor_parallel_size * data_parallel_size`.
+        Returns the number of workers of the vLLM server, i.e., `tensor_parallel_size * data_parallel_size`.
         """
         return self._get(f"{self.base_url}/get_world_size")["world_size"]
 
@@ -422,6 +426,7 @@ class VLLMClient:
         logprobs: int | None = 0,
         structured_outputs_regex: str | None = None,
         generation_kwargs: dict | None = None,
+        return_sampling_mask: bool = False,
     ) -> dict[str, list[list[int]]]:
         """
         Generates model completions for the provided prompts.
@@ -456,6 +461,11 @@ class VLLMClient:
                 Additional generation parameters, passed as-is in the request body. This can include parameters like
                 `seed`, `frequency_penalty`, etc. If it contains keys that conflict with the other parameters, they
                 will override them.
+            return_sampling_mask (`bool`, *optional*, defaults to `False`):
+                Whether to also return, for every sampled token, the set of tokens it was sampled from after top-k,
+                top-p, min-p and structured outputs filtering. Requires token ID prompts and a vLLM server (>= 0.28)
+                started with `--return-sampling-mask` (and `--enable-scale-out` from vLLM 0.30), which then rejects
+                requests with `top_k=0`.
 
         Returns:
             `dict` with keys:
@@ -468,6 +478,8 @@ class VLLMClient:
                     probability.
                 - `logprob_token_ids` (`list[list[list[int]]]`):
                     Token IDs corresponding to each logprob, same shape as `logprobs`.
+                - `sampling_mask` (`list[list[list[int]]]`):
+                    For each completion token, the tokens it was sampled from. Only with `return_sampling_mask=True`.
         """
         sampling_params = {
             "n": n,
@@ -483,8 +495,9 @@ class VLLMClient:
             sampling_params["structured_outputs"] = {"regex": structured_outputs_regex}
         sampling_params.update(generation_kwargs or {})
 
-        if features is not None:
-            return self._generate_from_features(prompts, features, sampling_params)
+        # Only `/inference/v1/generate` returns the candidate set of each token
+        if features is not None or return_sampling_mask:
+            return self._generate_from_token_ids(prompts, features, sampling_params, return_sampling_mask)
 
         payload = {
             "model": self.model,
@@ -506,14 +519,15 @@ class VLLMClient:
             "logprob_token_ids": logprob_token_ids,
         }
 
-    def _generate_from_features(
+    def _generate_from_token_ids(
         self,
         prompts: list[list[int]],
-        features: list[dict | None],
+        features: list[dict | None] | None,
         sampling_params: dict,
+        return_sampling_mask: bool,
         max_concurrent_requests: int = _DEFAULT_GENERATION_CONCURRENCY,
     ) -> dict[str, list[list[int]]]:
-        """Generate from token IDs paired with multimodal features, one request per prompt."""
+        """Generate from token IDs, optionally paired with multimodal features, one request per prompt."""
         # The server leaves the default output kind on non-streaming requests, under which it returns only the
         # sequences that finished last, silently dropping the others when n > 1. See vLLM PR #52399.
         sampling_params = {**sampling_params, "output_kind": 2}  # FINAL_ONLY
@@ -525,7 +539,7 @@ class VLLMClient:
                     "request_id": f"trl-{uuid.uuid4().hex}",
                     "model": self.model,
                     "token_ids": prompts[index],
-                    "features": features[index],
+                    "features": features[index] if features is not None else None,
                     "sampling_params": sampling_params,
                 },
             )
@@ -538,12 +552,15 @@ class VLLMClient:
             logprobs, logprob_token_ids = parse_generate_logprobs([choice["logprobs"] for choice in choices])
         else:
             logprobs, logprob_token_ids = parse_logprobs([choice["logprobs"] for choice in choices])
-        return {
+        output = {
             "prompt_ids": list(prompts),  # the server generates from what it was given, so it echoes back unchanged
             "completion_ids": [choice["token_ids"] for choice in choices],
             "logprobs": logprobs,
             "logprob_token_ids": logprob_token_ids,
         }
+        if return_sampling_mask:
+            output["sampling_mask"] = [choice["sampling_mask"] for choice in choices]
+        return output
 
     def chat(
         self,
@@ -715,7 +732,7 @@ class VLLMClient:
                     Actual token IDs, same shape as `actual_logprobs`.
         """
         if temperature <= 0:
-            raise ValueError(f"temperature must be positive, got {temperature}")
+            raise ValueError(f"`temperature` must be positive, got {temperature}.")
 
         chunk_size = chunk_size if chunk_size > 0 else len(sequences)
         chunks = [
@@ -767,21 +784,45 @@ class VLLMClient:
             "actual_token_ids": actual_token_ids,
         }
 
+    def _check_weight_transfer(self, device: torch.device | str | int) -> torch.device:
+        """Check that the server and the device support weight updates, and read which weights the server preserves."""
+        server_info = self.get_server_info()
+        # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
+        if server_info["weight_transfer_config"] is None:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
+                """`--weight-transfer-config '{"backend": "nccl"}'`."""
+            )
+        # A quantized engine can't load the unquantized weights the sync sends (#9172)
+        if server_info["model_config"]["quantization"] is not None:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} serves a quantized engine "
+                f"({server_info['model_config']['quantization']}), but the weight sync sends unquantized weights, "
+                "which a quantized engine can't load. Serve an unquantized checkpoint of the model."
+            )
+        # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
+        # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
+        self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
+
+        # A device without an index (e.g., `torch.device("cuda")`) means the current device
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        if device.type != "cuda":
+            raise NotImplementedError(
+                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
+                f"`'{device}'`. Generation through the server is unaffected."
+            )
+        return device
+
     def init_communicator(self, device: torch.device | str | int = 0):
         """
         Initializes the weight update group in a distributed setup for model synchronization.
 
         Args:
-            device (`torch.device`, `str`, or `int`, *optional*, defaults to `0`):
+            device (`torch.device`, `str` or `int`, *optional*, defaults to `0`):
                 Device of trainer main process. It's the device that will be used for the weights synchronization. Can
                 be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
         """
-        # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
-        if self.get_server_info()["weight_transfer_config"] is None:
-            raise RuntimeError(
-                f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
-                """`--weight-transfer-config '{"backend": "nccl"}'`."""
-            )
+        device = self._check_weight_transfer(device)
 
         # The trainer joins the vLLM workers as an extra rank; it is rank 0, so the workers are offset by one.
         world_size = self.get_world_size() + 1
@@ -794,14 +835,7 @@ class VLLMClient:
         if _HAS_STATEFUL_TRAINER_ENGINE:
             init_info["packed"] = True
 
-        # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
-        # without an index (e.g. `torch.device("cuda")`) means the current device, which is already the right one.
-        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        if device.type != "cuda":
-            raise NotImplementedError(
-                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
-                f"'{device}'. Generation through the server is unaffected."
-            )
+        # vLLM builds the trainer side of the group on the current device, so point it at the requested one
         if device.index is not None:
             torch.cuda.set_device(device)
 
@@ -874,14 +908,26 @@ class VLLMClient:
         Args:
             metadata (`list[tuple[str, str, list[int]]]`):
                 One `(name, dtype, shape)` triplet per tensor, in the order they are streamed. Dtypes are vLLM style,
-                i.e. `"bfloat16"` rather than `"torch.bfloat16"`.
+                i.e., `"bfloat16"` rather than `"torch.bfloat16"`.
             named_params (`Iterator[tuple[str, torch.Tensor]]`):
-                Iterator yielding the `(name, tensor)` pairs described by `metadata`.
+                Iterator yielding the `(name, tensor)` pairs described by `metadata`. Each tensor is sent in the dtype
+                `metadata` declares.
         """
-        names, dtype_names, shapes = (list(field) for field in zip(*metadata, strict=True))
+        # Weights the server preserves are left out of the update (see `init_communicator`)
+        sent = [not any(fnmatchcase(name, pattern) for pattern in self._preserved) for name, _, _ in metadata]
+        names, dtype_names, shapes = (list(field) for field in zip(*compress(metadata, sent), strict=True))
         update_info = {"names": names, "dtype_names": dtype_names, "shapes": shapes}
         if not _HAS_STATEFUL_TRAINER_ENGINE:
             update_info["packed"] = True
+        # The server sizes its receive buffers from the metadata, so each tensor is sent in the dtype it declares: a
+        # tensor's dtype can change after its metadata is collected (bitsandbytes casts the biases of a 4-bit layer to
+        # the compute dtype in the first forward pass)
+        dtypes = [getattr(torch, dtype_name) for _, dtype_name, _ in metadata]
+        named_params = (
+            (name, tensor.to(dtype))
+            for (name, tensor), dtype, keep in zip(named_params, dtypes, sent, strict=True)
+            if keep
+        )
 
         if not self._updating_weights:
             self._start_weight_update()
@@ -904,17 +950,60 @@ class VLLMClient:
 
     def update_model_params(self, model: nn.Module):
         """
-        Updates all parameters of the given model.
+        Updates all parameters and persistent buffers of the given model.
 
         Args:
             model (`nn.Module`):
-                Model whose parameters (weights/biases) are to be updated.
+                Model whose parameters (weights/biases) and persistent buffers are to be updated.
         """
+        # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+        persistent_buffers = [
+            (f"{module_name}.{name}" if module_name else name, buffer)
+            for module_name, module in model.named_modules()
+            for name, buffer in module.named_buffers(recurse=False)
+            if name not in module._non_persistent_buffers_set
+        ]
         metadata = [
             (name, str(param.dtype).removeprefix("torch."), list(param.shape))
-            for name, param in model.named_parameters()
+            for name, param in itertools.chain(model.named_parameters(), persistent_buffers)
         ]
-        self.update_named_params(metadata, ((name, param.data) for name, param in model.named_parameters()))
+        named_params = itertools.chain(model.named_parameters(), persistent_buffers)
+        self.update_named_params(metadata, ((name, param.data) for name, param in named_params))
+
+    def load_lora_adapter(self, lora_name: str, lora_path: str):
+        """
+        Register a PEFT adapter directory under `lora_name`, making it selectable as a model name.
+
+        Args:
+            lora_name (`str`):
+                Name to register the adapter under. Generation requests select it through their `model` field.
+            lora_path (`str`):
+                Directory holding `adapter_config.json` and the adapter weights. The server process reads it, so it
+                must sit on a filesystem the server can see: vLLM has no in-memory adapter API.
+        """
+        response = self.session.post(
+            f"{self.base_url}/v1/load_lora_adapter",
+            # `load_inplace` stays `False`: it makes the server re-read the adapter from disk on every request
+            # (https://github.com/vllm-project/vllm/pull/41482). New policies get a new name instead.
+            json={"lora_name": lora_name, "lora_path": lora_path, "load_inplace": False},
+        )
+        if response.status_code == 404:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} does not expose `/v1/load_lora_adapter`. Restart it with "
+                "`VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` in its environment."
+            )
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+
+    def unload_lora_adapter(self, lora_name: str):
+        """
+        Remove a previously registered adapter. Missing names are not an error.
+
+        Args:
+            lora_name (`str`):
+                Name the adapter was registered under.
+        """
+        self.session.post(f"{self.base_url}/v1/unload_lora_adapter", json={"lora_name": lora_name})
 
     def reset_prefix_cache(self):
         """
@@ -927,28 +1016,19 @@ class VLLMClient:
             if response.status_code != 200:
                 raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
+    def reset_encoder_cache(self):
+        """
+        Resets the encoder cache for the model.
+        """
+        response = self.session.post(f"{self.base_url}/reset_encoder_cache")
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+
     def close_communicator(self):
         """
         Closes the weight update group and cleans up the communication group.
         """
         if self.communicator is not None:
-            # The group holds a socket to the trainer, which the server would keep waiting on.
+            # The group's store holds a socket to the trainer, which the server would keep waiting on.
             self.communicator.group.store = None
-            self.communicator.group.socket = None
             self.communicator = None
-
-
-# Example usage
-if __name__ == "__main__":
-    client = VLLMClient()
-    client.init_communicator(device="cuda")
-
-    # Generate completions
-    responses = client.generate(["Hello, AI!", "Tell me a joke"], n=4, max_tokens=32)
-    print("Responses:", responses)  # noqa
-
-    # Update model weights
-    from transformers import AutoModelForCausalLM
-
-    model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B").to("cuda")
-    client.update_model_params(model)

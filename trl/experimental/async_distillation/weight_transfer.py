@@ -15,6 +15,8 @@
 import contextlib
 import threading
 import time
+from fnmatch import fnmatchcase
+from itertools import compress
 
 import torch
 from accelerate.logging import get_logger
@@ -43,8 +45,8 @@ logger = get_logger(__name__)
 class WeightTransferClient:
     """Streams the student's weights to its own vLLM server over NCCL.
 
-    Ported verbatim from [`~trl.experimental.async_grpo.weight_transfer.WeightTransferClient`]. Only the student is
-    ever targeted: the teacher is static and never receives a weight update, so no analogous client exists for it.
+    Ported verbatim from [`~trl.generation.weight_transfer.WeightTransferClient`]. Only the student is ever targeted:
+    the teacher is static and never receives a weight update, so no analogous client exists for it.
 
     Each transfer runs its NCCL side on a daemon thread while the HTTP request that drives the server stays on the main
     thread: NCCL has no timeout and cannot be interrupted, so a failure surfaces as the HTTP error rather than a hang,
@@ -56,23 +58,16 @@ class WeightTransferClient:
         weight_update_info (`dict`):
             Names, dtypes and shapes of the parameters to send. The server sizes its receive buffers from it, so it
             must describe exactly what [`send_weights`] streams.
-        weight_sync_timeout (`int`, *optional*, defaults to `1800`):
-            Seconds allowed for the steps that scale with model size: the NCCL handshake, the transfer itself, and the
-            finalisation that follows it. Pause, resume and the reload setup are bounded by `_CONTROL_TIMEOUT` instead.
     """
-
-    _CONTROL_TIMEOUT = 300
 
     def __init__(
         self,
         vllm_client: VLLMClient,
         weight_update_info: dict,
-        weight_sync_timeout: int = 1800,
     ):
         if not is_vllm_available():
-            raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
+            raise ImportError("vLLM is required to use `WeightTransferClient`. Install it with: `pip install vllm`.")
         self.vllm = vllm_client
-        self.weight_sync_timeout = weight_sync_timeout
         self._weight_update_info = weight_update_info
         if not _HAS_STATEFUL_TRAINER_ENGINE:
             self._weight_update_info = {**weight_update_info, "packed": True}
@@ -80,6 +75,23 @@ class WeightTransferClient:
 
     def init_weight_transfer(self) -> None:
         self.vllm.wait_for_server_ready()
+        model_config = self.vllm.get_server_info()["model_config"]
+        # A quantized engine can't load the unquantized weights the sync sends (#9172)
+        if model_config["quantization"] is not None:
+            raise RuntimeError(
+                f"The vLLM server at {self.vllm.server_url} serves a quantized engine ({model_config['quantization']}), "
+                "but the weight sync sends unquantized weights, which a quantized engine can't load. Serve an "
+                "unquantized checkpoint of the model."
+            )
+        # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
+        # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
+        preserved = model_config.get("sleep_preserve_parameter_names") or []
+        info = self._weight_update_info
+        self._sent = [not any(fnmatchcase(name, pattern) for pattern in preserved) for name in info["names"]]
+        self._update_info = {
+            **info,
+            **{key: list(compress(info[key], self._sent)) for key in ("names", "dtype_names", "shapes")},
+        }
         inference_world_size = self.vllm.get_world_size()
         world_size = inference_world_size + 1
         master_address = get_ip()
@@ -107,7 +119,7 @@ class WeightTransferClient:
         thread = threading.Thread(target=trainer_init, daemon=True)
         thread.start()
         try:
-            self.vllm.init_weight_transfer_engine(init_info, timeout=self.weight_sync_timeout)
+            self.vllm.init_weight_transfer_engine(init_info)
             thread.join()
             if error:
                 raise error[0]
@@ -118,18 +130,22 @@ class WeightTransferClient:
                 '`--weight-transfer-config \'{"backend":"nccl"}\'`, and that the trainer can reach it on the '
                 "port it advertises."
             ) from exc
-        logger.info("Initialised weight-transfer NCCL group with vLLM")
+        logger.info("Initialized weight-transfer NCCL group with vLLM")
 
     def send_weights(self, iterator) -> None:
         if self.model_update_group is None:
             return
         t0 = time.time()
         # Prepare the workers for the reload; must complete before any weights are sent.
-        self.vllm.start_weight_update(timeout=self._CONTROL_TIMEOUT)
+        self.vllm.start_weight_update()
         # The manifest is collected before FSDP2 upcasts low-precision parameters to fp32, and the server sizes its
         # receive buffers from it, so each tensor is sent in the dtype the manifest declares.
         dtypes = [getattr(torch, dtype_name) for dtype_name in self._weight_update_info["dtype_names"]]
-        iterator = ((name, tensor.to(dtype)) for (name, tensor), dtype in zip(iterator, dtypes, strict=True))
+        iterator = (
+            (name, tensor.to(dtype))
+            for (name, tensor), dtype, sent in zip(iterator, dtypes, self._sent, strict=True)
+            if sent
+        )
 
         error: list[BaseException] = []
 
@@ -150,36 +166,35 @@ class WeightTransferClient:
         thread = threading.Thread(target=trainer_send_weights, daemon=True)
         thread.start()
         try:
-            self.vllm.update_weights(self._weight_update_info, timeout=self.weight_sync_timeout)
+            self.vllm.update_weights(self._update_info)
             thread.join()
             if error:
                 raise error[0]
         except Exception as exc:
             # Best-effort: a failure to clean up must not mask the error below.
             with contextlib.suppress(Exception):
-                self.vllm.finish_weight_update(timeout=self.weight_sync_timeout)
+                self.vllm.finish_weight_update()
             raise RuntimeError(
                 f"Weight sync to the vLLM server at {self.vllm.server_url} failed. The server keeps the partially "
                 "updated weights but stays paused, and a new run re-sends every parameter at start-up. If the "
                 "underlying error is a CUDA OOM on the server, restart it with a lower `--gpu-memory-utilization`: "
                 "receiving a transfer needs a few GB of headroom on top of the weights and the KV cache."
             ) from exc
-        self.vllm.finish_weight_update(timeout=self.weight_sync_timeout)
+        self.vllm.finish_weight_update()
         logger.debug(f"[weight_sync] send_weights took {time.time() - t0:.1f}s")
 
     def pause(self) -> None:
         t0 = time.time()
-        self.vllm.pause(timeout=self._CONTROL_TIMEOUT)
+        self.vllm.pause()
         logger.debug(f"[weight_sync] pause HTTP took {time.time() - t0:.1f}s")
 
     def resume(self) -> None:
         t0 = time.time()
-        self.vllm.resume(timeout=self._CONTROL_TIMEOUT)
+        self.vllm.resume()
         logger.debug(f"[weight_sync] resume HTTP took {time.time() - t0:.1f}s")
 
     def destroy(self) -> None:
         if self.model_update_group is None:
             return
         self.model_update_group.group.store = None
-        self.model_update_group.group.socket = None
         self.model_update_group = None

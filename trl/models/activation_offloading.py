@@ -76,7 +76,7 @@ def _get_unique_tensor_key(tensor: torch.Tensor) -> tuple:
 
 
 def _is_dense(tensor: torch.Tensor) -> bool:
-    """Whether `tensor` covers its memory without gaps or overlaps in some dimension order, e.g. a transposed tensor."""
+    """Whether `tensor` covers its memory without gaps or overlaps in some dimension order, e.g., a transposed tensor."""
     order = sorted(range(tensor.dim()), key=tensor.stride, reverse=True)
     return tensor.permute(order).is_contiguous()
 
@@ -157,7 +157,7 @@ class OffloadActivations(saved_tensors_hooks):
             self.s1 = self.device_module.Stream()  # comms stream
             self.fwd_stash = {}  # tensor_id => (activation, ev1)
             if max_fwd_stash_size < 1:
-                raise ValueError(f"max_fwd_stash_size should be at least 1 but is {max_fwd_stash_size}")
+                raise ValueError(f"`max_fwd_stash_size` should be at least 1 but is {max_fwd_stash_size}.")
             self.max_fwd_stash_size = max_fwd_stash_size
             self.bwd_tensor_stash = {}  # tensor_id => activation
             self.bwd_ev_stash = {}  # tensor_id => ev0
@@ -168,7 +168,7 @@ class OffloadActivations(saved_tensors_hooks):
         def verify_sufficient_virtual_memory():
             curr_pct = get_cpu_ram_pct()
             if curr_pct > self.virtual_memory_safe_pct:
-                logger.warning(f"{curr_pct=}% > {self.virtual_memory_safe_pct=}% of virtual memory used")
+                logger.warning(f"{curr_pct=}% > {self.virtual_memory_safe_pct=}% of virtual memory used.")
 
         def get_cpu_ram_pct() -> float:
             # get the percentage of memory used by the system
@@ -197,7 +197,7 @@ class OffloadActivations(saved_tensors_hooks):
             # activations are passed in during forward pass - from here we take over and return a unique id
             if self.is_first_forward_call:
                 if len(self.tracker) != 0:
-                    raise ValueError("Backward pass should have cleared tracker of all tensors")
+                    raise ValueError("Backward pass should have cleared tracker of all tensors.")
 
                 # set training phase trackers
                 self.is_first_forward_call = False
@@ -261,7 +261,7 @@ class OffloadActivations(saved_tensors_hooks):
             has_broadcast = 0 in activation.stride()
 
             # No broadcast - copy views with a storage offset or gaps into their own storage, so the later as_strided
-            # reconstruction stays in bounds. `clone()` keeps the strides of a dense tensor, e.g. a transposed one:
+            # reconstruction stays in bounds. `clone()` keeps the strides of a dense tensor, e.g., a transposed one:
             # backward kernels such as SDPA's memory-efficient attention depend on the layout of what they saved.
             # Done on the compute stream, before `wait_stream` below, so that wait also covers this clone.
             if not has_broadcast and (activation.storage_offset() != 0 or not _is_dense(activation)):
@@ -341,7 +341,7 @@ class OffloadActivations(saved_tensors_hooks):
                 self.is_first_backward_call = False
 
             if unpack_tensor_id not in self.tracker:
-                raise ValueError(f"Untracked tensor with id {unpack_tensor_id}")
+                raise ValueError(f"Untracked tensor with id {unpack_tensor_id}.")
 
             (
                 maybe_accelerator_tensor,
@@ -396,7 +396,7 @@ class OffloadActivations(saved_tensors_hooks):
                 self.is_first_backward_call = False
 
             if unpack_tensor_id not in self.tracker:
-                raise ValueError(f"untracked tensor with id {unpack_tensor_id}")
+                raise ValueError(f"untracked tensor with id {unpack_tensor_id}.")
 
             (
                 maybe_accelerator_tensor,
@@ -703,7 +703,7 @@ def get_act_offloading_ctx_manager(
             unwrapped_model.output.linear.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
             output_head_detected = True
 
-    # Check for HuggingFace model output heads
+    # Check for Hugging Face model output heads
     elif hasattr(unwrapped_model, "lm_head"):
         unwrapped_model.lm_head.register_forward_pre_hook(lambda *args: noop_ctx.__enter__())
         unwrapped_model.lm_head.register_forward_hook(lambda *args: noop_ctx.__exit__(), always_call=True)
@@ -739,8 +739,8 @@ def get_act_offloading_ctx_manager(
         logger.warning(
             "During activation offloading, no output head was detected. If your model has an output head, it will be "
             "offloaded. This usually greatly slows training, given the large vocabulary size. To change this "
-            "behavior, set your output head as model.output and make it an nn.Module. You can disable this warning by "
-            "passing `warn_if_no_head=False`."
+            "behavior, set your output head as `model.output` and make it an `nn.Module`. You can disable this "
+            "warning by passing `warn_if_no_head=False`."
         )
 
     # Disable offloading for any Liger modules

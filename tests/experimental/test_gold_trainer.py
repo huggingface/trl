@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import os
 import sys
 import warnings
 from functools import partial
@@ -34,6 +35,7 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoProcessor,
     AutoTokenizer,
+    BitsAndBytesConfig,
     GenerationConfig,
     LlamaConfig,
     PreTrainedTokenizerFast,
@@ -50,6 +52,7 @@ from trl.experimental.gold.gold_trainer import (
     XTokenLoss,
     _load_exact_token_map,
     _load_sparse_projection_matrix,
+    build_teacher_inputs_from_completion_ids,
     build_teacher_inputs_from_texts,
 )
 from trl.experimental.utils import (
@@ -60,32 +63,56 @@ from trl.experimental.utils import (
 )
 from trl.trainer.utils import RepeatSampler, identity
 
-from ..testing_utils import TrlTestCase, require_torch_accelerator
+from ..testing_utils import (
+    MODEL_REVISIONS,
+    TrlTestCase,
+    is_ampere_or_newer,
+    require_bitsandbytes,
+    require_kernels,
+    require_torch_accelerator,
+    require_vision,
+)
+
+
+@require_bitsandbytes
+@pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+def test_gold_fsdp1_quantized_body():
+    model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+    revision = MODEL_REVISIONS[model_id]
+    args = GOLDConfig(
+        output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+        fsdp="full_shard",
+        fsdp_config={"fsdp_version": 1, "cpu_ram_efficient_loading": False},
+        model_init_kwargs={"revision": revision},
+        lmbda=0.0,
+        use_uld_loss=False,
+        max_steps=1,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        report_to="none",
+    )
+    teacher = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        revision=revision,
+        quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+        device_map={"": args.device},
+    )
+    assert teacher.is_loaded_in_4bit
+    dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+    trainer = GOLDTrainer(model=model_id, teacher_model=teacher, args=args, train_dataset=dataset)
+    assert trainer.is_fsdp_enabled
+    assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 
 
 @pytest.fixture(scope="module")
 def openr1_examples():
-    try:
-        dataset = load_dataset(
-            "HuggingFaceTB/OpenR1-Math-220k-default-verified",
-            "all",
-            split="train[:3]",
-        )
-    except Exception as exc:  # pragma: no cover - network/environment dependent
-        pytest.skip(f"OpenR1 dataset unavailable: {exc}")
+    dataset = load_dataset("HuggingFaceTB/OpenR1-Math-220k-default-verified", "all", split="train[:3]")
     return [{"messages": row["messages"]} for row in dataset]
 
 
 @pytest.fixture(scope="module")
 def countdown_examples():
-    try:
-        dataset = load_dataset(
-            "HuggingFaceTB/Countdown-Tasks-3to4",
-            "gkd_verified_Qwen2.5-7B-Instruct",
-            split="train[:3]",
-        )
-    except Exception as exc:  # pragma: no cover - network/environment dependent
-        pytest.skip(f"Countdown dataset unavailable: {exc}")
+    dataset = load_dataset("HuggingFaceTB/Countdown-Task-GOLD", "verified_Qwen2.5-7B-Instruct", split="train[:3]")
     return [{"messages": row["messages"]} for row in dataset]
 
 
@@ -318,14 +345,7 @@ def qwen3_vl_processor():
 
 @pytest.fixture(scope="module")
 def vlm_dataset():
-    try:
-        return load_dataset(
-            "trl-internal-testing/zen-image",
-            "conversational_prompt_completion",
-            split="train[:3]",
-        )
-    except Exception as exc:  # pragma: no cover - network/environment dependent
-        pytest.skip(f"zen-image dataset unavailable: {exc}")
+    return load_dataset("trl-internal-testing/zen-image", "conversational_prompt_completion", split="train[:3]")
 
 
 @pytest.fixture
@@ -384,6 +404,9 @@ class RecordingVLLMGeneration:
 
     def sync_weights(self):
         self.sync_calls += 1
+
+    def sleep(self):
+        pass
 
     def generate(self, prompts, images, num_generations):
         self.prompts = prompts
@@ -782,6 +805,10 @@ def test_prepare_dataset_extended_uld_keeps_seam_token(tmp_path, qwen_tokenizer)
     assert teacher_completion_ids.count(qwen_tokenizer.eos_token_id) == 1
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
 def test_prepare_dataset_positional_uld_supports_sentencepiece(tmp_path, gemma4_tokenizer, qwen_tokenizer):
     dataset = Dataset.from_dict({"text": ["Question: Answer."], "prompt": ["Question: "], "completion": ["Answer."]})
     row = _prepared_row(
@@ -812,6 +839,10 @@ def test_prepare_dataset_positional_uld_supports_sentencepiece(tmp_path, gemma4_
     assert qwen_tokenizer.decode(teacher_completion_ids) == "Answer." + qwen_tokenizer.eos_token
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
 def test_build_teacher_inputs_positional_uld_supports_sentencepiece(gemma4_tokenizer):
     input_ids, labels, _, byte_offsets = build_teacher_inputs_from_texts(
         gemma4_tokenizer,
@@ -841,6 +872,10 @@ class _NoBackendTokenizer:
         return self._tokenizer(*args, **kwargs)
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
 def test_build_teacher_inputs_positional_uld_works_without_backend_tokenizer(gemma4_tokenizer):
     slow_tokenizer = _NoBackendTokenizer(gemma4_tokenizer)
 
@@ -855,6 +890,10 @@ def test_build_teacher_inputs_positional_uld_works_without_backend_tokenizer(gem
     assert gemma4_tokenizer.decode(completion_ids) == "Answer." + gemma4_tokenizer.eos_token
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
 def test_prepare_dataset_positional_uld_works_without_backend_tokenizer(tmp_path, gemma4_tokenizer):
     dataset = Dataset.from_dict({"prompt": ["Question: "], "completion": ["Answer."]})
     trainer = GOLDTrainer(
@@ -917,7 +956,144 @@ def test_alignment_groups_cover_all_tokens(llama_tokenizer, qwen_tokenizer):
 
 
 @pytest.mark.parametrize(
-    "model_id", ["trl-internal-testing/tiny-SmolLM3ForCausalLM", "trl-internal-testing/tiny-Gemma2ForCausalLM"]
+    "model_id",
+    [
+        # ByteLevel BPE
+        pytest.param(
+            "trl-internal-testing/tiny-BeamForCausalLM",
+            id="beam",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.20.1"),
+                reason="Beam was introduced in transformers-5.20.1",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
+        pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
+            id="deepseek-v3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="FP8 dequantization requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
+            id="deepseek-v3-0528",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="FP8 dequantization requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
+        pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
+        pytest.param(
+            "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+            id="glm-moe-dsa",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.11.0"),
+                reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", id="gpt-oss"),
+        pytest.param("trl-internal-testing/tiny-GraniteMoeForCausalLM", id="granite-moe"),
+        pytest.param("trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", id="granite-moe-hybrid"),
+        pytest.param(
+            "trl-internal-testing/tiny-LagunaForCausalLM",
+            id="laguna",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.16.0"),
+                reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", id="lfm2"),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+            id="lfm2.5",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+            id="lfm2.5-moe",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.0.0"),
+                reason="LFM2-MoE requires transformers>=5.0.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
+            id="nemotron3.5-lightning",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3.5 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+            id="nemotron3-nano",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-super",
+            id="nemotron3-super",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-NemotronHForCausalLM-ultra",
+            id="nemotron3-ultra",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.3.0"),
+                reason="Nemotron 3 tokenizer requires transformers>=5.3.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Olmo3ForCausalLM",
+            id="olmo3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Olmo 3 requires transformers>=4.57.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", id="qwen2"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+        pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-R1-Distill", id="qwen2-r1-distill"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
+        pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507", id="qwen3-instruct-2507"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM", id="qwen3-moe"),
+        pytest.param("trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder", id="qwen3-coder"),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
+            id="qwen3-coder-next",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("4.57.0"),
+                reason="Qwen3-Next was introduced in transformers-4.57.0",
+            ),
+        ),
+        pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
+        # Byte-fallback BPE
+        pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+        pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
+    ],
 )
 def test_on_policy_completion_byte_offsets_match_encode_offsets(tmp_path, model_id):
     """On-policy offsets are derived from the generated token ids directly (per-token piece byte length, no
@@ -953,6 +1129,10 @@ def test_on_policy_completion_byte_offsets_match_encode_offsets(tmp_path, model_
     assert [tuple(offset) for offset in updated_slice["byte_offsets"][0, 1:].tolist()] == expected_offsets
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.5.0"),
+    reason="Gemma4 models were introduced in transformers-5.5.0",
+)
 def test_encode_with_byte_offsets_drops_batch_padding(gemma4_tokenizer):
     # Gemma's tokenizer.json enables batch padding, so the shorter text would get pad tokens
     texts = ["a much longer first text", "short"]
@@ -964,7 +1144,7 @@ def test_encode_with_byte_offsets_drops_batch_padding(gemma4_tokenizer):
 
 def test_merge_probabilities_multiplies_split_tokens_observed():
     config = build_config(uld_token_merge_strategy="observed")
-    # Use simple 3-token vocabulary to validate merging behaviour
+    # Use simple 3-token vocabulary to validate merging behavior
     # probs[0] = marginal P(token | context) at position 0 for all vocab tokens
     # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
@@ -986,7 +1166,7 @@ def test_merge_probabilities_multiplies_split_tokens_observed():
 
 def test_merge_probabilities_multiplies_split_tokens_bayesian():
     config = build_config(uld_token_merge_strategy="bayesian")
-    # Use simple 3-token vocabulary to validate merging behaviour
+    # Use simple 3-token vocabulary to validate merging behavior
     # probs[0] = P(token | context) at position 0 for all vocab tokens
     # probs[1] = P(token | context, token_0) at position 1 for all vocab tokens
     probs = torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]])
@@ -1003,6 +1183,20 @@ def test_merge_probabilities_multiplies_split_tokens_bayesian():
     # Expected unnormalized: [0.2 * 0.6, 0.5 * 0.6, 0.3 * 0.6] = [0.12, 0.30, 0.18]
 
     torch.testing.assert_close(merged[0], expected)
+
+
+def test_uld_loss_with_bfloat16_student_logits():
+    loss_fn = ULDLoss(build_config(use_extended_uld=False), student_tokenizer=None, teacher_tokenizer=None)
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 3, 1024, generator=generator).bfloat16().requires_grad_()
+    teacher = torch.randn(1, 3, 1024, generator=generator)
+    labels = torch.tensor([[-100, 1, 2]])
+    input_ids = torch.tensor([[0, 1, 2]])
+    actual = loss_fn._compute_distillation_loss(student, teacher, labels, labels, input_ids, input_ids)
+    expected = loss_fn._compute_distillation_loss(student.float(), teacher, labels, labels, input_ids, input_ids)
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
 
 
 def test_compute_distillation_loss_bayesian_shifts_answer_logits():
@@ -1592,6 +1786,10 @@ def test_uldloss_hybrid_config_beta_zero(llama_tokenizer, qwen_tokenizer):
     torch.testing.assert_close(loss, expected, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_vlm_alignment_groups_cover_all_tokens_smolvlm_qwen3vl(smolvlm_processor, qwen3_vl_processor, vlm_examples):
     student_tokenizer = smolvlm_processor.tokenizer
     teacher_tokenizer = qwen3_vl_processor.tokenizer
@@ -1609,6 +1807,10 @@ def test_vlm_alignment_groups_cover_all_tokens_smolvlm_qwen3vl(smolvlm_processor
     _assert_alignment_covers_completion(loss, batch, teacher_input_ids, teacher_labels, teacher_byte_offsets)
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_build_teacher_vlm_inputs_feeds_images_and_completion_byte_offsets(tmp_path, vlm_dataset, vlm_examples):
     """Cross-architecture VLM ULD must render the teacher prompt through the teacher processor (so it
     actually sees the image via pixel_values) while keeping completion byte offsets relative to the original completion
@@ -1692,6 +1894,10 @@ def _get_prompt_turn_texts(example):
     return texts
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_vlm_chatml_collator_preserves_completion_smolvlm(smolvlm_processor, qwen3_vl_processor, vlm_examples):
     # 2048 to not truncate the completion tokens
     collator = DataCollatorForVisionLanguageChatML(processor=smolvlm_processor, max_length=2048)
@@ -1753,6 +1959,10 @@ def test_vlm_chatml_collator_preserves_completion_smolvlm(smolvlm_processor, qwe
     assert torch.isfinite(loss)
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_vlm_chatml_collator_preserves_completion_qwen3vl(smolvlm_processor, qwen3_vl_processor, vlm_examples):
     collator = DataCollatorForVisionLanguageChatML(processor=qwen3_vl_processor, max_length=2048)
     batch = collator(vlm_examples)
@@ -1863,7 +2073,7 @@ def test_vlm_collator_original_text_is_untemplated(smolvlm_processor, vlm_exampl
     """`original_*_text` must be free of the student's chat-template markers.
 
     Cross-tokenizer ULD distillation re-renders the prompt through the teacher's chat template and concatenates the
-    stored completion. If the stored completion still carries the student's special tokens (e.g. ``<|im_end|>``, role
+    stored completion. If the stored completion still carries the student's special tokens (e.g., ``<|im_end|>``, role
     headers), the teacher tokenizer will tokenize them as regular text, producing spurious teacher tokens and incorrect
     teacher logits.
     """
@@ -1918,7 +2128,7 @@ def test_gold_trainer_init_rejects_keep_end_truncation_for_vlm(tmp_path, vlm_dat
     """GOLDTrainer should raise ValueError when truncation_mode='keep_end' is used with a VLM."""
     with pytest.warns(FutureWarning, match="keep_end.*deprecated"):
         training_args = GOLDConfig(output_dir=str(tmp_path), report_to="none", truncation_mode="keep_end")
-    with pytest.raises(ValueError, match="truncation_mode='keep_end' is not supported for vision-language models"):
+    with pytest.raises(ValueError, match="`truncation_mode='keep_end'` is not supported for vision-language models"):
         GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=_TINY_SMOLVLM,
@@ -1956,6 +2166,10 @@ def test_gold_trainer_vlm_vllm_init_uses_identity_collator(monkeypatch, tmp_path
     assert isinstance(trainer._vlm_collator, DataCollatorForVisionLanguageChatML)
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_cross_architecture_vlm_without_uld_raises_error(tmp_path, vlm_dataset):
     """When student and teacher have different model_type and use_uld_loss=False, GOLDTrainer should raise
     a ValueError telling the user to enable ULD loss."""
@@ -1969,6 +2183,10 @@ def test_cross_architecture_vlm_without_uld_raises_error(tmp_path, vlm_dataset):
             )
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_cross_architecture_vlm_with_uld_sets_teacher_processor(tmp_path, vlm_dataset):
     """When student and teacher have different model_type and use_uld_loss=True, GOLDTrainer should store
     the teacher's processor and emit a warning about cross-architecture distillation."""
@@ -2101,6 +2319,9 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
         def sync_weights(self):
             pass
 
+        def sleep(self):
+            pass
+
         def generate(self, prompts, images, num_generations):
             received["prompts"] = prompts
             received["images"] = images
@@ -2155,6 +2376,50 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
     assert first_slice["input_ids"].shape[0] == num_generations
     assert first_slice["original_prompt_text"] == [unique_examples[0]["prompt"][0]["content"]] * num_generations
     assert all(completion.endswith(eos_token) for completion in first_slice["original_completion_text"])
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.23.0"),
+    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+)
+def test_on_policy_vlm_vllm_prompts_of_different_lengths(monkeypatch, tmp_path):
+    # Stand in for vLLM, which cannot run here
+    class RecordingVLLMGeneration:
+        def __init__(self, processing_class, **kwargs):
+            self.eos_token_id = processing_class.tokenizer.eos_token_id
+
+        def sync_weights(self):
+            pass
+
+        def sleep(self):
+            pass
+
+        def generate(self, prompts, images, num_generations):
+            return None, [[100, self.eos_token_id] for _ in prompts], None, None, None
+
+    monkeypatch.setattr(gold_trainer_module, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(gold_trainer_module, "VLLMGeneration", RecordingVLLMGeneration)
+    dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_completion", split="train")
+    dataset = dataset.select([0, 6])  # two prompts of different token lengths
+    trainer = GOLDTrainer(
+        model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+        teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            report_to="none",
+            use_vllm=True,
+            lmbda=1.0,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_length=None,
+            max_completion_length=4,
+            max_steps=1,
+        ),
+        train_dataset=dataset,
+    )
+
+    trainer.train()
+
+    assert trainer.state.log_history[-1]["train_loss"] is not None
 
 
 def test_vlm_uld_custom_collator_missing_raw_fields_raises_clear_error(tmp_path, vlm_dataset):
@@ -2224,6 +2489,10 @@ def test_eval_vlm_attaches_raw_images_for_teacher_processor(tmp_path, vlm_datase
     assert inputs["_raw_prompts"] == expected_prompts
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.0.0"),
+    reason="LFM2.5-VL requires transformers>=5.0.0",
+)
 def test_on_policy_vlm_without_vllm_collates_only_consumed_slice(tmp_path, vlm_dataset):
     # LFM2-VL's processor returns `spatial_shapes`, which generation needs alongside the pixel values
     trainer = GOLDTrainer(
@@ -2253,7 +2522,7 @@ def test_on_policy_vlm_without_vllm_collates_only_consumed_slice(tmp_path, vlm_d
     assert 1 <= len(completion_ids) <= 2
     assert "spatial_shapes" in consumed_slice
     assert consumed_slice["original_prompt_text"] == [vlm_dataset[1]["prompt"][0]["content"]]
-    # Special tokens (e.g. EOS) are kept so the text matches the supervised tokens that `byte_offsets`/ULD align on.
+    # Special tokens (e.g., EOS) are kept so the text matches the supervised tokens that `byte_offsets`/ULD align on.
     assert consumed_slice["original_completion_text"] == [
         trainer.processing_class.decode(completion_ids, skip_special_tokens=False)
     ]
@@ -2308,14 +2577,15 @@ _TINY_LFM2_VL = "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5"
 _VLM_SMOKE_MAX_LENGTH = 4096
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_vlm_jsd_same_family_train_step_smoke(tmp_path, vlm_dataset):
     """Same-family VLM (tiny Qwen3-VL → tiny Qwen3-VL) runs one off-policy JSD step with a finite loss."""
-    try:
-        student = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
-        teacher = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
-        processor = AutoProcessor.from_pretrained(_TINY_QWEN3_VL)
-    except Exception as exc:  # pragma: no cover - network/environment dependent
-        pytest.skip(f"tiny Qwen3-VL assets unavailable: {exc}")
+    student = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
+    teacher = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
+    processor = AutoProcessor.from_pretrained(_TINY_QWEN3_VL)
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
@@ -2364,6 +2634,21 @@ def test_generation_suppresses_image_token(tmp_path, vlm_dataset):
     assert trainer.generation_config.suppress_tokens == [trainer.model.config.image_token_id]
 
 
+def test_generation_suppresses_vision_start_token(tmp_path, vlm_dataset):
+    # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
+    trainer = GOLDTrainer(
+        model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+        teacher_model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=False),
+        train_dataset=vlm_dataset,
+    )
+
+    expected = [trainer.model.config.image_token_id]
+    if Version(transformers.__version__) < Version("5.3.0"):
+        expected.append(trainer.model.config.vision_start_token_id)
+    assert trainer.generation_config.suppress_tokens == expected
+
+
 _TINY_LLAMA = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
 _TINY_SMOLLM3 = "trl-internal-testing/tiny-SmolLM3ForCausalLM"
 
@@ -2373,18 +2658,19 @@ _TINY_SMOLLM3 = "trl-internal-testing/tiny-SmolLM3ForCausalLM"
     reason="SmolVLM forward with images is broken in transformers>=5.20.1,<5.21 (see #7790)",
     strict=True,
 )
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("4.57.0"),
+    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+)
 def test_vlm_uld_cross_arch_train_step_smoke(tmp_path, vlm_dataset):
     """Cross-arch VLM (tiny SmolVLM student → tiny Qwen3-VL teacher) runs one off-policy ULD step.
 
     Exercises `_build_teacher_vlm_inputs` (teacher rendered through its own processor), the separate teacher image
     forward, and byte-offset ULD alignment on real logits, ending in a finite loss.
     """
-    try:
-        student = AutoModelForImageTextToText.from_pretrained(_TINY_SMOLVLM, dtype=torch.bfloat16)
-        teacher = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
-        processor = AutoProcessor.from_pretrained(_TINY_SMOLVLM)
-    except Exception as exc:  # pragma: no cover - network/environment dependent
-        pytest.skip(f"tiny VLM assets unavailable: {exc}")
+    student = AutoModelForImageTextToText.from_pretrained(_TINY_SMOLVLM, dtype=torch.bfloat16)
+    teacher = AutoModelForImageTextToText.from_pretrained(_TINY_QWEN3_VL, dtype=torch.bfloat16)
+    processor = AutoProcessor.from_pretrained(_TINY_SMOLVLM)
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
@@ -2460,11 +2746,53 @@ def test_uld_teacher_tokenizer_drops_the_teacher_revision_across_repos(tmp_path)
     assert trainer.teacher_tokenizer.name_or_path == _TINY_LLAMA
 
 
+def test_generalized_jsd_loss_with_bfloat16_student_and_teacher():
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 2, 151936, generator=generator).to(torch.bfloat16).requires_grad_()
+    teacher = (student.detach().float() + 0.05 * torch.randn(1, 2, 151936, generator=generator)).to(torch.bfloat16)
+    loss = GOLDTrainer.generalized_jsd_loss(student, teacher, beta=0.5)
+    expected = GOLDTrainer.generalized_jsd_loss(student.float(), teacher.float(), beta=0.5)
+    assert loss.item() >= 0
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-8)
+    loss.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 class TestGOLDTrainerLoss(TrlTestCase):
     def setup_method(self):
         self.model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         self.tokenizer.pad_token = self.tokenizer.eos_token
+
+    def test_loss_with_bfloat16_teacher_logits(self):
+        dataset = Dataset.from_dict(
+            {"messages": [[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there"}]]}
+        )
+        trainer = GOLDTrainer(
+            model=self.model_id,
+            teacher_model=self.model_id,
+            args=GOLDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False, report_to="none"),
+            train_dataset=dataset,
+            processing_class=self.tokenizer,
+        )
+        trainer.model.eval()
+        trainer.teacher_model.to(dtype=torch.bfloat16)
+        batch = trainer.data_collator([trainer.train_dataset[0]])
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, :-1, :],
+                teacher_logits=teacher_logits[:, :-1, :].float(),
+                labels=batch["labels"][:, 1:],
+                beta=trainer.beta,
+                temperature=trainer.temperature,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
 
     def test_loss_normalizes_by_num_items_in_batch(self):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the JSD loss must be reduced as
@@ -2577,6 +2905,247 @@ class TestGOLDTrainerLoss(TrlTestCase):
             assert "input_ids" in next(iter(trainer.eval_dataset["data2"]))
         else:
             assert "input_ids" in next(iter(trainer.eval_dataset))
+
+
+def test_gold_config_validates_privileged_context_scope():
+    config = GOLDConfig(output_dir="test", bf16=False, use_privileged_context=True, lmbda=0.0)
+    assert config.teacher_prompt_template is None
+    assert config.privileged_context_column == "privileged_context"
+
+    with pytest.raises(ValueError, match="requires `lmbda=0`"):
+        GOLDConfig(output_dir="test", bf16=False, use_privileged_context=True)
+    with pytest.raises(ValueError, match="seq_kd=True"):
+        GOLDConfig(output_dir="test", bf16=False, use_privileged_context=True, lmbda=0.0, seq_kd=True)
+    with pytest.raises(ValueError, match="use_uld_loss=True"):
+        GOLDConfig(output_dir="test", bf16=False, use_privileged_context=True, lmbda=0.0, use_uld_loss=True)
+    for loss_type in ("p_kl", "h_kl"):
+        with pytest.raises(ValueError, match="X-Token KD"):
+            GOLDConfig(
+                output_dir="test", bf16=False, use_privileged_context=True, lmbda=0.0, xtoken_loss_type=loss_type
+            )
+    with pytest.raises(ValueError, match=r"`\{prompt\}`"):
+        GOLDConfig(
+            output_dir="test",
+            bf16=False,
+            use_privileged_context=True,
+            lmbda=0.0,
+            teacher_prompt_template="Context: {privileged_context}",
+        )
+
+
+def test_privileged_context_rewrites_last_user_turn():
+    prompt = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "user", "content": "What caused the outage?"},
+    ]
+
+    teacher_prompt = GOLDTrainer._build_privileged_teacher_prompt(
+        prompt,
+        "The timeout changed immediately before the errors.",
+        "Question: {prompt}\n\nEvidence: {privileged_context}",
+        "privileged_context",
+    )
+    expected_messages = prompt[:-1] + [
+        {
+            "role": "user",
+            "content": "Question: What caused the outage?\n\nEvidence: The timeout changed immediately before the errors.",
+        }
+    ]
+    assert teacher_prompt == expected_messages
+    assert prompt[-1]["content"] == "What caused the outage?"
+
+
+@pytest.fixture
+def privileged_context_dataset():
+    return Dataset.from_dict(
+        {
+            "prompt": [[{"role": "user", "content": "What caused the outage?"}]],
+            "completion": [[{"role": "assistant", "content": "The timeout change caused it."}]],
+            "privileged_context": ["The deployment changed the timeout immediately before the errors."],
+        }
+    )
+
+
+@pytest.mark.parametrize("dataset_format", ["prompt_completion", "messages"])
+@pytest.mark.parametrize("teacher_prompt_template", ["{prompt}", "{prompt}\n\n{privileged_context}"])
+def test_privileged_context_teacher_prompt_rendered_like_student(
+    tmp_path, privileged_context_dataset, dataset_format, teacher_prompt_template
+):
+    tokenizer = AutoTokenizer.from_pretrained(_TINY_QWEN2)
+    # Reasoning templates can open a thinking block only in the generation prompt, so it is not a prefix of the
+    # full conversation render. Both teacher and student must split at the same boundary.
+    tokenizer.chat_template = (
+        "{{ conversation_prefix }}{% for message in messages %}"
+        "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
+        "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}"
+    )
+    example = privileged_context_dataset[0]
+    prompt = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+        *example["prompt"],
+    ]
+    row = {
+        "privileged_context": example["privileged_context"],
+        "chat_template_kwargs": {"conversation_prefix": "CUSTOM_CHAT_PREFIX\n"},
+    }
+    if dataset_format == "prompt_completion":
+        row.update(prompt=prompt, completion=example["completion"])
+    else:
+        row["messages"] = prompt + example["completion"]
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN2,
+        teacher_model=_TINY_QWEN2,
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            use_privileged_context=True,
+            teacher_prompt_template=teacher_prompt_template,
+            lmbda=0.0,
+            max_length=512,
+            use_cpu=True,
+            bf16=False,
+            report_to="none",
+        ),
+        train_dataset=Dataset.from_list([row]),
+        processing_class=tokenizer,
+    )
+    prepared = trainer.train_dataset[0]
+    expected_prompt = prepared["original_prompt_text"].replace(
+        example["prompt"][-1]["content"],
+        teacher_prompt_template.format(
+            prompt=example["prompt"][-1]["content"], privileged_context=example["privileged_context"]
+        ),
+    )
+
+    assert len(prepared["input_ids"]) < 512  # Prompt equality is only expected without student truncation.
+    assert prepared["teacher_prompt_text"] == expected_prompt
+    assert prepared["teacher_prompt_text"].startswith("CUSTOM_CHAT_PREFIX\n")
+    assert "Earlier answer" in prepared["teacher_prompt_text"]
+    assert "<think>" not in prepared["teacher_prompt_text"]
+
+
+def test_privileged_context_preparation_preserves_shared_completion_tokens(tmp_path, privileged_context_dataset):
+    context = "private evidence " * 64 + "END_OF_PRIVATE_CONTEXT"
+    dataset = privileged_context_dataset.remove_columns("privileged_context").add_column(
+        "privileged_context", [context]
+    )
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN2,
+        teacher_model=_TINY_QWEN2,
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            use_privileged_context=True,
+            lmbda=0.0,
+            max_length=32,
+            max_completion_length=8,
+            use_cpu=True,
+            bf16=False,
+            report_to="none",
+        ),
+        train_dataset=dataset,
+    )
+    row = trainer.train_dataset[0]
+    batch = trainer.data_collator([row])
+    completion_ids = [batch["input_ids"][0][batch["labels"][0] != -100]]
+    teacher_input_ids, teacher_labels, _ = build_teacher_inputs_from_completion_ids(
+        trainer.processing_class,
+        [row["teacher_prompt_text"]],
+        completion_ids,
+    )
+
+    assert "END_OF_PRIVATE_CONTEXT" in row["teacher_prompt_text"]
+    assert len(row["input_ids"]) <= 32
+    assert teacher_input_ids.shape[1] > 32
+    assert batch["teacher_prompt_text"] == [row["teacher_prompt_text"]]
+    assert torch.equal(
+        batch["input_ids"][batch["labels"] != -100],
+        teacher_input_ids[teacher_labels != -100],
+    )
+
+
+def test_privileged_context_preparation_requires_context_column(tmp_path, privileged_context_dataset):
+    with pytest.raises(ValueError, match="missing the `privileged_context` column"):
+        GOLDTrainer(
+            model=_TINY_QWEN2,
+            teacher_model=_TINY_QWEN2,
+            args=GOLDConfig(
+                output_dir=str(tmp_path),
+                use_privileged_context=True,
+                lmbda=0.0,
+                use_cpu=True,
+                bf16=False,
+                report_to="none",
+            ),
+            train_dataset=privileged_context_dataset.remove_columns("privileged_context"),
+        )
+
+
+def test_privileged_context_preparation_custom_column(tmp_path, privileged_context_dataset):
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN2,
+        teacher_model=_TINY_QWEN2,
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            use_privileged_context=True,
+            lmbda=0.0,
+            privileged_context_column="my_context",
+            use_cpu=True,
+            bf16=False,
+            report_to="none",
+        ),
+        train_dataset=privileged_context_dataset.rename_column("privileged_context", "my_context"),
+    )
+    assert "deployment changed the timeout" in trainer.train_dataset[0]["teacher_prompt_text"]
+
+
+def test_privileged_context_default_behavior_unchanged(tmp_path, privileged_context_dataset):
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN2,
+        teacher_model=_TINY_QWEN2,
+        args=GOLDConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none"),
+        train_dataset=privileged_context_dataset.remove_columns("privileged_context"),
+    )
+
+    assert not trainer.use_privileged_context
+    assert "teacher_prompt_text" not in trainer.train_dataset.column_names
+
+
+def test_privileged_context_loss_uses_enriched_teacher_prompt(tmp_path, privileged_context_dataset):
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN2,
+        teacher_model=_TINY_QWEN2,
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            use_privileged_context=True,
+            lmbda=0.0,
+            use_cpu=True,
+            bf16=False,
+            report_to="none",
+        ),
+        train_dataset=privileged_context_dataset,
+    )
+    batch = trainer.data_collator([trainer.train_dataset[0]])
+    teacher_inputs = []
+
+    def record_teacher_inputs(model, args, kwargs):
+        teacher_inputs.append(kwargs["input_ids"].clone())
+
+    handle = trainer.teacher_model.register_forward_pre_hook(record_teacher_inputs, with_kwargs=True)
+    trainer.model.eval()
+    try:
+        with torch.no_grad():
+            loss = trainer.compute_loss(trainer.model, batch)
+    finally:
+        handle.remove()
+
+    assert torch.isfinite(loss)
+    assert teacher_inputs[0].shape[1] > batch["input_ids"].shape[1]
+    assert "deployment changed the timeout" in trainer.processing_class.decode(
+        teacher_inputs[0][0], skip_special_tokens=False
+    )
 
 
 class TestXTokenLoss(TrlTestCase):
@@ -2724,7 +3293,7 @@ class TestXTokenLoss(TrlTestCase):
         projection_path = Path(self.tmp_dir) / "empty.pt"
         torch.save({}, projection_path)
 
-        with pytest.raises(ValueError, match="Unrecognised projection matrix format"):
+        with pytest.raises(ValueError, match="Unrecognized projection matrix format"):
             _load_sparse_projection_matrix(
                 projection_path,
                 torch.device("cpu"),
@@ -2959,7 +3528,9 @@ class TestXTokenLoss(TrlTestCase):
         torch.testing.assert_close(loss, expected)
 
 
-@pytest.mark.parametrize("teacher_id", [_TINY_LLAMA, _TINY_QWEN2])
+@pytest.mark.parametrize(
+    "teacher_id", [pytest.param(_TINY_LLAMA, id="llama3.2"), pytest.param(_TINY_QWEN2, id="qwen2.5")]
+)
 @pytest.mark.parametrize("loss_type", ["p_kl", "h_kl"])
 def test_xtoken_train_step_smoke(tmp_path, loss_type, teacher_id):
     """X-Token off-policy training runs one step end to end."""
@@ -3067,3 +3638,59 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
     assert any(update.abs().sum() > 0 for update in updates[0].values())
     for name in updates[0]:
         torch.testing.assert_close(updates[0][name], updates[1][name], atol=1e-7, rtol=1e-4)
+
+
+@require_vision
+@require_kernels
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
+    if torch.version.hip:
+        attn_implementation = "kernels-community/aiter-flash-attn@v2"
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        attn_implementation = "kernels-community/flash-attn4"
+    else:
+        attn_implementation = "kernels-community/flash-attn3"
+    training_args = GOLDConfig(
+        output_dir=str(tmp_path),
+        # On the language model only, which transformers does not check (#8862)
+        model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+        report_to="none",
+    )
+    with pytest.raises(ValueError, match="FlashAttention"):
+        GOLDTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=vlm_dataset,
+        )
+
+
+@require_vision
+@require_kernels
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_dataset):
+    if torch.version.hip:
+        attn_implementation = "kernels-community/aiter-flash-attn@v2"
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        attn_implementation = "kernels-community/flash-attn4"
+    else:
+        attn_implementation = "kernels-community/flash-attn3"
+    training_args = GOLDConfig(
+        output_dir=str(tmp_path),
+        # On the language model only, which transformers does not check (#8862)
+        teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+        report_to="none",
+    )
+    with pytest.raises(ValueError, match="FlashAttention"):
+        GOLDTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=vlm_dataset,
+        )

@@ -55,7 +55,7 @@ def get_repetition_penalty_reward(ngram_size: int = 3, max_penalty: float = -1.0
     ```
     """
     if max_penalty > 0:
-        raise ValueError(f"max_penalty {max_penalty} should not be positive")
+        raise ValueError(f"`max_penalty` {max_penalty} should not be positive.")
     return _RepetitionPenalty(ngram_size, max_penalty)
 
 
@@ -107,7 +107,7 @@ def get_soft_overlong_punishment(max_completion_len: int, soft_punish_cache: int
     >>> soft_overlong_punishment = get_soft_overlong_punishment(max_completion_len=100, soft_punish_cache=20)
     >>> completion_ids = [[1] * 90]  # simulating a completion with 90 tokens. 90 is between 80 and 100.
     >>> soft_overlong_punishment(completion_ids)
-    >>> [-0.5]
+    [-0.5]
     ```
     """
     return _SoftOverlongPunishment(max_completion_len, soft_punish_cache)

@@ -50,14 +50,14 @@ training_args = SFTConfig(
     model_init_kwargs={
         # TRL loads a model id in float32 unless told otherwise; "auto" keeps the checkpoint's dtype.
         "dtype": "auto",
-        # Flash Attention 4 runs on Blackwell and keeps packed sequences apart.
+        # FlashAttention-4 runs on Blackwell and keeps packed sequences apart.
         "attn_implementation": "flash_attention_4",
         # The model's own expert plan selects token dispatch, so the sizes are the whole configuration.
         "distributed_config": DistributedConfig(fsdp_size=8, ep_size=8),
     },
     per_device_train_batch_size=1,
     # B300s have the memory to keep the activations: 1.4x faster than recomputing them.
-    gradient_checkpointing=False,
+    activation_checkpointing=False,
     num_train_epochs=1,
     max_length=4096,
     # bfd packing flattens the batch (padding-free) and passes position_ids, which the attention uses to keep the

@@ -27,9 +27,11 @@ Each script:
 2. Calls `set_seed` to seed the RNGs that model construction draws from.
 3. Builds the tiny model with random weights.
 4. Runs `smoke_test` — a minimal forward pass to catch config misspecification and NaNs.
-5. Runs `check_dtype_pattern` — reads the reference safetensors header via the Hub API and flags any tensor whose dtype diverges from the reference (catches e.g. fp32 norms kept inside a bf16 checkpoint).
+5. Runs `check_dtype_pattern` — reads the reference safetensors header via the Hub API and flags any tensor whose dtype diverges from the reference (catches e.g., fp32 norms kept inside a bf16 checkpoint).
 6. Runs `print_config_diff` — prints every flat-key difference between the reference Hub config and the tiny model's config (for debugging scale-downs).
 7. Pushes the model, tokenizer/processor, generation config, and model card to the Hub in a single commit.
+
+When the reference checkpoint is quantized (DeepSeek-R1 in FP8, gpt-oss in MXFP4), the script quantizes the random weights the same way, writes the checkpoint itself in the reference's layout, loads it back for the smoke test, and pushes the directory with `push_dir_to_hub`. On load, transformers dequantizes them to bf16 without a GPU with FP8 support (compute capability 8.9+), or without the `kernels` package for MXFP4.
 
 If the repo already exists on the Hub, the push is skipped by default. Pass `--create-pr` to open a PR against the existing repo instead:
 
@@ -37,7 +39,9 @@ If the repo already exists on the Hub, the push is skipped by default. Pass `--c
 python -m scripts.generate_tiny_models.for_causal_lm.qwen3_for_causal_lm --create-pr
 ```
 
-Direct overwrites of `main` aren't supported — update via `--create-pr` and merge the PR on the Hub.
+Direct overwrites of `main` aren't supported — update via `--create-pr` and merge the PR on the Hub. To add a commit to that PR, pass its ref instead: `--revision refs/pr/3`.
+
+The tests pin every tiny model to a commit sha of its Hub repo in `MODEL_REVISIONS`, so updating or adding a tiny model also updates its entry there: follow the procedure in `tests/testing_utils.py`. After the push, the script prints the entry to use: the Hub PR ref for an update, the commit sha for a new model.
 
 ## Version pinning
 
@@ -47,7 +51,7 @@ Each script calls `check_transformers_version(...)`, which enforces:
 max(version that introduced the model, TRL's transformers floor)
 ```
 
-By default — `check_transformers_version()` with no argument — the expected version is the `transformers>=` floor read from `pyproject.toml` (currently `4.56.2`). Scripts for models introduced after the floor pass an explicit pin, e.g. `check_transformers_version("4.57.0")` for Qwen3-VL or `check_transformers_version("5.6.0")` for Gemma4. The check is an exact match via `packaging.version.Version`; install the matching version before running.
+By default — `check_transformers_version()` with no argument — the expected version is the `transformers>=` floor read from `pyproject.toml` (currently `4.56.2`). Scripts for models introduced after the floor pass an explicit pin, e.g., `check_transformers_version("4.57.0")` for Qwen3-VL or `check_transformers_version("5.6.0")` for Gemma4. The check is an exact match via `packaging.version.Version`; install the matching version before running.
 
 **Why exact?** transformers is backward-compatible (a checkpoint saved by X loads on any ≥ X) but not forward-compatible. TRL CI runs against the floor, so tiny models must be saved with the oldest version that supports them — any newer save risks using config fields the floor can't parse. The exact-match check prevents accidental drift.
 

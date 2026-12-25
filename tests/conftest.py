@@ -12,19 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import gc
 import logging
 import os
+import sys
 import traceback
+import types
 from functools import wraps
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 from transformers.utils import is_peft_available, is_torch_xpu_available
 
-# Apply TRL's compatibility patches before test modules import transformers' Trainer, which imports peft (#7871)
-import trl  # noqa: F401
 from trl.import_utils import is_vllm_available
+
+from .testing_utils import MODEL_REVISIONS
 
 
 # ============================================================================
@@ -41,6 +46,27 @@ class _DropLoadReport(logging.Filter):
 
 for _logger_name in ("transformers.modeling_utils", "transformers.modeling_layers", "transformers.integrations.peft"):
     logging.getLogger(_logger_name).addFilter(_DropLoadReport())
+
+
+# transformers < 5.28 logs a length conflict when only the checkpoint's generation config sets `max_length` (#9040)
+class _DropMaxLengthConflict(logging.Filter):
+    def filter(self, record):
+        return "seem to have been set. `max_new_tokens` will take precedence" not in record.getMessage()
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    logging.getLogger("transformers.generation.utils").addFilter(_DropMaxLengthConflict())
+
+
+# transformers < 5.28 logs PhiMoE's `short_mscale` and `long_mscale` RoPE keys as unrecognized (#9043)
+class _DropPhiMoEMscaleKeys(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        return not (message.startswith("Unrecognized keys in `rope_") and "mscale" in message)
+
+
+if Version(transformers.__version__) < Version("5.28.0") and not Version(transformers.__version__).is_devrelease:
+    logging.getLogger("transformers.modeling_rope_utils").addFilter(_DropPhiMoEMscaleKeys())
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -72,38 +98,48 @@ def pytest_runtest_makereport(item, call):
                 exc.__traceback__ = None
             stack.append(exc.__context__)
             stack.append(exc.__cause__)
+        # torch<2.13 keeps the hooks of a failed checkpoint active until its generator is closed (#8302)
+        for obj in gc.get_objects():
+            if type(obj) is types.GeneratorType and obj.__name__ == "_checkpoint_without_reentrant_generator":
+                obj.close()
 
 
 # ============================================================================
-# Model Revision Override
+# Peak host memory per test
 # ============================================================================
-# To test a tiny model PR before merging to main:
-# 1. Add the full model_id and PR revision to this dict
-# 2. Commit and push to trigger CI
-# 3. Once CI is green, merge the tiny model PR on HF Hub
-# 4. Remove the entry from this dict and commit
-#
-# Example:
-#   MODEL_REVISIONS = {
-#       "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5": "refs/pr/3",
-#       "trl-internal-testing/tiny-LlavaForConditionalGeneration": "refs/pr/5",
-#   }
-# ============================================================================
+# Print the tests that raise their process's peak RSS by 2 GB or more, to catch memory regressions (#8429)
+# Linux only: `ru_maxrss` is in bytes on macOS, and `resource` does not exist on Windows (#8441)
+if sys.platform == "linux":
+    import resource
 
-MODEL_REVISIONS = {
-    # Add model_id: revision mappings here to test PRs
-}
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(item):
+        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        yield
+        increase = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+        item.user_properties.append(("peak_rss_increase_gb", increase / 2**20))
+
+    def pytest_runtest_logreport(report):
+        # Written as each test ends, so it reaches the log even when the job is killed before the summary (#8429)
+        if report.when == "call":
+            increase = dict(report.user_properties)["peak_rss_increase_gb"]
+            if increase >= 2:
+                print(f"\n{report.nodeid} raised its process's peak host memory by {increase:.2f} GB", flush=True)  # noqa: T201
+
+
+def check_pinned(model_id, revision):
+    # A tiny model loaded without a revision must be pinned, otherwise the tests load whatever is on the Hub `main`
+    if str(model_id).startswith("trl-internal-testing/") and model_id not in MODEL_REVISIONS and revision is None:
+        raise ValueError(f"{model_id} is not pinned: add it to `MODEL_REVISIONS` in tests/testing_utils.py")
 
 
 @pytest.fixture(autouse=True)
 def apply_model_revisions(monkeypatch):
     """Auto-inject revision parameter for models defined in MODEL_REVISIONS."""
-    if not MODEL_REVISIONS:
-        return
-
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         AutoProcessor,
         AutoTokenizer,
@@ -119,9 +155,10 @@ def apply_model_revisions(monkeypatch):
 
         @wraps(original_func)
         def wrapper(cls, pretrained_model_name_or_path, *args, **kwargs):
+            check_pinned(pretrained_model_name_or_path, kwargs.get("revision"))
             # Direct lookup: only inject if model_id is in the override dict
             if pretrained_model_name_or_path in MODEL_REVISIONS:
-                if "revision" not in kwargs:
+                if kwargs.get("revision") is None:
                     kwargs["revision"] = MODEL_REVISIONS[pretrained_model_name_or_path]
                     # Clear _commit_hash: Auto classes resolve it from the default branch before calling
                     # sub-loaders, so the cached hash points to main. If we don't clear it, it silently
@@ -137,7 +174,8 @@ def apply_model_revisions(monkeypatch):
     def create_method_wrapper(original_method):
         @wraps(original_method)
         def wrapper(self, model_id, *args, **kwargs):
-            if model_id in MODEL_REVISIONS and "revision" not in kwargs:
+            check_pinned(model_id, kwargs.get("revision"))
+            if model_id in MODEL_REVISIONS and kwargs.get("revision") is None:
                 kwargs["revision"] = MODEL_REVISIONS[model_id]
             return original_method(self, model_id, *args, **kwargs)
 
@@ -147,6 +185,7 @@ def apply_model_revisions(monkeypatch):
     for cls in [
         AutoConfig,
         AutoModelForCausalLM,
+        AutoModelForImageTextToText,
         AutoModelForSequenceClassification,
         # `AutoTokenizer`/`AutoProcessor` resolve the chat template before dispatching, so patching only the base
         # classes loads it from the default branch.
@@ -164,7 +203,8 @@ def apply_model_revisions(monkeypatch):
 
         @wraps(original_func)
         def wrapper(cls, model, model_id, *args, **kwargs):
-            if model_id in MODEL_REVISIONS and "revision" not in kwargs:
+            check_pinned(model_id, kwargs.get("revision"))
+            if model_id in MODEL_REVISIONS and kwargs.get("revision") is None:
                 kwargs["revision"] = MODEL_REVISIONS[model_id]
             return original_func(cls, model, model_id, *args, **kwargs)
 
@@ -231,6 +271,19 @@ def restore_mixed_precision_env(monkeypatch):
     monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", os.environ.get("ACCELERATE_MIXED_PRECISION", "no"))
 
 
+def pytest_collection_finish(session):
+    # `cleanup_gpu` runs a full garbage collection after each test, and its cost grows with the number of tracked
+    # objects: ~0.25 s with the ~650k that importing the test modules leaves behind. The collector skips frozen
+    # objects, so freezing them here leaves each collection with what the tests themselves allocate.
+    gc.freeze()
+
+
+def pytest_unconfigure(config):
+    # Left running, the NCCL watchdog can query CUDA events while the driver shuts down, which crashes the process
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+
+
 @pytest.fixture(autouse=True)
 def cleanup_gpu():
     """
@@ -245,6 +298,9 @@ def cleanup_gpu():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        if torch.version.cuda:
+            # Kernels that spill registers raise the CUDA stack limit (0), and the driver keeps that memory until reset (#8789)
+            ctypes.CDLL("libcuda.so.1").cuCtxSetLimit(0, ctypes.c_size_t(1024))
     if is_torch_xpu_available():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
@@ -257,7 +313,7 @@ def cleanup_vllm_dist_env():
 
     vLLM colocate mode initializes `torch.distributed` internally (`distributed_executor_backend="external_launcher"`)
     but the offline `LLM` class never tears it down: neither `LLM` nor `LLMEngine` calls vLLM's own
-    `cleanup_dist_env_and_memory()` on exit. Left undestroyed, PyTorch warns at interpreter shutdown (e.g.
+    `cleanup_dist_env_and_memory()` on exit. Left undestroyed, PyTorch warns at interpreter shutdown (e.g.,
     `TestGRPOTrainerSlow::test_vlm_processor_vllm_colocate_mode`). We call vLLM's own cleanup helper rather than a bare
     `torch.distributed.destroy_process_group()` so that vLLM's internal parallel-state globals (`_TP`, `_WORLD`, ...)
     are reset too, letting the next colocate test reinitialize cleanly.

@@ -6,7 +6,7 @@ Below, we outline these techniques and recommend experimenting with different co
 
 Each method includes examples for the supported trainers. If you're unsure whether a technique is compatible with your trainer, please take a look at the corresponding trainer documentation.
 
-For additional strategies, such as **gradient checkpointing**, which is supported across all trainers, see the [`transformers` performance guide](https://huggingface.co/docs/transformers/perf_train_gpu_one#gradient-checkpointing).
+For additional strategies, such as **activation checkpointing**, which is supported across all trainers, see the [`transformers` optimization guide](https://huggingface.co/docs/transformers/optimization_overview).
 
 ## Truncation
 
@@ -168,13 +168,14 @@ training_args = SFTConfig(..., activation_offloading=True)
 
 Under the hood, activation offloading implements PyTorch's [`saved_tensors_hooks`](https://pytorch.org/tutorials/intermediate/autograd_saved_tensors_hooks_tutorial.html#hooks-for-autograd-saved-tensors) to intercept activations during the forward pass. It intelligently manages which tensors to offload based on size and context, avoiding offloading output tensors that would be inefficient. For performance optimization, it can, via a flag (which is true by default), use CUDA streams to overlap computation with CPU-GPU transfers.
 
-## Padding Sequences to a Multiple
+## Padding sequences to a multiple
 
 > [!TIP]
-> This technique is supported for **SFT** and **Reward** trainers currently.
+> This technique is supported for **SFT**, **DPO**, **KTO**, **Reward**, **GRPO**, **RLOO** and **Distillation** trainers.
 
 When enabled, this option ensures that all sequences are **padded to a multiple** of the specified value.  
 This can improve computational efficiency on some hardware by aligning sequence lengths to memory-friendly boundaries.
+The default, `"auto"`, pads to a multiple of 128 on Neuron (AWS Trainium) and with SDPA attention on H100 and B200 GPUs, and does not pad elsewhere.
 
 <hfoptions id="pad_to_multiple_of">
 <hfoption id="SFT">
@@ -199,7 +200,7 @@ training_args = RewardConfig(..., pad_to_multiple_of=2048)
 
 ## PyTorch caching allocator
 
-On long runs, especially online RL (GRPO, RLOO, Online DPO), GPU memory can fragment. Setting [`expandable_segments:True`](https://docs.pytorch.org/docs/stable/notes/cuda.html) lets PyTorch's caching allocator grow existing segments instead, which reduces the gap between allocated and reserved memory:
+On long runs, especially online RL (GRPO, RLOO), GPU memory can fragment. Setting [`expandable_segments:True`](https://docs.pytorch.org/docs/stable/notes/cuda.html) lets PyTorch's caching allocator grow existing segments instead, which reduces the gap between allocated and reserved memory:
 
 ```bash
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -208,6 +209,14 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True  # canonical name since PyTor
 
 > [!WARNING]
 > With vLLM sleep mode (`vllm_enable_sleep_mode=True`), vLLM only reads `PYTORCH_CUDA_ALLOC_CONF` to work around this setting, so don't set only `PYTORCH_ALLOC_CONF`.
+
+## cuDNN attention on H100 and B200 GPUs
+
+On GPUs with compute capability 9.x or 10.x (H100, H200, B200, B300), PyTorch runs `attn_implementation="sdpa"` with cuDNN by default. cuDNN keeps a few megabytes of host memory for every new sequence length and never frees them ([pytorch/pytorch#202607](https://github.com/pytorch/pytorch/issues/202607)), so host memory keeps growing when sequence lengths vary. In training, the default [`pad_to_multiple_of="auto"`](#padding-sequences-to-a-multiple) pads to a multiple of 128 on these GPUs, which bounds the number of lengths. Generation with transformers still sees a new length at every step: make PyTorch prefer another attention backend:
+
+```bash
+export TORCH_CUDNN_SDPA_DEPRIORITIZED=1
+```
 
 ## Disabling model gathering for generation in online methods
 
@@ -222,15 +231,6 @@ If you encounter this issue, you can disable the gathering of model weights for 
 from trl import GRPOConfig
 
 training_args = GRPOConfig(..., ds3_gather_for_generation=False)
-```
-
-</hfoption>
-<hfoption id="Online DPO">
-
-```python
-from trl.experimental.online_dpo import OnlineDPOConfig
-
-training_args = OnlineDPOConfig(..., ds3_gather_for_generation=False)
 ```
 
 </hfoption>
@@ -274,18 +274,18 @@ training_args = RLOOConfig(..., vllm_enable_sleep_mode=True)
 
 Offloading the vLLM weights and cache helps keep GPU memory usage low, which can be particularly beneficial when training large models or using limited GPU resources. However, waking the vLLM engine from sleep mode introduces some host–device transfer latency, which may slightly impact training speed.
 
-## Gradient checkpointing
+## Activation checkpointing
 
-Gradient checkpointing trades compute for memory by not storing all intermediate activations during the forward pass, recomputing them during the backward pass instead.
+Activation checkpointing trades compute for memory by not storing all intermediate activations during the forward pass, recomputing them during the backward pass instead.
 
 ```python
 from trl import SFTConfig
 
-training_args = SFTConfig(..., gradient_checkpointing=True)
+training_args = SFTConfig(..., activation_checkpointing=True)
 ```
 
 > [!NOTE]
-> Gradient checkpointing is enabled by default in all trainers to optimize memory usage. You can disable it by setting `gradient_checkpointing=False` if needed.
+> Activation checkpointing is enabled by default in all trainers to optimize memory usage. You can disable it by setting `activation_checkpointing=False` if needed.
 
 ### Selective activation checkpointing
 
@@ -296,8 +296,8 @@ from trl import SFTConfig
 
 training_args = SFTConfig(
     ...,
-    gradient_checkpointing=True,
-    gradient_checkpointing_kwargs={"selective": True},
+    activation_checkpointing=True,
+    activation_checkpointing_kwargs={"selective": True},
 )
 ```
 
