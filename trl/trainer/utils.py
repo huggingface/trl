@@ -1755,9 +1755,9 @@ def _adapter_chunk_outputs(
 
 class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
     """
-    Token-chunked per-token log-probabilities through a PEFT `BaseTunerLayer` `lm_head`, keeping peak logits memory
-    at `O(chunk_size * vocab)` while entering `maybe_gather_lm_head_ctx` once in forward and once in backward so
-    ZeRO-3 collectives remain rank-consistent even when per-rank valid token counts differ.
+    Token-chunked per-token log-probabilities through a PEFT `BaseTunerLayer` `lm_head`, keeping peak logits memory at
+    `O(chunk_size * vocab)` while entering `maybe_gather_lm_head_ctx` once in forward and once in backward so ZeRO-3
+    collectives remain rank-consistent even when per-rank valid token counts differ.
     """
 
     @staticmethod
