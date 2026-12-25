@@ -391,9 +391,9 @@ def _flash_attn():
 
     if torch.version.hip:
         return get_kernel("kernels-community/aiter-flash-attn", version=2)
-    # FlashAttention-3 has no kernels for Blackwell GPUs (compute capability 10 and above), FlashAttention-4 does
+    # FlashAttention-3 has no Blackwell kernels, and FlashAttention-4 crashes or hangs on some setups (#9153)
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-        return get_kernel("kernels-community/flash-attn4", version=1)
+        return get_kernel("kernels-community/flash-attn2", version=4)
     return get_kernel("kernels-community/flash-attn3", version=1)
 
 
@@ -496,7 +496,7 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     transformers 5.28.0, the selection is called by an indexer selector layer, whose call is wrapped too. `"hybrid"`
     layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and `dynamic_causal_conv1d_fn`, and
     their relative bias reads the distances of `get_relative_distance`. The functions of the model's family are
-    wrapped: given the tree of [`~packing.TreeRow.pack`] they run their tree version, otherwise they run unchanged.
+    wrapped: given the tree of [`TreeRow.pack`] they run their tree version, otherwise they run unchanged.
 
     Args:
         model ([`~transformers.PreTrainedModel`]):
@@ -679,7 +679,7 @@ class TurnRecord:
             truncation. If `None`, the full vocabulary.
         output_sampler_ids (`np.ndarray`, *optional*):
             Array of shape `(len(output_ids), K)`: the ids of the sampler's most likely tokens at each position, padded
-            with `-1`. Used by score centering (`num_sampler_logprobs`).
+            with `-1`. Required with `score_centering=True`.
         output_sampler_logprobs (`np.ndarray`, *optional*):
             Array of shape `(len(output_ids), K)`: the sampler's log-probabilities of the tokens in
             `output_sampler_ids`, padded with `-inf`.
@@ -772,13 +772,15 @@ class _SampleBuilder:
         """Append tokens with a uniform or per-token supervision mask."""
         masks = [mask] * len(ids) if isinstance(mask, int) else mask
         if len(masks) != len(ids):
-            raise ValueError("loss mask must contain one entry per token")
+            raise ValueError("loss mask must contain one entry per token.")
         if any(masks) and logprobs is None:
-            raise ValueError("trainable tokens require one sampled logprob per token")
+            raise ValueError("trainable tokens require one sampled logprob per token.")
         if logprobs is not None and len(logprobs) != len(ids):
-            raise ValueError("logprobs must contain one entry per token")
+            raise ValueError("logprobs must contain one entry per token.")
         if sampling_mask is not None and len(sampling_mask) != len(ids):
-            raise ValueError("sampling mask must contain one entry per token")
+            raise ValueError("sampling mask must contain one entry per token.")
+        if np.shape(sampler_ids) != np.shape(sampler_logprobs):
+            raise ValueError("sampler ids and sampler logprobs must have the same shape.")
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
@@ -1355,7 +1357,7 @@ class AsyncRolloutLoop:
             return
         kv_matches = re.findall(r'^vllm:cache_config_info\{.*kv_cache_size_tokens="(\d+)"', text, re.M)
         if not kv_matches:
-            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`")
+            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`.")
             return
         kv_tokens = sum(map(int, kv_matches))
         max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
@@ -1391,7 +1393,7 @@ class AsyncRolloutLoop:
                 # An empty match looks identical to a genuinely idle server (usage=0.0, queued=0), which is exactly
                 # the condition that grows the cap -- so a metrics rename/reformat must not fall through to that
                 # arithmetic silently.
-                logger.warning("vLLM /metrics missing KV usage or queue depth, KV cap unchanged")
+                logger.warning("vLLM /metrics missing KV usage or queue depth, KV cap unchanged.")
                 continue
             usage = max(map(float, usage_matches))
             running = sum(map(float, re.findall(r"^vllm:num_requests_running\{.*\} (\S+)", text, re.M)))
@@ -1448,14 +1450,17 @@ class AsyncRolloutLoop:
         loop = asyncio.get_running_loop()
         t_gated = None
         dispatched = 0
+        blocked_by, blocked_since, waited = None, time.monotonic(), 0.0
 
         try:
             while True:
                 # Wall-clock for cross-process comparison; parent uses time.time() in check_health.
                 self._heartbeat_value.value = time.time()
+                allowance_full = False
                 while len(rollout_tasks) < self._kv_cap and not stop_event.is_set():
                     starts_group = dispatched % self.config.num_generations == 0
                     if starts_group and not self._fits_token_allowance():
+                        allowance_full = True
                         break
                     group_id, row_index, row = next(work_iter)
                     # Rejected by filter_prompt or consumed before the resume: the trainer counts it as consumed
@@ -1561,14 +1566,27 @@ class AsyncRolloutLoop:
                 ):
                     t_gated = time.monotonic()
                     logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                now = time.monotonic()
+                for limit in ("staleness", "kv_cap", "max_concurrent"):
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][0] += waited * (limit == blocked_by)
+                    self._rates[f"rollout/blocked_by_{limit}_frac"][1] += now - blocked_since
+                if allowance_full:
+                    blocked_by = "staleness"
+                elif self._kv_cap < self.config.max_concurrent_rollouts:
+                    blocked_by = "kv_cap"
+                else:
+                    blocked_by = "max_concurrent"
+                blocked_since, waited = now, 0.0
                 self._concurrency = len(rollout_tasks)  # gauge, reported by the score loop's push
                 if not rollout_tasks:
                     if stop_event.is_set():
                         return
                     await asyncio.sleep(0.01)
+                    waited = time.monotonic() - now
                     continue
 
                 done, _ = await asyncio.wait(rollout_tasks, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
+                waited = time.monotonic() - now
                 if not done:
                     continue
 
@@ -1731,7 +1749,7 @@ class AsyncRolloutLoop:
                 self._counters["rollout/vllm_retry_count"] += 1
                 sleep = min(2 ** min(attempt, 4), 16)
                 logger.warning(
-                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s"
+                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s."
                 )
                 await asyncio.sleep(sleep)
 
@@ -2190,6 +2208,12 @@ class AsyncRolloutLoop:
             }
             for seq in sequences:
                 masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
+                if self.num_sampler_logprobs and not seq.sampler_ids.shape[1]:
+                    raise ValueError(
+                        "`score_centering=True` needs the sampler's top log-probabilities of every sampled token, but "
+                        "a rollout has none. Set `TurnRecord.output_sampler_ids` and `TurnRecord.output_sampler_logprobs` "
+                        "in your custom `generate_one` or `generate_one_turn`, or set `score_centering=False`."
+                    )
                 samples.append(
                     RolloutSample(
                         prompt=prompt,
@@ -2780,7 +2804,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     the batch stays rectangular for `DataLoaderDispatcher` to scatter row `i` -> rank `i`; this inter-rank padding is
     stripped per-rank in `compute_loss`.
 
-    Each row is a [`~packing.TreeRow`], so a token shared by several of its samples is forwarded once.
+    Each row is a [`TreeRow`], so a token shared by several of its samples is forwarded once.
 
     The micro-batch arrives already partitioned into `num_processes` rows by the upstream planner
     ([`TokenBudgetBatcher`]) — which balances each row's attention cost to avoid stragglers at the gradient all-reduce
@@ -3957,9 +3981,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self._last_forward_time_s = time.time() - forward_start
 
         log_ratio = log_probs - old_log_probs
-        coef_1 = torch.exp(log_ratio)
         low, high = self.args.vllm_importance_sampling_clip_min, self.args.vllm_importance_sampling_clip_max
-        is_masked = (coef_1 < low) | (coef_1 > high)
+        # Identify outliers without autograd: exp on a large masked log-ratio can yield 0 * inf in backward.
+        # Leave headroom for summing diagnostic ratios across tokens and ranks.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        metric_ratio = torch.exp(log_ratio.detach().float().clamp(max=max_log))
+        is_masked = (metric_ratio < low) | (metric_ratio > high)
+        coef_1 = torch.exp(log_ratio.masked_fill(is_masked, 0.0))
         if self.args.score_centering:
             # Score centering: https://huggingface.co/papers/2609.20807, Appendix A.2
             score_log_probs = outputs.score_log_probs[0][token_index]
@@ -3996,14 +4024,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
-            local_ratio_sum = coef_1.sum()
+            local_ratio_sum = metric_ratio.sum()
             local_count = torch.full_like(local_ratio_sum, float(log_probs.numel()))
             local_logp_diff_sum = log_ratio.abs().sum()
             local_entropy_sum = entropy.sum()
 
             # Compute the clipped probability ratios
-            is_low_clipped = (coef_1 < 1 - self.epsilon_low) & (advantages < 0)
-            is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages > 0)
+            is_low_clipped = (metric_ratio < 1 - self.epsilon_low) & (advantages < 0)
+            is_high_clipped = (metric_ratio > 1 + self.epsilon_high) & (advantages > 0)
             is_region_clipped = is_low_clipped | is_high_clipped
             local_low_clip_sum = is_low_clipped.float().sum()
             local_high_clip_sum = is_high_clipped.float().sum()
@@ -4039,7 +4067,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 global_count,
             ) = stats.unbind(0)
             ratio_min, ratio_max, logp_diff_max = (
-                self.accelerator.gather(torch.stack([coef_1.min(), coef_1.max(), log_ratio.abs().max()]))
+                self.accelerator.gather(torch.stack([metric_ratio.min(), metric_ratio.max(), log_ratio.abs().max()]))
                 .view(-1, 3)
                 .unbind(1)
             )
@@ -4191,10 +4219,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
             valid = [v for v in val if isinstance(v, tuple) or not math.isnan(v)]
             metrics[key] = _reduce_metric(key, valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

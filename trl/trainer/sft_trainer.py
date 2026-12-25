@@ -724,7 +724,7 @@ class SFTTrainer(_BaseTrainer):
             args = SFTConfig(**dict_args)
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif isinstance(train_dataset, IterableDataset):
             # IterableDataset requires dispatch_batches=False because Accelerate's dispatch mode may try to concatenate
             # batches from multiple processes, leading to mismatch errors.
@@ -789,7 +789,7 @@ class SFTTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if args.eos_token is not None:
             if args.eos_token not in self._tokenizer.get_vocab():
@@ -1590,7 +1590,8 @@ class SFTTrainer(_BaseTrainer):
                     sl = slice(-args.max_length, None)
                 else:
                     raise ValueError(
-                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
+                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or "
+                        "`'keep_end'`."
                     )
                 if isinstance(dataset, Dataset):  # `IterableDataset.map` does not support `desc`
                     map_kwargs["desc"] = f"Truncating {dataset_name} dataset"
@@ -1862,10 +1863,14 @@ class SFTTrainer(_BaseTrainer):
         mode = "train" if self.model.training else "eval"
         metrics = {key: sum(val) / len(val) for key, val in self._metrics[mode].items()}  # average the metrics
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
