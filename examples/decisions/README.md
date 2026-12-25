@@ -51,12 +51,16 @@ routing files and train on the dataset's soft target probabilities over model op
 and `pyarrow>=26` to read the Parquet JSON targets. Pass a training step budget and use the official validation
 split for evaluation. All three examples evaluate on its first 128 rows by default.
 
+To train a fresh JEV projection over a frozen text encoder, pass `--train_new_head`. JEV processes the state
+and all candidates in one prompt, so the complete request must fit the backbone context window.
+To fine-tune an existing JEV checkpoint, omit `--train_new_head` and supply its model ID.
+
 ```bash
-python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B \
+python examples/decisions/jev.py --model_name_or_path Qwen/Qwen3-0.6B --train_new_head \
     --dataset_name uchicagobooth/SWE-Decision --dataset_streaming \
     --dataset_test_split validation --output_dir output/jev-swe-decision \
     --per_device_train_batch_size 1 --per_device_eval_batch_size 1 \
-    --gradient_accumulation_steps 8 --max_steps 1000 --eval_strategy steps --eval_steps 100 \
+    --gradient_accumulation_steps 4 --max_steps 1000 --eval_strategy steps --eval_steps 100 \
     --activation_checkpointing false
 ```
 
@@ -68,7 +72,7 @@ with `--loss softce --targets soft`. The typed-decisions recipe uses CLM's defau
 python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm_typed_decisions.yaml \
     --dataset_name uchicagobooth/SWE-Decision --dataset_streaming --dataset_test_split validation \
     --model_name_or_path Qwen/Qwen3-0.6B --per_device_train_batch_size 1 --per_device_eval_batch_size 1 \
-    --output_dir output/clm-swe-decision --max_steps 1000 \
+    --output_dir output/clm-swe-decision --max_steps 1000 --gradient_accumulation_steps 4 \
     --eval_strategy steps --save_strategy steps --eval_steps 100 --save_steps 100 \
     --metric_for_best_model eval_loss --greater_is_better false
 ```

@@ -26,12 +26,30 @@ python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B --dataset
     --activation_checkpointing false
 """
 
+from dataclasses import dataclass, field
+
 from datasets import load_dataset
 from swe_decision import SWE_DECISION_DATASET, format_swe_decision, load_swe_decision
-from transformers import AutoModelForDecision, AutoTokenizer, JevProcessor, set_seed
+from transformers import (
+    AutoModel,
+    AutoModelForDecision,
+    AutoTokenizer,
+    JevConfig,
+    JevForDecision,
+    JevProcessor,
+    set_seed,
+)
 
 from trl import ModelConfig, ScriptArguments, TrlParser
 from trl.experimental.decision import DataCollatorForDecision, DecisionConfig, DecisionTrainer
+
+
+@dataclass
+class JevScriptArguments(ScriptArguments):
+    train_new_head: bool = field(
+        default=False, metadata={"help": "Train a new JEV projection over a frozen text encoder."}
+    )
+    max_eval_samples: int = field(default=128, metadata={"help": "Number of SWE-Decision evaluation rows."})
 
 
 def main(script_args, training_args, model_args):
@@ -44,12 +62,17 @@ def main(script_args, training_args, model_args):
     if streaming and training_args.max_steps <= 0:
         raise ValueError("Streaming training requires a positive --max_steps")
 
-    model = AutoModelForDecision.from_pretrained(
-        model_args.model_name_or_path,
-        revision=model_args.model_revision,
-        dtype=model_args.dtype,
-        **(training_args.model_init_kwargs or {}),
-    )
+    model_kwargs = dict(training_args.model_init_kwargs or {})
+    model_kwargs.setdefault("revision", model_args.model_revision)
+    model_kwargs.setdefault("dtype", model_args.dtype)
+    if model_args.attn_implementation is not None:
+        model_kwargs["attn_implementation"] = model_args.attn_implementation
+    if script_args.train_new_head:
+        encoder = AutoModel.from_pretrained(model_args.model_name_or_path, **model_kwargs)
+        model = JevForDecision(JevConfig(text_config=encoder.config, hidden_size=encoder.config.hidden_size))
+        model.model = encoder.requires_grad_(False)
+    else:
+        model = AutoModelForDecision.from_pretrained(model_args.model_name_or_path, **model_kwargs)
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
     processor = JevProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(processor)
@@ -64,7 +87,9 @@ def main(script_args, training_args, model_args):
             format_swe_decision, remove_columns=train_dataset.column_names
         )
         if eval_dataset is not None:
-            eval_dataset = eval_dataset.take(128).map(format_swe_decision, remove_columns=eval_dataset.column_names)
+            eval_dataset = eval_dataset.take(script_args.max_eval_samples).map(
+                format_swe_decision, remove_columns=eval_dataset.column_names
+            )
 
     trainer = DecisionTrainer(
         model,
@@ -86,5 +111,5 @@ def main(script_args, training_args, model_args):
 
 
 if __name__ == "__main__":
-    parser = TrlParser((ScriptArguments, DecisionConfig, ModelConfig))
+    parser = TrlParser((JevScriptArguments, DecisionConfig, ModelConfig))
     main(*parser.parse_args_and_config())
