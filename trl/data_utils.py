@@ -188,7 +188,7 @@ def apply_chat_template(
         {"chosen", "rejected"},  # preference with implicit prompt
         {"prompt", "completion", "label"},  # unpaired preference
     ]:
-        raise KeyError(f"Invalid keys in the example: {example_keys}")
+        raise KeyError(f"Invalid keys in the example: {example_keys}.")
 
     # Apply the chat template to the whole conversation
     if "messages" in example:
@@ -210,7 +210,7 @@ def apply_chat_template(
             add_generation_prompt = False
             continue_final_message = True
         else:
-            raise ValueError(f"Invalid role in the last message: {last_role}")
+            raise ValueError(f"Invalid role in the last message: {last_role}.")
         prompt = processing_class.apply_chat_template(
             example["prompt"],
             tools=tools,

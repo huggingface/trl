@@ -365,7 +365,7 @@ class RewardTrainer(_BaseTrainer):
             args = RewardConfig(f"{model_name}-Reward")
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif isinstance(train_dataset, IterableDataset):
             # IterableDataset requires dispatch_batches=False because Accelerate's dispatch mode may try to concatenate
             # batches from multiple processes, leading to mismatch errors.
