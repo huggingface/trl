@@ -679,7 +679,7 @@ class TurnRecord:
             truncation. If `None`, the full vocabulary.
         output_sampler_ids (`np.ndarray`, *optional*):
             Array of shape `(len(output_ids), K)`: the ids of the sampler's most likely tokens at each position, padded
-            with `-1`. Used by score centering (`num_sampler_logprobs`).
+            with `-1`. Required with `score_centering=True`.
         output_sampler_logprobs (`np.ndarray`, *optional*):
             Array of shape `(len(output_ids), K)`: the sampler's log-probabilities of the tokens in
             `output_sampler_ids`, padded with `-inf`.
@@ -779,6 +779,8 @@ class _SampleBuilder:
             raise ValueError("logprobs must contain one entry per token.")
         if sampling_mask is not None and len(sampling_mask) != len(ids):
             raise ValueError("sampling mask must contain one entry per token.")
+        if np.shape(sampler_ids) != np.shape(sampler_logprobs):
+            raise ValueError("sampler ids and sampler logprobs must have the same shape.")
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
@@ -2206,6 +2208,12 @@ class AsyncRolloutLoop:
             }
             for seq in sequences:
                 masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
+                if self.num_sampler_logprobs and not seq.sampler_ids.shape[1]:
+                    raise ValueError(
+                        "`score_centering=True` needs the sampler's top log-probabilities of every sampled token, but "
+                        "a rollout has none. Set `TurnRecord.output_sampler_ids` and `TurnRecord.output_sampler_logprobs` "
+                        "in your custom `generate_one` or `generate_one_turn`, or set `score_centering=False`."
+                    )
                 samples.append(
                     RolloutSample(
                         prompt=prompt,

@@ -6403,6 +6403,12 @@ class _FixedRolloutLoop(AsyncRolloutLoop):
         return Rollout([{"role": "assistant", "content": "x"}], [2, 3], [TurnRecord([1], [2, 3], [-0.1, -0.1])])
 
 
+class _SamplerIdsOnlyLoop(AsyncRolloutLoop):
+    async def generate_one(self, prompt, tools, group_id=0):
+        turn = TurnRecord([1], [2, 3], [-0.1, -0.1], output_sampler_ids=np.array([[2], [3]]))
+        return Rollout([{"role": "assistant", "content": "x"}], [2, 3], [turn])
+
+
 class _EvenRowsLoop(_FixedRolloutLoop):
     def filter_prompt(self, row_index, row, epoch):
         self.prompt_calls.append((row_index, epoch))
@@ -6549,6 +6555,7 @@ class TestCustomRolloutLoop(TrlTestCase):
                 output_dir=self.tmp_dir,
                 num_generations=2,
                 max_steps=1,
+                score_centering=False,
                 vllm_server_base_url="http://127.0.0.1:9",
                 report_to="none",
             ),
@@ -6560,6 +6567,36 @@ class TestCustomRolloutLoop(TrlTestCase):
         finally:
             trainer.rollout_worker.stop()
         assert sample.completion == [{"role": "assistant", "content": "x"}]
+
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    @pytest.mark.parametrize(
+        "rollout_loop, message",
+        [(_FixedRolloutLoop, "output_sampler_logprobs"), (_SamplerIdsOnlyLoop, "same shape")],
+    )
+    def test_score_centering_without_sampler_logprobs_raises(self, make_vllm_server, rollout_loop, message):
+        class FixedTrainer(AsyncGRPOTrainer):
+            loop_cls = rollout_loop
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        trainer = FixedTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=two_reward,
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir,
+                num_generations=2,
+                max_steps=1,
+                vllm_server_base_url=server.url,
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        with pytest.raises(RuntimeError, match="Rollout worker child") as excinfo:
+            trainer.train()
+        assert message in str(excinfo.value.__cause__)
 
 
 def two_reward(completions, **kwargs):
