@@ -1882,11 +1882,8 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
             grad_hidden = (
                 torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden_grad else None
             )
-            grad_params = [
-                torch.zeros(p.shape, device=p.device, dtype=torch.float32) if need else None
-                for p, need in zip(param_tensors, needs_param_grads, strict=True)
-            ]
-            if has_any_grad and num_tokens > 0 and (needs_hidden_grad or any(needs_param_grads)):
+            grad_params: list[torch.Tensor | None] = [None] * len(param_tensors)
+            if has_any_grad and (needs_hidden_grad or any(needs_param_grads)):
                 active_param_indices = [i for i, need in enumerate(needs_param_grads) if need]
                 base_call_params = {}
                 for name, p, need in zip(param_names, param_tensors, needs_param_grads, strict=True):
@@ -1894,62 +1891,92 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                         base_call_params[name] = (
                             p.detach().float() if ctx.cast_lm_head_to_fp32 and p.is_floating_point() else p.detach()
                         )
-                backward_outputs = ("entropy",) if grad_entropy is not None else ()
-                chunk_size = ctx.chunk_size
-                for chunk_idx, start in enumerate(range(0, num_tokens, chunk_size)):
-                    end = min(start + chunk_size, num_tokens)
-                    with torch.enable_grad(), autocast_ctx:
-                        chunk_hidden = hidden[start:end].detach().requires_grad_(needs_hidden_grad)
-                        diff_params = [param_tensors[i].detach().requires_grad_(True) for i in active_param_indices]
-                        call_params = dict(base_call_params)
-                        for i, p_leaf in zip(active_param_indices, diff_params, strict=True):
-                            call_params[param_names[i]] = (
-                                p_leaf.float() if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point() else p_leaf
-                            )
+                if num_tokens == 0:
+                    # Run a zero-token projection so active adapter params receive connected zero gradients (needed by
+                    # DDP/FSDP2/ZeRO-3) while inactive trainable adapters keep `None` gradients, matching `lm_head`.
+                    if active_param_indices:
+                        with torch.enable_grad(), autocast_ctx:
+                            diff_params = [
+                                param_tensors[i].detach().requires_grad_(True) for i in active_param_indices
+                            ]
+                            call_params = dict(base_call_params)
+                            for i, p_leaf in zip(active_param_indices, diff_params, strict=True):
+                                call_params[param_names[i]] = (
+                                    p_leaf.float()
+                                    if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point()
+                                    else p_leaf
+                                )
+                            zero_logits = functional_call(lm_head, call_params, (hidden[:0].detach(),))
+                            grads = torch.autograd.grad(zero_logits.sum(), diff_params, allow_unused=True)
+                            for i, g in zip(active_param_indices, grads, strict=True):
+                                if g is not None:
+                                    grad_params[i] = g.float()
+                else:
+                    backward_outputs = ("entropy",) if grad_entropy is not None else ()
+                    chunk_size = ctx.chunk_size
+                    for chunk_idx, start in enumerate(range(0, num_tokens, chunk_size)):
+                        end = min(start + chunk_size, num_tokens)
+                        with torch.enable_grad(), autocast_ctx:
+                            chunk_hidden = hidden[start:end].detach().requires_grad_(needs_hidden_grad)
+                            diff_params = [
+                                param_tensors[i].detach().requires_grad_(True) for i in active_param_indices
+                            ]
+                            call_params = dict(base_call_params)
+                            for i, p_leaf in zip(active_param_indices, diff_params, strict=True):
+                                call_params[param_names[i]] = (
+                                    p_leaf.float()
+                                    if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point()
+                                    else p_leaf
+                                )
 
-                        if ctx.rng_states:
-                            cpu_state, devs, dev_states = ctx.rng_states[chunk_idx]
-                            rng_ctx = torch.random.fork_rng(devices=devs, device_type=ctx.device_type)
-                        else:
-                            rng_ctx = nullcontext()
-                        with rng_ctx:
                             if ctx.rng_states:
-                                torch.set_rng_state(cpu_state)
-                                set_device_states(devs, dev_states, device_type=ctx.device_type)
-                            c_lp, c_ent, _, _, _, c_score = _adapter_chunk_outputs(
-                                lm_head,
-                                call_params,
-                                chunk_hidden,
-                                targets[start:end],
-                                support_ids[start:end] if support_ids is not None else None,
-                                score_ids[start:end] if (score_ids is not None and grad_score is not None) else None,
-                                ctx.temperature,
-                                ctx.final_logit_softcapping,
-                                ctx.logit_scale,
-                                backward_outputs,
-                                ctx.vocab_size,
-                                compute_non_diff=False,
-                            )
+                                cpu_state, devs, dev_states = ctx.rng_states[chunk_idx]
+                                rng_ctx = torch.random.fork_rng(devices=devs, device_type=ctx.device_type)
+                            else:
+                                rng_ctx = nullcontext()
+                            with rng_ctx:
+                                if ctx.rng_states:
+                                    torch.set_rng_state(cpu_state)
+                                    set_device_states(devs, dev_states, device_type=ctx.device_type)
+                                c_lp, c_ent, _, _, _, c_score = _adapter_chunk_outputs(
+                                    lm_head,
+                                    call_params,
+                                    chunk_hidden,
+                                    targets[start:end],
+                                    support_ids[start:end] if support_ids is not None else None,
+                                    score_ids[start:end]
+                                    if (score_ids is not None and grad_score is not None)
+                                    else None,
+                                    ctx.temperature,
+                                    ctx.final_logit_softcapping,
+                                    ctx.logit_scale,
+                                    backward_outputs,
+                                    ctx.vocab_size,
+                                    compute_non_diff=False,
+                                )
 
-                        terms = []
-                        if grad_log_probs is not None:
-                            terms.append((c_lp * grad_log_probs[start:end].float()).sum())
-                        if grad_entropy is not None and c_ent is not None:
-                            terms.append((c_ent * grad_entropy[start:end].float()).sum())
-                        if grad_score is not None and c_score is not None:
-                            terms.append((c_score * grad_score[start:end].float()).sum())
-                        chunk_obj = sum(terms)
+                            terms = []
+                            if grad_log_probs is not None:
+                                terms.append((c_lp * grad_log_probs[start:end].float()).sum())
+                            if grad_entropy is not None and c_ent is not None:
+                                terms.append((c_ent * grad_entropy[start:end].float()).sum())
+                            if grad_score is not None and c_score is not None:
+                                terms.append((c_score * grad_score[start:end].float()).sum())
+                            chunk_obj = sum(terms)
 
-                        diff_inputs = ([chunk_hidden] if needs_hidden_grad else []) + diff_params
-                        grads = torch.autograd.grad(chunk_obj, diff_inputs, allow_unused=True)
-                        offset = 0
-                        if needs_hidden_grad:
-                            if grads[0] is not None:
-                                grad_hidden[start:end] = grads[0].float()
-                            offset = 1
-                        for i, g in zip(active_param_indices, grads[offset:], strict=True):
-                            if g is not None:
-                                grad_params[i].add_(g.float())
+                            diff_inputs = ([chunk_hidden] if needs_hidden_grad else []) + diff_params
+                            grads = torch.autograd.grad(chunk_obj, diff_inputs, allow_unused=True)
+                            offset = 0
+                            if needs_hidden_grad:
+                                if grads[0] is not None:
+                                    grad_hidden[start:end] = grads[0].float()
+                                offset = 1
+                            for i, g in zip(active_param_indices, grads[offset:], strict=True):
+                                if g is not None:
+                                    if grad_params[i] is None:
+                                        grad_params[i] = g.float()
+                                    else:
+                                        grad_params[i].add_(g.float())
 
             out_grad_hidden = grad_hidden.to(hidden.dtype) if grad_hidden is not None else None
             out_grad_params = tuple(

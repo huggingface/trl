@@ -3650,6 +3650,59 @@ class TestAddFusedLMHeadPeft:
                 fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
             )
 
+    @pytest.mark.parametrize("all_masked", [False, True])
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_inactive_trainable_adapter_keeps_none_grad(self, all_masked, compact, monkeypatch):
+        """With two trainable adapters installed (one active, one inactive), the inactive adapter's `.grad` stays
+        `None` (matching non-fused `lm_head` forward) on both normal and all-masked batches."""
+        torch.manual_seed(8)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        ref_model = get_peft_model(
+            copy.deepcopy(base), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+        )
+        ref_model.add_adapter("inactive", LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        ref_model.set_adapter("default")
+        # Keep the inactive adapter trainable to verify it still receives `None` (not zero) gradients
+        for name, param in ref_model.named_parameters():
+            if "inactive" in name:
+                param.requires_grad_(True)
+        self._init_nonzero_lora_b(ref_model)
+
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=torch_device)
+        labels = torch.full_like(input_ids, -100) if all_masked else input_ids.clone()
+
+        if not all_masked:
+            ref_out = ref_model(input_ids=input_ids, labels=labels)
+            ref_out.loss.backward()
+
+        out = fused_model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+        out.loss.backward()
+
+        ref_params = dict(ref_model.named_parameters())
+        for name, param in fused_model.get_output_embeddings().named_parameters():
+            if "inactive" in name:
+                assert param.requires_grad
+                assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
+                if not all_masked:
+                    assert ref_params[f"base_model.model.lm_head.{name}"].grad is None
+            elif "default" in name:
+                assert param.grad is not None and torch.isfinite(param.grad).all()
+                if all_masked:
+                    assert param.grad.count_nonzero() == 0
+                else:
+                    assert param.grad.abs().sum().item() > 0
+                    torch.testing.assert_close(
+                        param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
+                    )
+
 
 class TestComputeFlopsPerToken(TrlTestCase):
     DENSE_MODEL_ID = "trl-internal-testing/tiny-Qwen3ForCausalLM"
