@@ -3257,8 +3257,6 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Idefics2 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
                     "transformers-5.0.0 (huggingface/transformers#43121)",
                     strict=True,
-                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
-                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
             pytest.param(
@@ -3270,8 +3268,6 @@ class TestSFTTrainer(TrlTestCase):
                     reason="Idefics3 passes a 4D attention mask to Flash Attention kernels from the Hub, fixed in "
                     "transformers-5.0.0 (huggingface/transformers#42149)",
                     strict=True,
-                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
-                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
             pytest.param(
@@ -3463,8 +3459,6 @@ class TestSFTTrainer(TrlTestCase):
                     reason="SmolVLM merges bfloat16 image features into float32 embeddings, fixed in "
                     "transformers-5.18.0 (huggingface/transformers#45783)",
                     strict=True,
-                    # torch<2.13 leaks checkpoint hooks into later tests (#8302)
-                    run=Version(torch.__version__) >= Version("2.13.0"),
                 ),
             ),
         ],
