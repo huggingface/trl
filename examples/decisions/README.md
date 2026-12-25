@@ -42,3 +42,31 @@ python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B \
 
 Use batch size one and accumulation for more decisions per update. The model computes KL and ordinal RPS;
 nullable decisions and activation checkpointing are unsupported by the current JEV model.
+
+
+### Stream SWE-Decision routing
+
+The JEV and CLM examples stream the [SWE-Decision](https://huggingface.co/datasets/uchicagobooth/SWE-Decision)
+routing files and train on the dataset's soft target probabilities over model options. Use `datasets>=5.2.0`
+and `pyarrow>=26` to read the Parquet JSON targets. Pass a training step budget and use the official validation
+split for evaluation. Both examples evaluate on its first 128 rows by default.
+
+```bash
+python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B \
+    --dataset_name uchicagobooth/SWE-Decision --dataset_streaming \
+    --dataset_test_split validation --output_dir output/jev-swe-decision \
+    --per_device_train_batch_size 1 --per_device_eval_batch_size 1 \
+    --gradient_accumulation_steps 8 --max_steps 1000 --eval_strategy steps --eval_steps 100 \
+    --activation_checkpointing false
+```
+
+The CLM recipe trains the projection heads and logit scale over a frozen encoder. Use validation loss to select
+a checkpoint based on agreement with the soft targets.
+
+```bash
+python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm_typed_decisions.yaml \
+    --dataset_name uchicagobooth/SWE-Decision --dataset_streaming --dataset_test_split validation \
+    --output_dir output/clm-swe-decision --max_steps 1000 \
+    --eval_strategy steps --save_strategy steps --eval_steps 100 --save_steps 100 \
+    --metric_for_best_model eval_loss --greater_is_better false
+```

@@ -27,6 +27,7 @@ python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B --dataset
 """
 
 from datasets import load_dataset
+from swe_decision import SWE_DECISION_DATASET, format_swe_decision, load_swe_decision
 from transformers import AutoModelForDecision, AutoTokenizer, JevProcessor, set_seed
 
 from trl import ModelConfig, ScriptArguments, TrlParser
@@ -38,6 +39,11 @@ def main(script_args, training_args, model_args):
     if training_args.per_device_train_batch_size != 1 or training_args.per_device_eval_batch_size != 1:
         raise ValueError("JEV requires per-device train and eval batch sizes of one")
 
+    is_swe_decision = script_args.dataset_name == SWE_DECISION_DATASET
+    streaming = script_args.dataset_streaming or is_swe_decision
+    if streaming and training_args.max_steps <= 0:
+        raise ValueError("Streaming training requires a positive --max_steps")
+
     model = AutoModelForDecision.from_pretrained(
         model_args.model_name_or_path,
         revision=model_args.model_revision,
@@ -47,13 +53,24 @@ def main(script_args, training_args, model_args):
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
     processor = JevProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(processor)
-    dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config)
+    if is_swe_decision:
+        dataset = load_swe_decision()
+    else:
+        dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config, streaming=streaming)
+    train_dataset = dataset[script_args.dataset_train_split]
+    eval_dataset = dataset[script_args.dataset_test_split] if script_args.dataset_test_split is not None else None
+    if is_swe_decision:
+        train_dataset = train_dataset.shuffle(seed=training_args.seed, buffer_size=128).map(
+            format_swe_decision, remove_columns=train_dataset.column_names
+        )
+        if eval_dataset is not None:
+            eval_dataset = eval_dataset.take(128).map(format_swe_decision, remove_columns=eval_dataset.column_names)
 
     trainer = DecisionTrainer(
         model,
         args=training_args,
-        train_dataset=dataset[script_args.dataset_train_split],
-        eval_dataset=dataset[script_args.dataset_test_split] if script_args.dataset_test_split is not None else None,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
         processing_class=tokenizer,
         data_collator=collator,
     )

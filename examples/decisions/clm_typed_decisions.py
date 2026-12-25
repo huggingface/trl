@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 from datasets import Dataset, Features, Json, Value, load_dataset
+from swe_decision import SWE_DECISION_DATASET, format_swe_decision, load_swe_decision
 from transformers import AutoModel, AutoTokenizer, EarlyStoppingCallback, set_seed
 from transformers.decision import parse_questions
 
@@ -99,6 +100,9 @@ def main(script_args, training_args, model_args):
     from transformers import ClmConfig, ClmForDecision, ClmProcessor
 
     set_seed(training_args.seed)
+    is_swe_decision = script_args.dataset_name == SWE_DECISION_DATASET
+    if is_swe_decision and training_args.max_steps <= 0:
+        raise ValueError("Streaming training requires a positive --max_steps")
     training_args.accelerator_config.dispatch_batches = False
     training_args.accelerator_config.split_batches = False
     model_kwargs = dict(training_args.model_init_kwargs or {})
@@ -121,18 +125,27 @@ def main(script_args, training_args, model_args):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.truncation_side = "left"
-    dataset = load_dataset(
-        script_args.dataset_name, name=script_args.dataset_config, split=script_args.dataset_train_split
-    )
-    ids = sorted(dataset.unique("id"))
-    random.Random(training_args.seed).shuffle(ids)
-    validation_ids = set(ids[: max(1, round(script_args.validation_fraction * len(ids)))])
-    train_dataset = dataset.filter(lambda row: row["id"] not in validation_ids)
-    eval_dataset = dataset.filter(lambda row: row["id"] in validation_ids)
-    if script_args.max_train_samples is not None:
-        train_dataset = train_dataset.select(range(script_args.max_train_samples))
-    if script_args.max_eval_samples is not None:
-        eval_dataset = eval_dataset.select(range(script_args.max_eval_samples))
+    if is_swe_decision:
+        dataset = load_swe_decision()
+        train_dataset = dataset[script_args.dataset_train_split].shuffle(seed=training_args.seed, buffer_size=128)
+        if script_args.max_train_samples is not None:
+            train_dataset = train_dataset.take(script_args.max_train_samples)
+        eval_dataset = dataset[script_args.dataset_test_split].take(script_args.max_eval_samples or 128)
+        train_dataset = train_dataset.map(format_swe_decision, remove_columns=train_dataset.column_names)
+        eval_dataset = eval_dataset.map(format_swe_decision, remove_columns=eval_dataset.column_names)
+    else:
+        dataset = load_dataset(
+            script_args.dataset_name, name=script_args.dataset_config, split=script_args.dataset_train_split
+        )
+        ids = sorted(dataset.unique("id"))
+        random.Random(training_args.seed).shuffle(ids)
+        validation_ids = set(ids[: max(1, round(script_args.validation_fraction * len(ids)))])
+        train_dataset = dataset.filter(lambda row: row["id"] not in validation_ids)
+        eval_dataset = dataset.filter(lambda row: row["id"] in validation_ids)
+        if script_args.max_train_samples is not None:
+            train_dataset = train_dataset.select(range(script_args.max_train_samples))
+        if script_args.max_eval_samples is not None:
+            eval_dataset = eval_dataset.select(range(script_args.max_eval_samples))
 
     processor = ClmProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(
@@ -144,9 +157,10 @@ def main(script_args, training_args, model_args):
         },
     )
 
-    with training_args.main_process_first(desc="Preparing typed decisions"):
-        train_dataset = prepare_dataset(train_dataset, model.decision_config)
-        eval_dataset = prepare_dataset(eval_dataset, model.decision_config)
+    if not is_swe_decision:
+        with training_args.main_process_first(desc="Preparing typed decisions"):
+            train_dataset = prepare_dataset(train_dataset, model.decision_config)
+            eval_dataset = prepare_dataset(eval_dataset, model.decision_config)
 
     trainer = DecisionTrainer(
         model=model,
