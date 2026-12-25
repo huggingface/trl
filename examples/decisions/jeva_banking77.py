@@ -39,6 +39,7 @@ from pathlib import Path
 
 import numpy as np
 from datasets import load_dataset
+from swe_decision import SWE_DECISION_DATASET, format_swe_decision, load_swe_decision
 from transformers import AutoModel, AutoTokenizer, set_seed
 
 from trl import ModelConfig, ScriptArguments, TrlParser, get_peft_config
@@ -113,6 +114,9 @@ def main(script_args, training_args, model_args):
     from transformers import JevaConfig, JevaForDecision, JevaProcessor
 
     set_seed(training_args.seed)
+    is_swe_decision = script_args.dataset_name == SWE_DECISION_DATASET
+    if is_swe_decision and training_args.max_steps <= 0:
+        raise ValueError("Streaming training requires a positive --max_steps")
     if script_args.mode not in {"head", "lora", "full"}:
         raise ValueError("mode must be head, lora, or full")
     training_args.accelerator_config.dispatch_batches = False
@@ -150,25 +154,36 @@ def main(script_args, training_args, model_args):
         training_args.distributed_state.wait_for_everyone()
         model.config._name_or_path = base_path
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
-    dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config)
-    train_dataset = dataset[script_args.dataset_train_split]
-    if script_args.dataset_test_split is None:
-        split = train_dataset.train_test_split(test_size=1024, stratify_by_column="label", seed=training_args.seed)
-        train_dataset, eval_dataset = split["train"], split["test"]
+    if is_swe_decision:
+        dataset = load_swe_decision()
+        train_dataset = dataset[script_args.dataset_train_split].shuffle(seed=training_args.seed, buffer_size=128)
+        if script_args.max_train_samples is not None:
+            train_dataset = train_dataset.take(script_args.max_train_samples)
+        eval_dataset = dataset[script_args.dataset_test_split or "validation"].take(
+            script_args.max_eval_samples or 128
+        )
+        train_dataset = train_dataset.map(format_swe_decision, remove_columns=train_dataset.column_names)
+        eval_dataset = eval_dataset.map(format_swe_decision, remove_columns=eval_dataset.column_names)
     else:
-        eval_dataset = dataset[script_args.dataset_test_split]
+        dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config)
+        train_dataset = dataset[script_args.dataset_train_split]
+        if script_args.dataset_test_split is None:
+            split = train_dataset.train_test_split(test_size=1024, stratify_by_column="label", seed=training_args.seed)
+            train_dataset, eval_dataset = split["train"], split["test"]
+        else:
+            eval_dataset = dataset[script_args.dataset_test_split]
 
-    if script_args.max_train_samples is not None:
-        train_dataset = train_dataset.shuffle(seed=training_args.seed).select(range(script_args.max_train_samples))
-    if script_args.max_eval_samples is not None:
-        eval_dataset = eval_dataset.shuffle(seed=training_args.seed).select(range(script_args.max_eval_samples))
+        if script_args.max_train_samples is not None:
+            train_dataset = train_dataset.shuffle(seed=training_args.seed).select(range(script_args.max_train_samples))
+        if script_args.max_eval_samples is not None:
+            eval_dataset = eval_dataset.shuffle(seed=training_args.seed).select(range(script_args.max_eval_samples))
 
-    train_dataset = prepare_dataset(
-        train_dataset, script_args.num_options, script_args.null_fraction, training_args.seed
-    )
-    eval_dataset = prepare_dataset(
-        eval_dataset, script_args.num_options, script_args.null_fraction, training_args.seed + 1
-    )
+        train_dataset = prepare_dataset(
+            train_dataset, script_args.num_options, script_args.null_fraction, training_args.seed
+        )
+        eval_dataset = prepare_dataset(
+            eval_dataset, script_args.num_options, script_args.null_fraction, training_args.seed + 1
+        )
 
     truncation = tokenizer.truncation_side if script_args.truncation == "truncate" else script_args.truncation
     processor = JevaProcessor(tokenizer, model.decision_config)

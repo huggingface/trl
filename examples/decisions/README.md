@@ -46,10 +46,10 @@ nullable decisions and activation checkpointing are unsupported by the current J
 
 ### Stream SWE-Decision routing
 
-The JEV and CLM examples stream the [SWE-Decision](https://huggingface.co/datasets/uchicagobooth/SWE-Decision)
+The JEV, Jeva, and CLM examples stream the [SWE-Decision](https://huggingface.co/datasets/uchicagobooth/SWE-Decision)
 routing files and train on the dataset's soft target probabilities over model options. Use `datasets>=5.2.0`
 and `pyarrow>=26` to read the Parquet JSON targets. Pass a training step budget and use the official validation
-split for evaluation. Both examples evaluate on its first 128 rows by default.
+split for evaluation. All three examples evaluate on its first 128 rows by default.
 
 ```bash
 python examples/decisions/jev.py --model_name_or_path autotrust/JEV-9B \
@@ -69,4 +69,15 @@ python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm
     --output_dir output/clm-swe-decision --max_steps 1000 \
     --eval_strategy steps --save_strategy steps --eval_steps 100 --save_steps 100 \
     --metric_for_best_model eval_loss --greater_is_better false
+```
+
+For Jeva, use the rank-64 LoRA recipe with longer inputs to accommodate the routing context and candidate
+descriptions. The stream supplies the candidates and their probabilities directly.
+
+```bash
+python examples/decisions/jeva_banking77.py --config examples/decisions/jeva_banking77.yaml \
+    --dataset_name uchicagobooth/SWE-Decision --dataset_streaming --dataset_test_split validation \
+    --output_dir output/jeva-swe-decision --max_steps 1000 \
+    --max_state_length 2048 --max_option_length 2048 --truncation truncate \
+    --per_device_train_batch_size 1 --per_device_eval_batch_size 1 --option_chunk_size 2
 ```
