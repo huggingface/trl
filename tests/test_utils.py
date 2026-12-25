@@ -3587,9 +3587,9 @@ class TestAddFusedLMHeadPeft:
         gather_calls: list[tuple[int, ...]] = []
         orig_gather = trainer_utils.maybe_gather_lm_head_ctx
 
-        def recording_gather(*params):
+        def recording_gather(*params, fwd_module=None):
             gather_calls.append(tuple(id(p) for p in params if p is not None))
-            return orig_gather(*params)
+            return orig_gather(*params, fwd_module=fwd_module)
 
         monkeypatch.setattr(trainer_utils, "maybe_gather_lm_head_ctx", recording_gather)
         expected_param_ids = tuple(id(p) for p in model.get_output_embeddings().parameters())
@@ -3929,6 +3929,80 @@ class TestAddFusedLMHeadPeft:
                 assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
                 assert param.grad.dtype == torch.float32
                 torch.testing.assert_close(param.grad, ref_params[name].grad, atol=1e-3, rtol=1e-2, msg=name)
+
+    def test_zero3_partitioned_empty_shape_params_forward_and_backward(self, monkeypatch):
+        """Simulates DeepSpeed ZeRO-3 partitioned `shape=(0,)` parameters outside `maybe_gather_lm_head_ctx`:
+        `.apply(...)` must be called inside the gather context so PyTorch autograd records full shapes in
+        `input_metadata` (not `[0]`), and `fwd_module` must be forwarded so ZeRO-3 keeps external params gathered
+        through backward `AccumulateGrad`."""
+        import contextlib
+
+        torch.manual_seed(13)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        self._init_nonzero_lora_b(ref_model)
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        lm_head = fused_model.get_output_embeddings()
+        full_storage = {id(p): p.data.clone() for p in lm_head.parameters()}
+        # Partition every `lm_head` parameter to `shape=(0,)` just like ZeRO-3 `free_param`
+        for p in lm_head.parameters():
+            p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+
+        registered_external: dict[int, list[torch.nn.Parameter]] = {}
+
+        @contextlib.contextmanager
+        def simulated_zero3_gather(*params, fwd_module=None):
+            to_restore = []
+            for p in params:
+                if p is not None and id(p) in full_storage:
+                    if fwd_module is not None:
+                        registered_external.setdefault(id(fwd_module), []).append(p)
+                    if p.shape == torch.Size([0]):
+                        p.data = full_storage[id(p)]
+                        to_restore.append(p)
+            try:
+                yield
+            finally:
+                for p in to_restore:
+                    p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+
+        monkeypatch.setattr(trainer_utils, "maybe_gather_lm_head_ctx", simulated_zero3_gather)
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=torch_device)
+        labels = input_ids.clone()
+        labels[:, :3] = -100
+        num_items = int((labels[:, 1:] != -100).sum())
+
+        ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+        ref_out.loss.backward()
+
+        out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+
+        # After forward exits, all `lm_head` params are re-partitioned to `shape=(0,)` and registered on base model
+        base_model = fused_model.get_base_model()
+        assert id(base_model) in registered_external
+        assert all(p.shape == torch.Size([0]) for p in lm_head.parameters())
+
+        # During backward, DeepSpeed's `_pre_backward_module_hook` on `fwd_module` gathers its registered external
+        # params before backward and releases them after `AccumulateGrad` + grad reduction.
+        with simulated_zero3_gather(*registered_external[id(base_model)]):
+            out.loss.backward()
+            ref_params = dict(ref_model.named_parameters())
+            for name, param in lm_head.named_parameters():
+                if param.requires_grad:
+                    assert param.grad is not None
+                    torch.testing.assert_close(
+                        param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
+                    )
+        assert all(p.shape == torch.Size([0]) for p in lm_head.parameters())
 
 
 class TestComputeFlopsPerToken(TrlTestCase):

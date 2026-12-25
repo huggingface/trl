@@ -204,7 +204,7 @@ def disable_dropout_in_model(model: torch.nn.Module) -> None:
             module.p = 0
 
 
-def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
+def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter, fwd_module: torch.nn.Module | None = None):
     """
     Context manager that allgathers ZeRO-3 partitioned `lm_head` weight/bias for a fused loss.
 
@@ -223,6 +223,9 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
     Args:
         *params (`torch.nn.Parameter`):
             Parameters to gather (e.g., `lm_head.weight` and `lm_head.bias`). `None` values are ignored.
+        fwd_module (`torch.nn.Module`, *optional*):
+            When provided, registers the gathered parameters as external parameters of `fwd_module` so DeepSpeed ZeRO-3
+            keeps them gathered through `fwd_module`'s backward pass and `AccumulateGrad`.
     """
     from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 
@@ -243,7 +246,7 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
     }
     if not to_gather:
         return nullcontext()
-    return deepspeed.zero.GatheredParameters(list(to_gather.values()))
+    return deepspeed.zero.GatheredParameters(list(to_gather.values()), fwd_module=fwd_module)
 
 
 def get_callable_name(func: Callable) -> str:
@@ -1908,8 +1911,9 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         )
         rng_states: list[tuple[torch.Tensor, list[int], list[torch.Tensor]]] = []
 
-        # Enter `maybe_gather_lm_head_ctx` exactly once across all ranks regardless of `num_tokens`.
-        with torch.no_grad(), maybe_gather_lm_head_ctx(*raw_params):
+        # `_chunked_adapter_logprobs` wraps `.apply(...)` in `maybe_gather_lm_head_ctx` so ZeRO-3 params already have
+        # full shapes when PyTorch records `input_metadata` at `.apply(...)` entry.
+        with torch.no_grad():
             call_params = {
                 name: (p.float() if cast_lm_head_to_fp32 and p.is_floating_point() else p)
                 for name, p in zip(param_names, param_tensors, strict=True)
@@ -2170,6 +2174,7 @@ def _chunked_adapter_logprobs(
     score_ids: torch.Tensor | None,
     vocab_size: int | None,
     cast_lm_head_to_fp32: bool,
+    fwd_module: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
     named_params = list(lm_head.named_parameters())
     param_names = tuple(name for name, _ in named_params)
@@ -2177,23 +2182,27 @@ def _chunked_adapter_logprobs(
     # Gather FSDP2 DTensors once before entering the autograd Function so `full_tensor()`'s differentiable collective
     # runs once per forward and its backward reduces gradients back to the DTensor shards once per backward.
     param_tensors = tuple(p.full_tensor() if isinstance(p, DTensor) else p for p in raw_params)
-    return _ChunkedAdapterLogProbFunction.apply(
-        hidden,
-        targets,
-        support_ids,
-        score_ids,
-        lm_head,
-        param_names,
-        raw_params,
-        temperature,
-        chunk_size,
-        final_logit_softcapping,
-        logit_scale,
-        outputs,
-        vocab_size,
-        cast_lm_head_to_fp32,
-        *param_tensors,
-    )
+    # Gather ZeRO-3 parameters *outside* `.apply(...)` (matching `_ChunkedLogProbFunction`) so PyTorch autograd
+    # records full parameter shapes in `input_metadata` instead of partitioned `shape=[0]`, and register them as
+    # external parameters on `fwd_module` so ZeRO-3 keeps them gathered through backward `AccumulateGrad`.
+    with maybe_gather_lm_head_ctx(*raw_params, fwd_module=fwd_module):
+        return _ChunkedAdapterLogProbFunction.apply(
+            hidden,
+            targets,
+            support_ids,
+            score_ids,
+            lm_head,
+            param_names,
+            raw_params,
+            temperature,
+            chunk_size,
+            final_logit_softcapping,
+            logit_scale,
+            outputs,
+            vocab_size,
+            cast_lm_head_to_fp32,
+            *param_tensors,
+        )
 
 
 @dataclass
@@ -2397,6 +2406,7 @@ def add_fused_lm_head(
                         score_ids,
                         vocab_size,
                         cast_lm_head_to_fp32,
+                        fwd_module=self,
                     )
             else:
                 weight, bias = lm_head.weight, lm_head.bias
