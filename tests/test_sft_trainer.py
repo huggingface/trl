@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import os
 import pathlib
 from importlib.metadata import version
 
@@ -35,6 +36,7 @@ from transformers.testing_utils import torch_device
 from transformers.trainer_pt_utils import LabelSmoother
 from transformers.utils import is_peft_available
 
+import trl.trainer.utils as trainer_utils
 from trl import SFTConfig, SFTTrainer
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
 
@@ -892,6 +894,59 @@ class TestSFTTrainer(TrlTestCase):
                     lm_head_lora_names.append(name)
         assert any("lora_A" in n for n in lm_head_lora_names)
         assert any("lora_B" in n for n in lm_head_lora_names)
+
+    @pytest.mark.skipif("TRL_TEST_LM_HEAD_LORA_CONFIG" not in os.environ, reason="launched by tests/distributed")
+    @require_peft
+    def test_distributed_peft_lm_head_unbalanced_chunks_body(self, monkeypatch):
+        # Force a small token chunk size and give every example a distinct length so rank 0 and rank 1 always score
+        # different numbers of chunks on every step (catches mismatched ZeRO-3 / FSDP2 backward gather collectives).
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 8)
+        dataset = Dataset.from_dict(
+            {
+                "messages": [
+                    [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": " ".join(f"tok{j}" for j in range(1 + 6 * i))},
+                    ]
+                    for i in range(8)
+                ]
+            }
+        )
+        training_args = SFTConfig(
+            output_dir=os.environ["TRL_TEST_LM_HEAD_LORA_OUTPUT_DIR"],
+            per_device_train_batch_size=1,
+            max_steps=3,
+            learning_rate=5e-2,
+            save_strategy="no",
+            report_to="none",
+            **json.loads(os.environ["TRL_TEST_LM_HEAD_LORA_CONFIG"]),
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "lm_head"]),
+        )
+        initial_lm_head_lora = {
+            name: param.detach().cpu().clone()
+            for name, param in trainer.model.named_parameters()
+            if param.requires_grad and "lm_head" in name
+        }
+
+        trainer.train()
+
+        assert trainer.accelerator.num_processes == 2
+        train_loss = trainer.state.log_history[-1]["train_loss"]
+        assert train_loss is not None and torch.isfinite(torch.tensor(train_loss))
+
+        final_state = trainer.accelerator.get_state_dict(trainer.model_wrapped)
+        if trainer.accelerator.is_main_process:
+            assert any("lora_A" in n for n in initial_lm_head_lora)
+            assert any("lora_B" in n for n in initial_lm_head_lora)
+            for name, before in initial_lm_head_lora.items():
+                after = final_state[name].cpu()
+                assert torch.isfinite(after).all()
+                assert not torch.equal(before, after), f"Parameter {name} did not update."
 
     @pytest.mark.parametrize(
         "peft_type",

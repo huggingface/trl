@@ -45,7 +45,7 @@ from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
 from torch.distributed.tensor import DTensor
 from torch.func import functional_call
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import get_device_states, set_device_states
 from torch.utils.data import Sampler
 from transformers import (
     AutoConfig,
@@ -1686,6 +1686,295 @@ _CHUNKED_LOGPROB_CHUNK_SIZE = 32768
 _ADAPTER_LOGPROB_CHUNK_SIZE = 512
 
 
+def _adapter_chunk_outputs(
+    lm_head: torch.nn.Module,
+    call_params: dict[str, torch.Tensor],
+    chunk_hidden: torch.Tensor,
+    chunk_targets: torch.Tensor,
+    chunk_support_ids: torch.Tensor | None,
+    chunk_score_ids: torch.Tensor | None,
+    temperature: float,
+    final_logit_softcapping: float | None,
+    logit_scale: float,
+    outputs: tuple[str, ...],
+    vocab_size: int | None,
+    compute_non_diff: bool,
+) -> tuple[torch.Tensor | None, ...]:
+    logits = functional_call(lm_head, call_params, (chunk_hidden,))
+    if vocab_size is not None:
+        logits = logits[:, :vocab_size]
+    z = logits.float() * logit_scale
+    if final_logit_softcapping is not None:
+        z = final_logit_softcapping * torch.tanh(z / final_logit_softcapping)
+    z = z * (1.0 / temperature)
+
+    log_z = torch.logsumexp(z, dim=-1)
+    if chunk_support_ids is not None:
+        vocab = z.shape[-1]
+        valid = (chunk_support_ids >= 0) & (chunk_support_ids < vocab)
+        in_support = torch.zeros((z.shape[0], vocab), device=z.device, dtype=torch.int8)
+        in_support.scatter_add_(1, chunk_support_ids.clamp(0, vocab - 1), valid.to(torch.int8))
+        norm_log_z = torch.logsumexp(z.masked_fill(in_support == 0, float("-inf")), dim=-1)
+    else:
+        norm_log_z = log_z
+
+    chunk_log_probs = z.gather(-1, chunk_targets.unsqueeze(-1)).squeeze(-1) - norm_log_z
+
+    chunk_entropy = None
+    if "entropy" in outputs:
+        p = (z - log_z.unsqueeze(-1)).exp()
+        chunk_entropy = log_z - (p * z).sum(dim=-1)
+
+    chunk_log_sum_sq_probs = None
+    chunk_mean_logits = None
+    chunk_is_top1 = None
+    if compute_non_diff:
+        with torch.no_grad():
+            if "log_sum_sq_probs" in outputs:
+                chunk_log_sum_sq_probs = torch.logsumexp(2.0 * z, dim=-1) - 2.0 * log_z
+            if "mean_logits" in outputs:
+                chunk_mean_logits = z.mean(dim=-1)
+            if "is_top1" in outputs:
+                chunk_is_top1 = z.argmax(dim=-1) == chunk_targets
+
+    chunk_score_log_probs = None
+    if chunk_score_ids is not None:
+        chunk_score_log_probs = (z.gather(-1, chunk_score_ids.clamp(min=0)) - norm_log_z.unsqueeze(-1)).masked_fill(
+            chunk_score_ids < 0, 0.0
+        )
+
+    return (
+        chunk_log_probs,
+        chunk_entropy,
+        chunk_log_sum_sq_probs,
+        chunk_mean_logits,
+        chunk_is_top1,
+        chunk_score_log_probs,
+    )
+
+
+class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
+    """
+    Token-chunked per-token log-probabilities through a PEFT `BaseTunerLayer` `lm_head`, keeping peak logits memory
+    at `O(chunk_size * vocab)` while entering `maybe_gather_lm_head_ctx` once in forward and once in backward so
+    ZeRO-3 collectives remain rank-consistent even when per-rank valid token counts differ.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        targets: torch.Tensor,
+        support_ids: torch.Tensor | None,
+        score_ids: torch.Tensor | None,
+        lm_head: torch.nn.Module,
+        param_names: tuple[str, ...],
+        raw_params: tuple[torch.nn.Parameter, ...],
+        temperature: float,
+        chunk_size: int,
+        final_logit_softcapping: float | None,
+        logit_scale: float,
+        outputs: tuple[str, ...],
+        vocab_size: int | None,
+        cast_lm_head_to_fp32: bool,
+        *param_tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, ...]:
+        ctx.set_materialize_grads(False)
+        device = hidden.device
+        device_type = device.type
+        autocast_enabled = torch.is_autocast_enabled(device_type)
+        autocast_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else None
+        num_tokens = hidden.shape[0]
+        save_rng = (
+            any(ctx.needs_input_grad)
+            and lm_head.training
+            and any(isinstance(m, torch.nn.Dropout) and m.p > 0 for m in lm_head.modules())
+        )
+        rng_states: list[tuple[torch.Tensor, list[int], list[torch.Tensor]]] = []
+
+        # Enter `maybe_gather_lm_head_ctx` exactly once across all ranks regardless of `num_tokens`.
+        with torch.no_grad(), maybe_gather_lm_head_ctx(*raw_params):
+            call_params = {
+                name: (p.float() if cast_lm_head_to_fp32 and p.is_floating_point() else p)
+                for name, p in zip(param_names, param_tensors, strict=True)
+            }
+            if num_tokens == 0:
+                log_probs = torch.empty((0,), device=device, dtype=torch.float32)
+                entropy = torch.empty((0,), device=device, dtype=torch.float32) if "entropy" in outputs else None
+                log_sum_sq_probs = (
+                    torch.empty((0,), device=device, dtype=torch.float32) if "log_sum_sq_probs" in outputs else None
+                )
+                mean_logits = (
+                    torch.empty((0,), device=device, dtype=torch.float32) if "mean_logits" in outputs else None
+                )
+                is_top1 = torch.empty((0,), device=device, dtype=torch.bool) if "is_top1" in outputs else None
+                score_log_probs = (
+                    torch.empty((0, score_ids.shape[1]), device=device, dtype=torch.float32)
+                    if score_ids is not None
+                    else None
+                )
+            else:
+                chunks = []
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    if save_rng:
+                        devs, dev_states = get_device_states(hidden)
+                        rng_states.append((torch.get_rng_state(), devs, dev_states))
+                    chunks.append(
+                        _adapter_chunk_outputs(
+                            lm_head,
+                            call_params,
+                            hidden[start:end],
+                            targets[start:end],
+                            support_ids[start:end] if support_ids is not None else None,
+                            score_ids[start:end] if score_ids is not None else None,
+                            temperature,
+                            final_logit_softcapping,
+                            logit_scale,
+                            outputs,
+                            vocab_size,
+                            compute_non_diff=True,
+                        )
+                    )
+                if len(chunks) == 1:
+                    log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs = chunks[0]
+                else:
+                    log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs = (
+                        None if chunks[0][i] is None else torch.cat([c[i] for c in chunks], dim=0) for i in range(6)
+                    )
+
+        ctx.save_for_backward(hidden, targets, support_ids, score_ids, *param_tensors)
+        ctx.lm_head = lm_head
+        ctx.param_names = param_names
+        ctx.raw_params = raw_params
+        ctx.temperature = temperature
+        ctx.chunk_size = chunk_size
+        ctx.final_logit_softcapping = final_logit_softcapping
+        ctx.logit_scale = logit_scale
+        ctx.outputs = outputs
+        ctx.vocab_size = vocab_size
+        ctx.cast_lm_head_to_fp32 = cast_lm_head_to_fp32
+        ctx.device_type = device_type
+        ctx.autocast_enabled = autocast_enabled
+        ctx.autocast_dtype = autocast_dtype
+        ctx.rng_states = rng_states
+        ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
+        return log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
+
+    @staticmethod
+    def backward(ctx, grad_log_probs, grad_entropy, _grad_sq, _grad_mean, _grad_top1, grad_score):  # type: ignore
+        hidden, targets, support_ids, score_ids, *param_tensors = ctx.saved_tensors
+        lm_head = ctx.lm_head
+        param_names = ctx.param_names
+        raw_params = ctx.raw_params
+        needs_hidden_grad = ctx.needs_input_grad[0]
+        needs_param_grads = ctx.needs_input_grad[14:]
+        num_tokens = hidden.shape[0]
+        has_any_grad = grad_log_probs is not None or grad_entropy is not None or grad_score is not None
+
+        autocast_ctx = (
+            torch.autocast(ctx.device_type, dtype=ctx.autocast_dtype, enabled=True)
+            if ctx.autocast_enabled
+            else torch.autocast(ctx.device_type, enabled=False)
+        )
+        # Enter `maybe_gather_lm_head_ctx` exactly once across all ranks regardless of `num_tokens`.
+        with align_module_device(lm_head), maybe_gather_lm_head_ctx(*raw_params):
+            grad_hidden = (
+                torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden_grad else None
+            )
+            grad_params = [
+                torch.zeros(p.shape, device=p.device, dtype=torch.float32) if need else None
+                for p, need in zip(param_tensors, needs_param_grads, strict=True)
+            ]
+            if has_any_grad and num_tokens > 0 and (needs_hidden_grad or any(needs_param_grads)):
+                active_param_indices = [i for i, need in enumerate(needs_param_grads) if need]
+                base_call_params = {}
+                for name, p, need in zip(param_names, param_tensors, needs_param_grads, strict=True):
+                    if not need:
+                        base_call_params[name] = (
+                            p.detach().float() if ctx.cast_lm_head_to_fp32 and p.is_floating_point() else p.detach()
+                        )
+                backward_outputs = ("entropy",) if grad_entropy is not None else ()
+                chunk_size = ctx.chunk_size
+                for chunk_idx, start in enumerate(range(0, num_tokens, chunk_size)):
+                    end = min(start + chunk_size, num_tokens)
+                    with torch.enable_grad(), autocast_ctx:
+                        chunk_hidden = hidden[start:end].detach().requires_grad_(needs_hidden_grad)
+                        diff_params = [param_tensors[i].detach().requires_grad_(True) for i in active_param_indices]
+                        call_params = dict(base_call_params)
+                        for i, p_leaf in zip(active_param_indices, diff_params, strict=True):
+                            call_params[param_names[i]] = (
+                                p_leaf.float() if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point() else p_leaf
+                            )
+
+                        if ctx.rng_states:
+                            cpu_state, devs, dev_states = ctx.rng_states[chunk_idx]
+                            rng_ctx = torch.random.fork_rng(devices=devs, device_type=ctx.device_type)
+                        else:
+                            rng_ctx = nullcontext()
+                        with rng_ctx:
+                            if ctx.rng_states:
+                                torch.set_rng_state(cpu_state)
+                                set_device_states(devs, dev_states, device_type=ctx.device_type)
+                            c_lp, c_ent, _, _, _, c_score = _adapter_chunk_outputs(
+                                lm_head,
+                                call_params,
+                                chunk_hidden,
+                                targets[start:end],
+                                support_ids[start:end] if support_ids is not None else None,
+                                score_ids[start:end] if (score_ids is not None and grad_score is not None) else None,
+                                ctx.temperature,
+                                ctx.final_logit_softcapping,
+                                ctx.logit_scale,
+                                backward_outputs,
+                                ctx.vocab_size,
+                                compute_non_diff=False,
+                            )
+
+                        terms = []
+                        if grad_log_probs is not None:
+                            terms.append((c_lp * grad_log_probs[start:end].float()).sum())
+                        if grad_entropy is not None and c_ent is not None:
+                            terms.append((c_ent * grad_entropy[start:end].float()).sum())
+                        if grad_score is not None and c_score is not None:
+                            terms.append((c_score * grad_score[start:end].float()).sum())
+                        chunk_obj = sum(terms)
+
+                        diff_inputs = ([chunk_hidden] if needs_hidden_grad else []) + diff_params
+                        grads = torch.autograd.grad(chunk_obj, diff_inputs, allow_unused=True)
+                        offset = 0
+                        if needs_hidden_grad:
+                            if grads[0] is not None:
+                                grad_hidden[start:end] = grads[0].float()
+                            offset = 1
+                        for i, g in zip(active_param_indices, grads[offset:], strict=True):
+                            if g is not None:
+                                grad_params[i].add_(g.float())
+
+            out_grad_hidden = grad_hidden.to(hidden.dtype) if grad_hidden is not None else None
+            out_grad_params = tuple(
+                g.to(p.dtype) if g is not None else None for g, p in zip(grad_params, param_tensors, strict=True)
+            )
+
+        return (
+            out_grad_hidden,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            *out_grad_params,
+        )
+
+
 def _chunked_adapter_logprobs(
     hidden: torch.Tensor,
     lm_head: torch.nn.Module,
@@ -1700,99 +1989,29 @@ def _chunked_adapter_logprobs(
     vocab_size: int | None,
     cast_lm_head_to_fp32: bool,
 ) -> tuple[torch.Tensor | None, ...]:
-    """
-    Chunked per-token log-probabilities through a PEFT `BaseTunerLayer` `lm_head`, preserving `O(chunk_size * vocab)`
-    memory via token-chunked gradient checkpointing.
-    """
-    lm_head_params = tuple(lm_head.parameters())
-    # Gather FSDP2 DTensors once before the token-chunk loop so every rank runs the same collective regardless of
-    # per-rank valid token counts.
-    has_dtensor = any(isinstance(p, DTensor) for p in lm_head_params)
-    full_params = (
-        {name: (p.full_tensor() if isinstance(p, DTensor) else p) for name, p in lm_head.named_parameters()}
-        if has_dtensor
-        else None
+    named_params = list(lm_head.named_parameters())
+    param_names = tuple(name for name, _ in named_params)
+    raw_params = tuple(p for _, p in named_params)
+    # Gather FSDP2 DTensors once before entering the autograd Function so `full_tensor()`'s differentiable collective
+    # runs once per forward and its backward reduces gradients back to the DTensor shards once per backward.
+    param_tensors = tuple(p.full_tensor() if isinstance(p, DTensor) else p for p in raw_params)
+    return _ChunkedAdapterLogProbFunction.apply(
+        hidden,
+        targets,
+        support_ids,
+        score_ids,
+        lm_head,
+        param_names,
+        raw_params,
+        temperature,
+        chunk_size,
+        final_logit_softcapping,
+        logit_scale,
+        outputs,
+        vocab_size,
+        cast_lm_head_to_fp32,
+        *param_tensors,
     )
-    needs_fp32_cast = cast_lm_head_to_fp32 and any(
-        p.is_floating_point() and p.dtype != torch.float32 for p in lm_head_params
-    )
-
-    def _chunk_fn(chunk_hidden, chunk_targets, chunk_support_ids, chunk_score_ids):
-        with align_module_device(lm_head), maybe_gather_lm_head_ctx(*lm_head_params):
-            if full_params is not None or needs_fp32_cast:
-                call_params = full_params if full_params is not None else dict(lm_head.named_parameters())
-                if needs_fp32_cast:
-                    call_params = {k: (v.float() if v.is_floating_point() else v) for k, v in call_params.items()}
-                logits = functional_call(lm_head, call_params, (chunk_hidden,))
-            else:
-                logits = lm_head(chunk_hidden)
-        if vocab_size is not None:
-            logits = logits[:, :vocab_size]
-        z = logits.float() * logit_scale
-        if final_logit_softcapping is not None:
-            z = final_logit_softcapping * torch.tanh(z / final_logit_softcapping)
-        z = z * (1.0 / temperature)
-
-        log_z = torch.logsumexp(z, dim=-1)
-        if chunk_support_ids is not None:
-            vocab = z.shape[-1]
-            valid = (chunk_support_ids >= 0) & (chunk_support_ids < vocab)
-            in_support = torch.zeros((z.shape[0], vocab), device=z.device, dtype=torch.int8)
-            in_support.scatter_add_(1, chunk_support_ids.clamp(0, vocab - 1), valid.to(torch.int8))
-            norm_log_z = torch.logsumexp(z.masked_fill(in_support == 0, float("-inf")), dim=-1)
-        else:
-            norm_log_z = log_z
-
-        chunk_log_probs = z.gather(-1, chunk_targets.unsqueeze(-1)).squeeze(-1) - norm_log_z
-
-        chunk_entropy = None
-        if "entropy" in outputs:
-            p = (z - log_z.unsqueeze(-1)).exp()
-            chunk_entropy = log_z - (p * z).sum(dim=-1)
-
-        with torch.no_grad():
-            chunk_log_sum_sq_probs = (
-                torch.logsumexp(2.0 * z, dim=-1) - 2.0 * log_z if "log_sum_sq_probs" in outputs else None
-            )
-            chunk_mean_logits = z.mean(dim=-1) if "mean_logits" in outputs else None
-            chunk_is_top1 = z.argmax(dim=-1) == chunk_targets if "is_top1" in outputs else None
-
-        chunk_score_log_probs = None
-        if chunk_score_ids is not None:
-            chunk_score_log_probs = (
-                z.gather(-1, chunk_score_ids.clamp(min=0)) - norm_log_z.unsqueeze(-1)
-            ).masked_fill(chunk_score_ids < 0, 0.0)
-
-        return (
-            chunk_log_probs,
-            chunk_entropy,
-            chunk_log_sum_sq_probs,
-            chunk_mean_logits,
-            chunk_is_top1,
-            chunk_score_log_probs,
-        )
-
-    use_checkpoint = torch.is_grad_enabled() and (hidden.requires_grad or any(p.requires_grad for p in lm_head_params))
-    num_tokens = hidden.shape[0]
-    # Run at least once when `num_tokens == 0` so an all-masked microbatch stays connected to `lm_head`'s parameters.
-    chunks = []
-    with maybe_gather_lm_head_ctx(*lm_head_params):
-        for start in range(0, max(num_tokens, 1), chunk_size):
-            end = min(start + chunk_size, num_tokens)
-            chunk_args = (
-                hidden[start:end],
-                targets[start:end],
-                support_ids[start:end] if support_ids is not None else None,
-                score_ids[start:end] if score_ids is not None else None,
-            )
-            if use_checkpoint:
-                chunks.append(checkpoint(_chunk_fn, *chunk_args, use_reentrant=False))
-            else:
-                chunks.append(_chunk_fn(*chunk_args))
-
-    if len(chunks) == 1:
-        return chunks[0]
-    return tuple(None if chunks[0][i] is None else torch.cat([c[i] for c in chunks], dim=0) for i in range(6))
 
 
 @dataclass

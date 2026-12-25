@@ -3558,6 +3558,98 @@ class TestAddFusedLMHeadPeft:
             "embed_tokens" in n and p.grad.abs().sum().item() > 0 for n, p in fused_params.items() if p.requires_grad
         )
 
+    def test_gather_called_once_per_pass_regardless_of_chunk_count(self, monkeypatch):
+        """`maybe_gather_lm_head_ctx` is entered exactly once in forward and once in backward regardless of whether
+        the rank has 0 valid tokens, 1 chunk, or multiple chunks (required for rank-consistent ZeRO-3 collectives)."""
+        torch.manual_seed(6)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 5)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        self._init_nonzero_lora_b(model)
+        add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        gather_calls: list[tuple[int, ...]] = []
+        orig_gather = trainer_utils.maybe_gather_lm_head_ctx
+
+        def recording_gather(*params):
+            gather_calls.append(tuple(id(p) for p in params if p is not None))
+            return orig_gather(*params)
+
+        monkeypatch.setattr(trainer_utils, "maybe_gather_lm_head_ctx", recording_gather)
+        expected_param_ids = tuple(id(p) for p in model.get_output_embeddings().parameters())
+
+        # 0 valid tokens (0 chunks), 4 valid tokens (1 chunk), 14 valid tokens (3 chunks)
+        for num_valid in (0, 4, 14):
+            model.zero_grad()
+            gather_calls.clear()
+            input_ids = torch.randint(0, base.config.vocab_size, (1, 16), device=torch_device)
+            labels = torch.full_like(input_ids, -100)
+            if num_valid > 0:
+                labels[:, 1 : 1 + num_valid] = input_ids[:, 1 : 1 + num_valid]
+
+            out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+            assert len(gather_calls) == 1, f"Expected 1 forward gather for {num_valid} tokens, got {len(gather_calls)}"
+            assert gather_calls[0] == expected_param_ids
+
+            out.loss.backward()
+            assert len(gather_calls) == 2, (
+                f"Expected 1 backward gather for {num_valid} tokens, got {len(gather_calls) - 1}"
+            )
+            assert gather_calls[1] == expected_param_ids
+
+            for name, param in model.get_output_embeddings().named_parameters():
+                if param.requires_grad:
+                    assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
+                    if num_valid == 0:
+                        assert param.grad.count_nonzero() == 0
+                    else:
+                        assert param.grad.abs().sum().item() > 0
+
+    def test_lora_dropout_rng_consistent_between_forward_and_backward(self, monkeypatch):
+        """With `lora_dropout > 0` in train mode, backward recomputes the exact same dropout mask as forward."""
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 64)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.3, target_modules=["q_proj", "lm_head"])
+        torch.manual_seed(7)
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        self._init_nonzero_lora_b(ref_model)
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 12), device=torch_device)
+        shift_labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
+        num_items = int((shift_labels != -100).sum())
+
+        # Both paths project the exact same `[B, S, H]` tensor through `lm_head` so dropout consumes identical RNG
+        torch.manual_seed(123)
+        ref_hidden = ref_model.get_base_model().model(input_ids=input_ids, use_cache=False).last_hidden_state
+        ref_logits = ref_model.get_output_embeddings()(ref_hidden).float()
+        ref_loss = F.cross_entropy(ref_logits.view(-1, ref_logits.size(-1)), shift_labels.view(-1), reduction="sum")
+        ref_loss = ref_loss / num_items
+        ref_loss.backward()
+
+        torch.manual_seed(123)
+        out = fused_model(
+            input_ids=input_ids, shift_labels=shift_labels, num_items_in_batch=num_items, fused_lm_head=True
+        )
+        out.loss.backward()
+
+        torch.testing.assert_close(out.loss, ref_loss, atol=1e-5, rtol=1e-5)
+        fused_params = dict(fused_model.named_parameters())
+        for name, ref_param in ref_model.named_parameters():
+            if not ref_param.requires_grad:
+                continue
+            torch.testing.assert_close(
+                fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
+            )
+
 
 class TestComputeFlopsPerToken(TrlTestCase):
     DENSE_MODEL_ID = "trl-internal-testing/tiny-Qwen3ForCausalLM"
