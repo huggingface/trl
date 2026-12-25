@@ -3247,10 +3247,18 @@ class TestAddFusedLMHeadPeft:
 
     @pytest.mark.parametrize(
         "variant",
-        ["rslora", "dora", "lora_dropout_eval", "lora_dropout_train", "multiple_active_adapters"],
+        [
+            "rslora",
+            "dora",
+            "dora_dropout_train",
+            "lora_bias",
+            "lora_dropout_eval",
+            "lora_dropout_train",
+            "multiple_active_adapters",
+        ],
     )
     def test_peft_variants(self, variant, monkeypatch):
-        """Adapter path supports rsLoRA, DoRA, `lora_dropout`, and multiple active adapters."""
+        """Adapter path supports rsLoRA, DoRA, `lora_bias`, `lora_dropout`, and multiple active adapters."""
         torch.manual_seed(1)
         monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 8)
 
@@ -3261,6 +3269,10 @@ class TestAddFusedLMHeadPeft:
             cfg = LoraConfig(r=4, lora_alpha=8, use_rslora=True, target_modules=["q_proj", "lm_head"])
         elif variant == "dora":
             cfg = LoraConfig(r=4, lora_alpha=8, use_dora=True, target_modules=["q_proj", "lm_head"])
+        elif variant == "dora_dropout_train":
+            cfg = LoraConfig(r=4, lora_alpha=8, use_dora=True, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
+        elif variant == "lora_bias":
+            cfg = LoraConfig(r=4, lora_alpha=8, lora_bias=True, target_modules=["q_proj", "lm_head"])
         elif variant in ("lora_dropout_eval", "lora_dropout_train"):
             cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
         else:
@@ -3286,7 +3298,7 @@ class TestAddFusedLMHeadPeft:
         out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         out.loss.backward()
 
-        if variant == "lora_dropout_train":
+        if variant in ("lora_dropout_train", "dora_dropout_train"):
             # Dropout RNG consumption differs between chunked and unchunked calls, so check finiteness & non-zero grads
             assert torch.isfinite(out.loss)
             for name, param in fused_model.named_parameters():
@@ -3737,6 +3749,49 @@ class TestAddFusedLMHeadPeft:
             if "inactive" in name:
                 assert param.requires_grad
                 assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
+
+    @pytest.mark.parametrize("use_dora", [False, True])
+    def test_lora_functional_path_invokes_zero_submodule_hooks(self, use_dora, monkeypatch):
+        """Pure-functional LoRA / DoRA projection must never invoke forward hooks on `lm_head` or its submodules
+        during forward or backward, preventing ZeRO-3 / FSDP2 per-chunk hook deadlocks across unbalanced ranks."""
+        torch.manual_seed(10)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 5)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
+        model = get_peft_model(base, cfg)
+        self._init_nonzero_lora_b(model)
+        add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        lm_head = model.get_output_embeddings()
+        hook_calls = 0
+
+        def count_hook(*_args, **_kwargs):
+            nonlocal hook_calls
+            hook_calls += 1
+
+        modules = [lm_head, lm_head.base_layer, lm_head.lora_A["default"], lm_head.lora_B["default"]]
+        if use_dora:
+            modules.append(lm_head.lora_magnitude_vector["default"])
+        handles = []
+        for mod in modules:
+            handles.append(mod.register_forward_pre_hook(count_hook))
+            handles.append(mod.register_forward_hook(count_hook))
+
+        try:
+            input_ids = torch.randint(0, base.config.vocab_size, (2, 12), device=torch_device)
+            # Multi-chunk batch and all-masked 0-valid-token batch
+            for labels in (input_ids.clone(), torch.full_like(input_ids, -100)):
+                model.zero_grad()
+                out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+                out.loss.backward()
+                assert hook_calls == 0, f"Expected 0 submodule forward hooks, got {hook_calls}"
+        finally:
+            for handle in handles:
+                handle.remove()
 
 
 class TestComputeFlopsPerToken(TrlTestCase):

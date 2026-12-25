@@ -22,6 +22,7 @@ import torch
 import transformers
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
 from packaging.version import Version
+from torch.distributed.tensor import DTensor
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -927,11 +928,13 @@ class TestSFTTrainer(TrlTestCase):
             train_dataset=dataset,
             peft_config=LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "lm_head"]),
         )
-        initial_lm_head_lora = {
-            name: param.detach().cpu().clone()
-            for name, param in trainer.model.named_parameters()
-            if param.requires_grad and "lm_head" in name
-        }
+        lm_head = trainer.model.get_output_embeddings()
+        with trainer_utils.maybe_gather_lm_head_ctx(*lm_head.parameters()):
+            initial_lm_head_lora = {
+                name: (param.full_tensor() if isinstance(param, DTensor) else param).detach().cpu().clone()
+                for name, param in trainer.model.named_parameters()
+                if param.requires_grad and "lm_head" in name
+            }
 
         trainer.train()
 
@@ -945,6 +948,7 @@ class TestSFTTrainer(TrlTestCase):
             assert any("lora_B" in n for n in initial_lm_head_lora)
             for name, before in initial_lm_head_lora.items():
                 after = final_state[name].cpu()
+                assert before.shape == after.shape
                 assert torch.isfinite(after).all()
                 assert not torch.equal(before, after), f"Parameter {name} did not update."
 
