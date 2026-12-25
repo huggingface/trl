@@ -154,13 +154,14 @@ def main(script_args, training_args, model_args):
         if script_args.max_eval_samples is not None:
             eval_dataset = eval_dataset.select(range(script_args.max_eval_samples))
 
+    max_length = encoder.config.max_position_embeddings if is_swe_decision else script_args.max_length
     processor = ClmProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(
         processor,
         processor_kwargs={
-            "max_state_length": script_args.max_length,
-            "max_option_length": script_args.max_length,
-            "truncation": tokenizer.truncation_side,
+            "max_state_length": max_length,
+            "max_option_length": max_length,
+            "truncation": "error" if is_swe_decision else tokenizer.truncation_side,
         },
     )
 

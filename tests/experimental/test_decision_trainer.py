@@ -312,7 +312,10 @@ class TestDecisionTrainerJeva(TrlTestCase):
         prediction = trainer.predict(dataset)
         assert prediction.predictions.shape == (len(dataset), 4)
         assert prediction.metrics["test_loss"] == pytest.approx(expected.mean().item(), rel=1e-5)
-        assert "eval_holdout_accuracy" in trainer.evaluate({"holdout": dataset})
+        holdout = trainer.evaluate({"holdout": dataset})
+        assert "eval_holdout_accuracy" in holdout
+        assert "eval_holdout_candidate_loss" in holdout
+        assert "eval_candidate_loss" not in holdout
         metrics = trainer.evaluate()
         probs = torch.tensor(np.where(prediction.predictions == -100, 0, prediction.predictions))
         predicted = probs.argmax(-1)
@@ -587,7 +590,10 @@ class TestDecisionTrainerJev(TrlTestCase):
             processing_class=tokenizer,
             data_collator=collator,
         )
-        assert trainer.evaluate(dataset.select([0]))["eval_loss"] == pytest.approx(expected)
+        metrics = trainer.evaluate(dataset.select([0]))
+        assert metrics["eval_loss"] == pytest.approx(expected)
+        assert "eval_choice_accuracy" not in metrics
+        assert "eval_candidate_accuracy" not in metrics
         before = model.proj.weight.detach().clone()
         result = trainer.train()
         assert np.isfinite(result.training_loss)

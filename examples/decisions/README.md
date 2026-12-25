@@ -67,18 +67,26 @@ with `--loss softce --targets soft`. The typed-decisions recipe uses CLM's defau
 ```bash
 python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm_typed_decisions.yaml \
     --dataset_name uchicagobooth/SWE-Decision --dataset_streaming --dataset_test_split validation \
+    --model_name_or_path Qwen/Qwen3-0.6B --per_device_train_batch_size 1 --per_device_eval_batch_size 1 \
     --output_dir output/clm-swe-decision --max_steps 1000 \
     --eval_strategy steps --save_strategy steps --eval_steps 100 --save_steps 100 \
     --metric_for_best_model eval_loss --greater_is_better false
 ```
 
-For Jeva, use the rank-64 LoRA recipe with longer inputs to accommodate the routing context and candidate
-descriptions. The stream supplies the candidates and their probabilities directly.
+Jeva and CLM encode the state and each candidate separately. For SWE-Decision, they raise an error if a span
+exceeds the encoder context window. Choose an encoder with enough context for the full descriptions.
+For Jeva, use a single decision per microbatch and accumulate gradients to reduce padding. The model groups
+candidates by length within a decision and removes right padding before encoding each chunk. Each candidate
+has its own attention mask and pooled representation.
+
+The stream can contain many variants of the same question. Check the number of distinct contexts in a small
+validation sample before interpreting the results. Use validation loss and Brier score for soft targets.
+The example's accuracy measures agreement with the most probable option in `target`, which can differ from
+`gold_label`. The trainer's choice and candidate accuracy metrics only include hard labels.
 
 ```bash
 python examples/decisions/jeva_banking77.py --config examples/decisions/jeva_banking77.yaml \
     --dataset_name uchicagobooth/SWE-Decision --dataset_streaming --dataset_test_split validation \
     --output_dir output/jeva-swe-decision --max_steps 1000 \
-    --max_state_length 2048 --max_option_length 2048 --truncation truncate \
-    --per_device_train_batch_size 1 --per_device_eval_batch_size 1 --option_chunk_size 2
+    --per_device_train_batch_size 1 --per_device_eval_batch_size 1 --gradient_accumulation_steps 4 --option_chunk_size 2
 ```

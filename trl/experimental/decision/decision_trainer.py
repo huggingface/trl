@@ -290,14 +290,23 @@ class DecisionTrainer(_BaseTrainer):
             labels = labels.masked_fill(~mask, -100)
         return loss.detach(), probabilities.masked_fill(~mask, -100).detach(), labels
 
-    def log(self, logs, start_time=None):
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "train" if self.model.training else "eval"
         metrics = {
             key: sum(numerator for numerator, _ in values) / max(sum(denominator for _, denominator in values), 1)
             for key, values in self._metrics[mode].items()
+            if key not in {"choice_accuracy", "candidate_accuracy"} or any(denominator for _, denominator in values)
         }
+
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": value for key, value in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
+
         logs.update(metrics)
         super().log(logs, start_time)
         self._metrics[mode].clear()

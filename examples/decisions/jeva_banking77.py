@@ -185,13 +185,19 @@ def main(script_args, training_args, model_args):
             eval_dataset, script_args.num_options, script_args.null_fraction, training_args.seed + 1
         )
 
-    truncation = tokenizer.truncation_side if script_args.truncation == "truncate" else script_args.truncation
+    if is_swe_decision:
+        max_state_length = max_option_length = encoder.config.max_position_embeddings
+        truncation = "error"
+    else:
+        max_state_length = script_args.max_state_length
+        max_option_length = script_args.max_option_length
+        truncation = tokenizer.truncation_side if script_args.truncation == "truncate" else script_args.truncation
     processor = JevaProcessor(tokenizer, model.decision_config)
     collator = DataCollatorForDecision(
         processor,
         processor_kwargs={
-            "max_state_length": script_args.max_state_length,
-            "max_option_length": script_args.max_option_length,
+            "max_state_length": max_state_length,
+            "max_option_length": max_option_length,
             "truncation": truncation,
             "pad_token_id": tokenizer.pad_token_id or 0,
             "option_chunk_size": script_args.option_chunk_size,
