@@ -1907,10 +1907,11 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                                     else p_leaf
                                 )
                             zero_logits = functional_call(lm_head, call_params, (hidden[:0].detach(),))
-                            grads = torch.autograd.grad(zero_logits.sum(), diff_params, allow_unused=True)
-                            for i, g in zip(active_param_indices, grads, strict=True):
-                                if g is not None:
-                                    grad_params[i] = g.float()
+                            if zero_logits.requires_grad:
+                                grads = torch.autograd.grad(zero_logits.sum(), diff_params, allow_unused=True)
+                                for i, g in zip(active_param_indices, grads, strict=True):
+                                    if g is not None:
+                                        grad_params[i] = g.float()
                 else:
                     backward_outputs = ("entropy",) if grad_entropy is not None else ()
                     chunk_size = ctx.chunk_size
@@ -1963,20 +1964,20 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                             if grad_score is not None and c_score is not None:
                                 terms.append((c_score * grad_score[start:end].float()).sum())
                             chunk_obj = sum(terms)
-
-                            diff_inputs = ([chunk_hidden] if needs_hidden_grad else []) + diff_params
-                            grads = torch.autograd.grad(chunk_obj, diff_inputs, allow_unused=True)
-                            offset = 0
-                            if needs_hidden_grad:
-                                if grads[0] is not None:
-                                    grad_hidden[start:end] = grads[0].float()
-                                offset = 1
-                            for i, g in zip(active_param_indices, grads[offset:], strict=True):
-                                if g is not None:
-                                    if grad_params[i] is None:
-                                        grad_params[i] = g.float()
-                                    else:
-                                        grad_params[i].add_(g.float())
+                            if chunk_obj.requires_grad:
+                                diff_inputs = ([chunk_hidden] if needs_hidden_grad else []) + diff_params
+                                grads = torch.autograd.grad(chunk_obj, diff_inputs, allow_unused=True)
+                                offset = 0
+                                if needs_hidden_grad:
+                                    if grads[0] is not None:
+                                        grad_hidden[start:end] = grads[0].float()
+                                    offset = 1
+                                for i, g in zip(active_param_indices, grads[offset:], strict=True):
+                                    if g is not None:
+                                        if grad_params[i] is None:
+                                            grad_params[i] = g.float()
+                                        else:
+                                            grad_params[i].add_(g.float())
 
             out_grad_hidden = grad_hidden.to(hidden.dtype) if grad_hidden is not None else None
             out_grad_params = tuple(

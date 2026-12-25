@@ -3609,8 +3609,10 @@ class TestAddFusedLMHeadPeft:
                     else:
                         assert param.grad.abs().sum().item() > 0
 
-    def test_lora_dropout_rng_consistent_between_forward_and_backward(self, monkeypatch):
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_lora_dropout_rng_consistent_between_forward_and_backward(self, compact, monkeypatch):
         """With `lora_dropout > 0` in train mode, backward recomputes the exact same dropout mask as forward."""
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
         monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 64)
 
         base = AutoModelForCausalLM.from_pretrained(
@@ -3625,14 +3627,16 @@ class TestAddFusedLMHeadPeft:
 
         input_ids = torch.randint(0, base.config.vocab_size, (2, 12), device=torch_device)
         shift_labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
-        num_items = int((shift_labels != -100).sum())
+        mask = shift_labels != -100
+        num_items = int(mask.sum())
 
-        # Both paths project the exact same `[B, S, H]` tensor through `lm_head` so dropout consumes identical RNG
+        # Project the exact same positions through `lm_head` as the fused path so dropout consumes identical RNG
         torch.manual_seed(123)
         ref_hidden = ref_model.get_base_model().model(input_ids=input_ids, use_cache=False).last_hidden_state
-        ref_logits = ref_model.get_output_embeddings()(ref_hidden).float()
-        ref_loss = F.cross_entropy(ref_logits.view(-1, ref_logits.size(-1)), shift_labels.view(-1), reduction="sum")
-        ref_loss = ref_loss / num_items
+        ref_flat_hidden = ref_hidden[mask] if compact else ref_hidden.reshape(-1, ref_hidden.size(-1))
+        ref_flat_labels = shift_labels[mask] if compact else shift_labels.reshape(-1)
+        ref_logits = ref_model.get_output_embeddings()(ref_flat_hidden).float()
+        ref_loss = F.cross_entropy(ref_logits, ref_flat_labels, reduction="sum") / num_items
         ref_loss.backward()
 
         torch.manual_seed(123)
@@ -3702,6 +3706,37 @@ class TestAddFusedLMHeadPeft:
                     torch.testing.assert_close(
                         param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
                     )
+
+    @pytest.mark.parametrize("all_masked", [False, True])
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_frozen_active_head_with_trainable_inactive_adapter(self, all_masked, compact, monkeypatch):
+        """When active `lm_head` params are frozen while an inactive adapter remains trainable, backward succeeds
+        without `RuntimeError` (including on 0-valid-token compact batches) and leaves inactive grads as `None`."""
+        torch.manual_seed(9)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        model.add_adapter("inactive", LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        model.set_adapter("default")
+        # Freeze active `lm_head` params (and backbone) while keeping the inactive `lm_head` adapter trainable
+        for name, param in model.named_parameters():
+            param.requires_grad_("lm_head" in name and "inactive" in name)
+        add_fused_lm_head(model.get_base_model())
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=torch_device)
+        labels = torch.full_like(input_ids, -100) if all_masked else input_ids.clone()
+
+        out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+        out.loss.backward()
+
+        for name, param in model.get_output_embeddings().named_parameters():
+            if "inactive" in name:
+                assert param.requires_grad
+                assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
 
 
 class TestComputeFlopsPerToken(TrlTestCase):
