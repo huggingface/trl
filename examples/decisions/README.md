@@ -75,9 +75,9 @@ python examples/decisions/clm_typed_decisions.py --config examples/decisions/clm
 
 Jeva and CLM encode the state and each candidate separately. For SWE-Decision, they raise an error if a span
 exceeds the encoder context window. Choose an encoder with enough context for the full descriptions.
-For Jeva, use a single decision per microbatch and accumulate gradients to reduce padding. The model groups
-candidates by length within a decision and removes right padding before encoding each chunk. Each candidate
-has its own attention mask and pooled representation.
+For Jeva, use a single decision per microbatch and accumulate gradients to reduce padding.
+Use `option_chunk_size` to limit how many candidates the encoder processes at once. Each candidate has its own
+attention mask and pooled representation.
 
 The stream can contain many variants of the same question. Check the number of distinct contexts in a small
 validation sample before interpreting the results. Use validation loss and Brier score for soft targets.
