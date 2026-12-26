@@ -48,6 +48,7 @@ _TELEMETRY_TRAINERS = {
     # Experimental
     "AsyncDistillationTrainer",
     "CPOTrainer",
+    "DecisionTrainer",
     "GKDTrainer",
     "GMPOTrainer",
     "GOLDTrainer",
