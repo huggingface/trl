@@ -447,7 +447,8 @@ class _SessionProcess:
 
     def run(self, prompt, group_id, model_version):
         """Run one session. Return its training rows as one turn each, not its turns, which repeat the history: a
-        row's turn prompts with the row up to its first trained token, so the rollout loop rebuilds the same rows."""
+        row's turn prompts with the row up to its first trained token, so the rollout loop rebuilds the same rows. A
+        rollout with no trained token has no rows and returns its last turn, so its metrics are still logged."""
         with self._model_version_lock:
             self.model_version = max(self.model_version, model_version)
         rollout, metrics = self._run_session(prompt, group_id)
@@ -461,7 +462,7 @@ class _SessionProcess:
             if held and ids[:start][: len(held)] == held:
                 start = len(held) - 1
             turns.append(TurnRecord(ids[:start], ids[start:], logps[start:], mask[start:]))
-        return dataclasses.replace(rollout, turns=turns), metrics
+        return dataclasses.replace(rollout, turns=turns or rollout.turns[-1:]), metrics
 
     def close(self) -> None:
         """Close the live sessions and run no new ones."""
