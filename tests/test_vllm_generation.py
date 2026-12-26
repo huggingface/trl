@@ -14,6 +14,7 @@
 
 import glob
 import os
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,7 @@ from accelerate import Accelerator
 from packaging.version import Version
 from safetensors.torch import load_file
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard, distribute_tensor
+from torch.utils.data import DataLoader
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
@@ -34,6 +36,7 @@ from transformers import (
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
+from trl.distributed import DistributedBackend
 from trl.generation.vllm_generation import VLLMGeneration
 
 from .testing_utils import TrlTestCase, require_bitsandbytes, require_peft, require_torch_accelerator, require_vllm
@@ -87,6 +90,91 @@ class TestVLLMGenerationDTensor(TrlTestCase):
             torch.testing.assert_close(weight, expected)
         finally:
             torch.distributed.destroy_process_group()
+
+
+@require_peft
+class TestVLLMGenerationZero3(TrlTestCase):
+    @pytest.mark.skipif("TRL_TEST_VLLM_GENERATION_ZERO3" not in os.environ, reason="launched by tests/distributed")
+    def test_sync_weights_peft_zero3_body(self):
+        import deepspeed
+
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = get_peft_model(
+            model,
+            LoraConfig(target_modules=["q_proj", "v_proj"], modules_to_save=["lm_head"], init_lora_weights=False),
+        )
+        accelerator = Accelerator()
+        assert accelerator.state.deepspeed_plugin.zero_stage == 3
+        # The DeepSpeed config leaves the batch size to the dataloader, as in training
+        model = accelerator.unwrap_model(accelerator.prepare(model, DataLoader(range(2), batch_size=1))[0])
+        # ZeRO-3 keeps the parameters sharded, so any read of a parameter has to gather it first
+        assert all(getattr(param, "ds_status", None) is not None for param in model.parameters())
+
+        with deepspeed.zero.GatheredParameters(list(model.parameters())):
+            base_before = {name: param.detach().clone() for name, param in model.named_parameters()}
+
+        # Record how many parameters each gather materializes
+        gathered = []
+        gather_params = DistributedBackend.gather_params
+
+        @contextmanager
+        def record_gather_params(self, params):
+            params = list(params)
+            gathered.append(len(params))
+            with gather_params(self, params):
+                yield
+
+        received = {}
+        with (
+            # vLLM < 0.33: the weights go through `update_named_params`, which the mocked client records
+            patch(
+                "trl.generation.vllm_generation.is_vllm_available",
+                side_effect=lambda min_version=None: min_version is None,
+            ),
+            patch("trl.generation.vllm_generation.VLLMClient") as client,
+            patch.object(DistributedBackend, "gather_params", record_gather_params),
+        ):
+            client.return_value.update_named_params.side_effect = lambda metadata, params: received.update(
+                (name, tensor.clone()) for name, tensor in params
+            )
+            # A server started without `--enable-lora`, so a PEFT model syncs merged weights
+            client.return_value.get_server_info.return_value = {"lora_config": None}
+            generation = VLLMGeneration(model, accelerator, tokenizer, mode="server")
+            generation.sync_weights()
+
+        # Only the weight and the adapters merged into it are gathered at a time
+        assert max(gathered) <= 3
+
+        # The weights vLLM must hold: the base weights with the LoRA deltas merged in, and the `modules_to_save` head
+        lora_layers = {
+            module.get_base_layer().weight: module for module in model.modules() if isinstance(module, LoraLayer)
+        }
+        expected = {}
+        with deepspeed.zero.GatheredParameters(list(model.parameters())):
+            for name, param in model.named_parameters():
+                name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+                if model.prefix in name:
+                    continue
+                if "original_module" in name or (
+                    "modules_to_save." in name and "modules_to_save.default." not in name
+                ):
+                    continue
+                name = name.replace("modules_to_save.default.", "")
+                weight = param.detach().clone()
+                if param in lora_layers:
+                    weight = weight + lora_layers[param].get_delta_weight("default")
+                expected[name] = weight
+
+            # The training model keeps its sharded weights, untouched by the merge
+            for name, param in model.named_parameters():
+                assert torch.equal(param.data, base_before[name]), f"Parameter {name} has changed."
+
+        if accelerator.is_main_process:
+            assert received.keys() == expected.keys()
+            for name, weight in expected.items():
+                assert torch.equal(received[name], weight), f"vLLM received a {name} that is not the merged weight."
 
 
 @require_peft

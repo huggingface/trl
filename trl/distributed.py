@@ -31,8 +31,9 @@ class DistributedBackend:
 
     ```python
     >>> dist = DistributedBackend(accelerator)
-    >>> with dist.gather_params(list(model.parameters())):
-    ...     model.merge_adapter()
+    >>> for name, param in model.named_parameters():
+    ...     with dist.gather_params([param]):
+    ...         ...  # read the gathered weight
     >>> with dist.summon_full_params(model, recurse=False):
     ...     outputs = model.generate(inputs)
     ```
