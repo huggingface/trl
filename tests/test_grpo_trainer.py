@@ -3158,6 +3158,69 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize("gradient_accumulation_steps", [1, 2])
+    @pytest.mark.parametrize(
+        ("masked_steps", "expected_coefs"),
+        [
+            ((True, False), (0.01, 0.005)),
+            ((False, True, False), (0.005, 0.005, 0.0)),
+        ],
+        ids=["masked_first", "masked_between"],
+    )
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_adaptive_entropy_skips_fully_masked_window(
+        self, masked_steps, expected_coefs, gradient_accumulation_steps
+    ):
+        # Regression test: with mask_truncated_completions=True, every completion in an accumulation window can be
+        # truncated, leaving zero active tokens and thus no entropy measurement. A mask-zero window must only clear the
+        # accumulator: it must not change the coefficient or the previous measurement (and hence the entropy gate).
+        eos_token_id = None
+        rollout_calls = []
+
+        def rollout_func(prompts, trainer):
+            masked = masked_steps[len(rollout_calls)]
+            rollout_calls.append(masked)
+            last_token = 4 if masked else eos_token_id
+            return {
+                "prompt_ids": [[1, 2, 3]] * len(prompts),
+                "completion_ids": [[4, last_token]] * len(prompts),
+                "logprobs": [[-1.0, -1.0]] * len(prompts),
+            }
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=2,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            max_steps=len(masked_steps),
+            report_to="none",
+            bf16=False,
+            mask_truncated_completions=True,
+            use_adaptive_entropy=True,
+            entropy_coef=0.01,
+            entropy_coef_delta=0.005,
+            entropy_target=0.0,  # a real measurement is above target, so the entropy gate stays off
+            logging_steps=1,
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=lambda completions, **kwargs: [0.0] * len(completions),
+            args=training_args,
+            train_dataset=dataset,
+            rollout_func=rollout_func,
+        )
+        eos_token_id = trainer.processing_class.eos_token_id
+        trainer.train()
+
+        logs = [h for h in trainer.state.log_history if "entropy_coef" in h]
+        assert len(logs) == len(masked_steps)
+        assert [h["entropy_coef"] for h in logs] == pytest.approx(expected_coefs)
+        # Zero rewards make the policy loss zero and the gate stays off (target=0), so every logged loss is zero.
+        # A spurious gate after a masked window would make the following loss negative.
+        assert [h["loss"] for h in logs] == pytest.approx([0.0] * len(masked_steps), abs=1e-6)
+
     def test_entropy_bonus_flows_gradients(self):
         # Regression test: entropies were computed under torch.no_grad(), which made the entropy bonus a
         # no-op for training — it lowered the reported loss but contributed no gradient. When the bonus is

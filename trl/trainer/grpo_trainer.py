@@ -3611,16 +3611,19 @@ class GRPOTrainer(_BaseTrainer):
                 # update the coefficient for the next step, then reset the window buffer.
                 if self.accelerator.sync_gradients:
                     window_stats = self.accelerator.reduce(self._entropy_window_stats, reduction="sum")
-                    world_entropy = (window_stats[0] / window_stats[1].clamp(min=1.0)).item()
-                    if world_entropy <= self.args.entropy_target:
-                        self.entropy_coef = min(
-                            self.entropy_coef + self.args.entropy_coef_delta, self.args.entropy_coef_max
-                        )
-                    else:
-                        self.entropy_coef = max(
-                            self.entropy_coef - self.args.entropy_coef_delta, self.args.entropy_coef_min
-                        )
-                    self._last_world_entropy = world_entropy
+                    # A fully masked window has zero active tokens and gives no entropy measurement: keep the
+                    # coefficient and the previous measurement, and only clear the window buffer.
+                    if window_stats[1] > 0:
+                        world_entropy = (window_stats[0] / window_stats[1]).item()
+                        if world_entropy <= self.args.entropy_target:
+                            self.entropy_coef = min(
+                                self.entropy_coef + self.args.entropy_coef_delta, self.args.entropy_coef_max
+                            )
+                        else:
+                            self.entropy_coef = max(
+                                self.entropy_coef - self.args.entropy_coef_delta, self.args.entropy_coef_min
+                            )
+                        self._last_world_entropy = world_entropy
                     self._entropy_window_stats = None
 
             # Log entropy_coef on train optimizer-step boundaries (constant for static control; updated just
