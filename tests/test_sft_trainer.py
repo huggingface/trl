@@ -4051,6 +4051,18 @@ class TestSFTTrainer(TrlTestCase):
             else:
                 raise ValueError(f"Unexpected parameter {n} in model: {trainer.model}")
 
+    def test_quantization_config_with_instantiated_model_raises(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        with pytest.raises(ValueError, match="your model is already instantiated"):
+            SFTTrainer(
+                model=model,
+                args=training_args,
+                train_dataset=dataset,
+                quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            )
+
     @pytest.mark.parametrize(
         ("compute_dtype", "adapter_dtype"),
         [
