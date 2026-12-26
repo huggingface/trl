@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import pathlib
 from importlib.metadata import version
@@ -36,7 +37,7 @@ from transformers.trainer_pt_utils import LabelSmoother
 from transformers.utils import is_peft_available
 
 from trl import SFTConfig, SFTTrainer
-from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+from trl.trainer.sft_trainer import DataCollatorForLanguageModeling, DataCollatorForVisionLanguageModeling
 
 from .testing_utils import (
     TrlTestCase,
@@ -309,6 +310,102 @@ class TestDataCollatorForLanguageModeling(TrlTestCase):
         assert len(result) == 2
         assert torch.equal(result[0], torch.tensor([0, 1, 0, 1]))
         assert torch.equal(result[1], torch.arange(3))
+
+
+class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
+    @pytest.mark.parametrize(
+        "processor_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("completion_only_loss", [False, True])
+    @require_vision
+    def test_padding_free(self, processor_id, completion_only_loss):
+        """Padding-free batches concatenate the examples into one row, restart position IDs at each example, mask the
+        first token of each example in the labels, and emit the sequence boundaries the text collator emits."""
+        dataset_name = (
+            "conversational_prompt_completion" if completion_only_loss else "conversational_language_modeling"
+        )
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_name, split="train")
+        processor = AutoProcessor.from_pretrained(processor_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, completion_only_loss=completion_only_loss)
+
+        # An example of a different length, so that padding-free and padded batches differ, and of a different image
+        # shape when the processor produces one, so that the image padding is exercised
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        first = singles[0]
+        different_lengths = [
+            i for i, single in enumerate(singles[1:], 1) if single["input_ids"].shape != first["input_ids"].shape
+        ]
+        second = next(
+            (i for i in different_lengths if singles[i]["pixel_values"].shape != first["pixel_values"].shape),
+            different_lengths[0],
+        )
+        examples = [copy.deepcopy(dataset[0]), copy.deepcopy(dataset[second])]
+        single = [first, singles[second]]
+
+        padded = collator(copy.deepcopy(examples))
+        collator.padding_free = True
+        result = collator(copy.deepcopy(examples))
+
+        lengths = [sample["input_ids"].shape[1] for sample in single]
+        assert lengths[0] != lengths[1]
+        assert result["input_ids"].shape == (1, sum(lengths))
+        assert "attention_mask" not in result
+        assert set(result) == (set(padded) - {"attention_mask"}) | {
+            "position_ids",
+            "cu_seq_lens_q",
+            "cu_seq_lens_k",
+            "max_length_q",
+            "max_length_k",
+            "seq_idx",
+        }
+
+        # Position IDs restart at each example
+        torch.testing.assert_close(
+            result["position_ids"], torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+        )
+        # Sequence boundaries index the flattened row
+        cu_seq_lens = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+        assert torch.equal(result["cu_seq_lens_q"], result["cu_seq_lens_k"])
+        assert torch.equal(result["cu_seq_lens_q"][:3], cu_seq_lens)
+        assert (result["cu_seq_lens_q"][3:] == sum(lengths)).all()
+        assert result["cu_seq_lens_q"].numel() % 16 == 0
+        assert result["max_length_q"] == result["max_length_k"] == max(lengths)
+        torch.testing.assert_close(
+            result["seq_idx"],
+            torch.cat([torch.full((length,), i, dtype=torch.int32) for i, length in enumerate(lengths)]).unsqueeze(0),
+        )
+
+        # Token and image tensors are the padded batch's rows concatenated
+        token_keys = {"input_ids", "labels", "token_type_ids", "mm_token_type_ids"} & set(result)
+        for key in token_keys:
+            expected = padded[key][padded["attention_mask"].bool()].unsqueeze(0)
+            if key == "labels":
+                # The first token of each example is masked in the labels
+                expected[result["position_ids"] == 0] = -100
+            torch.testing.assert_close(result[key], expected)
+        for key in set(padded) - {"input_ids", "labels", "attention_mask", "token_type_ids", "mm_token_type_ids"}:
+            if isinstance(padded[key], torch.Tensor):
+                torch.testing.assert_close(result[key], padded[key], check_dtype=False)
+            else:
+                assert result[key] == padded[key]
+
+        # First token of each example is masked in the labels
+        assert result["labels"][result["position_ids"] == 0].eq(-100).all()
+        if completion_only_loss:
+            assert 0 < (result["labels"] != -100).sum() < result["labels"].numel()
 
 
 class TestSFTTrainer(TrlTestCase):
@@ -1844,6 +1941,41 @@ class TestSFTTrainer(TrlTestCase):
         ):
             SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
+            )
+
+    @require_vision
+    def test_padding_free_vision(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            padding_free=True,
+            max_length=None,
+            per_device_train_batch_size=2,
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert isinstance(trainer.data_collator, DataCollatorForVisionLanguageModeling)
+        assert trainer.data_collator.padding_free
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "attention_mask" not in batch
+        assert "cu_seq_lens_q" in batch
+        assert "seq_idx" in batch
+
+    @require_vision
+    def test_padding_free_vision_rejects_multimodal_rope(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:1]")
+        training_args = SFTConfig(output_dir=self.tmp_dir, padding_free=True, max_length=None, report_to="none")
+
+        with pytest.raises(ValueError, match="multimodal RoPE"):
+            SFTTrainer(
+                model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
             )
 
     def test_train_with_iterable_dataset(self):
