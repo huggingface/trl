@@ -736,9 +736,21 @@ class TestRewardTrainer(TrlTestCase):
     @pytest.mark.parametrize(
         "peft_type",
         [
-            "prompt_tuning",
+            pytest.param(
+                "prompt_tuning",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.28.0"),
+                    reason="RewardTrainer requires transformers>=5.28.0 for soft prompts",
+                ),
+            ),
             "prefix_tuning",
-            "prompt_encoder",
+            pytest.param(
+                "prompt_encoder",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.28.0"),
+                    reason="RewardTrainer requires transformers>=5.28.0 for soft prompts",
+                ),
+            ),
         ],
     )
     @require_peft
@@ -782,6 +794,25 @@ class TestRewardTrainer(TrlTestCase):
                 torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             elif "original_module" not in n:  # We expect the peft params to be different (except the frozen head)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) >= Version("5.28.0"),
+        reason="Soft prompts are supported since transformers-5.28.0",
+    )
+    @pytest.mark.parametrize("config_class", ["PromptTuningConfig", "PromptEncoderConfig"])
+    @require_peft
+    def test_soft_prompt_raises_on_old_transformers(self, config_class):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
+        config_class = {"PromptTuningConfig": PromptTuningConfig, "PromptEncoderConfig": PromptEncoderConfig}[
+            config_class
+        ]
+        with pytest.raises(ValueError, match="require `transformers>=5.28.0`"):
+            RewardTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
+                args=RewardConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+                peft_config=config_class(task_type=TaskType.SEQ_CLS, num_virtual_tokens=4),
+            )
 
     @pytest.mark.parametrize(
         "chosen_column,rejected_column,expect_deprecation_warning",
