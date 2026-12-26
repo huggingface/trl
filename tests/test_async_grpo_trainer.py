@@ -5577,6 +5577,9 @@ class TestTreePackingParity(TrlTestCase):
                 output_dir=self.tmp_dir,
                 model_init_kwargs={"dtype": torch.bfloat16, **model_init_kwargs},
                 router_aux_loss_coef=0.0,
+                # Mask no token: a mask bound turns bf16 noise between the two runs into a loss gap (#9175)
+                vllm_importance_sampling_clip_min=0.0,
+                vllm_importance_sampling_clip_max=math.inf,
                 report_to="none",
             ),
             train_dataset=dataset,
