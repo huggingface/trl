@@ -741,7 +741,7 @@ class TestBetaRange:
     `DistillationTrainer`/`GKDConfig`'s own bounds; values outside that range are never meaningful.
     """
 
-    @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0])
+    @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0, {"default": 1.1}])
     def test_out_of_range_beta_raises(self, beta):
         with pytest.raises(ValueError, match=r"`beta` must be in \[0.0, 1.0\]"):
             AsyncDistillationConfig(output_dir="/tmp/unused", report_to="none", beta=beta)
@@ -1656,13 +1656,17 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_packed_loss_and_grads_match_each_sample_alone(self, model_id):
         # Mirrors `TestTreePackingParity`: a packed row must give the same distillation loss and gradients as
-        # forwarding each of its samples on its own (exercising train() fused kernels and backward too).
+        # forwarding each of its samples on its own (exercising train() fused kernels and backward too). The samples
+        # come from two teachers with a per-teacher `beta`, which each sample alone gets as a shared one.
+        betas = {"0": 1.0, "1": 0.0}
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model=model_id,
             args=AsyncDistillationConfig(
                 output_dir=self.tmp_dir,
                 dtype="bfloat16",
+                teacher_server_urls={"0": "http://localhost:8001", "1": "http://localhost:8002"},
+                beta=betas,
                 teacher_top_k=TEACHER_TOP_K,
                 router_aux_loss_coef=0.0,
                 report_to="none",
@@ -1676,33 +1680,33 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             elif not param.any():
                 torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
 
-        sample_1 = _rollout_sample(8, prompt_id=0)
-        sample_2 = _rollout_sample(10, prompt_id=1)
+        sample_1 = _rollout_sample(8, teacher_id="0", prompt_id=0)
+        sample_2 = _rollout_sample(10, teacher_id="1", prompt_id=1)
         sample_2["input_ids"] = np.arange(10, 20, dtype=np.int64)
         samples = [sample_1, sample_2]
 
-        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1, teacher_id_to_idx={"0": 0, "1": 1})
         packed = collator([[samples]])
         alone = [collator([[[sample]]]) for sample in samples]
         for batch in alone:
             batch["global_n_tokens"] = packed["global_n_tokens"]
 
-        def run(batches):
+        def run(batches, betas):
             model.zero_grad()
-            loss = sum(
-                trainer.compute_loss(
+            loss = 0
+            for batch, beta in zip(batches, betas, strict=True):
+                trainer.args.beta = beta
+                loss = loss + trainer.compute_loss(
                     model,
                     {key: value.to(torch_device) for key, value in batch.items()},
                     num_items_in_batch=packed["global_n_tokens"][0].to(torch_device),
                 )
-                for batch in batches
-            )
             loss.backward()
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        packed_loss, packed_grads = run([packed])
-        alone_loss, alone_grads = run(alone)
+        packed_loss, packed_grads = run([packed], [betas])
+        alone_loss, alone_grads = run(alone, betas.values())
 
         torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
         assert packed_grads.keys() == alone_grads.keys()

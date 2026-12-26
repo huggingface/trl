@@ -104,12 +104,14 @@ class AsyncDistillationConfig(_BaseConfig):
 
         > Parameters that control the distillation loss
 
-        beta (`float`, *optional*, defaults to `0.0`):
-            Interpolation coefficient for the generalized Jensen-Shannon Divergence. `0.0` is forward KL
-            (mean-seeking), `1.0` is reverse KL (mode-seeking), and values in between interpolate, following the same
-            generalized-JSD formulation [`DistillationTrainer`] computes internally. The support the divergence is
-            computed over differs by regime, mirroring
-            [`~trl.experimental.server_distillation.ServerDistillationTrainer`]: at `beta=0.0`, the full
+        beta (`float` or `dict[str, float]`, *optional*, defaults to `0.0`):
+            Interpolation coefficient for the generalized Jensen-Shannon Divergence, shared by every teacher or given
+            per teacher as a mapping with exactly the keys of `teacher_server_urls`, e.g., `{"math": 1.0, "code": 0.0}`
+            for reverse KL on math and forward KL on code (see [Which Tokens, in What Order, and How
+            Fast?](https://huggingface.co/papers/2611.23397)). `0.0` is forward KL (mean-seeking), `1.0` is reverse KL
+            (mode-seeking), and values in between interpolate, following the same generalized-JSD formulation
+            [`DistillationTrainer`] computes internally. The support the divergence is computed over differs by regime,
+            mirroring [`~trl.experimental.server_distillation.ServerDistillationTrainer`]: at `beta=0.0`, the full
             `teacher_top_k`-wide teacher-reported support (plus tail bucket) is used, since forward KL's weighting is
             exactly what that support provides. At `beta != 0.0`, the support is narrowed to just two candidates — the
             teacher's own top-1 token and the completion's actual/realized token — since those are the only two token
@@ -184,6 +186,7 @@ class AsyncDistillationConfig(_BaseConfig):
     _VALID_DICT_FIELDS = _BaseConfig._VALID_DICT_FIELDS + [
         "model_init_kwargs",
         "teacher_server_urls",
+        "beta",
         "chat_template_kwargs",
     ]
 
@@ -308,14 +311,15 @@ class AsyncDistillationConfig(_BaseConfig):
     )
 
     # Parameters that control the distillation loss
-    beta: float = field(
+    beta: float | str | dict[str, float] = field(
         default=0.0,
         metadata={
             "help": "Interpolation coefficient for the generalized JSD. At beta=0.0 (forward KL), the divergence is "
             "computed over the full teacher_top_k-wide teacher-reported support (plus tail bucket). At beta != 0.0, "
             "the support narrows to two candidates only (the teacher's own top-1 token and the completion's "
             "actual/realized token), mirroring ServerDistillationTrainer's own beta>0 path, since those are the "
-            "only two token identities the wire protocol guarantees a teacher logprob for."
+            "only two token identities the wire protocol guarantees a teacher logprob for. Pass a mapping keyed like "
+            "`teacher_server_urls` to choose the divergence per teacher."
         },
     )
     teacher_temperature: float = field(
@@ -397,7 +401,10 @@ class AsyncDistillationConfig(_BaseConfig):
     def __post_init__(self):
         super().__post_init__()
 
-        if self.beta < 0.0 or self.beta > 1.0:
+        if isinstance(self.beta, str):
+            self.beta = float(self.beta)
+        betas = self.beta.values() if isinstance(self.beta, dict) else [self.beta]
+        if any(not 0.0 <= beta <= 1.0 for beta in betas):
             raise ValueError(f"`beta` must be in [0.0, 1.0], got {self.beta}.")
 
         if self.parallelism_config is not None and (
@@ -415,6 +422,8 @@ class AsyncDistillationConfig(_BaseConfig):
             self.teacher_server_urls = {"default": "http://localhost:8001"}
         if not self.teacher_server_urls:
             raise ValueError("`teacher_server_urls` must have at least one entry.")
+        if isinstance(self.beta, dict) and self.beta.keys() != self.teacher_server_urls.keys():
+            raise ValueError("`beta` must have exactly the same keys as `teacher_server_urls`.")
 
         # Accelerator config: required for the async IterableDataset-backed dataloader to work correctly.
         # split_batches=True and dispatch_batches=True ensure that the main process drives the dataloader

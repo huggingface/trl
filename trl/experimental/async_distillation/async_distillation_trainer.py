@@ -1694,34 +1694,46 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if teacher_id_idx is not None:
             teacher_id_idx = teacher_id_idx[:, 1:]
 
-        # Which candidate ids the student needs a log-prob at, and the teacher's log-prob at those same ids — pure
-        # teacher-side/input_ids bookkeeping, no student logits needed yet, so this happens before the forward pass.
-        valid_candidate_mask_wide = teacher_topk_ids != -1
-        if self.args.beta == 0.0:
-            # Forward KL: the teacher's own top-k support (its weighting is exactly what this sum needs).
-            valid_candidate_mask = valid_candidate_mask_wide
-            target_ids = teacher_topk_ids
-            teacher_target_logps = teacher_topk_logprobs
+        # A per-teacher `beta` splits the packed row into one group per teacher, each with its own support, since the
+        # support depends on `beta`. A shared `beta` is a single group.
+        if isinstance(self.args.beta, dict) and teacher_id_idx is not None:
+            groups = [(teacher_id_idx == i, self.args.beta[tid]) for i, tid in enumerate(self._teacher_ids)]
         else:
-            # beta != 0.0: narrow the support to just the candidates a mixture/reverse-KL divergence needs,
-            # mirroring `ServerDistillationTrainer`'s beta>0 path (including its beta==1.0 special case). A wider
-            # support would only probabilistically (not guaranteed) cover what the student itself considers likely.
-            actual_token_ids = input_ids[:, 1:]
-            target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
-                teacher_topk_ids, teacher_topk_logprobs, actual_token_ids, valid_candidate_mask_wide, self.args.beta
-            )
+            beta = next(iter(self.args.beta.values())) if isinstance(self.args.beta, dict) else self.args.beta
+            groups = [(completion_mask.bool(), beta)]
+        supports = []
+        for group_mask, beta in groups:
+            # Which candidate ids the student needs a log-prob at, and the teacher's log-prob at those same ids — pure
+            # teacher-side/input_ids bookkeeping, no student logits needed yet, so this happens before the forward pass.
+            valid_candidate_mask_wide = teacher_topk_ids != -1
+            if beta == 0.0:
+                # Forward KL: the teacher's own top-k support (its weighting is exactly what this sum needs).
+                valid_candidate_mask = valid_candidate_mask_wide
+                target_ids = teacher_topk_ids
+                teacher_target_logps = teacher_topk_logprobs
+            else:
+                # beta != 0.0: narrow the support to just the candidates a mixture/reverse-KL divergence needs,
+                # mirroring `ServerDistillationTrainer`'s beta>0 path (including its beta==1.0 special case). A wider
+                # support would only probabilistically (not guaranteed) cover what the student itself considers likely.
+                actual_token_ids = input_ids[:, 1:]
+                target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
+                    teacher_topk_ids, teacher_topk_logprobs, actual_token_ids, valid_candidate_mask_wide, beta
+                )
 
-        # A completion position can carry no usable teacher signal at all (the teacher returned no `prompt_logprobs`
-        # entry for it, or every candidate was NaN) while still being marked as a completion token. Without this, such a
-        # position would degenerate through `_add_tail_bucket` into a fabricated "100% tail mass" distribution on
-        # both sides, i.e., a synthetic near-zero divergence trained on, instead of being excluded like padding.
-        has_teacher_signal = valid_candidate_mask.any(dim=-1)
-        # The loss is normalized as in AsyncGRPOTrainer.compute_loss (see below): this is infra-level (padding-free
-        # packing, DDP averaging, gradient accumulation), not policy-gradient-specific, so it needs no adaptation here.
-        # The collator counts the trained tokens from `completion_mask` alone, so the count does not shrink when
-        # `has_teacher_signal` excludes a position above; a run with such gaps is very slightly under-scaled rather than
-        # exactly renormalized, which is an acceptable trade-off for what should be a rare, teacher-side data gap.
-        token_mask_1d = (completion_mask.bool() & has_teacher_signal)[0]  # (seq_len - 1,), batch dim always 1
+            # A completion position can carry no usable teacher signal at all (the teacher returned no
+            # `prompt_logprobs` entry for it, or every candidate was NaN) while still being marked as a completion
+            # token. Without this, such a position would degenerate through `_add_tail_bucket` into a fabricated "100%
+            # tail mass" distribution on both sides, i.e., a synthetic near-zero divergence trained on, instead of being
+            # excluded like padding.
+            has_teacher_signal = valid_candidate_mask.any(dim=-1)
+            # The loss is normalized as in AsyncGRPOTrainer.compute_loss (see below): this is infra-level
+            # (padding-free packing, DDP averaging, gradient accumulation), not policy-gradient-specific, so it needs no
+            # adaptation here. The collator counts the trained tokens from `completion_mask` alone, so the count does
+            # not shrink when `has_teacher_signal` excludes a position above; a run with such gaps is very slightly
+            # under-scaled rather than exactly renormalized, which is an acceptable trade-off for what should be a rare,
+            # teacher-side data gap.
+            token_mask_1d = (completion_mask.bool() & group_mask & has_teacher_signal)[0]  # batch dim always 1
+            supports.append((token_mask_1d, target_ids, teacher_target_logps, valid_candidate_mask, beta))
 
         # Memory-efficient path: get the student's backbone hidden states (skip `lm_head`, so this alone never
         # materializes a vocab-sized tensor), then project only the *valid* positions' hidden states through
@@ -1813,43 +1825,46 @@ class AsyncDistillationTrainer(_BaseTrainer):
         if lm_head_bias is not None:
             lm_head_bias = lm_head_bias[:vocab_size]
 
-        target_ids = target_ids[0][token_mask_1d]
-        teacher_target_logps = teacher_target_logps[0][token_mask_1d]
-        valid_candidate_mask = valid_candidate_mask[0][token_mask_1d]
-        teacher_id_idx_valid = teacher_id_idx[0][token_mask_1d] if teacher_id_idx is not None else None
-        hidden_valid = hidden_states[token_mask_1d]
-        n_valid = hidden_valid.size(0)
         num_teachers = len(self._teacher_ids)
-
-        if n_valid == 0:
-            # Whole micro-batch has no usable teacher signal. Keep the loss connected to the autograd graph through
-            # every trainable parameter (backbone via `hidden_states`, `lm_head` via `lm_head_weight`) so
-            # `.backward()` succeeds and DDP/FSDP gradient sync doesn't hang on a "missing" parameter's grad.
-            loss = (hidden_states.sum() + lm_head_weight.sum()) * 0.0
-            if lm_head_bias is not None:
-                loss = loss + lm_head_bias.sum() * 0.0
-            local_jsd_sum = hidden_valid.new_zeros(())
-            local_entropy_sum = hidden_valid.new_zeros(())
-            local_teacher_entropy_sum = hidden_valid.new_zeros(())
-            local_per_teacher_stats = hidden_valid.new_zeros(3 * num_teachers)
-        else:
-            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
+        results = []
+        for token_mask_1d, target_ids, teacher_target_logps, valid_candidate_mask, beta in supports:
+            hidden_valid = hidden_states[token_mask_1d]
+            if hidden_valid.size(0) == 0:
+                continue
+            results.append(
                 _chunked_jsd_loss(
                     hidden_valid,
                     lm_head_weight,
                     lm_head_bias,
                     logit_scale,
                     final_logit_softcapping,
-                    target_ids,
-                    teacher_target_logps,
-                    valid_candidate_mask,
-                    self.args.beta,
+                    target_ids[0][token_mask_1d],
+                    teacher_target_logps[0][token_mask_1d],
+                    valid_candidate_mask[0][token_mask_1d],
+                    beta,
                     self.args.teacher_temperature,
                     self.args.add_tail_bucket,
-                    teacher_id_idx_valid,
+                    teacher_id_idx[0][token_mask_1d] if teacher_id_idx is not None else None,
                     num_teachers,
                     _CHUNKED_LM_HEAD_CHUNK_SIZE,
                 )
+            )
+        local_count = sum(token_mask_1d.sum() for token_mask_1d, *_ in supports).float()
+
+        if not results:
+            # Whole micro-batch has no usable teacher signal. Keep the loss connected to the autograd graph through
+            # every trainable parameter (backbone via `hidden_states`, `lm_head` via `lm_head_weight`) so
+            # `.backward()` succeeds and DDP/FSDP gradient sync doesn't hang on a "missing" parameter's grad.
+            loss = (hidden_states.sum() + lm_head_weight.sum()) * 0.0
+            if lm_head_bias is not None:
+                loss = loss + lm_head_bias.sum() * 0.0
+            local_jsd_sum = hidden_states.new_zeros(())
+            local_entropy_sum = hidden_states.new_zeros(())
+            local_teacher_entropy_sum = hidden_states.new_zeros(())
+            local_per_teacher_stats = hidden_states.new_zeros(3 * num_teachers)
+        else:
+            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
+                sum(values) for values in zip(*results, strict=True)
             )
 
         # `num_items_in_batch` counts the trained tokens of the whole accumulation window across processes (a direct
@@ -1882,7 +1897,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
-            local_count = token_mask_1d.sum().float()
             stats = torch.stack([local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_count])
             stats = self.accelerator.reduce(stats, reduction="sum")
             global_jsd_sum, global_entropy_sum, global_teacher_entropy_sum, global_count = stats.unbind(0)
