@@ -26,7 +26,7 @@ jobs:
         # the scan step mounts this directory, `.git/config` included, into a third-party container
         persist-credentials: false
     - name: Secret Scanning
-      uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71  # v3.100.1
+      uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821  # v3.100.2
       with:
         # the action only wraps the scanner, which runs as a container selected by `version`
         # its default, `:latest`, is mutable, so the SHA pins the wrapper and this digest the scanner
