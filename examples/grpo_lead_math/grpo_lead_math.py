@@ -18,6 +18,7 @@
 #     "math-verify",
 #     "latex2sympy2_extended",
 #     "trackio",
+#     "kernels",
 # ]
 # ///
 
@@ -49,7 +50,7 @@ pip install math_verify
 python examples/grpo_lead_math/grpo_lead_math.py \
     --model_name_or_path Qwen/Qwen3-0.6B \
     --output_dir grpo-lead-Qwen3-0.6B \
-    --learning_rate 1e-5 \
+    --learning_rate 1e-6 \
     --dtype bfloat16 \
     --max_completion_length 1024 \
     --use_peft \
@@ -57,8 +58,9 @@ python examples/grpo_lead_math/grpo_lead_math.py \
     --log_completions \
     --per_device_train_batch_size 8 \
     --num_generations 8 \
-    --scale_rewards none \
-    --alpha 0.5
+    --beta 0.0 \
+    --scale_rewards group \
+    --alpha 0.05
 
 For multi-GPU training, replace `python` with `accelerate launch --config_file examples/accelerate_configs/multi_gpu.yaml`.
 """
@@ -86,8 +88,10 @@ from trl.rewards import reasoning_accuracy_reward, think_format_reward
 @dataclass
 class GRPOLeadArguments:
     alpha: float = field(
-        default=0.5,
-        metadata={"help": "Strength of the length shaping: correct completions get `exp(-alpha * z)`."},
+        default=0.05,
+        metadata={
+            "help": "Strength of the length shaping: correct completions get `exp(-alpha * z)`. The paper uses 0.05."
+        },
     )
 
 
@@ -160,8 +164,8 @@ if __name__ == "__main__":
         args=training_args,
         reward_funcs=[think_format_reward, length_scaled_accuracy_reward],
         train_dataset=train_dataset,
-        peft_config=get_peft_config(model_args),
         quantization_config=get_quantization_config(model_args),
+        peft_config=get_peft_config(model_args),
     )
 
     trainer.train()

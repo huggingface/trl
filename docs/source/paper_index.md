@@ -223,9 +223,18 @@ trainer = GRPOTrainer(
 
 GRPO-LEAD rewards shorter correct completions relative to the other correct completions of the same prompt: their lengths are standardized to a z-score \\( z \\) within the group, a correct completion gets \\( \exp(-\alpha z) \\) and an incorrect one gets \\( -1 \\). Unlike [`~rewards.get_cosine_scaled_reward`], it needs no fixed length budget. The [`grpo_lead_math`](https://github.com/huggingface/trl/tree/main/examples/grpo_lead_math) example implements this reward inline (the paper's difficulty-aware advantage reweighting is not included). Under the default `scale_rewards="group"`, the rewards are re-standardized within each group, so \\( \alpha \\) mostly matters in groups that mix correct and incorrect completions, or with `scale_rewards="none"`.
 
-```bash
-python examples/grpo_lead_math/grpo_lead_math.py --model_name_or_path Qwen/Qwen3-0.6B --scale_rewards none --alpha 0.5
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    num_generations=8, # number of sampled completions per prompt in the paper
+    learning_rate=1e-6, # learning rate in the paper
+    beta=0.0, # no KL penalty in the paper
+    scale_rewards="group", # GRPO's default group standardization
+)
 ```
+
+The reward's \\( \alpha \\) is a script argument (`--alpha`, default `0.05`, the value used in section 4.2 of the paper).
 
 ### INTELLECT-2: A Reasoning Model Trained Through Globally Decentralized Reinforcement Learning
 
