@@ -6741,7 +6741,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            gradient_accumulation_steps=2,  # 2 prompts per generation, so that some batches hold only text-only rows
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage

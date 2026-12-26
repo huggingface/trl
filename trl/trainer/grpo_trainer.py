@@ -1958,26 +1958,35 @@ class GRPOTrainer(_BaseTrainer):
             needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
                 Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
             )
-            tokenized = self.processing_class.apply_chat_template(
-                conversation=prompts,
-                tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
-                chat_template=self.chat_template,
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=True,
-                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-                **({"padding": True} if needs_padding_workaround else {}),
-                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
-                **self.chat_template_kwargs,
-            )
-            if needs_padding_workaround:
-                # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
-                prompt_ids = [
-                    [tok for tok, m in zip(ids, mask, strict=True) if m]
-                    for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"], strict=True)
-                ]
+            # Before transformers 4.57.0, a batch that mixes prompts with and without images drops the image list of
+            # the prompts without images, so images and prompts no longer match: tokenize prompts one at a time.
+            if Version(transformers.__version__) < Version("4.57.0") and images is not None and not all(images):
+                prompt_groups = [[prompt] for prompt in prompts]
             else:
-                prompt_ids = tokenized["input_ids"]
+                prompt_groups = [prompts]
+            prompt_ids = []
+            for prompt_group in prompt_groups:
+                tokenized = self.processing_class.apply_chat_template(
+                    conversation=prompt_group,
+                    tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
+                    chat_template=self.chat_template,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+                    **({"padding": True} if needs_padding_workaround else {}),
+                    # Some processors pad by default (huggingface/transformers#52162)
+                    processor_kwargs={"padding": False},
+                    **self.chat_template_kwargs,
+                )
+                if needs_padding_workaround:
+                    # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
+                    prompt_ids += [
+                        [tok for tok, m in zip(ids, mask, strict=True) if m]
+                        for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"], strict=True)
+                    ]
+                else:
+                    prompt_ids += tokenized["input_ids"]
         else:
             # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
             # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
