@@ -947,14 +947,6 @@ class GRPOTrainer(_BaseTrainer):
         self.scale_rewards = args.scale_rewards
         self.importance_sampling_level = args.importance_sampling_level
         self.off_policy_mask_threshold = args.off_policy_mask_threshold
-        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
-            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
-            # adapter on the LM head would be ignored and never trained.
-            raise ValueError(
-                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
-                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
-                "`target_modules`."
-            )
         self.mask_truncated_completions = args.mask_truncated_completions
         self.top_entropy_quantile = args.top_entropy_quantile
         self.entropy_coef = args.entropy_coef

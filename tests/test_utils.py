@@ -3061,6 +3061,11 @@ class TestAddFusedLMHeadLoss:
         "peft_config_factory",
         [
             pytest.param(lambda: LoraConfig(r=4, target_modules=["q_proj", "v_proj"]), id="lora"),
+            pytest.param(lambda: LoraConfig(r=4, target_modules=["q_proj", "v_proj", "lm_head"]), id="lora+lm_head"),
+            pytest.param(
+                lambda: LoraConfig(r=4, target_modules=["q_proj", "v_proj", "embed_tokens", "lm_head"]),
+                id="lora+embed_tokens+lm_head",
+            ),
             pytest.param(
                 lambda: LoraConfig(r=4, target_modules=["q_proj", "v_proj"], modules_to_save=["lm_head"]),
                 id="lora+modules_to_save",
@@ -3139,6 +3144,865 @@ class TestAddFusedLMHeadLoss:
         unpadded = int((labels[..., 1:] != -100).sum())
         # One extra valid target per sequence (original `label[0]`).
         assert out.label_mask.sum().item() == unpadded + B
+
+
+@require_peft
+class TestAddFusedLMHeadPeft:
+    """Parity tests for `add_fused_lm_head` when `lm_head` carries a PEFT `BaseTunerLayer` adapter."""
+
+    @staticmethod
+    def _init_nonzero_lora_b(model):
+        for name, param in model.named_parameters():
+            if "lora_B" in name or "lora_embedding_B" in name:
+                torch.nn.init.normal_(param, std=0.05)
+
+    def test_forward_and_backward_parity_all_outputs(self, monkeypatch):
+        """Multi-chunk adapter path matches non-fused `lm_head(hidden_states)` on all outputs and gradients
+        (including `hidden_states.grad`, `lora_A.grad`, `lora_B.grad`, and unfrozen base `weight`/`bias` grads)."""
+        torch.manual_seed(0)
+        # Force multiple token chunks so chunk splitting, checkpointing, and concatenation are all exercised
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 7)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        # Attach a bias to `lm_head` and keep base `lm_head` params trainable to verify base weight/bias grads too
+        base.lm_head.bias = torch.nn.Parameter(torch.randn(base.config.vocab_size, device=torch_device) * 0.05)
+        peft_config = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "lm_head"])
+        ref_model = get_peft_model(copy.deepcopy(base), peft_config)
+        self._init_nonzero_lora_b(ref_model)
+        ref_model.get_output_embeddings().base_layer.weight.requires_grad_(True)
+        ref_model.get_output_embeddings().base_layer.bias.requires_grad_(True)
+
+        fused_model = copy.deepcopy(ref_model)
+        outputs = ("log_probs", "entropy", "log_sum_sq_probs", "mean_logits", "is_top1")
+        add_fused_lm_head(fused_model.get_base_model(), temperature=1.3, outputs=outputs)
+
+        B, S = 2, 16
+        input_ids = torch.randint(0, base.config.vocab_size, (B, S), device=torch_device)
+        labels = input_ids.clone()
+        labels[:, :4] = -100
+        mask = labels[:, 1:] != -100
+        num_items = int(mask.sum())
+
+        # Reference: capture backbone hidden states to also verify exact `hidden_states.grad`
+        ref_hidden = ref_model.get_base_model().model(input_ids=input_ids, use_cache=False).last_hidden_state
+        ref_hidden.retain_grad()
+        ref_logits = ref_model.get_output_embeddings()(ref_hidden[:, :-1]).float() / 1.3
+        ref_log_p = F.log_softmax(ref_logits, dim=-1)
+        ref_p = ref_log_p.exp()
+        ref_log_probs = (
+            ref_log_p.gather(-1, labels[:, 1:].clamp(min=0).unsqueeze(-1)).squeeze(-1).masked_fill(~mask, 0)
+        )
+        ref_entropy = -(ref_p * ref_log_p).sum(dim=-1).masked_fill(~mask, 0)
+        ref_log_sum_sq = (
+            torch.logsumexp(2.0 * ref_logits, dim=-1) - 2.0 * torch.logsumexp(ref_logits, dim=-1)
+        ).masked_fill(~mask, 0)
+        ref_mean_logits = ref_logits.mean(dim=-1).masked_fill(~mask, 0)
+        ref_is_top1 = (ref_logits.argmax(dim=-1) == labels[:, 1:]) & mask
+        ref_loss = -ref_log_probs.sum() / num_items
+
+        fused_hidden_holder = {}
+        hook = fused_model.get_base_model().model.register_forward_hook(
+            lambda _m, _i, o: (
+                (o.last_hidden_state.retain_grad(), fused_hidden_holder.setdefault("h", o.last_hidden_state)) and None
+            )
+        )
+        try:
+            out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+        finally:
+            hook.remove()
+
+        torch.testing.assert_close(out.loss, ref_loss, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.log_probs, ref_log_probs, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.log_sum_sq_probs, ref_log_sum_sq, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.mean_logits, ref_mean_logits, atol=1e-5, rtol=1e-5)
+        assert torch.equal(out.is_top1, ref_is_top1)
+        assert not out.log_sum_sq_probs.requires_grad
+        assert not out.mean_logits.requires_grad
+        assert not out.is_top1.requires_grad
+
+        # Backprop through both `loss` and `entropy` to verify both gradient terms
+        (ref_loss + 0.1 * ref_entropy.sum() / num_items).backward()
+        (out.loss + 0.1 * out.entropy.sum() / num_items).backward()
+
+        torch.testing.assert_close(fused_hidden_holder["h"].grad, ref_hidden.grad, atol=1e-5, rtol=1e-5)
+        fused_params = dict(fused_model.named_parameters())
+        lm_head_grad_names = []
+        for name, ref_param in ref_model.named_parameters():
+            if not ref_param.requires_grad:
+                continue
+            assert fused_params[name].grad is not None, f"Missing gradient on {name}"
+            torch.testing.assert_close(
+                fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
+            )
+            if "lm_head" in name:
+                lm_head_grad_names.append(name)
+                assert fused_params[name].grad.abs().sum().item() > 0, f"Zero gradient on {name}"
+        assert any("lora_A" in n for n in lm_head_grad_names)
+        assert any("lora_B" in n for n in lm_head_grad_names)
+        assert any("base_layer.weight" in n for n in lm_head_grad_names)
+        assert any("base_layer.bias" in n for n in lm_head_grad_names)
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "rslora",
+            "dora",
+            "dora_dropout_train",
+            "lora_bias",
+            "lora_dropout_eval",
+            "lora_dropout_train",
+            "multiple_active_adapters",
+        ],
+    )
+    def test_peft_variants(self, variant, monkeypatch):
+        """Adapter path supports rsLoRA, DoRA, `lora_bias`, `lora_dropout`, and multiple active adapters."""
+        torch.manual_seed(1)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 8)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        if variant == "rslora":
+            cfg = LoraConfig(r=4, lora_alpha=8, use_rslora=True, target_modules=["q_proj", "lm_head"])
+        elif variant == "dora":
+            cfg = LoraConfig(r=4, lora_alpha=8, use_dora=True, target_modules=["q_proj", "lm_head"])
+        elif variant == "dora_dropout_train":
+            cfg = LoraConfig(r=4, lora_alpha=8, use_dora=True, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
+        elif variant == "lora_bias":
+            cfg = LoraConfig(r=4, lora_alpha=8, lora_bias=True, target_modules=["q_proj", "lm_head"])
+        elif variant in ("lora_dropout_eval", "lora_dropout_train"):
+            cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
+        else:
+            cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        if variant == "multiple_active_adapters":
+            ref_model.add_adapter("second", LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj", "lm_head"]))
+            ref_model.base_model.set_adapter(["default", "second"])
+        self._init_nonzero_lora_b(ref_model)
+        if variant == "lora_dropout_eval":
+            ref_model.eval()
+
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        B, S = 2, 12
+        input_ids = torch.randint(0, base.config.vocab_size, (B, S), device=torch_device)
+        labels = input_ids.clone()
+        labels[:, :3] = -100
+        num_items = int((labels[:, 1:] != -100).sum())
+
+        out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+        out.loss.backward()
+
+        if variant in ("lora_dropout_train", "dora_dropout_train"):
+            # Dropout RNG consumption differs between chunked and unchunked calls, so check finiteness & non-zero grads
+            assert torch.isfinite(out.loss)
+            for name, param in fused_model.named_parameters():
+                if param.requires_grad and "lm_head" in name:
+                    assert param.grad is not None and torch.isfinite(param.grad).all()
+                    assert param.grad.abs().sum().item() > 0
+            return
+
+        ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+        ref_out.loss.backward()
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+        fused_params = dict(fused_model.named_parameters())
+        for name, ref_param in ref_model.named_parameters():
+            if not ref_param.requires_grad or ref_param.grad is None:
+                continue
+            torch.testing.assert_close(
+                fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
+            )
+
+    def test_disable_adapter_and_merge_adapter(self, monkeypatch):
+        """`disable_adapter()` and `merge_adapter()` take the fast `_ChunkedLogProbFunction` base path and match
+        reference outputs."""
+        torch.manual_seed(2)
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        ref_model = get_peft_model(copy.deepcopy(base), LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
+        self._init_nonzero_lora_b(ref_model)
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        B, S = 2, 12
+        input_ids = torch.randint(0, base.config.vocab_size, (B, S), device=torch_device)
+        labels = input_ids.clone()
+        num_items = int((labels[:, 1:] != -100).sum())
+
+        adapter_calls = 0
+        orig_adapter_fn = trainer_utils._chunked_adapter_logprobs
+
+        def counting_adapter_fn(*args, **kwargs):
+            nonlocal adapter_calls
+            adapter_calls += 1
+            return orig_adapter_fn(*args, **kwargs)
+
+        monkeypatch.setattr(trainer_utils, "_chunked_adapter_logprobs", counting_adapter_fn)
+
+        # Active adapter -> uses adapter path and differs from base model
+        with torch.no_grad():
+            out_active = fused_model(
+                input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
+            )
+            assert adapter_calls == 1
+
+            # Disabled adapter -> takes fast base path and matches base model
+            with ref_model.disable_adapter(), fused_model.disable_adapter():
+                ref_disabled = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+                out_disabled = fused_model(
+                    input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
+                )
+            assert adapter_calls == 1
+            torch.testing.assert_close(out_disabled.loss, ref_disabled.loss, atol=1e-5, rtol=1e-5)
+            assert not torch.allclose(out_active.loss, out_disabled.loss, atol=1e-4)
+
+            # Merged adapter -> takes fast base path and matches active unmerged output
+            fused_model.merge_adapter()
+            out_merged = fused_model(
+                input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
+            )
+            assert adapter_calls == 1
+            torch.testing.assert_close(out_merged.loss, out_active.loss, atol=1e-5, rtol=1e-5)
+
+            # Disabled while merged -> unmerges cleanly and matches base model
+            with fused_model.disable_adapter():
+                out_merged_disabled = fused_model(
+                    input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
+                )
+            assert adapter_calls == 1
+            torch.testing.assert_close(out_merged_disabled.loss, ref_disabled.loss, atol=1e-5, rtol=1e-5)
+
+    def test_cast_lm_head_to_fp32(self):
+        """`cast_lm_head_to_fp32=True` runs the adapter projection in fp32 both under bf16 autocast and on a bf16
+        base `lm_head` without mutating parameter dtypes."""
+        torch.manual_seed(3)
+        # 1. fp32 model under bf16 autocast
+        base_fp32 = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        model_fp32 = get_peft_model(base_fp32, LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
+        self._init_nonzero_lora_b(model_fp32)
+        add_fused_lm_head(model_fp32.get_base_model(), cast_lm_head_to_fp32=True)
+        input_ids = torch.randint(0, base_fp32.config.vocab_size, (2, 12), device=torch_device)
+
+        with torch.autocast(torch_device, dtype=torch.bfloat16):
+            out = model_fp32(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
+            hidden = model_fp32.get_base_model().model(input_ids=input_ids).last_hidden_state[:, :-1]
+        expected_lp = (
+            model_fp32.get_output_embeddings()(hidden.float())
+            .log_softmax(-1)
+            .gather(-1, input_ids[:, 1:].unsqueeze(-1))
+            .squeeze(-1)
+        )
+        torch.testing.assert_close(out.log_probs, expected_lp, atol=1e-5, rtol=1e-5)
+
+        # 2. bf16 base model with fp32 LoRA adapter and `cast_lm_head_to_fp32=True`
+        base_bf16 = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.bfloat16, device_map=torch_device
+        )
+        model_bf16 = get_peft_model(base_bf16, LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
+        self._init_nonzero_lora_b(model_bf16)
+        add_fused_lm_head(model_bf16.get_base_model(), cast_lm_head_to_fp32=True)
+
+        out_bf16 = model_bf16(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
+        out_bf16.loss.backward()
+        assert torch.isfinite(out_bf16.loss)
+        # Base weight dtype must remain bf16 (no in-place mutation)
+        assert model_bf16.get_output_embeddings().weight.dtype == torch.bfloat16
+        for param in model_bf16.get_output_embeddings().parameters():
+            if param.requires_grad:
+                assert param.grad is not None and torch.isfinite(param.grad).all()
+
+    def test_support_ids_score_ids_and_logit_transforms(self, monkeypatch):
+        """`support_ids`, `score_ids`, `temperature`, `final_logit_softcapping`, `logit_scale`, and `vocab_size`
+        slicing match non-fused reference in both forward and backward."""
+        torch.manual_seed(4)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        vocab_slice = base.config.vocab_size - 7
+        base.config.logit_scale = 0.75
+        base.config.final_logit_softcapping = 15.0
+        base.config.unpadded_vocab_size = vocab_slice
+
+        ref_model = get_peft_model(copy.deepcopy(base), LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
+        self._init_nonzero_lora_b(ref_model)
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(
+            fused_model.get_base_model(),
+            temperature=1.2,
+            outputs=("log_probs", "entropy", "mean_logits"),
+        )
+
+        B, S = 2, 12
+        input_ids = torch.randint(0, vocab_slice, (B, S), device=torch_device)
+        labels = input_ids.clone()
+        labels[:, :3] = -100
+        mask = labels[:, 1:] != -100
+
+        support_ids = torch.randint(0, vocab_slice, (B, S, 5), device=torch_device)
+        support_ids[..., 0] = input_ids
+        support_ids[..., 1] = 0  # include token 0 alongside -1 padding to verify scatter_add_ doesn't clobber index 0
+        support_ids[..., 4] = -1
+
+        score_ids = torch.full((B, S, 3), -1, device=torch_device, dtype=torch.long)
+        score_ids[..., 0] = input_ids
+        score_ids[..., 1] = support_ids[..., 2]
+
+        out = fused_model(
+            input_ids=input_ids,
+            labels=labels,
+            support_ids=support_ids,
+            score_ids=score_ids,
+            fused_lm_head=True,
+        )
+
+        # Build exact reference
+        ref_hidden = ref_model.get_base_model().model(input_ids=input_ids, use_cache=False).last_hidden_state[:, :-1]
+        ref_logits = ref_model.get_output_embeddings()(ref_hidden)[..., :vocab_slice].float()
+        ref_z = 15.0 * torch.tanh(ref_logits * 0.75 / 15.0) / 1.2
+        keep = F.one_hot(support_ids[:, 1:] + 1, vocab_slice + 1)[..., 1:].any(-2)
+        ref_support_log_z = torch.logsumexp(ref_z.masked_fill(~keep, float("-inf")), dim=-1)
+        ref_log_probs = (
+            ref_z.gather(-1, labels[:, 1:].clamp(min=0).unsqueeze(-1)).squeeze(-1) - ref_support_log_z
+        ).masked_fill(~mask, 0.0)
+        ref_score_log_probs = (
+            ref_z.gather(-1, score_ids[:, 1:].clamp(min=0)) - ref_support_log_z.unsqueeze(-1)
+        ).masked_fill((score_ids[:, 1:] < 0) | ~mask.unsqueeze(-1), 0.0)
+        ref_full_log_p = F.log_softmax(ref_z, dim=-1)
+        ref_entropy = -(ref_full_log_p.exp() * ref_full_log_p).sum(dim=-1).masked_fill(~mask, 0.0)
+        ref_mean_logits = ref_z.mean(dim=-1).masked_fill(~mask, 0.0)
+
+        torch.testing.assert_close(out.log_probs, ref_log_probs, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.score_log_probs, ref_score_log_probs, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out.mean_logits, ref_mean_logits, atol=1e-5, rtol=1e-5)
+
+        (ref_log_probs.sum() + 0.5 * ref_score_log_probs.sum() + 0.2 * ref_entropy.sum()).backward()
+        (out.log_probs.sum() + 0.5 * out.score_log_probs.sum() + 0.2 * out.entropy.sum()).backward()
+
+        fused_params = dict(fused_model.named_parameters())
+        for name, ref_param in ref_model.named_parameters():
+            if not ref_param.requires_grad:
+                continue
+            torch.testing.assert_close(
+                fused_params[name].grad, ref_param.grad, atol=1e-4, rtol=1e-4, msg=f"Gradient mismatch on {name}"
+            )
+
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_all_masked_labels_backward(self, compact, monkeypatch):
+        """An all-masked microbatch produces zero outputs and connected zero gradients on `lm_head` LoRA params."""
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        model = get_peft_model(base, LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
+        add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy", "is_top1"))
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 8), device=torch_device)
+        out = model(input_ids=input_ids, labels=torch.full_like(input_ids, -100), fused_lm_head=True)
+        out.loss.backward()
+
+        assert out.log_probs.count_nonzero() == 0
+        assert out.entropy.count_nonzero() == 0
+        for name, param in model.get_output_embeddings().named_parameters():
+            if param.requires_grad:
+                assert param.grad is not None, f"Disconnected parameter {name}"
+                assert param.grad.count_nonzero() == 0, f"Non-zero grad on all-masked batch for {name}"
+
+    def test_tied_embed_tokens_and_lm_head_lora(self, monkeypatch):
+        """Tied `embed_tokens` + `lm_head` LoRA on a weight-tied model with logit softcapping matches reference."""
+        torch.manual_seed(5)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 7)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Gemma2ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        assert base.config.tie_word_embeddings
+        peft_config = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            target_modules=["q_proj", "v_proj", "embed_tokens", "lm_head"],
+            ensure_weight_tying=True,
+        )
+        # PEFT's `ensure_weight_tying` ties `lm_head` and `embed_tokens` adapters via a transposed view (non-leaf
+        # tensor), which `copy.deepcopy` does not support; build both models identically with the same seed instead.
+        torch.manual_seed(5)
+        ref_model = get_peft_model(copy.deepcopy(base), peft_config)
+        self._init_nonzero_lora_b(ref_model)
+        torch.manual_seed(5)
+        fused_model = get_peft_model(copy.deepcopy(base), peft_config)
+        self._init_nonzero_lora_b(fused_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        B, S = 2, 16
+        input_ids = torch.randint(0, base.config.vocab_size, (B, S), device=torch_device)
+        labels = input_ids.clone()
+        labels[:, :4] = -100
+        num_items = int((labels[:, 1:] != -100).sum())
+
+        ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+        out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+
+        ref_out.loss.backward()
+        out.loss.backward()
+        fused_params = dict(fused_model.named_parameters())
+        for name, ref_param in ref_model.named_parameters():
+            if not ref_param.requires_grad:
+                continue
+            assert fused_params[name].grad is not None, f"Missing gradient on {name}"
+            torch.testing.assert_close(
+                fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
+            )
+        assert any(
+            "lm_head" in n and p.grad.abs().sum().item() > 0 for n, p in fused_params.items() if p.requires_grad
+        )
+        assert any(
+            "embed_tokens" in n and p.grad.abs().sum().item() > 0 for n, p in fused_params.items() if p.requires_grad
+        )
+
+    def test_gather_called_once_per_pass_regardless_of_chunk_count(self, monkeypatch):
+        """`maybe_gather_lm_head_ctx` is entered exactly once in forward and once in backward regardless of whether
+        the rank has 0 valid tokens, 1 chunk, or multiple chunks (required for rank-consistent ZeRO-3 collectives)."""
+        torch.manual_seed(6)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 5)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        self._init_nonzero_lora_b(model)
+        add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        gather_calls: list[tuple[int, ...]] = []
+        orig_gather = trainer_utils.maybe_gather_lm_head_ctx
+
+        def recording_gather(*params, fwd_module=None):
+            gather_calls.append(tuple(id(p) for p in params if p is not None))
+            return orig_gather(*params, fwd_module=fwd_module)
+
+        monkeypatch.setattr(trainer_utils, "maybe_gather_lm_head_ctx", recording_gather)
+        expected_param_ids = tuple(id(p) for p in model.get_output_embeddings().parameters())
+
+        # 0 valid tokens (0 chunks), 4 valid tokens (1 chunk), 14 valid tokens (3 chunks)
+        for num_valid in (0, 4, 14):
+            model.zero_grad()
+            gather_calls.clear()
+            input_ids = torch.randint(0, base.config.vocab_size, (1, 16), device=torch_device)
+            labels = torch.full_like(input_ids, -100)
+            if num_valid > 0:
+                labels[:, 1 : 1 + num_valid] = input_ids[:, 1 : 1 + num_valid]
+
+            out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+            assert len(gather_calls) == 1, f"Expected 1 forward gather for {num_valid} tokens, got {len(gather_calls)}"
+            assert gather_calls[0] == expected_param_ids
+
+            out.loss.backward()
+            assert len(gather_calls) == 2, (
+                f"Expected 1 backward gather for {num_valid} tokens, got {len(gather_calls) - 1}"
+            )
+            assert gather_calls[1] == expected_param_ids
+
+            for name, param in model.get_output_embeddings().named_parameters():
+                if param.requires_grad:
+                    assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
+                    if num_valid == 0:
+                        assert param.grad.count_nonzero() == 0
+                    else:
+                        assert param.grad.abs().sum().item() > 0
+
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_lora_dropout_rng_consistent_between_forward_and_backward(self, compact, monkeypatch):
+        """With `lora_dropout > 0` in train mode, backward recomputes the exact same dropout mask as forward."""
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 64)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.3, target_modules=["q_proj", "lm_head"])
+        torch.manual_seed(7)
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        self._init_nonzero_lora_b(ref_model)
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 12), device=torch_device)
+        shift_labels = F.pad(input_ids[:, 1:], (0, 1), value=-100)
+        mask = shift_labels != -100
+        num_items = int(mask.sum())
+
+        # Project the exact same positions through `lm_head` as the fused path so dropout consumes identical RNG
+        torch.manual_seed(123)
+        ref_hidden = ref_model.get_base_model().model(input_ids=input_ids, use_cache=False).last_hidden_state
+        ref_flat_hidden = ref_hidden[mask] if compact else ref_hidden.reshape(-1, ref_hidden.size(-1))
+        ref_flat_labels = shift_labels[mask] if compact else shift_labels.reshape(-1)
+        ref_logits = ref_model.get_output_embeddings()(ref_flat_hidden).float()
+        ref_loss = F.cross_entropy(ref_logits, ref_flat_labels, reduction="sum") / num_items
+        ref_loss.backward()
+
+        torch.manual_seed(123)
+        out = fused_model(
+            input_ids=input_ids, shift_labels=shift_labels, num_items_in_batch=num_items, fused_lm_head=True
+        )
+        out.loss.backward()
+
+        torch.testing.assert_close(out.loss, ref_loss, atol=1e-5, rtol=1e-5)
+        fused_params = dict(fused_model.named_parameters())
+        for name, ref_param in ref_model.named_parameters():
+            if not ref_param.requires_grad:
+                continue
+            torch.testing.assert_close(
+                fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
+            )
+
+    @pytest.mark.parametrize("all_masked", [False, True])
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_inactive_trainable_adapter_keeps_none_grad(self, all_masked, compact, monkeypatch):
+        """With two trainable adapters installed (one active, one inactive), the inactive adapter's `.grad` stays
+        `None` (matching non-fused `lm_head` forward) on both normal and all-masked batches."""
+        torch.manual_seed(8)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        ref_model = get_peft_model(
+            copy.deepcopy(base), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+        )
+        ref_model.add_adapter("inactive", LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        ref_model.set_adapter("default")
+        # Keep the inactive adapter trainable to verify it still receives `None` (not zero) gradients
+        for name, param in ref_model.named_parameters():
+            if "inactive" in name:
+                param.requires_grad_(True)
+        self._init_nonzero_lora_b(ref_model)
+
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=torch_device)
+        labels = torch.full_like(input_ids, -100) if all_masked else input_ids.clone()
+
+        if not all_masked:
+            ref_out = ref_model(input_ids=input_ids, labels=labels)
+            ref_out.loss.backward()
+
+        out = fused_model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+        out.loss.backward()
+
+        ref_params = dict(ref_model.named_parameters())
+        for name, param in fused_model.get_output_embeddings().named_parameters():
+            if "inactive" in name:
+                assert param.requires_grad
+                assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
+                if not all_masked:
+                    assert ref_params[f"base_model.model.lm_head.{name}"].grad is None
+            elif "default" in name:
+                assert param.grad is not None and torch.isfinite(param.grad).all()
+                if all_masked:
+                    assert param.grad.count_nonzero() == 0
+                else:
+                    assert param.grad.abs().sum().item() > 0
+                    torch.testing.assert_close(
+                        param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
+                    )
+
+    @pytest.mark.parametrize("all_masked", [False, True])
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_frozen_active_head_with_trainable_inactive_adapter(self, all_masked, compact, monkeypatch):
+        """When active `lm_head` params are frozen while an inactive adapter remains trainable, backward succeeds
+        without `RuntimeError` (including on 0-valid-token compact batches) and leaves inactive grads as `None`."""
+        torch.manual_seed(9)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: compact)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        model.add_adapter("inactive", LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
+        model.set_adapter("default")
+        # Freeze active `lm_head` params (and backbone) while keeping the inactive `lm_head` adapter trainable
+        for name, param in model.named_parameters():
+            param.requires_grad_("lm_head" in name and "inactive" in name)
+        add_fused_lm_head(model.get_base_model())
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=torch_device)
+        labels = torch.full_like(input_ids, -100) if all_masked else input_ids.clone()
+
+        out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+        out.loss.backward()
+
+        for name, param in model.get_output_embeddings().named_parameters():
+            if "inactive" in name:
+                assert param.requires_grad
+                assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
+
+    @pytest.mark.parametrize("use_dora", [False, True])
+    def test_lora_functional_path_invokes_zero_submodule_hooks(self, use_dora, monkeypatch):
+        """Pure-functional LoRA / DoRA projection must never invoke forward hooks on `lm_head` or its submodules
+        during forward or backward, preventing ZeRO-3 / FSDP2 per-chunk hook deadlocks across unbalanced ranks."""
+        torch.manual_seed(10)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 5)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
+        model = get_peft_model(base, cfg)
+        self._init_nonzero_lora_b(model)
+        add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        lm_head = model.get_output_embeddings()
+        hook_calls = 0
+
+        def count_hook(*_args, **_kwargs):
+            nonlocal hook_calls
+            hook_calls += 1
+
+        modules = [lm_head, lm_head.base_layer, lm_head.lora_A["default"], lm_head.lora_B["default"]]
+        if use_dora:
+            modules.append(lm_head.lora_magnitude_vector["default"])
+        handles = []
+        for mod in modules:
+            handles.append(mod.register_forward_pre_hook(count_hook))
+            handles.append(mod.register_forward_hook(count_hook))
+
+        try:
+            input_ids = torch.randint(0, base.config.vocab_size, (2, 12), device=torch_device)
+            # Multi-chunk batch and all-masked 0-valid-token batch
+            for labels in (input_ids.clone(), torch.full_like(input_ids, -100)):
+                model.zero_grad()
+                out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
+                out.loss.backward()
+                assert hook_calls == 0, f"Expected 0 submodule forward hooks, got {hook_calls}"
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    def test_non_lora_fallback_pads_symmetric_forward_and_backward_hooks(self, monkeypatch):
+        """Non-LoRA `BaseTunerLayer` fallback (e.g., IA3) pads shorter ranks with zero-token forward+backward calls so
+        every rank fires the exact same forward and backward submodule hooks without altering gradients or touching
+        inactive trainable adapters."""
+        from peft import IA3Config
+
+        torch.manual_seed(11)
+        monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 10)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = IA3Config(target_modules=["q_proj", "lm_head"], feedforward_modules=[])
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        ref_model.add_adapter("inactive", cfg)
+        ref_model.set_adapter("default")
+        for name, param in ref_model.named_parameters():
+            if "inactive" in name:
+                param.requires_grad_(True)
+            elif "ia3_l" in name:
+                torch.nn.init.normal_(param, mean=1.0, std=0.1)
+
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model())
+
+        # Simulate a peer rank holding 3 chunks while this rank holds 1 chunk (6 valid tokens with chunk_size=10)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+        def fake_all_reduce(tensor, op=None):
+            tensor.fill_(3)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+        lm_head = fused_model.get_output_embeddings()
+        fwd_hooks = 0
+        bwd_hooks = 0
+
+        def on_fwd(*_args, **_kwargs):
+            nonlocal fwd_hooks
+            fwd_hooks += 1
+
+        def on_bwd(*_args, **_kwargs):
+            nonlocal bwd_hooks
+            bwd_hooks += 1
+
+        h_fwd = lm_head.register_forward_hook(on_fwd)
+        h_bwd = lm_head.register_full_backward_hook(on_bwd)
+        try:
+            input_ids = torch.randint(0, base.config.vocab_size, (1, 10), device=torch_device)
+            labels = torch.full_like(input_ids, -100)
+            labels[:, 1:7] = input_ids[:, 1:7]  # 6 valid tokens -> 1 local chunk, padded to 3
+            num_items = 6
+
+            ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+            ref_out.loss.backward()
+
+            out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+            assert fwd_hooks == 3
+            assert bwd_hooks == 0
+
+            out.loss.backward()
+            # 3 forward calls during forward + 3 recomputed forward calls during backward; 3 backward hook calls
+            assert fwd_hooks == 6
+            assert bwd_hooks == 3
+        finally:
+            h_fwd.remove()
+            h_bwd.remove()
+
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+        ref_params = dict(ref_model.named_parameters())
+        for name, param in fused_model.get_output_embeddings().named_parameters():
+            if "inactive" in name:
+                assert param.requires_grad
+                assert param.grad is None, f"Inactive IA3 param {name} unexpectedly got non-None grad"
+            elif param.requires_grad:
+                torch.testing.assert_close(
+                    param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
+                )
+
+    @pytest.mark.parametrize("use_dora", [False, True])
+    def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self, use_dora, monkeypatch):
+        """Simulates FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` without `torch.autocast`: `hidden_states` arrives
+        in bf16 while gathered master `lm_head` base and adapter weights are fp32."""
+        torch.manual_seed(12)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        base.lm_head.bias = torch.nn.Parameter(torch.randn(base.config.vocab_size, device=torch_device) * 0.05)
+        cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
+        model = get_peft_model(base, cfg)
+        self._init_nonzero_lora_b(model)
+        lm_head = model.get_output_embeddings()
+
+        # Reference: cast base weight/bias to bf16 (like FSDP2 param_dtype) and keep fp32 LoRA adapter weights
+        ref_lm_head = copy.deepcopy(lm_head)
+        ref_lm_head.base_layer.weight.data = ref_lm_head.base_layer.weight.data.to(torch.bfloat16)
+        ref_lm_head.base_layer.bias.data = ref_lm_head.base_layer.bias.data.to(torch.bfloat16)
+
+        hidden_bf16 = torch.randn(14, base.config.hidden_size, device=torch_device, dtype=torch.bfloat16)
+        hidden_fused = hidden_bf16.clone().requires_grad_(True)
+        hidden_ref = hidden_bf16.clone().requires_grad_(True)
+        targets = torch.randint(0, base.config.vocab_size, (14,), device=torch_device)
+
+        assert not torch.is_autocast_enabled(hidden_fused.device.type)
+        out = trainer_utils._chunked_adapter_logprobs(
+            hidden_fused,
+            lm_head,
+            targets,
+            temperature=1.0,
+            chunk_size=6,
+            final_logit_softcapping=None,
+            logit_scale=1.0,
+            outputs=("log_probs", "entropy"),
+            support_ids=None,
+            score_ids=None,
+            vocab_size=None,
+            cast_lm_head_to_fp32=False,
+        )
+        out[0].sum().backward()
+
+        ref_logits = ref_lm_head(hidden_ref).float()
+        ref_log_probs = F.log_softmax(ref_logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        ref_log_probs.sum().backward()
+
+        torch.testing.assert_close(out[0], ref_log_probs, atol=1e-4, rtol=1e-4)
+        assert hidden_fused.grad is not None and torch.isfinite(hidden_fused.grad).all()
+        torch.testing.assert_close(hidden_fused.grad, hidden_ref.grad, atol=1e-3, rtol=1e-2)
+        ref_params = dict(ref_lm_head.named_parameters())
+        for name, param in lm_head.named_parameters():
+            if param.requires_grad:
+                assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
+                assert param.grad.dtype == torch.float32
+                torch.testing.assert_close(param.grad, ref_params[name].grad, atol=1e-3, rtol=1e-2, msg=name)
+
+    def test_zero3_partitioned_empty_shape_params_forward_and_backward(self, monkeypatch):
+        """Simulates DeepSpeed ZeRO-3 partitioned `shape=(0,)` parameters outside `maybe_gather_lm_head_ctx`:
+        `.apply(...)` must be called inside the gather context so PyTorch autograd records full shapes in
+        `input_metadata` (not `[0]`), and `fwd_module` must be forwarded so ZeRO-3 keeps external params gathered
+        through backward `AccumulateGrad`."""
+        import contextlib
+
+        torch.manual_seed(13)
+        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
+
+        base = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
+        )
+        cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+        ref_model = get_peft_model(copy.deepcopy(base), cfg)
+        self._init_nonzero_lora_b(ref_model)
+        fused_model = copy.deepcopy(ref_model)
+        add_fused_lm_head(fused_model.get_base_model(), outputs=("log_probs", "entropy"))
+
+        lm_head = fused_model.get_output_embeddings()
+        full_storage = {id(p): p.data.clone() for p in lm_head.parameters()}
+        # Partition every `lm_head` parameter to `shape=(0,)` just like ZeRO-3 `free_param`
+        for p in lm_head.parameters():
+            p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+
+        registered_external: dict[int, list[torch.nn.Parameter]] = {}
+
+        @contextlib.contextmanager
+        def simulated_zero3_gather(*params, fwd_module=None):
+            to_restore = []
+            for p in params:
+                if p is not None and id(p) in full_storage:
+                    if fwd_module is not None:
+                        registered_external.setdefault(id(fwd_module), []).append(p)
+                    if p.shape == torch.Size([0]):
+                        p.data = full_storage[id(p)]
+                        to_restore.append(p)
+            try:
+                yield
+            finally:
+                for p in to_restore:
+                    p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+
+        monkeypatch.setattr(trainer_utils, "maybe_gather_lm_head_ctx", simulated_zero3_gather)
+
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=torch_device)
+        labels = input_ids.clone()
+        labels[:, :3] = -100
+        num_items = int((labels[:, 1:] != -100).sum())
+
+        ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+        ref_out.loss.backward()
+
+        out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
+        torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+
+        # After forward exits, all `lm_head` params are re-partitioned to `shape=(0,)` and registered on base model
+        base_model = fused_model.get_base_model()
+        assert id(base_model) in registered_external
+        assert all(p.shape == torch.Size([0]) for p in lm_head.parameters())
+
+        # During backward, DeepSpeed's `_pre_backward_module_hook` on `fwd_module` gathers its registered external
+        # params before backward and releases them after `AccumulateGrad` + grad reduction.
+        with simulated_zero3_gather(*registered_external[id(base_model)]):
+            out.loss.backward()
+            ref_params = dict(ref_model.named_parameters())
+            for name, param in lm_head.named_parameters():
+                if param.requires_grad:
+                    assert param.grad is not None
+                    torch.testing.assert_close(
+                        param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
+                    )
+        assert all(p.shape == torch.Size([0]) for p in lm_head.parameters())
 
 
 class TestComputeFlopsPerToken(TrlTestCase):

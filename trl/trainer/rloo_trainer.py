@@ -99,7 +99,6 @@ if Version(transformers.__version__) >= Version("5.0.0"):
 if is_peft_available():
     import peft
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
-    from peft.tuners.tuners_utils import BaseTunerLayer
 
 
 if is_trackio_available():
@@ -757,14 +756,6 @@ class RLOOTrainer(_BaseTrainer):
                 f"that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
-        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
-            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
-            # adapter on the LM head would be ignored and never trained.
-            raise ValueError(
-                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
-                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
-                "`target_modules`."
-            )
         # Tracks the number of iterations (forward + backward passes), including those within a grad accum cycle
         self._step = 0
         # Buffer the batch to reuse generated outputs across multiple updates. For more details, see
