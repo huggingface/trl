@@ -156,7 +156,7 @@ class CPOTrainer(_BaseTrainer):
         compute_metrics: Callable[[EvalLoopOutput], dict] | None = None,
     ):
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
 
         if args.model_init_kwargs is None:
             model_init_kwargs = {}
