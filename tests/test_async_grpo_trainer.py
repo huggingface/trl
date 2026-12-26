@@ -2085,8 +2085,10 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert torch.isfinite(loss)
         metrics = trainer._metrics["train"]
         assert math.isfinite(metrics["sampling/importance_sampling_ratio/max"][-1])
-        assert math.isfinite(metrics["sampling/importance_sampling_ratio/mean"][-1])
-        assert 0 < metrics["sampling/masked_mean"][-1] < 1
+        ratio_sum, n_tokens = metrics["sampling/importance_sampling_ratio/mean"][-1]
+        assert math.isfinite(ratio_sum / n_tokens)
+        masked_sum, n_tokens = metrics["sampling/masked_mean"][-1]
+        assert 0 < masked_sum / n_tokens < 1
         loss.backward()
         grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
         assert grads and all(torch.isfinite(grad).all() for grad in grads)
@@ -4846,8 +4848,9 @@ class TestPackingAwareBatching(TrlTestCase):
         assert batch["global_n_forward_tokens"].tolist() == [5.0, 5.0]  # every token forwarded, prompts included
         assert batch["global_group_ids"].tolist() == [sorted({a["group_id"], b["group_id"]})] * 2
         # Per-sample rewards are aggregated here on rank 0 rather than broadcast with the batch and reduced back.
-        assert collator.metrics["reward"] == [0.375]  # mean over the whole micro-batch: (0.5 + 0.25) / 2
-        assert collator.metrics["batch/packing_ratio"] == [(5, 5)]  # nothing shared, every raw token forwarded
+        (metrics,) = collator.metrics
+        assert metrics["reward"] == [0.5, 0.25]
+        assert metrics["batch/packing_ratio"] == [(5, 5)]  # nothing shared, every raw token forwarded
 
     def test_collator_lays_sampling_masks_end_to_end(self):
         # Candidate sets are ragged across tokens and samples: laid end to end per row with a count per position, each
@@ -4901,9 +4904,10 @@ class TestPackingAwareBatching(TrlTestCase):
         assert batch["segment_id"].tolist() == [[0, 0, 1], [0, 1, 1]]
         assert batch["global_n_tokens"].tolist() == [6.0, 6.0]  # a:2 + c:1 + b:1 + d:2 completion tokens
         assert batch["global_n_forward_tokens"].tolist() == [10.0, 10.0]  # 3 + 2 + 2 + 3
-        assert collator.metrics["reward"] == [0.5]  # (0.5 + 0.25 + 0.75 + 0.5) / 4
-        assert collator.metrics["batch/samples_per_row"] == [2.0]
-        assert collator.metrics["batch/pad_frac"] == [(0, 10)]  # rows pack equal -> no inter-rank padding
+        (metrics,) = collator.metrics
+        assert metrics["reward"] == [0.5, 0.25, 0.75, 0.5]
+        assert metrics["batch/samples_per_row"] == [2.0]
+        assert metrics["batch/pad_frac"] == [(0, 10)]  # rows pack equal -> no inter-rank padding
 
     def test_collator_handles_a_ragged_metric_key_set(self):
         # A micro-batch mixes samples that carry `rewards/<func>/*` with samples that do not. Both orderings matter: a
@@ -4914,10 +4918,10 @@ class TestPackingAwareBatching(TrlTestCase):
         plain = _rollout_sample(2, reward=0.0)
 
         for groups in ([[plain], [with_func]], [[with_func], [plain]]):
-            collator.metrics.clear()
             collator([[_tree_row(group) for group in groups]])
-            assert collator.metrics["reward"] == [0.5]  # (1.0 + 0.0) / 2, over both samples
-            assert collator.metrics["rewards/env/mean"] == [4.0]  # only the sample that carries it
+            metrics = collator.metrics.popleft()
+            assert sorted(metrics["reward"]) == [0.0, 1.0]  # both samples
+            assert metrics["rewards/env/mean"] == [4.0]  # only the sample that carries it
 
 
 def _tree_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0, group_id: int = 0):
@@ -4995,7 +4999,7 @@ class TestTreePacking(TrlTestCase):
         assert batch["tree_segment_depths"][0].tolist() == [0, 1, 2, 2, 1]
         assert batch["tree_sizes"].tolist() == [[3, 6, 22, 5, 1, 2, 2], [5, 5, 5, 1, 1, 0, 0]]
         assert batch["shift_labels"][1].tolist() == [-100, -100, 201, 202] + [-100] * 6
-        assert collator.metrics["batch/packing_ratio"] == [(21, 15)]  # 21 raw tokens forwarded as 15
+        assert collator.metrics[0]["batch/packing_ratio"] == [(21, 15)]  # 21 raw tokens forwarded as 15
 
     def test_cost_counts_unique_tokens_and_surviving_score_pairs(self):
         row = _tree_row(self.ROWS)
@@ -5617,7 +5621,7 @@ class TestTreePackingParity(TrlTestCase):
         with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
             alone_loss, alone_grads = run(alone)
 
-        assert collator.metrics["batch/packing_ratio"] == [(1056, 378)]
+        assert collator.metrics[0]["batch/packing_ratio"] == [(1056, 378)]
         torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
         assert packed_grads.keys() == alone_grads.keys()
         packed_grads, alone_grads = (
@@ -6933,6 +6937,79 @@ class TestEpochStop(TrlTestCase):
 
         # The run stops long before the default `save_steps=500`, so this checkpoint comes from the epoch stop alone.
         assert sorted(os.listdir(self.tmp_dir)) == ["README.md", f"checkpoint-{trainer.state.global_step}"]
+
+
+class _SampleRewardWorker(_StubRolloutWorker):
+    """Stub worker whose samples each carry a unique reward, also used as their advantage, so the samples a step trains
+    on can be read back from its batches."""
+
+    def _make_sample_iter(self, tokenizer, dataset, num_generations):
+        for n, item in enumerate(super()._make_sample_iter(tokenizer, dataset, num_generations)):
+            if not isinstance(item, int):
+                item = dataclasses.replace(item, advantage=float(n), metrics={"reward_trained": float(n)})
+            yield item
+
+
+class _TrainedRewardsTrainer(AsyncGRPOTrainer):
+    """Records, per optimizer step, the reward of every sample it trains on."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.trained_rewards = defaultdict(list)
+
+    def training_step(self, model, inputs, num_items_in_batch):
+        advantages = inputs["advantages"][0][inputs["token_index"][0] >= 0]
+        self.trained_rewards[self.state.global_step + 1].extend(advantages.unique().tolist())
+        return super().training_step(model, inputs, num_items_in_batch)
+
+
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+)
+@pytest.mark.usefixtures("stub_weight_transfer")
+class TestTrainedMetricsWindow(TrlTestCase):
+    @pytest.mark.parametrize(
+        ("gradient_accumulation_steps", "logging_steps"),
+        [pytest.param(1, 1, id="ga1-log1"), pytest.param(3, 2, id="ga3-log2")],
+    )
+    def test_reward_trained_covers_the_samples_of_the_logged_steps(self, gradient_accumulation_steps, logging_steps):
+        # The dataloader collates one micro-batch ahead, and micro-batches hold different numbers of samples. Each
+        # logged `reward_trained` must still be the mean over exactly the samples trained in its logging window.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.0,
+            per_device_train_batch_size=3,
+            num_generations=3,
+            max_completion_length=8,
+            token_budget=64,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            logging_steps=logging_steps,
+            max_steps=6,
+            max_staleness=1,
+            vllm_server_timeout=5.0,
+            report_to="none",
+        )
+        rollout_worker = partial(_SampleRewardWorker, drop_every=2, samples_per_weight_sync=30)
+        with patch.object(async_grpo_trainer_module, "AsyncRolloutWorker", rollout_worker):
+            trainer = _TrainedRewardsTrainer(
+                model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+                reward_funcs=str_length_reward,
+                args=args,
+                train_dataset=dataset,
+            )
+        trainer.train()
+
+        # The setup really has unequal micro-batches and stale samples
+        assert len({len(rewards) for rewards in trainer.trained_rewards.values()}) > 1
+        assert sum(log.get("sample/dropped_stale_count", 0) for log in trainer.state.log_history) > 0
+        logs = [log for log in trainer.state.log_history if "reward_trained" in log]
+        assert [log["step"] for log in logs] == list(range(logging_steps, 7, logging_steps))
+        for log in logs:
+            window = range(log["step"] - logging_steps + 1, log["step"] + 1)
+            rewards = [reward for step in window for reward in trainer.trained_rewards[step]]
+            assert log["reward_trained"] == pytest.approx(sum(rewards) / len(rewards))
 
 
 @require_peft

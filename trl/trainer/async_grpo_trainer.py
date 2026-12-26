@@ -36,7 +36,7 @@ import time
 import traceback
 import uuid
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -2648,9 +2648,8 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
         self.model_version_fn = model_version_fn
         self.check_health_fn = check_health_fn
         self.stale_after_s = stale_after_s
-        # The trainer's metric sink, shared by reference. This dataset lives in the main process (`num_workers=0`,
-        # `dispatch_batches=True`), which is also the only process where the queue wait is real, so its metrics need no
-        # communication at all — they are appended straight into the sink the trainer reduces in `log()`.
+        # The trainer's metric sink, for the drop counter below. The per-sample metrics travel with each sample to the
+        # collator instead, so they are logged with the step that trains the sample.
         self.metrics = metrics
         self.dropped_groups = dropped_groups
         # Blocking-get time, accumulated here and flushed by `training_step` at the optimizer-step boundary — the only
@@ -2728,12 +2727,14 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
             # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
             # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
-            self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
+            metrics = {
+                **sample.metrics,
+                "rollout/queue_size": float(self.queue.qsize() + len(pending)),
+                "sample/staleness_mean": float(staleness),
+                "sample/staleness_max": float(staleness),
+            }
             if sample.enqueued_at is not None:
-                self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
-            # Freshness
-            self.metrics["sample/staleness_mean"].append(float(staleness))
-            self.metrics["sample/staleness_max"].append(float(staleness))
+                metrics["sample/time_in_queue_s"] = now - sample.enqueued_at
 
             if version % self._trace_log_interval == 0 and version != self._last_traced_version:
                 self._trace_buf.append(sample)
@@ -2756,7 +2757,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "sampler_log_probs": sample.sampler_log_probs,
                 "advantage": sample.advantage,
                 "group_id": sample.group_id,
-                "metrics": sample.metrics,  # per-sample rewards; aggregated by the collator, never sent to the model
+                "metrics": metrics,  # aggregated by the collator, never sent to the model
             }
 
 
@@ -2874,8 +2875,9 @@ class DataCollatorForRollout(DataCollatorMixin):
             Token id used to pad `input_ids`.
         num_processes (`int`, *optional*, defaults to `1`):
             Number of DP ranks; the micro-batch is packed into this many rows.
-        metrics (`dict[str, list]`, *optional*):
-            The trainer's metric sink, appended to with this micro-batch's sample and packing metrics.
+        metrics (`deque`, *optional*):
+            Receives one dict of sample and packing metrics per micro-batch, in collate order. The trainer adds each to
+            its metric sink when it trains that micro-batch, since the dataloader collates ahead of training.
         token_budget (`int`, *optional*, defaults to `0`):
             Per-row token cap of the planner, or `0` when batching by fixed sample count.
     """
@@ -2883,8 +2885,7 @@ class DataCollatorForRollout(DataCollatorMixin):
     pad_token_id: int
     num_processes: int = 1
     return_tensors: str = "pt"
-    # The trainer's metric sink, shared by reference.
-    metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
+    metrics: deque = field(default_factory=deque)
     token_budget: int = 0
 
     def torch_call(self, examples: list[Any]) -> dict[str, Any]:
@@ -2920,7 +2921,7 @@ class DataCollatorForRollout(DataCollatorMixin):
         return batch
 
     def _log_metrics(self, rows: list[TreeRow], all_examples: list[dict[str, Any]], padded: torch.Tensor) -> None:
-        """Append this micro-batch's sample and packing metrics straight into the trainer's sink.
+        """Queue this micro-batch's sample and packing metrics for the trainer.
 
         Rank 0 holds the whole micro-batch, so the per-sample rewards can be aggregated here instead of being packed
         into NaN-padded tensors, broadcast to every rank and reduced back — which is what this trainer used to do to
@@ -2930,35 +2931,32 @@ class DataCollatorForRollout(DataCollatorMixin):
         # forwarded — the prompt, tool results, masked tokens, and the earlier turns a fork re-sends as context. FLOPs
         # are spent on both, so both are worth a number, and their ratio is what says how much of the forward earns no
         # gradient.
+        metrics = defaultdict(list)
         forwarded = [len(example["input_ids"]) for example in all_examples]
         trained = [int(example["completion_mask"].sum()) for example in all_examples]
-        self.metrics["sample/forwarded_tokens_mean"].append(sum(forwarded) / len(forwarded))
-        self.metrics["sample/forwarded_tokens_max"].append(float(max(forwarded)))
-        self.metrics["sample/trained_tokens_mean"].append(sum(trained) / len(trained))
-        self.metrics["batch/masked_token_frac"].append((sum(forwarded) - sum(trained), sum(forwarded)))
+        metrics["sample/forwarded_tokens_mean"].extend(forwarded)
+        metrics["sample/forwarded_tokens_max"].append(float(max(forwarded)))
+        metrics["sample/trained_tokens_mean"].extend(trained)
+        metrics["batch/masked_token_frac"].append((sum(forwarded) - sum(trained), sum(forwarded)))
 
-        # Per-sample rewards, nan-aware: a reward func may return None for an unscorable sample, and a sample for which
-        # every func returned None carries NaN rather than a misleading 0.
-        # Union of keys, not the first sample's: `tools/*` is stamped per group, so a micro-batch mixes samples that
-        # have those keys with samples that do not. Each key averages over the samples that carry it.
-        keys = dict.fromkeys(key for example in all_examples for key in example["metrics"])
-        for key in keys:
-            values = [example["metrics"][key] for example in all_examples if key in example["metrics"]]
-            valid = [v for v in values if not math.isnan(v)]
-            self.metrics[key].append(sum(valid) / len(valid) if valid else float("nan"))
+        # Per-sample scalars, reduced over the samples trained in the logging window by `log()`
+        for example in all_examples:
+            for key, value in example["metrics"].items():
+                metrics[key].append(value)
 
         row_tokens = [len(row.tokens) for row in rows]
         loads = [row.load for row in rows]
-        self.metrics["batch/samples_per_row"].append(len(all_examples) / len(rows))
-        self.metrics["batch/row_tokens_mean"].append(sum(row_tokens) / len(row_tokens))
-        self.metrics["batch/row_tokens_max"].append(float(max(row_tokens)))
-        self.metrics["batch/row_imbalance"].append(max(loads) / (sum(loads) / len(loads)))
-        self.metrics["batch/packing_ratio"].append((sum(forwarded), sum(row_tokens)))
+        metrics["batch/samples_per_row"].append(len(all_examples) / len(rows))
+        metrics["batch/row_tokens_mean"].append(sum(row_tokens) / len(row_tokens))
+        metrics["batch/row_tokens_max"].append(float(max(row_tokens)))
+        metrics["batch/row_imbalance"].append(max(loads) / (sum(loads) / len(loads)))
+        metrics["batch/packing_ratio"].append((sum(forwarded), sum(row_tokens)))
         if self.token_budget:
-            self.metrics["batch/row_fill_frac"].append((sum(row_tokens), self.token_budget * len(row_tokens)))
+            metrics["batch/row_fill_frac"].append((sum(row_tokens), self.token_budget * len(row_tokens)))
         # Inter-rank padding, added so the batch is rectangular for the dispatcher. It costs broadcast bytes only:
         # `compute_loss` strips it before the forward, so no FLOPs are spent on it.
-        self.metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
+        metrics["batch/pad_frac"].append((padded.numel() - int(padded.sum()), padded.numel()))
+        self.metrics.append(metrics)
 
 
 @torch.no_grad()
@@ -3972,6 +3970,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         # Each planner item is one complete micro-batch (`num_processes` pre-packed rows), so the dataloader pulls them
         # one at a time (batch_size=1) and the collator tensorizes each into a rectangular `(num_processes, T_max)`
         # batch that DataLoaderDispatcher scatters row `i` -> rank `i`.
+        self._batch_metrics = deque()
         return self.accelerator.prepare(
             DataLoader(
                 dataset,
@@ -3979,7 +3978,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 collate_fn=DataCollatorForRollout(
                     self.processing_class.pad_token_id,
                     num_processes,
-                    metrics=self._metrics["train"],
+                    metrics=self._batch_metrics,
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
                     token_budget=self.args.token_budget or 0,
@@ -4124,28 +4123,26 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 global_masked_sum,
                 global_sampler_mass_sum,
                 global_count,
-            ) = stats.unbind(0)
+            ) = stats.tolist()
             ratio_min, ratio_max, logp_diff_max = (
                 self.accelerator.gather(torch.stack([metric_ratio.min(), metric_ratio.max(), log_ratio.abs().max()]))
                 .view(-1, 3)
                 .unbind(1)
             )
             self._metrics["train"]["sampling/importance_sampling_ratio/min"].append(nanmin(ratio_min).item())
-            self._metrics["train"]["sampling/importance_sampling_ratio/mean"].append(
-                (global_ratio_sum / global_count).item()
-            )
+            self._metrics["train"]["sampling/importance_sampling_ratio/mean"].append((global_ratio_sum, global_count))
             self._metrics["train"]["sampling/importance_sampling_ratio/max"].append(nanmax(ratio_max).item())
             self._metrics["train"]["sampling/sampling_logp_difference/mean"].append(
-                (global_logp_diff_sum / global_count).item()
+                (global_logp_diff_sum, global_count)
             )
             self._metrics["train"]["sampling/sampling_logp_difference/max"].append(nanmax(logp_diff_max).item())
-            self._metrics["train"]["entropy"].append((global_entropy_sum / global_count).item())
-            self._metrics["train"]["clip_ratio/low_mean"].append((global_low_clip_sum / global_count).item())
-            self._metrics["train"]["clip_ratio/high_mean"].append((global_high_clip_sum / global_count).item())
-            self._metrics["train"]["clip_ratio/region_mean"].append((global_region_clip_sum / global_count).item())
-            self._metrics["train"]["sampling/masked_mean"].append((global_masked_sum / global_count).item())
+            self._metrics["train"]["entropy"].append((global_entropy_sum, global_count))
+            self._metrics["train"]["clip_ratio/low_mean"].append((global_low_clip_sum, global_count))
+            self._metrics["train"]["clip_ratio/high_mean"].append((global_high_clip_sum, global_count))
+            self._metrics["train"]["clip_ratio/region_mean"].append((global_region_clip_sum, global_count))
+            self._metrics["train"]["sampling/masked_mean"].append((global_masked_sum, global_count))
             if self.args.score_centering:
-                self._metrics["train"]["sampling/sampler_mass"].append((global_sampler_mass_sum / global_count).item())
+                self._metrics["train"]["sampling/sampler_mass"].append((global_sampler_mass_sum, global_count))
 
             num_seq = int(segment_id.max()) + 1  # completions in this rank's row
 
@@ -4184,6 +4181,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
         output = super().training_step(model, inputs, num_items_in_batch)
         if self.accelerator.is_main_process:
             self._trained_groups.update(inputs["global_group_ids"][0].tolist())
+            for key, values in self._batch_metrics.popleft().items():
+                self._metrics["train"][key].extend(values)
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
