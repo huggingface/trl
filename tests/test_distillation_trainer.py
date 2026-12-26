@@ -2317,6 +2317,18 @@ class TestDistillationTrainer(TrlTestCase):
             torch.testing.assert_close(two_ids.model.get_parameter(n), param, rtol=1e-5, atol=1e-6)
         assert eval_losses[1] == pytest.approx(eval_losses[0], rel=1e-5)
 
+    def test_same_teacher_under_two_ids_is_loaded_once(self):
+        # One model ID under two teacher IDs with the same init kwargs is one model in memory
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model={"a": teacher, "b": teacher},
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert trainer.teacher_models["a"] is trainer.teacher_models["b"]
+
     def test_config_mapping(self):
         args = DistillationConfig(
             output_dir=self.tmp_dir,
@@ -3923,3 +3935,39 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert torch.isfinite(torch.tensor(train_loss))
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=128,
+            max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=['[TOOL_CALLS]increment[ARGS]{"step": 1}</s>'],
+            after_tool="Done!</s>",
+            tool_response_marker="[TOOL_RESULTS]",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 2  # both rollouts continue after their tool call
