@@ -2393,6 +2393,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=4,  # 2 prompts x 2 generations, so a batch mixes both environments
             num_generations=2,
+            max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
             report_to="none",
         )
@@ -2434,7 +2435,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert records["increment"]
         assert records["shout"]
         # Half of the rollouts issued a tool call, and every call succeeded. Tool metrics are logged only by the steps
-        # that scored a group. The first one comes before a repeated prompt can shift the scripted turns
+        # that scored a group
         logged = next(log for log in trainer.state.log_history if "tools/call_frequency" in log)
         assert logged["tools/call_frequency"] == pytest.approx(2 / 4)
         assert logged["tools/failure_frequency"] == pytest.approx(0.0)
@@ -2464,6 +2465,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=4,  # 2 prompts x 2 generations, so a batch mixes both environments
             num_generations=2,
+            max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
             report_to="none",
         )
@@ -4229,6 +4231,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=512,
+            max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
             report_to="none",
         )
@@ -4255,8 +4258,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
-        # Tool metrics are logged only by the steps that scored a group. The first one comes before a repeated prompt can
-        # shift the scripted turns
+        # Tool metrics are logged only by the steps that scored a group
         logged = next(log for log in trainer.state.log_history if "tools/call_frequency" in log)
         assert logged["tools/call_frequency"] == pytest.approx(1 / 2)
         assert logged["tools/failure_frequency"] == pytest.approx(0.0)
@@ -4292,6 +4294,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
+            max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
             report_to="none",
         )
@@ -4319,8 +4322,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         trainer.train()
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
-        # Tool metrics are logged only by the steps that scored a group. The first one comes before a repeated prompt can
-        # shift the scripted turns
+        # Tool metrics are logged only by the steps that scored a group
         logged = next(log for log in trainer.state.log_history if "tools/call_frequency" in log)
         assert logged["tools/call_frequency"] == pytest.approx(1 / 2)
         assert logged["tools/failure_frequency"] == pytest.approx(0.0)
