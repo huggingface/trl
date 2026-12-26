@@ -402,6 +402,50 @@ class TestRLOOTrainer(TrlTestCase):
         )
         assert (logps[~completion_mask] == 0).all()
 
+    @pytest.mark.parametrize("advantage", [1.0, -1.0])
+    def test_loss_with_overflowing_importance_ratio_has_finite_gradients(self, advantage):
+        # Regression test: a sequence-level log-ratio of 100 overflows `exp` before the clip. The forward loss stays
+        # finite because the clipped branch is selected, but the discarded branch used to backpropagate
+        # `0 * inf = NaN` into every parameter gradient.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train[:2]")
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=RLOOConfig(output_dir=self.tmp_dir, bf16=False, report_to="none", beta=0.0),
+            train_dataset=dataset,
+        )
+        trainer.model.train()
+        trainer.current_gradient_accumulation_steps = 1
+        device = trainer.accelerator.device
+
+        prompt_ids = torch.tensor([[1, 2, 3], [1, 2, 4]], device=device)
+        prompt_mask = torch.ones_like(prompt_ids)
+        completion_ids = torch.full((2, 100), 5, dtype=torch.long, device=device)
+        completion_mask = torch.ones_like(completion_ids)
+        input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
+        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
+        with torch.no_grad():
+            per_token_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+                trainer.model, input_ids, attention_mask, logits_to_keep=100, compute_entropy=False
+            )
+        old_logps = (per_token_logps * completion_mask).sum(1)
+        old_logps[0] -= 100.0
+
+        inputs = {
+            "prompt_ids": prompt_ids,
+            "prompt_mask": prompt_mask,
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "old_logps": old_logps,
+            "advantages": torch.full((2,), advantage, device=device),
+        }
+        loss = trainer.compute_loss(trainer.model, inputs)
+        assert torch.isfinite(loss)
+        loss.backward()
+        grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
+        assert grads and all(torch.isfinite(grad).all() for grad in grads)
+        assert any(grad.abs().sum() > 0 for grad in grads)
+
     def test_reward_func_wrong_number_of_rewards(self):
         # A reward function that returns the wrong number of rewards should raise a clear error instead of silently
         # broadcasting (when it returns a single value) or failing later with an opaque shape error.

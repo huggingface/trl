@@ -2088,7 +2088,10 @@ class RLOOTrainer(_BaseTrainer):
 
         # Compute the loss
         advantages = inputs["advantages"]
-        coef_1 = torch.exp(log_ratio)
+        # Cap the exponent before `exp`: an overflowing ratio is `inf`, and the branch that `min` discards still
+        # backpropagates `0 * inf = NaN` even though the forward loss is finite.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        coef_1 = torch.exp(log_ratio.clamp(max=max_log))
         coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
         per_sequence_loss1 = coef_1 * advantages
         per_sequence_loss2 = coef_2 * advantages

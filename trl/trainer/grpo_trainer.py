@@ -3457,7 +3457,10 @@ class GRPOTrainer(_BaseTrainer):
                 "and `'sequence'`."
             )
 
-        coef_1 = torch.exp(log_importance_weights)
+        # Cap the exponent before `exp`: an overflowing ratio is `inf`, and the branch that `min` discards still
+        # backpropagates `0 * inf = NaN` even though the forward loss is finite.
+        max_log = math.log(torch.finfo(torch.float32).max) - 20
+        coef_1 = torch.exp(log_importance_weights.clamp(max=max_log))
 
         # Compute the KL divergence between the model and the reference model
         if self.beta != 0.0:
@@ -3468,7 +3471,7 @@ class GRPOTrainer(_BaseTrainer):
             # Importance sampling correction for the KL divergence. The KL is per-token, so it is weighted by the
             # per-token ratio whatever `importance_sampling_level` is.
             if self.args.use_bias_correction_kl:
-                per_token_kl = per_token_kl * torch.exp(log_ratio)
+                per_token_kl = per_token_kl * torch.exp(log_ratio.clamp(max=max_log))
 
         # From here, log_importance_weights (and all subsequent tensors, coef_1, coef_2, etc.) shape depends on
         # importance_sampling_level: "token" level: (B, T); "sequence" level: (B, 1)

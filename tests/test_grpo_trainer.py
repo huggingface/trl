@@ -3116,6 +3116,50 @@ class TestGRPOTrainer(TrlTestCase):
 
         torch.testing.assert_close(loss_before, loss_after)
 
+    @pytest.mark.parametrize("advantage", [1.0, -1.0])
+    def test_loss_with_overflowing_importance_ratio_has_finite_gradients(self, advantage):
+        # Regression test: a log-ratio of 100 overflows `exp` before the clip. The forward loss stays finite because
+        # the clipped branch is selected, but the discarded branch used to backpropagate `0 * inf = NaN` into every
+        # parameter gradient.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train[:2]")
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=GRPOConfig(output_dir=self.tmp_dir, bf16=False, report_to="none"),
+            train_dataset=dataset,
+        )
+        trainer.model.train()
+        trainer.current_gradient_accumulation_steps = 1
+        device = trainer.accelerator.device
+
+        prompt_ids = torch.tensor([[1, 2, 3], [1, 2, 4]], device=device)
+        prompt_mask = torch.ones_like(prompt_ids)
+        completion_ids = torch.tensor([[5, 6, 7, 8], [9, 10, 11, 12]], device=device)
+        completion_mask = torch.ones_like(completion_ids)
+        input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
+        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
+        with torch.no_grad():
+            old_per_token_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+                trainer.model, input_ids, attention_mask, logits_to_keep=4, compute_entropy=False
+            )
+        old_per_token_logps[0, 0] -= 100.0
+
+        inputs = {
+            "prompt_ids": prompt_ids,
+            "prompt_mask": prompt_mask,
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "old_per_token_logps": old_per_token_logps,
+            "advantages": torch.full((2,), advantage, device=device),
+            "num_items_in_batch": completion_mask.sum().float(),
+        }
+        loss = trainer.compute_loss(trainer.model, inputs)
+        assert torch.isfinite(loss)
+        loss.backward()
+        grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
+        assert grads and all(torch.isfinite(grad).all() for grad in grads)
+        assert any(grad.abs().sum() > 0 for grad in grads)
+
     def test_train_with_adaptive_entropy_gradient_accumulation(self):
         # Adaptive entropy must behave correctly under gradient accumulation: the coefficient and gating are
         # frozen across an accumulation window and the controller updates once per optimizer step (not once
