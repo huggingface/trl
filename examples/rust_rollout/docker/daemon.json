@@ -1,0 +1,9 @@
+{
+  "runtimes": {
+    "runc-nokeyring": {
+      "runtimeType": "io.containerd.runc.v2",
+      "options": {"NoNewKeyring": true}
+    }
+  },
+  "default-runtime": "runc-nokeyring"
+}
