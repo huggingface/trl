@@ -39,7 +39,7 @@ import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator, PartialState
 from accelerate.logging import get_logger
-from accelerate.utils import align_module_device
+from accelerate.utils import align_module_device, is_peft_model
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
@@ -2138,3 +2138,67 @@ def compute_mfu(
         `float`: MFU as a percentage (0-100).
     """
     return 100 * (flops_per_token * tokens_per_second) / (peak_flops_per_device * world_size)
+
+
+def cast_state_dict_to_dtype(
+    state_dict: dict[str, torch.Tensor], model: PreTrainedModel, dtype: torch.dtype
+) -> dict[str, torch.Tensor]:
+    """
+    Cast floating-point tensors in `state_dict` to `dtype` in place, preserving the higher precision required by
+    `model`'s `_keep_in_fp32_modules` (for `float16`) and `_keep_in_fp32_modules_strict` (for `float16` and
+    `bfloat16`).
+
+    Args:
+        state_dict (`dict[str, torch.Tensor]`):
+            Model state dict whose floating-point tensors are cast in place.
+        model ([`~transformers.PreTrainedModel`]):
+            Model (or PEFT-wrapped model) whose FP32 keep-list determines which tensors are preserved in higher
+            precision.
+        dtype (`torch.dtype`):
+            Target floating-point dtype for tensors not protected by the model's FP32 keep-list.
+
+    Returns:
+        `dict[str, torch.Tensor]`: The updated `state_dict`.
+    """
+    if not state_dict:
+        return state_dict
+    is_peft = is_peft_model(model)
+    base_model = model.get_base_model() if is_peft else model
+    if Version(transformers.__version__) >= Version("5.1.0"):
+        from transformers.core_model_loading import build_glob_alternation
+
+        dtype_plan = base_model._get_dtype_plan(dtype)
+        dtype_policy_alt, dtype_policy_by_group = (
+            build_glob_alternation(list(dtype_plan))[:2] if dtype_plan else (None, {})
+        )
+    else:
+        keep_in_fp32_modules = []
+        if base_model._keep_in_fp32_modules is not None and dtype == torch.float16:
+            keep_in_fp32_modules.extend(base_model._keep_in_fp32_modules)
+        if base_model._keep_in_fp32_modules_strict is not None and dtype in (torch.float16, torch.bfloat16):
+            keep_in_fp32_modules.extend(base_model._keep_in_fp32_modules_strict)
+        dtype_plan = dict.fromkeys(keep_in_fp32_modules, torch.float32)
+        dtype_policy_alt = (
+            re.compile("|".join(rf"((^|\.){module}($|\.))" for module in keep_in_fp32_modules))
+            if keep_in_fp32_modules
+            else None
+        )
+        dtype_policy_by_group = {}
+
+    for name, tensor in state_dict.items():
+        if not tensor.is_floating_point():
+            continue
+        if is_peft:
+            match_name = re.sub(r"^base_model\.(?:model\.)?", "", name)
+            match_name = re.sub(r"\.(?:modules_to_save\.[^.]+|original_module|base_layer)\.", ".", match_name)
+        else:
+            match_name = name
+        match = dtype_policy_alt.search(match_name) if dtype_policy_alt is not None else None
+        if match is not None:
+            target_dtype = (
+                dtype_plan[dtype_policy_by_group[match.lastgroup]] if dtype_policy_by_group else torch.float32
+            )
+        else:
+            target_dtype = dtype
+        state_dict[name] = tensor.to(target_dtype)
+    return state_dict

@@ -2983,8 +2983,13 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
         assert [kwargs["topic"] for kwargs in sent] == [topic]
 
-    def _train_one_step_and_save(self, peft_config=None, **config_kwargs):
-        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+    def _train_one_step_and_save(
+        self,
+        model_id="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+        peft_config=None,
+        token_budget=64,
+        **config_kwargs,
+    ):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
         training_args = AsyncGRPOConfig(
@@ -2994,7 +2999,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,
             num_generations=3,
             max_completion_length=8,
-            token_budget=64,
+            token_budget=token_budget,
             vllm_server_timeout=5.0,
             report_to="none",
             **config_kwargs,
@@ -3040,10 +3045,17 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             assert {f.get_slice(key).get_dtype() for key in f.keys()} == {"F32"}
 
     @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
-    @pytest.mark.usefixtures("stub_rollout_worker", "stub_weight_transfer")
-    def test_fsdp_checkpoint_body(self):
+    @pytest.mark.usefixtures("stub_weight_transfer")
+    def test_fsdp_checkpoint_body(self, monkeypatch):
+        # GLM4's chat template has no default system prompt (~17 tokens/sample), so seed enough samples and use a
+        # tighter budget for `DataLoaderDispatcher` to close and prefetch 2-rank micro-batches without stalling.
+        monkeypatch.setattr(
+            async_grpo_trainer_module, "AsyncRolloutWorker", partial(_StubRolloutWorker, samples_per_weight_sync=30)
+        )
         self.tmp_dir = os.environ["TRL_TEST_FSDP_OUTPUT_DIR"]
-        trainer = self._train_one_step_and_save(fsdp=True)
+        trainer = self._train_one_step_and_save(
+            model_id="trl-internal-testing/tiny-Glm4MoeForCausalLM", fsdp=True, token_budget=48
+        )
         assert trainer.is_fsdp_enabled
 
     @pytest.mark.skipif("TRL_TEST_EP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
