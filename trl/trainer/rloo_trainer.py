@@ -737,9 +737,15 @@ class RLOOTrainer(_BaseTrainer):
         if isinstance(train_dataset, IterableDataset) and args.dataloader_num_workers != 0:
             logger.warning(
                 f"Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
-                f"provided value ({args.dataloader_num_workers})."
+                f"provided value ({args.dataloader_num_workers}) and the worker-only dataloader settings."
             )
+            # Worker-only settings are invalid with 0 workers, so clear them along with the worker count.
             args.dataloader_num_workers = 0
+            args.dataloader_persistent_workers = False
+            args.dataloader_prefetch_factor = None
+            # transformers defaults `dataloader_multiprocessing_context` to "fork" on MPS with workers (added in 5.15.0).
+            if Version(transformers.__version__) >= Version("5.15.0"):
+                args.dataloader_multiprocessing_context = None
 
         # Multi-step
         self.num_iterations = args.num_iterations
@@ -1134,9 +1140,17 @@ class RLOOTrainer(_BaseTrainer):
             self.accelerator.dataloader_config.dispatch_batches = False
             eval_dataset = eval_dataset.shuffle(seed=self.args.seed)
             eval_dataset = repeat_iterable_dataset(eval_dataset, mini_repeat_count=self.num_generations_eval)
-            # Force a single worker for this loader only, without persisting the change
+            # Force a single worker for this loader only, without persisting the change. Worker-only settings are
+            # invalid with 0 workers, so they are cleared and restored the same way.
             num_workers = self.args.dataloader_num_workers
             self.args.dataloader_num_workers = 0
+            persistent_workers = self.args.dataloader_persistent_workers
+            self.args.dataloader_persistent_workers = False
+            prefetch_factor = self.args.dataloader_prefetch_factor
+            self.args.dataloader_prefetch_factor = None
+            if Version(transformers.__version__) >= Version("5.15.0"):
+                mp_context = self.args.dataloader_multiprocessing_context
+                self.args.dataloader_multiprocessing_context = None
 
         try:
             return self._get_dataloader(
@@ -1149,6 +1163,10 @@ class RLOOTrainer(_BaseTrainer):
         finally:
             if isinstance(eval_dataset, IterableDataset):
                 self.args.dataloader_num_workers = num_workers
+                self.args.dataloader_persistent_workers = persistent_workers
+                self.args.dataloader_prefetch_factor = prefetch_factor
+                if Version(transformers.__version__) >= Version("5.15.0"):
+                    self.args.dataloader_multiprocessing_context = mp_context
 
     @profiling_decorator
     def _get_per_token_logps_and_entropies(
