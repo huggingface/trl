@@ -94,3 +94,9 @@ python examples/decisions/jeva_banking77.py --config examples/decisions/jeva_ban
     --output_dir output/jeva-swe-decision --max_steps 1000 \
     --per_device_train_batch_size 1 --per_device_eval_batch_size 1 --gradient_accumulation_steps 4 --option_chunk_size 2
 ```
+
+For synthetic null targets in Jeva, add `--withhold_fraction 0.2`. On 20% of routing rows in expectation,
+the example hides one uniformly sampled candidate and transfers its probability to the null option.
+The remaining rows assign zero probability to null. The same rule applies to validation. SWE-Decision
+provides no abstention labels. This experiment measures missing probability mass, and candidate count
+can reveal withholding because the original sets always contain 2, 4 or 8 candidates.

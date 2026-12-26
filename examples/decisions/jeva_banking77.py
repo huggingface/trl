@@ -56,6 +56,9 @@ class JevaScriptArguments(ScriptArguments):
     null_fraction: float = field(
         default=0.2, metadata={"help": "Fraction of decisions with the correct intent withheld."}
     )
+    withhold_fraction: float = field(
+        default=0.0, metadata={"help": "Fraction of SWE-Decision rows with one candidate moved to the null target."}
+    )
     projection_dim: int = field(default=768, metadata={"help": "Width of the decision head."})
     decision_depth: int = field(default=1, metadata={"help": "Number of decision blocks."})
     decision_num_heads: int = field(default=8, metadata={"help": "Attention heads per decision block."})
@@ -106,6 +109,25 @@ def prepare_dataset(dataset, num_options, null_fraction, seed):
     return dataset.map(format_example, with_indices=True, remove_columns=dataset.column_names)
 
 
+def format_routing_example(row, withhold_fraction, seed):
+    example = format_swe_decision(row)
+    if withhold_fraction == 0:
+        return example
+
+    question = example["request"]["questions"]["routing"]
+    question["allow_null"] = True
+    criteria = question["criteria"]
+    probabilities = example["target_probs"]
+    rng = random.Random(f"{seed}:{row['id']}")
+    null_probability = 0.0
+    if rng.random() < withhold_fraction:
+        withheld = rng.choice(list(criteria))
+        del criteria[withheld]
+        null_probability = probabilities[withheld]
+    example["target_probs"] = [null_probability, *(probabilities[name] for name in criteria)]
+    return example
+
+
 def compute_metrics(prediction):
     return {"accuracy": float(np.mean(prediction.predictions.argmax(-1) == prediction.label_ids.argmax(-1)))}
 
@@ -117,6 +139,8 @@ def main(script_args, training_args, model_args):
     is_swe_decision = script_args.dataset_name == SWE_DECISION_DATASET
     if is_swe_decision and training_args.max_steps <= 0:
         raise ValueError("Streaming training requires a positive --max_steps")
+    if not 0 <= script_args.withhold_fraction <= 1:
+        raise ValueError("withhold_fraction must be between 0 and 1.")
     if script_args.mode not in {"head", "lora", "full"}:
         raise ValueError("mode must be head, lora, or full")
     training_args.accelerator_config.dispatch_batches = False
@@ -162,8 +186,13 @@ def main(script_args, training_args, model_args):
         eval_dataset = dataset[script_args.dataset_test_split or "validation"].take(
             script_args.max_eval_samples or 128
         )
-        train_dataset = train_dataset.map(format_swe_decision, remove_columns=train_dataset.column_names)
-        eval_dataset = eval_dataset.map(format_swe_decision, remove_columns=eval_dataset.column_names)
+        kwargs = {"withhold_fraction": script_args.withhold_fraction, "seed": training_args.seed}
+        train_dataset = train_dataset.map(
+            format_routing_example, fn_kwargs=kwargs, remove_columns=train_dataset.column_names
+        )
+        eval_dataset = eval_dataset.map(
+            format_routing_example, fn_kwargs=kwargs, remove_columns=eval_dataset.column_names
+        )
     else:
         dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config)
         train_dataset = dataset[script_args.dataset_train_split]
