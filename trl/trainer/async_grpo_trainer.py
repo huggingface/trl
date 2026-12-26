@@ -136,7 +136,7 @@ class TreeRow:
 
     Multi-turn rollouts overlap heavily — a shared prompt, and after a fork a shared conversation — so the decoder's
     per-token work drops by the packing ratio (raw tokens ÷ unique tokens). Attention still shows each sample exactly
-    what it saw: each segment of the trie attends to the K/V of its root-to-segment path (see [`tree_attention`]). With
+    what it saw: each chain of the trie attends to the K/V of its root-to-leaf path (see [`tree_attention`]). With
     nothing shared, the trie is one chain per sample, which is plain padding-free packing.
 
     Any common prefix is shared: the rollouts of a prompt, and across prompts a common system prompt. The planner
@@ -245,7 +245,8 @@ class TreeRow:
         predecessor's hidden state, so each loss term points at the packed position of that predecessor's node.
 
         Returns:
-            `dict[str, torch.Tensor]`, of `N` forwarded tokens, `S` segments and `M` trained tokens:
+            `dict[str, torch.Tensor]`, of `N` forwarded tokens, `C` chains cut into `S` segments, and `M` trained
+            tokens:
                 - `input_ids` (`N`): the unique tokens.
                 - `position_ids` (`N`): each token's position in its samples, which is its depth in the trie.
                 - `shift_labels` (`N`): next token each position predicts, `-100` where it is not trained.
@@ -254,13 +255,15 @@ class TreeRow:
                   top-k/top-p truncation. Ragged, because the sets average a few tokens but can reach the top-k cap.
                 - `sampler_ids` (`N`, `K`), `sampler_log_probs` (`N`, `K`): the sampler's most likely next tokens at
                   the position and their log-probs, padded with `-1` and `-inf`; `K` is `0` unless requested.
-                - `tree_kv_index` (`K`): packed position of every K/V row [`tree_attention`] gathers, the
-                  root-to-segment paths of all segments laid end to end.
-                - `tree_cu_seqlens_q` (`S + 1`), `tree_cu_seqlens_k` (`S + 1`): segment boundaries in the row, path
+                - `tree_kv_index` (`K`): packed position of every K/V row [`tree_attention`] gathers, the root-to-leaf
+                  paths of all chains laid end to end. `K` is the summed length of the row's distinct samples, what
+                  forwarding them unshared would hold.
+                - `tree_cu_chains_q` (`C + 1`), `tree_cu_chains_k` (`C + 1`): chain boundaries in the row, path
                   boundaries in `tree_kv_index`.
+                - `tree_cu_seqlens_q` (`S + 1`): segment boundaries in the row, for the recurrent layers.
                 - `tree_segment_parents` (`S`), `tree_segment_depths` (`S`): the segment tree, for the recurrent layers
                   patched by [`patch_tree_ops`].
-                - `tree_sizes` (`4 + depth`): longest segment, longest path, `K`, 64-token chunks, then the segments
+                - `tree_sizes` (`5 + depth`): longest chain, longest path, `K`, `C`, 64-token chunks, then the segments
                   per depth. Every length the kernels launch with, so a rank reads them in one go (see [`unpad_tree`]).
                 - `token_index` (`M`): position whose prediction is each trained token. A shared position serves every
                   sample that shares it, so there are more loss terms than labeled positions.
@@ -268,7 +271,9 @@ class TreeRow:
                 - `segment_id` (`M`): index of the sample each target came from.
         """
         # Chains are laid out depth-first, each one whole. A chain is cut into segments after each node other chains
-        # hang off; those chains follow the whole chain, the ones hanging off its last segments first:
+        # hang off; those chains follow the whole chain, the ones hanging off its last segments first. The recurrent
+        # layers need the segments, to hand a state over at each branch. Attention doesn't: a chain is contiguous and
+        # its causal mask holds across its cuts, so it takes the chain whole and gathers its path once.
         #
         #            ┌── 30  40  50          packed   10 20 | 30 40 50 | 30 | 60 70 | 60 80
         #  10 ── 20 ─┤                       segment  └ 0 ┘   └── 1 ─┘   └2┘  └ 3 ─┘  └ 4 ┘
@@ -280,24 +285,27 @@ class TreeRow:
         is_branch = np.zeros(len(self.tokens), dtype=bool)
         is_branch[[node for node in children if node != -1]] = True
         packed = np.empty(len(self.tokens), dtype=np.int64)  # node -> its packed position
-        input_ids, position_ids, offsets, paths, cu_seqlens_k = [], [], [0], [], [0]
-        parents, depths = [], []
-        stack = [(c, -1) for c in reversed(children[-1])]  # (chain, segment it follows)
+        input_ids, position_ids, offsets, parents, depths = [], [], [0], [], []
+        paths, cu_chains_q, cu_chains_k = [], [0], [0]
+        no_path = np.zeros(0, dtype=np.int64)
+        # (chain, segment it follows, path of the chain it hangs off)
+        stack = [(c, -1, no_path) for c in reversed(children[-1])]
         while stack:
-            c, parent = stack.pop()
+            c, parent, parent_path = stack.pop()
             start, end, depth = self.chain_offsets[c], self.chain_offsets[c + 1], self.chain_depths[c]
             packed[start:end] = np.arange(offsets[-1], offsets[-1] + end - start)
             input_ids.append(self.tokens[start:end])
             position_ids.append(np.arange(depth, depth + end - start))
+            path = np.concatenate([parent_path[:depth], packed[start:end]])
+            paths.append(path)
+            cu_chains_q.append(cu_chains_q[-1] + end - start)
+            cu_chains_k.append(cu_chains_k[-1] + len(path))
             for last in [*(start + np.flatnonzero(is_branch[start : end - 1])).tolist(), end - 1]:
-                segment = len(paths)
+                segment = len(parents)
                 parents.append(parent)
                 depths.append(0 if parent == -1 else depths[parent] + 1)
-                positions = np.arange(offsets[-1], packed[last] + 1)
-                paths.append(positions if parent == -1 else np.concatenate([paths[parent], positions]))
                 offsets.append(int(packed[last]) + 1)
-                cu_seqlens_k.append(cu_seqlens_k[-1] + len(paths[-1]))
-                stack.extend((child, segment) for child in reversed(children.get(last, [])))
+                stack.extend((child, segment, path) for child in reversed(children.get(last, [])))
                 parent = segment
 
         lengths = [end - start for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
@@ -341,11 +349,13 @@ class TreeRow:
             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
             "tree_kv_index": torch.tensor(kv_index, dtype=torch.long),
             "tree_cu_seqlens_q": torch.tensor(offsets, dtype=torch.int32),
-            "tree_cu_seqlens_k": torch.tensor(cu_seqlens_k, dtype=torch.int32),
+            "tree_cu_chains_q": torch.tensor(cu_chains_q, dtype=torch.int32),
+            "tree_cu_chains_k": torch.tensor(cu_chains_k, dtype=torch.int32),
             "tree_segment_parents": torch.tensor(parents, dtype=torch.int32),
             "tree_segment_depths": torch.tensor(depths, dtype=torch.int32),
             "tree_sizes": torch.tensor(
-                [max(lengths), max(map(len, paths)), len(kv_index), sum(-(-length // 64) for length in lengths)]
+                [max(np.diff(cu_chains_q)), max(map(len, paths)), len(kv_index), len(paths)]
+                + [sum(-(-length // 64) for length in lengths)]
                 + [depths.count(depth) for depth in range(max(depths) + 1)]
             ),
             "token_index": torch.tensor(np.concatenate(token_index), dtype=torch.long),
@@ -361,12 +371,15 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
     off, and the sizes the kernels launch with read to the host in a single transfer.
     """
     row = {key: value[0] for key, value in inputs.items() if key.startswith("tree_")}
-    max_seqlen_q, max_seqlen_k, n_kv, n_chunks, *level_sizes = [n for n in row["tree_sizes"].tolist() if n > 0]
+    max_seqlen_q, max_seqlen_k, n_kv, n_chains, n_chunks, *level_sizes = [
+        n for n in row["tree_sizes"].tolist() if n > 0
+    ]
     n_segments = sum(level_sizes)
     return {
         "tree_kv_index": row["tree_kv_index"][:n_kv],
+        "tree_cu_chains_q": row["tree_cu_chains_q"][: n_chains + 1],
+        "tree_cu_chains_k": row["tree_cu_chains_k"][: n_chains + 1],
         "tree_cu_seqlens_q": row["tree_cu_seqlens_q"][: n_segments + 1],
-        "tree_cu_seqlens_k": row["tree_cu_seqlens_k"][: n_segments + 1],
         "tree_max_seqlen_q": max_seqlen_q,
         "tree_max_seqlen_k": max_seqlen_k,
         "tree_segment_parents": row["tree_segment_parents"][:n_segments],
@@ -377,7 +390,7 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
             row["tree_cu_seqlens_q"][: n_segments + 1],
             row["tree_segment_parents"][:n_segments],
             row["tree_segment_depths"][:n_segments],
-            row["tree_cu_seqlens_k"][: n_segments + 1],
+            inputs["position_ids"][0],
         ),
     }
 
@@ -404,8 +417,8 @@ def tree_attention(
     value,
     attention_mask,
     tree_kv_index=None,
-    tree_cu_seqlens_q=None,
-    tree_cu_seqlens_k=None,
+    tree_cu_chains_q=None,
+    tree_cu_chains_k=None,
     tree_max_seqlen_q=None,
     tree_max_seqlen_k=None,
     scaling=None,
@@ -416,16 +429,16 @@ def tree_attention(
     **kwargs,
 ):
     """
-    Attention over a packed [`TreeRow`]: each segment's queries attend to the K/V of its root-to-segment path, gathered
-    with `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass
-    the keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias and
+    Attention over a packed [`TreeRow`]: each chain's queries attend to the K/V of its root-to-leaf path, gathered with
+    `tree_kv_index`, in one varlen FlashAttention call. Indexed attention layers (Qwen3.8-Flash-Next, Qwen4) pass the
+    keys each query selected along its path as `indices`, and attend to them alone. Layers with a relative bias and
     sinks (Inkling 2) pass the bias as `position_bias`, and run through FlexAttention. Attention that doesn't run over
     the tokens, like Inkling 2's block attention residuals across each token's own layer outputs, gets no tree and runs
     through SDPA.
 
-    A segment has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
-    bottom-right, so each query sees every ancestor and its own causal past. For the segment `[p3 a1 a2]` under the
-    segment `[p1 p2]`:
+    A chain has fewer queries than keys: its ancestors' tokens, then its own. FlashAttention aligns the causal mask
+    bottom-right, so each query sees every ancestor and its own causal past. For the chain `[p3 a1 a2]` hanging off the
+    `p2` of the chain `[p1 p2 p3 b1 b2]`:
 
     ```
             p1  p2  p3  a1  a2
@@ -433,6 +446,12 @@ def tree_attention(
         a1   ■   ■   ■   ■   ·
         a2   ■   ■   ■   ■   ■
     ```
+
+    One path per chain is the least K/V such a call can hold. FlashAttention reads a sequence's keys from one
+    contiguous run and shows its queries nested sets of them, so a sequence's queries lie on a single path. Every leaf
+    then needs a run of its own, holding its whole path, and two such runs can't overlap in memory: the shared part
+    would end one run, so hold its leaf, which is on no other path. (Sliding-window layers could drop the keys that no
+    query's window reaches; they gather the whole path too, and FlashAttention skips those keys.)
     """
     if tree_kv_index is None:
         return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
@@ -461,8 +480,8 @@ def tree_attention(
         query,
         key.index_select(0, tree_kv_index),
         value.index_select(0, tree_kv_index),
-        cu_seqlens_q=tree_cu_seqlens_q,
-        cu_seqlens_k=tree_cu_seqlens_k,
+        cu_seqlens_q=tree_cu_chains_q,
+        cu_seqlens_k=tree_cu_chains_k,
         max_seqlen_q=tree_max_seqlen_q,
         max_seqlen_k=tree_max_seqlen_k,
         softmax_scale=scaling,

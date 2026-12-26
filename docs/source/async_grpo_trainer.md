@@ -390,7 +390,7 @@ A few consequences:
 
 - **Any common prefix is shared**: the rollouts of a prompt, and across prompts a common system prompt or tool schema. A sample goes to the row that already holds its group, where its prompt already is. When that row is full, the sample goes to another row if a process still has an empty one, or if that does not raise the most loaded row, which sets the micro-batch's time; otherwise the micro-batch closes.
 - **Nothing shared is plain packing**: every sample is then its own segment, which is ordinary padding-free packing.
-- **Only K/V is duplicated**: a shared prefix is gathered once per descendant segment, which is about what unpacked training would hold, and small with grouped-query attention.
+- **Only K/V is duplicated**: a shared prefix is gathered once per distinct sample below it, which is exactly what unpacked training would hold, and small with grouped-query attention.
 - **Gated DeltaNet hybrids are supported** (Qwen3.5, Qwen3.6, Qwen3-Next, ...): their convolution reads each token's own predecessors, and their chunked delta rule starts each segment from its parent's final state.
 - **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
