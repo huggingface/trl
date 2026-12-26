@@ -675,6 +675,8 @@ class TransformersVLLMServer:
         return 404, {"detail": "Not Found"}
 
     def post(self, path: str, body: dict) -> tuple[int, object]:
+        if path == "/v1/completions" and isinstance(body.get("prompt"), str):
+            return 200, {"choices": [{"text": ""}]}
         if path in ("/v1/completions", "/inference/v1/generate"):
             self.generation_requests += 1
         if path == "/v1/completions":
