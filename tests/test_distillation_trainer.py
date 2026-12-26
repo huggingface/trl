@@ -3971,3 +3971,53 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert script.turns_after_tool == 2  # both rollouts continue after their tool call
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`, fixed in "
+                    "huggingface/transformers#49089",
+                ),
+            ),
+        ],
+    )
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory_image_sizes(self, model_id):
+        class NoToolEnvironment:
+            def reset(self, **kwargs):
+                pass
+
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both images in one batch
+            max_completion_length=8,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model=model_id,
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=NoToolEnvironment,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
