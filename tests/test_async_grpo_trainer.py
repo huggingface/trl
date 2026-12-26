@@ -5591,8 +5591,8 @@ class TestTreePackingParity(TrlTestCase):
                 torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
         samples = self._samples(truncated)
         collator = DataCollatorForRollout(pad_token_id=0)
-        # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
-        # attention for the relative bias and sinks.
+        # The per-sample reference uses this device's FlashAttention kernel (FlashAttention-2 on Blackwell, even where
+        # tree attention runs FlashAttention-4), and Inkling 2 its eager attention for the relative bias and sinks.
         inkling2 = model.config.get_text_config().model_type in {"inkling2_text", "inkling2_loop_text"}
         if inkling2:
             model.activation_checkpointing_enable()
