@@ -100,3 +100,36 @@ the example hides one uniformly sampled candidate and transfers its probability 
 The remaining rows assign zero probability to null. The same rule applies to validation. SWE-Decision
 provides no abstention labels. This experiment measures missing probability mass, and candidate count
 can reveal withholding because the original sets always contain 2, 4 or 8 candidates.
+
+### Abstaining on uncertain routes
+
+For a router trained on the original targets, keep the probability distribution and apply an optional
+abstention threshold at inference. This example takes one SWE-Decision row and uses the same Jeva
+processor and model as training.
+
+```python
+import math
+
+import torch
+
+
+@torch.inference_mode()
+def route(model, processor, row, entropy_threshold=None):
+    criteria = {option["id"]: option["text"] for option in row["options"]}
+    question = {"type": "choice", "instructions": row["objective"], "criteria": criteria}
+    request = {"state": row["env"], "questions": {"routing": question}}
+    options = list(criteria)
+    inputs = processor(request, truncation="error").to(model.device)
+    logits = model(**inputs).logits[0].float()
+    distribution = torch.distributions.Categorical(logits=logits)
+    entropy = distribution.entropy().item() / math.log(len(options))
+    choice = options[logits.argmax().item()]
+    if entropy_threshold is not None and entropy >= entropy_threshold:
+        choice = None
+    return choice, dict(zip(options, distribution.probs.tolist())), entropy
+```
+
+Call `model.eval()` before routing. Normalized entropy ranges from zero for a certain choice to one
+for a uniform distribution. A deferred route signals uncertainty. It does not imply that every candidate
+would fail. Calibrate thresholds separately for each candidate count, keeping variants of the same
+question together. Check agreement and retained coverage on separate contexts before enabling abstention.
