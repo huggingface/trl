@@ -3102,12 +3102,21 @@ class GRPOTrainer(_BaseTrainer):
             # Apply weights to each reward function's output and sum
             rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
             rewards[unscorable_mask] = torch.nan
-            mean_grouped_rewards = torch.nanmean(rewards.view(-1, num_generations), dim=1)
+            grouped = rewards.view(-1, num_generations)
+            # The float32 mean of a constant group can differ from its reward by one ULP. Use the exact
+            # reward as the baseline in that case, ignoring missing scores and preserving even tiny differences.
+            missing = grouped.isnan()
+            group_max = grouped.masked_fill(missing, -torch.inf).amax(dim=1)
+            group_min = grouped.masked_fill(missing, torch.inf).amin(dim=1)
+            is_constant = group_max == group_min
+            mean_grouped_rewards = torch.where(is_constant, group_min, torch.nanmean(grouped, dim=1))
             mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(num_generations, dim=0)
             if self.scale_rewards in ["group", "none"]:
                 # If self.scale_rewards = "none", we'll only use std_rewards to check for zero std for logging
                 if num_generations > 1:
-                    std_rewards = nanstd(rewards.view(-1, num_generations), dim=1)
+                    std_rewards = nanstd(grouped, dim=1)
+                    # Keep the undefined standard deviation of a single scorable completion.
+                    std_rewards = std_rewards.masked_fill(is_constant & ~std_rewards.isnan(), 0.0)
                     std_rewards = std_rewards.repeat_interleave(num_generations, dim=0)
                 else:  # doesn't occur during training, but could occur in eval when num_generations_eval=1
                     std_rewards = torch.zeros_like(rewards)
@@ -3127,6 +3136,10 @@ class GRPOTrainer(_BaseTrainer):
             if self.scale_rewards != "none":
                 advantages = advantages / (std_rewards + 1e-4)
             is_std_zero = torch.isclose(std_rewards, torch.zeros_like(std_rewards))  # for logging
+            if self.scale_rewards == "batch":
+                # A constant batch can also have a rounding residue. Keep undefined standard deviations distinct.
+                batch_is_constant = group_max.amax() == group_min.amin()
+                is_std_zero |= batch_is_constant & ~std_rewards.isnan()
 
         elif self.multi_objective_aggregation == "normalize_then_sum":
             grouped = rewards_per_func.view(-1, num_generations, len(self.reward_funcs))
@@ -3134,10 +3147,11 @@ class GRPOTrainer(_BaseTrainer):
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
             # A constant reward has a `nanstd` residue instead of 0, which the two divisions below turn into an
-            # order-one advantage. Zero it. NaN maps to -inf/+inf in `amax`/`amin`, so a group that is constant apart
-            # from a missing reward counts as constant too.
-            group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1, keepdim=True)
-            group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1, keepdim=True)
+            # order-one advantage. Zero it. Missing rewards are ignored by `amax`/`amin`, so a group that is constant
+            # apart from a missing reward counts as constant too.
+            missing = grouped.isnan()
+            group_max = grouped.masked_fill(missing, -torch.inf).amax(dim=1, keepdim=True)
+            group_min = grouped.masked_fill(missing, torch.inf).amin(dim=1, keepdim=True)
             reward_k = torch.where(group_max == group_min, torch.zeros_like(reward_k), reward_k)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
             rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
