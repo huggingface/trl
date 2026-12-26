@@ -630,9 +630,6 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             self.metrics["rollout/queue_size"].append(float(self.queue.qsize()))
             if sample.enqueued_at is not None:
                 self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
-            # Freshness
-            self.metrics["sample/staleness_mean"].append(float(staleness))
-            self.metrics["sample/staleness_max"].append(float(staleness))
 
             if version % self._trace_log_interval == 0 and version != self._last_traced_version:
                 self._trace_buf.append(sample)
@@ -652,6 +649,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "teacher_topk_logprobs": sample.teacher_topk_logprobs,
                 "teacher_id": sample.teacher_id,
                 "prompt_id": sample.prompt_id,  # counted by the collator, never sent to the model
+                "model_version": sample.model_version,
                 "metrics": sample.metrics,  # per-sample scalars, none for distillation; aggregated by the collator
             }
 
@@ -771,6 +769,9 @@ class DataCollatorForRollout(DataCollatorMixin):
             "mean_seq_len": mean_seq_len_t,
             # The trainer records these prompts once this micro-batch is trained: the dataloader collates one ahead.
             "global_prompt_ids": torch.tensor(sorted({example["prompt_id"] for example in all_examples})).repeat(
+                self.num_processes, 1
+            ),
+            "global_model_versions": torch.tensor([example["model_version"] for example in all_examples]).repeat(
                 self.num_processes, 1
             ),
         }
@@ -1950,6 +1951,9 @@ class AsyncDistillationTrainer(_BaseTrainer):
         output = super().training_step(model, inputs, num_items_in_batch)
         if self.accelerator.is_main_process:
             self._trained_prompts.update(inputs["global_prompt_ids"][0].tolist())
+            for version in inputs["global_model_versions"][0].tolist():
+                self._metrics["train"]["sample/staleness_mean"].append(float(self.model_version - version))
+                self._metrics["train"]["sample/staleness_max"].append(float(self.model_version - version))
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output

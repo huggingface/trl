@@ -350,6 +350,7 @@ def _rollout_sample(length: int, top_k: int = TEACHER_TOP_K, teacher_id: str = "
         "teacher_topk_logprobs": teacher_topk_logprobs,
         "teacher_id": teacher_id,
         "prompt_id": prompt_id,
+        "model_version": 0,
         "metrics": {},
     }
 
@@ -1085,6 +1086,31 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 ),
                 train_dataset=dataset,
             )
+
+    def test_staleness_metric_counts_the_sync_after_the_prefetch(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(
+            output_dir=self.tmp_dir,
+            max_steps=2,
+            max_staleness=0,
+            per_device_train_batch_size=3,
+            teacher_top_k=TEACHER_TOP_K,
+            max_completion_length=8,
+            token_budget=64,
+            vllm_server_timeout=5.0,
+            logging_steps=1,
+            report_to="none",
+        )
+        trainer = AsyncDistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        # The dataloader fetches the second micro-batch before the first step's sync
+        assert [log["sample/staleness_mean"] for log in trainer.state.log_history[:2]] == [0.0, 1.0]
+        assert [log["sample/staleness_max"] for log in trainer.state.log_history[:2]] == [0.0, 1.0]
 
     def _train_one_step_and_save(self, fsdp=False):
         model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
