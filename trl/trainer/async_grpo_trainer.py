@@ -1565,7 +1565,10 @@ class AsyncRolloutLoop:
                     and not stop_event.is_set()
                 ):
                     t_gated = time.monotonic()
-                    logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                    logger.info(
+                        f"generation is {max(self.config.max_staleness - 1, 1)} steps ahead, waiting for the trainer to "
+                        "consume..."
+                    )
                 now = time.monotonic()
                 for limit in ("staleness", "kv_cap", "max_concurrent"):
                     self._rates[f"rollout/blocked_by_{limit}_frac"][0] += waited * (limit == blocked_by)
@@ -2667,7 +2670,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `sample/time_in_queue_s`     how long THIS sample sat in it — its own idle time, and the seconds
             #                                half of its off-policyness
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
-            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
+            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness - 1` steps with no
             # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
             self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
             if sample.enqueued_at is not None:
@@ -3900,7 +3903,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 self.args.token_budget = self.vllm_client.get_max_model_len()
                 logger.info(f"token_budget unset; defaulting to vLLM max_model_len={self.args.token_budget}")
             self._rollout_dataset.lookahead_tokens = (
-                max(self.args.max_staleness, 1)
+                max(self.args.max_staleness - 1, 1)
                 * self.args.gradient_accumulation_steps
                 * num_processes
                 * self.args.token_budget
@@ -4157,7 +4160,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             self._rollout_dataset.wait_s = 0.0
             if self._rollout_dataset.step_tokens:
                 self._rollout_dataset.lookahead_tokens = (
-                    max(self.args.max_staleness, 1) * self._rollout_dataset.step_tokens
+                    max(self.args.max_staleness - 1, 1) * self._rollout_dataset.step_tokens
                 )
                 self._rollout_dataset.token_allowance.value = (
                     self._rollout_dataset.consumed_tokens + self._rollout_dataset.lookahead_tokens
