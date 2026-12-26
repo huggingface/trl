@@ -53,6 +53,57 @@ from .testing_utils import (
 )
 
 
+# Tiny checkpoints used as teachers in the parametrized tests. Each teacher has the same vocabulary size as its
+# student and different weights. Models absent from the map train against themselves: they have no same-vocabulary
+# sibling that fits the student's tokenizer, inputs and transformers version floor.
+# fmt: off
+_TEACHER_MODEL_IDS = {
+    # Text students:
+    "trl-internal-testing/tiny-Gemma2ForCausalLM": "trl-internal-testing/tiny-GemmaForCausalLM",
+    "trl-internal-testing/tiny-GemmaForCausalLM": "trl-internal-testing/tiny-Gemma2ForCausalLM",
+    "trl-internal-testing/tiny-Lfm2ForCausalLM": "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
+    "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5": "trl-internal-testing/tiny-Lfm2ForCausalLM",
+    "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5": "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+    "trl-internal-testing/tiny-Lfm3ForCausalLM": "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+    "trl-internal-testing/tiny-LlamaForCausalLM-3": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
+    "trl-internal-testing/tiny-LlamaForCausalLM-3.1": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
+    "trl-internal-testing/tiny-LlamaForCausalLM-3.2": "trl-internal-testing/tiny-LlamaForCausalLM-3.1",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-nano": "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-super": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+    "trl-internal-testing/tiny-NemotronHForCausalLM-ultra": "trl-internal-testing/tiny-NemotronHForCausalLM-nano",
+    "trl-internal-testing/tiny-Phi3ForCausalLM-3": "trl-internal-testing/tiny-PhimoeForCausalLM",
+    "trl-internal-testing/tiny-Phi3ForCausalLM-3.5": "trl-internal-testing/tiny-PhimoeForCausalLM",
+    "trl-internal-testing/tiny-PhimoeForCausalLM": "trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM": "trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+    "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5": "trl-internal-testing/small-Qwen2ForCausalLM-2.5",
+    "trl-internal-testing/tiny-Qwen3ForCausalLM": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+    "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+    "trl-internal-testing/tiny-Qwen3MoeForCausalLM": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+    "trl-internal-testing/tiny-Qwen3MoeForCausalLM-Coder": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+    "trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+    # VLM students:
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+    "trl-internal-testing/tiny-Glm5NextForConditionalGeneration": "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
+    "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
+    "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5": "trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
+    "trl-internal-testing/tiny-LlavaForConditionalGeneration": "trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
+    "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
+    "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+    "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
+    "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+    "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
+    "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+    "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+    "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration": "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+}
+# fmt: on
+
+
 def multiply_tool(a: int, b: int) -> int:
     """
     Multiplies two integers.
@@ -879,19 +930,21 @@ class TestDistillationTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
+        teacher_id = _TEACHER_MODEL_IDS.get(model_id, model_id)
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=model_id,
+            teacher_model=teacher_id,
             args=training_args,
             train_dataset=dataset,
         )
 
-        # Self-distillation (teacher == student) gives ~zero divergence and thus ~zero gradient, which would make
-        # the params-changed check below vacuous. Diverge the teacher so the loss — and the update — clears fp noise.
-        torch.manual_seed(0)
-        with torch.no_grad():
-            for p in trainer.teacher_models[None].parameters():
-                p.add_(0.5 * torch.randn_like(p))
+        if teacher_id == model_id:
+            # No tiny checkpoint shares this tokenizer, so the teacher is the student itself. Perturb the teacher so
+            # the divergence, and the params-changed check below, clear fp noise.
+            torch.manual_seed(0)
+            with torch.no_grad():
+                for p in trainer.teacher_models[None].parameters():
+                    p.add_(0.5 * torch.randn_like(p))
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
@@ -976,7 +1029,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             args=training_args,
             train_dataset=dataset,
         )
@@ -1034,7 +1087,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             args=training_args,
             train_dataset=dataset,
             tools=[multiply_tool],
@@ -1071,9 +1124,8 @@ class TestDistillationTrainer(TrlTestCase):
         with patch.object(trainer.model, "generate", side_effect=fake_generate):
             trainer.train()
 
-        # Self-distillation gives a near-zero teacher signal, so we assert the tool-calling loop ran end to end and the
-        # loss stayed finite rather than params-changed (see `test_train_dataset_format`). The tool metrics confirm the
-        # loop executed: 2 of 3 completions were tool calls, and 1 of those 2 failed (wrong argument name).
+        # The tool metrics confirm the loop executed: 2 of 3 completions were tool calls, and 1 of those 2 failed
+        # (wrong argument name).
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
@@ -1105,7 +1157,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             args=training_args,
             train_dataset=dataset,
             tools=[multiply_tool],
@@ -1140,7 +1192,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
-            teacher_model="trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
+            teacher_model="trl-internal-testing/tiny-PhimoeForCausalLM",
             args=training_args,
             train_dataset=dataset,
         )
@@ -1170,7 +1222,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM",
-            teacher_model="trl-internal-testing/tiny-GemmaForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Gemma2ForCausalLM",
             args=training_args,
             train_dataset=dataset,
         )
@@ -1196,14 +1248,14 @@ class TestDistillationTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             DistillationTrainer(
                 model=model_id,
-                teacher_model=model_id,
+                teacher_model="trl-internal-testing/tiny-LlamaForCausalLM-3.1",
                 args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
                 train_dataset=dataset,
             )
 
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=model_id,
+            teacher_model="trl-internal-testing/tiny-LlamaForCausalLM-3.1",
             args=DistillationConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
             train_dataset=dataset,
         )
@@ -1222,7 +1274,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            teacher_model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            teacher_model="trl-internal-testing/small-Qwen2ForCausalLM-2.5",
             args=training_args,
             train_dataset=dataset,
         )
@@ -1680,7 +1732,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
-            teacher_model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
             args=training_args,
             train_dataset=dataset,
         )
@@ -1727,17 +1779,10 @@ class TestDistillationTrainer(TrlTestCase):
         try:
             trainer = DistillationTrainer(
                 model="Qwen/Qwen3-0.6B",  # tiny models are too small for vLLM
-                teacher_model="Qwen/Qwen3-0.6B",
+                teacher_model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 args=training_args,
                 train_dataset=dataset,
             )
-
-            # Self-distillation (teacher == student) gives ~zero divergence and thus ~zero gradient, which would make
-            # the params-changed check below vacuous. Diverge the teacher so the loss — and the update — clears fp noise.
-            torch.manual_seed(0)
-            with torch.no_grad():
-                for p in trainer.teacher_models[None].parameters():
-                    p.add_(0.5 * torch.randn_like(p))
 
             previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
@@ -3181,7 +3226,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            teacher_model=_TEACHER_MODEL_IDS.get(model_id, model_id),
             args=training_args,
             train_dataset=dataset,
         )
@@ -3190,8 +3235,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
 
         trainer.train()
 
-        # Self-distillation gives a near-zero teacher signal, so we assert the multimodal path ran end to end and the
-        # loss stayed finite, rather than params-changed (see `test_train_dataset_format`).
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
@@ -3265,7 +3308,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
             args=training_args,
             train_dataset=dataset,
         )
@@ -3391,7 +3434,10 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model={"a": model_id, "b": model_id},
+            teacher_model={
+                "a": "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
+                "b": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+            },
             args=training_args,
             train_dataset=dataset,
         )
@@ -3431,21 +3477,27 @@ class TestDistillationTrainerVLM(TrlTestCase):
             remove_unused_columns=True,  # `teacher_id` must survive column removal
             report_to="none",
         )
+        teacher_id = _TEACHER_MODEL_IDS.get(model_id, model_id)
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model={"a": model_id, "b": model_id},
+            teacher_model={"a": teacher_id, "b": teacher_id},
             args=training_args,
             train_dataset=dataset,
         )
         trainer.train()
 
         assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
-        # Both teachers score their own share of the completion tokens. They are the student's own checkpoint, so their
-        # divergence is zero up to numerical noise (an absent teacher would log NaN).
+        # Both teachers score their own share of the completion tokens. A teacher that is the student's own checkpoint
+        # has zero divergence up to numerical noise; a same-vocabulary sibling has positive divergence (an absent
+        # teacher would log NaN).
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
-        assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
-        assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
+        if teacher_id == model_id:
+            assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
+            assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
+        else:
+            assert entry["teacher/a/jsd"] > 0.0
+            assert entry["teacher/b/jsd"] > 0.0
 
     @pytest.mark.xfail(
         Version(transformers.__version__) < Version("4.57.0"),
@@ -3469,7 +3521,10 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model={"a": model_id, "b": model_id},
+            teacher_model={
+                "a": "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
+                "b": "trl-internal-testing/tiny-Qwen3ForCausalLM",
+            },
             args=training_args,
             train_dataset=dataset,
         )
@@ -3528,7 +3583,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
-            teacher_model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
             args=training_args,
             train_dataset=dataset,
         )
@@ -3565,7 +3620,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            teacher_model=_TEACHER_MODEL_IDS.get(model_id, model_id),
             args=training_args,
             train_dataset=dataset,
         )
@@ -3597,18 +3652,11 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model,
-            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            teacher_model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
             args=training_args,
             train_dataset=dataset,
             peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
         )
-
-        # Self-distillation (teacher == student) gives ~zero divergence and thus ~zero gradient, which would make
-        # the params-changed check below vacuous. Diverge the teacher so the loss — and the update — clears fp noise.
-        torch.manual_seed(0)
-        with torch.no_grad():
-            for p in trainer.teacher_models[None].parameters():
-                p.add_(0.5 * torch.randn_like(p))
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
@@ -3647,17 +3695,10 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model,
-            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            teacher_model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
             args=training_args,
             train_dataset=dataset,
         )
-
-        # Self-distillation (teacher == student) gives ~zero divergence and thus ~zero gradient, which would make
-        # the params-changed check below vacuous. Diverge the teacher so the loss — and the update — clears fp noise.
-        torch.manual_seed(0)
-        with torch.no_grad():
-            for p in trainer.teacher_models[None].parameters():
-                p.add_(0.5 * torch.randn_like(p))
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
 
@@ -3735,15 +3776,13 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model=model_id,
-            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            teacher_model=_TEACHER_MODEL_IDS.get(model_id, model_id),
             args=training_args,
             train_dataset=dataset,
         )
 
         trainer.train()
 
-        # Self-distillation gives a near-zero teacher signal, so we assert the multimodal path ran end to end and the
-        # loss stayed finite, rather than params-changed (see `test_train_dataset_format`).
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
@@ -3779,7 +3818,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
-            teacher_model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
+            teacher_model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
             args=training_args,
             train_dataset=dataset,
             tools=[screenshot_tool],
@@ -3815,9 +3854,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         with patch.object(trainer.model, "generate", side_effect=fake_generate):
             trainer.train()
 
-        # Self-distillation gives a near-zero teacher signal, so we assert the tool-calling loop ran end to end and the
-        # loss stayed finite, rather than params-changed (see `test_train_dataset_format`). With a batch of 2, one
-        # completion is a tool call (1/2) and it succeeds (0 failures).
+        # With a batch of 2, one completion is a tool call (1/2) and it succeeds (0 failures).
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
@@ -3846,7 +3883,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
-            teacher_model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
+            teacher_model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
             args=training_args,
             train_dataset=dataset,
             tools=[screenshot_tool],
@@ -3909,7 +3946,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
-            teacher_model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            teacher_model="trl-internal-testing/tiny-Lfm2MoeForCausalLM-2.5",
             args=training_args,
             train_dataset=dataset,
             tools=[screenshot_tool],
