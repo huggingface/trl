@@ -29,7 +29,6 @@ from collections.abc import Callable, Mapping, Sequence, Sized
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from importlib.metadata import version
-from itertools import accumulate
 from typing import TypeVar
 
 import numpy as np
@@ -1251,126 +1250,6 @@ def nanmax(tensor: torch.Tensor) -> torch.Tensor:
 def identity(x):
     """Do we really need docs for this?"""
     return x
-
-
-def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor | list[torch.Tensor]]:
-    """
-    Splits `batch["pixel_values"]` into a list of tensors, one per sample, based on `batch["num_images"]`.
-
-    For models with `image_grid_thw` (e.g., Qwen), the grid dimensions determine how many rows of `pixel_values` belong
-    to each image. For models with `image_position_ids` instead (e.g., Gemma), `pixel_values` is indexed directly by
-    image count. For models with `spatial_shapes` (e.g., LFM2-VL) or with `num_tiles` alone (e.g., InternVL, Inkling),
-    tile-indexed tensors are split using `num_tiles`. For models with `target_sizes` (e.g., MiniCPM-V), `pixel_values`
-    packs every slice along its last dim and is split there, using `num_tiles` slices per sample. Models with none of
-    these store `pixel_values` either flat, one row per image (e.g., LLaVA), in which case it is split by image count,
-    or already padded to one row per sample (e.g., Idefics), in which case it is left as is.
-    """
-    if "pixel_values" not in batch or "num_images" not in batch:
-        return batch
-
-    num_images = batch["num_images"]
-    pixel_values = batch["pixel_values"]  # [total, feature_dim]
-
-    if "image_grid_thw" in batch:
-        lengths = batch["image_grid_thw"].prod(-1).tolist()  # [num_images]
-        if sum(lengths) != pixel_values.size(0):
-            raise ValueError(
-                f"Mismatch: `sum(lengths)` = {sum(lengths)} != `pixel_values.size(0)` = {pixel_values.size(0)}."
-            )
-
-        boundaries = [0, *accumulate(num_images)]
-        image_grid_thw = batch["image_grid_thw"]  # [total, 3]
-        sections = [sum(lengths[boundaries[i] : boundaries[i + 1]]) for i in range(len(num_images))]
-        split_pixel_values = list(torch.split(pixel_values, sections, dim=0))
-        split_image_grid_thw = list(torch.split(image_grid_thw, num_images, dim=0))
-        return {**batch, "pixel_values": split_pixel_values, "image_grid_thw": split_image_grid_thw}
-
-    if "image_position_ids" in batch:
-        image_position_ids = batch["image_position_ids"]  # [total]
-        split_pixel_values = list(torch.split(pixel_values, num_images, dim=0))
-        split_image_position_ids = list(torch.split(image_position_ids, num_images, dim=0))
-        return {**batch, "pixel_values": split_pixel_values, "image_position_ids": split_image_position_ids}
-
-    if "spatial_shapes" in batch:
-        num_tiles = batch["num_tiles"]
-        pixel_attention_mask = batch["pixel_attention_mask"]
-        spatial_shapes = batch["spatial_shapes"]
-        split_pixel_values = list(torch.split(pixel_values, num_tiles, dim=0))
-        split_pixel_attention_mask = list(torch.split(pixel_attention_mask, num_tiles, dim=0))
-        split_spatial_shapes = list(torch.split(spatial_shapes, num_tiles, dim=0))
-        return {
-            **batch,
-            "pixel_values": split_pixel_values,
-            "pixel_attention_mask": split_pixel_attention_mask,
-            "spatial_shapes": split_spatial_shapes,
-        }
-
-    if "target_sizes" in batch:
-        num_tiles = batch["num_tiles"]
-        target_sizes = batch["target_sizes"]
-        # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
-        sections = [s.prod(-1).sum().item() * pixel_values.size(2) for s in torch.split(target_sizes, num_tiles)]
-        split_pixel_values = list(torch.split(pixel_values, sections, dim=-1))
-        split_target_sizes = list(torch.split(target_sizes, num_tiles, dim=0))
-        return {**batch, "pixel_values": split_pixel_values, "target_sizes": split_target_sizes}
-
-    if "num_tiles" in batch:
-        num_tiles = batch["num_tiles"]
-        return {**batch, "pixel_values": list(torch.split(pixel_values, num_tiles, dim=0))}
-
-    # Models without extra metadata store pixel_values either flat, one row per image (e.g., LLaVA), or already
-    # padded to one row per sample (e.g., Idefics, SmolVLM). Only the flat layout needs splitting.
-    if pixel_values.size(0) != sum(num_images):
-        return batch
-
-    batch = {**batch, "pixel_values": list(torch.split(pixel_values, num_images, dim=0))}
-    if "image_sizes" in batch:
-        batch = {**batch, "image_sizes": list(torch.split(batch["image_sizes"], num_images, dim=0))}
-    return batch
-
-
-def unsplit_pixel_values_by_grid(batch: dict[str, torch.Tensor | list[torch.Tensor]]) -> dict[str, torch.Tensor]:
-    """
-    Opposite of `split_pixel_values_by_grid`. Merges a list of tensors in `batch["pixel_values"]` back into a single
-    tensor along the first dimension.
-    """
-    pixel_values = batch.get("pixel_values")
-    if isinstance(pixel_values, list):
-        # MiniCPM-V (with `target_sizes`) packs pixel_values along the last dim (#8900)
-        merged = torch.cat(pixel_values, dim=-1 if "target_sizes" in batch else 0)
-        batch = {**batch, "pixel_values": merged}
-
-    image_grid_thw = batch.get("image_grid_thw")
-    if isinstance(image_grid_thw, list):
-        merged = torch.cat(image_grid_thw, dim=0)
-        batch = {**batch, "image_grid_thw": merged}
-
-    image_position_ids = batch.get("image_position_ids")
-    if isinstance(image_position_ids, list):
-        merged = torch.cat(image_position_ids, dim=0)
-        batch = {**batch, "image_position_ids": merged}
-
-    pixel_attention_mask = batch.get("pixel_attention_mask")
-    if isinstance(pixel_attention_mask, list):
-        merged = torch.cat(pixel_attention_mask, dim=0)
-        batch = {**batch, "pixel_attention_mask": merged}
-
-    spatial_shapes = batch.get("spatial_shapes")
-    if isinstance(spatial_shapes, list):
-        merged = torch.cat(spatial_shapes, dim=0)
-        batch = {**batch, "spatial_shapes": merged}
-
-    target_sizes = batch.get("target_sizes")
-    if isinstance(target_sizes, list):
-        merged = torch.cat(target_sizes, dim=0)
-        batch = {**batch, "target_sizes": merged}
-
-    image_sizes = batch.get("image_sizes")
-    if isinstance(image_sizes, list):
-        merged = torch.cat(image_sizes, dim=0)
-        batch = {**batch, "image_sizes": merged}
-
-    return batch
 
 
 TListOrMapping = TypeVar("TListOrMapping", list, Mapping)
