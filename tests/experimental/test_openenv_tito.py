@@ -170,7 +170,6 @@ def make_loop(vllm_server_url):
             heartbeat_value=mp.Value("d", 0.0),
             failed_event=threading.Event(),
             exception_info_queue=queue.Queue(),
-            metrics_queue=queue.Queue(),
             **kwargs,
         )
         loops.append(loop)
@@ -399,12 +398,10 @@ def test_concurrent_correctness_metrics_stay_on_event_loop(make_loop):
     results = asyncio.run(run())
     assert all(result.reward == 0.55 and result.turns for result in results)
     loop._push_metrics({})  # in a run, the generate loop pushes after each rollout
-    metrics = [loop._metrics_queue.get_nowait()]
-    assert sum(item["rollout/correctness_mean"][0] for item in metrics) == 8.0
-    assert sum(item["rollout/correctness_mean"][1] for item in metrics) == 32
+    assert loop._metric_window.snapshot()["rollout/correctness_mean"] == (8.0, 32)
 
 
-def test_white_box_tool_metrics_reach_the_queue_per_tool(make_loop, monkeypatch):
+def test_white_box_tool_metrics_are_reported_per_tool(make_loop, monkeypatch):
     """The adapter runs the tools between two model turns; that gap is logged as their latency, by name."""
     call = {"type": "function", "function": {"name": "bash", "arguments": {}}}
     replies = iter([{"role": "assistant", "tool_calls": [call, {**call, "function": {"name": "edit"}}]}, {}])
@@ -430,7 +427,7 @@ def test_white_box_tool_metrics_reach_the_queue_per_tool(make_loop, monkeypatch)
     result = loop._loop.run_until_complete(loop.generate_one([], [], group_id=0))
     assert (result.tool_call_count, result.tool_failure_count) == (2, 1)
     loop._push_metrics({})  # in a run, the generate loop pushes after each rollout
-    payload = loop._metrics_queue.get_nowait()
+    payload = loop._metric_window.snapshot()
     assert payload["tools/bash/call_count"] == 1 and payload["tools/edit/call_count"] == 1
     assert payload["tools/edit/failure_count"] == 1 and "tools/bash/failure_count" not in payload
     assert payload["tools/latency_s"][1] == 2 and payload["tools/latency_s"][0] >= 0.04
@@ -454,7 +451,7 @@ def test_loop_owning_tool_counts_resolve_names_through_call_ids(make_loop):
     result = loop._loop.run_until_complete(loop.generate_one([], [], group_id=0))
     assert (result.tool_call_count, result.tool_failure_count) == (1, 1)
     loop._push_metrics({})  # in a run, the generate loop pushes after each rollout
-    payload = loop._metrics_queue.get_nowait()
+    payload = loop._metric_window.snapshot()
     assert payload["tools/bash/call_count"] == 1 and payload["tools/edit/failure_count"] == 1
     assert "tools/latency_s" not in payload
 
