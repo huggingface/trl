@@ -44,7 +44,13 @@ from trl import (
 )
 from trl.trainer.utils import add_fused_lm_head
 
-from ..testing_utils import MODEL_REVISIONS, TrlTestCase, require_peft, require_torch_multi_accelerator
+from ..testing_utils import (
+    MODEL_REVISIONS,
+    TrlTestCase,
+    require_bitsandbytes,
+    require_peft,
+    require_torch_multi_accelerator,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -112,6 +118,109 @@ class TestDistributed(TrlTestCase):
                 "no:cacheprovider",
             ],
             {**os.environ, "TRL_TEST_DISTILLATION_CONFIG": json.dumps(config_kwargs)},
+        )
+
+    def test_distillation_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_distillation_trainer.py",
+                "-k",
+                "test_fsdp_teacher_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    @pytest.mark.parametrize(
+        ("test_file", "test_name"),
+        [
+            ("tests/test_distillation_trainer.py", "test_fsdp1_teacher_body"),
+            ("tests/experimental/test_gkd_trainer.py", "test_fsdp1_teacher_generation_body"),
+        ],
+    )
+    def test_fsdp1_teacher(self, test_file, test_name):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                test_file,
+                "-k",
+                test_name,
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    @require_bitsandbytes
+    def test_gold_fsdp1_quantized_teacher(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/experimental/test_gold_trainer.py",
+                "-k",
+                "test_gold_fsdp1_quantized_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    def test_gkd_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/experimental/test_gkd_trainer.py",
+                "-k",
+                "test_fsdp_teacher_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
+    def test_dpo_fsdp2_cpu_ram_efficient_loading(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_dpo_trainer.py",
+                "-k",
+                "test_fsdp_ref_model_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
         )
 
     @pytest.mark.parametrize(
@@ -293,8 +402,8 @@ class TestDistributed(TrlTestCase):
         )
         # fmt: on
 
-    @require_peft
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    @require_peft
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
         deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
         # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank, and the teacher sync

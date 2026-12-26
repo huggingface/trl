@@ -15,6 +15,7 @@
 import atexit
 import base64
 import copy
+import itertools
 import logging
 import math
 import time
@@ -731,7 +732,7 @@ class VLLMClient:
                     Actual token IDs, same shape as `actual_logprobs`.
         """
         if temperature <= 0:
-            raise ValueError(f"`temperature` must be positive, got {temperature}")
+            raise ValueError(f"`temperature` must be positive, got {temperature}.")
 
         chunk_size = chunk_size if chunk_size > 0 else len(sequences)
         chunks = [
@@ -783,6 +784,35 @@ class VLLMClient:
             "actual_token_ids": actual_token_ids,
         }
 
+    def _check_weight_transfer(self, device: torch.device | str | int) -> torch.device:
+        """Check that the server and the device support weight updates, and read which weights the server preserves."""
+        server_info = self.get_server_info()
+        # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
+        if server_info["weight_transfer_config"] is None:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
+                """`--weight-transfer-config '{"backend": "nccl"}'`."""
+            )
+        # A quantized engine can't load the unquantized weights the sync sends (#9172)
+        if server_info["model_config"]["quantization"] is not None:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} serves a quantized engine "
+                f"({server_info['model_config']['quantization']}), but the weight sync sends unquantized weights, "
+                "which a quantized engine can't load. Serve an unquantized checkpoint of the model."
+            )
+        # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
+        # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
+        self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
+
+        # A device without an index (e.g., `torch.device("cuda")`) means the current device
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        if device.type != "cuda":
+            raise NotImplementedError(
+                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
+                f"`'{device}'`. Generation through the server is unaffected."
+            )
+        return device
+
     def init_communicator(self, device: torch.device | str | int = 0):
         """
         Initializes the weight update group in a distributed setup for model synchronization.
@@ -792,16 +822,7 @@ class VLLMClient:
                 Device of trainer main process. It's the device that will be used for the weights synchronization. Can
                 be a `torch.device` object, a string like `'cuda:0'`, or an integer device index.
         """
-        server_info = self.get_server_info()
-        # Weight synchronization needs a weight-transfer engine, so name the missing setting instead of failing later.
-        if server_info["weight_transfer_config"] is None:
-            raise RuntimeError(
-                f"The vLLM server at {self.base_url} has no weight-transfer engine. Restart it with "
-                """`--weight-transfer-config '{"backend": "nccl"}'`."""
-            )
-        # The server keeps the weights matched by `--sleep-preserve-parameter-names` (vLLM >= 0.32) across updates, so
-        # they are left out of each update: Qwen4's n-gram table, for example, is 41 GB
-        self._preserved = server_info["model_config"].get("sleep_preserve_parameter_names") or []
+        device = self._check_weight_transfer(device)
 
         # The trainer joins the vLLM workers as an extra rank; it is rank 0, so the workers are offset by one.
         world_size = self.get_world_size() + 1
@@ -814,14 +835,7 @@ class VLLMClient:
         if _HAS_STATEFUL_TRAINER_ENGINE:
             init_info["packed"] = True
 
-        # vLLM builds the trainer side of the group on the current device, so point it at the requested one. A device
-        # without an index (e.g., `torch.device("cuda")`) means the current device, which is already the right one.
-        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        if device.type != "cuda":
-            raise NotImplementedError(
-                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
-                f"`'{device}'`. Generation through the server is unaffected."
-            )
+        # vLLM builds the trainer side of the group on the current device, so point it at the requested one
         if device.index is not None:
             torch.cuda.set_device(device)
 
@@ -936,17 +950,60 @@ class VLLMClient:
 
     def update_model_params(self, model: nn.Module):
         """
-        Updates all parameters of the given model.
+        Updates all parameters and persistent buffers of the given model.
 
         Args:
             model (`nn.Module`):
-                Model whose parameters (weights/biases) are to be updated.
+                Model whose parameters (weights/biases) and persistent buffers are to be updated.
         """
+        # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+        persistent_buffers = [
+            (f"{module_name}.{name}" if module_name else name, buffer)
+            for module_name, module in model.named_modules()
+            for name, buffer in module.named_buffers(recurse=False)
+            if name not in module._non_persistent_buffers_set
+        ]
         metadata = [
             (name, str(param.dtype).removeprefix("torch."), list(param.shape))
-            for name, param in model.named_parameters()
+            for name, param in itertools.chain(model.named_parameters(), persistent_buffers)
         ]
-        self.update_named_params(metadata, ((name, param.data) for name, param in model.named_parameters()))
+        named_params = itertools.chain(model.named_parameters(), persistent_buffers)
+        self.update_named_params(metadata, ((name, param.data) for name, param in named_params))
+
+    def load_lora_adapter(self, lora_name: str, lora_path: str):
+        """
+        Register a PEFT adapter directory under `lora_name`, making it selectable as a model name.
+
+        Args:
+            lora_name (`str`):
+                Name to register the adapter under. Generation requests select it through their `model` field.
+            lora_path (`str`):
+                Directory holding `adapter_config.json` and the adapter weights. The server process reads it, so it
+                must sit on a filesystem the server can see: vLLM has no in-memory adapter API.
+        """
+        response = self.session.post(
+            f"{self.base_url}/v1/load_lora_adapter",
+            # `load_inplace` stays `False`: it makes the server re-read the adapter from disk on every request
+            # (https://github.com/vllm-project/vllm/pull/41482). New policies get a new name instead.
+            json={"lora_name": lora_name, "lora_path": lora_path, "load_inplace": False},
+        )
+        if response.status_code == 404:
+            raise RuntimeError(
+                f"The vLLM server at {self.base_url} does not expose `/v1/load_lora_adapter`. Restart it with "
+                "`VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` in its environment."
+            )
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+
+    def unload_lora_adapter(self, lora_name: str):
+        """
+        Remove a previously registered adapter. Missing names are not an error.
+
+        Args:
+            lora_name (`str`):
+                Name the adapter was registered under.
+        """
+        self.session.post(f"{self.base_url}/v1/unload_lora_adapter", json={"lora_name": lora_name})
 
     def reset_prefix_cache(self):
         """
