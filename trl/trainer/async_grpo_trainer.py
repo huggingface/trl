@@ -1079,6 +1079,9 @@ class AsyncRolloutLoop:
         self._dropped_in_a_row = 0
         self.model_name = model_name
         self.lora_name = lora_name
+        # Prefix every `cache_salt` with a per-run id so restarting against a long-lived vLLM server (or shared KV
+        # cache) cannot reuse stale prefix blocks from an earlier run at the same `model_version`.
+        self._cache_salt_prefix = uuid.uuid4().hex[:8]
         self.dataset = dataset
         self._epoch, self._row_index = 0, 0
         self._dataset_iter = iter(dataset)
@@ -1216,6 +1219,10 @@ class AsyncRolloutLoop:
     @property
     def model_version(self) -> int:
         return int(self._model_version_value.value)
+
+    @property
+    def _cache_salt(self) -> str:
+        return f"{self._cache_salt_prefix}-v{self.model_version}"
 
     @property
     def _request_model(self) -> str:
@@ -2019,7 +2026,7 @@ class AsyncRolloutLoop:
                 "prompt": prompt_ids,
                 "return_token_ids": True,
                 "return_tokens_as_token_ids": True,
-                "cache_salt": f"v{self.model_version}",
+                "cache_salt": self._cache_salt,
                 **sampling_params,
             }
             output = await self._retry(
@@ -2042,7 +2049,7 @@ class AsyncRolloutLoop:
             "model": self._request_model,
             "token_ids": prompt_ids,
             "sampling_params": sampling_params,
-            "cache_salt": f"v{self.model_version}",
+            "cache_salt": self._cache_salt,
         }
         output = await self._retry(
             lambda: self._post("/inference/v1/generate", payload, self.config.vllm_server_timeout),

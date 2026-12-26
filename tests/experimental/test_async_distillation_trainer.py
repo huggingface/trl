@@ -704,7 +704,19 @@ class TestMultiTeacherRouting:
 
         loop._post = fake_post
         asyncio.run(loop._generate_and_score_one(0, {"prompt": [{"role": "user", "content": "hi"}]}))
-        assert [payload.get("cache_salt") for payload in requests] == ["v3", None]
+        first_salt = requests[0].get("cache_salt")
+        assert first_salt is not None and first_salt.endswith("-v3")
+        assert requests[1].get("cache_salt") is None
+
+        # A fresh loop (e.g. restarting against the same vLLM server) gets a distinct salt even at the same version.
+        other_loop = _scoring_loop(tokenizer, ONE_TEACHER)
+        other_loop._model_version_value.value = 3
+        other_loop._post = fake_post
+        asyncio.run(other_loop._generate_and_score_one(0, {"prompt": [{"role": "user", "content": "hi"}]}))
+        second_salt = requests[2].get("cache_salt")
+        assert second_salt is not None and second_salt.endswith("-v3")
+        assert second_salt != first_salt
+        assert requests[3].get("cache_salt") is None
 
     def test_scores_only_the_completion_region(self):
         (sample,), ((_, payload),) = self._run(ONE_TEACHER, None)

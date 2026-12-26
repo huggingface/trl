@@ -6172,9 +6172,19 @@ class TestGenerateOneTurn(TrlTestCase):
         else:
             response = {"choices": [{"token_ids": [4, 5], "logprobs": {"token_logprobs": [-0.1, -0.2]}}]}
         requests, _ = self._generate(loop, response)
+        requests += self._generate(loop, response)[0]
         loop._model_version_value.value = 3
         requests += self._generate(loop, response)[0]
-        assert [payload["cache_salt"] for _, payload in requests] == ["v0", "v3"]
+        salts = [payload["cache_salt"] for _, payload in requests]
+        assert salts[0] == salts[1]
+        assert salts[0].endswith("-v0")
+        assert salts[2].endswith("-v3")
+        assert salts[0].rsplit("-", 1)[0] == salts[2].rsplit("-", 1)[0]
+
+        # A fresh loop (e.g. restarting against the same vLLM server) gets a distinct salt even at the same version.
+        other_requests, _ = self._generate(_rollout_loop(top_k=top_k), response)
+        assert other_requests[0][1]["cache_salt"].endswith("-v0")
+        assert other_requests[0][1]["cache_salt"] != salts[0]
 
     def test_truncated_sampling_returns_the_candidate_sets(self):
         loop = _rollout_loop(top_p=0.9, top_k=4)
