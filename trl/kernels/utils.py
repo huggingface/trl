@@ -26,7 +26,11 @@ def device_ctx(device: torch.device):
 
 
 def supports_tf32():
-    # On AMD, Triton only accepts TF32 on MI300 and raises on every other GPU
+    # On AMD, it depends on the GPU and the Triton version, and Triton raises when it is not supported
     if not torch.version.hip or not torch.cuda.is_available():
         return True
-    return torch.cuda.get_device_properties().gcnArchName.startswith("gfx942")
+    import triton
+    from triton.compiler import make_backend
+
+    backend = make_backend(triton.runtime.driver.active.get_current_target())
+    return "tf32" in backend.parse_options({}).allowed_dot_input_precisions
