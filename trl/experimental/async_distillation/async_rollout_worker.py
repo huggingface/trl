@@ -233,6 +233,7 @@ class _AsyncRolloutLoop:
         teacher_temperature: float = 1.0,
         distillation_method: str = "token",
         teacher_tokenizers: dict[str, str] | None = None,
+        teacher_chat_template_kwargs: dict[str, dict[str, Any]] | None = None,
         csd_mismatch_weight: float = 5.0,
         trust_remote_code: bool = False,
         max_tokens: int = 32,
@@ -295,6 +296,7 @@ class _AsyncRolloutLoop:
         self.teacher_temperature = teacher_temperature
         self.distillation_method = distillation_method
         self.teacher_tokenizers = teacher_tokenizers
+        self.teacher_chat_template_kwargs = teacher_chat_template_kwargs or {}
         self.csd_mismatch_weight = csd_mismatch_weight
         self.trust_remote_code = trust_remote_code
         self.csd_builders = {}
@@ -605,7 +607,10 @@ class _AsyncRolloutLoop:
         if self.distillation_method == "csd":
             builder = self.csd_builders[teacher_id]
             teacher_prompt_ids = builder.teacher_tokenizer.apply_chat_template(
-                prompt, return_dict=False, add_generation_prompt=True, **self.chat_template_kwargs
+                prompt,
+                return_dict=False,
+                add_generation_prompt=True,
+                **self.teacher_chat_template_kwargs.get(teacher_id, self.chat_template_kwargs),
             )
             teacher_completion_ids, chunks = builder.prepare_completion(completion_ids, self.eos_token_ids)
         else:

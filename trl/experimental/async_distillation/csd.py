@@ -285,7 +285,8 @@ class CSDTargetBuilder:
         teacher_ids = self.teacher_tokenizer.encode(content, add_special_tokens=False)
         chunks = self.align(content_ids, teacher_ids)
         # A stop after mismatched content would be scored under a different teacher prefix.
-        if has_stop and (chunks or (not content_ids and not teacher_ids)):
+        aligned = (chunks[-1][1], chunks[-1][3]) if chunks else (0, 0)
+        if has_stop and aligned == (len(content_ids), len(teacher_ids)):
             stop_id = self.teacher_tokenizer.eos_token_id
             if student_ids[-1] == self.student_end_of_turn_id and self.teacher_end_of_turn_id is not None:
                 stop_id = self.teacher_end_of_turn_id
@@ -298,7 +299,7 @@ class CSDTargetBuilder:
         """Return half-open token spans covering identical byte strings.
 
         The inputs contain assistant content only. Terminal special tokens are paired separately by the caller. A
-        non-round-tripping completion has no valid chunks; it must never acquire targets for different text.
+        byte mismatch invalidates that chunk and all later chunks, which would have different conditioning prefixes.
         """
         if student_ids and max(student_ids) >= len(self.student_surfaces):
             raise ValueError(
@@ -307,8 +308,6 @@ class CSDTargetBuilder:
             )
         s_parts = [self.student_surfaces[i] for i in student_ids]
         t_parts = [self.teacher_surfaces[i] for i in teacher_ids]
-        if b"".join(s_parts) != b"".join(t_parts):
-            return []
         s_ends = np.cumsum([len(part) for part in s_parts])
         t_ends = np.cumsum([len(part) for part in t_parts])
         s_start = t_start = s = t = 0
@@ -319,6 +318,8 @@ class CSDTargetBuilder:
             elif s_ends[s] > t_ends[t]:
                 t += 1
             else:
+                if b"".join(s_parts[s_start : s + 1]) != b"".join(t_parts[t_start : t + 1]):
+                    break
                 chunks.append((s_start, s + 1, t_start, t + 1))
                 s += 1
                 t += 1

@@ -1582,6 +1582,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             distillation_method="csd",
             teacher_server_urls={key: f"{base_url}/{key}" for key in server.models},
             teacher_tokenizers=server.paths,
+            chat_template_kwargs={"marker": "shared"},
+            teacher_chat_template_kwargs={"smol": {"marker": "custom"}},
             vllm_server_base_url=base_url,
             max_steps=2,
             per_device_train_batch_size=2,
@@ -1608,7 +1610,9 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             assert len(history) == trainer.state.global_step
             for expert, tokenizer in server.tokenizers.items():
                 assert server.scored[expert]
-                assert server.answer in tokenizer.decode(server.scored[expert][0])
+                scored = tokenizer.decode(server.scored[expert][0])
+                marker = "custom" if expert == "smol" else "shared"
+                assert marker + server.answer in scored
                 assert any(row[f"teacher/{expert}/chunk_frac"] > 0 for row in history)
                 assert all(math.isfinite(row[f"teacher/{expert}/jsd"]) for row in history)
             for row in history:
@@ -2476,6 +2480,7 @@ def csd_teacher_server(tmp_path):
         ("smol", "trl-internal-testing/tiny-SmolLM3ForCausalLM"),
     ):
         tokenizer = AutoTokenizer.from_pretrained(name)
+        tokenizer.chat_template += "{% if add_generation_prompt %}{{ marker }}{% endif %}"
         model = copy.deepcopy(teacher_model)
         model.resize_token_embeddings(len(tokenizer))
         server.models[teacher_id] = model
@@ -2600,6 +2605,13 @@ class TestCSDTargetBuilder:
         fragment = student.convert_tokens_to_ids("Ã")
         _, chunks = csd_builder.prepare_completion([fragment, eos], [eos])
         assert chunks == []
+        _, chunks = csd_builder.prepare_completion(ids[:3] + [fragment, eos], [eos])
+        assert chunks == [(0, 3, 0, 1)]
+
+    def test_alignment_stops_at_first_different_byte(self, csd_builder):
+        student = csd_builder.student_tokenizer.encode("abcxyabc", add_special_tokens=False)
+        teacher = csd_builder.teacher_tokenizer.encode("abcxzabc", add_special_tokens=False)
+        assert csd_builder.align(student, teacher) == [(0, 1, 0, 1)]
 
 
 @pytest.fixture

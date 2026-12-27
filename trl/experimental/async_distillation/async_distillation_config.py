@@ -116,6 +116,9 @@ class AsyncDistillationConfig(_BaseConfig):
             worker. Each teacher uses its own chat template and token IDs. CSD currently requires fast BPE tokenizers
             with ByteLevel decoders, as in the NeMo implementation. Tokenizers must match the served model revisions;
             use local snapshot paths to pin them.
+        teacher_chat_template_kwargs (`dict[str, dict[str, Any]]`, *optional*):
+            CSD chat template arguments by teacher ID. Each entry replaces `chat_template_kwargs` for that teacher.
+            Omitted teachers inherit the student's arguments.
         csd_mismatch_weight (`float`, *optional*, defaults to `5.0`):
             Relative weight of a chunk spanning multiple tokens on either side, following NeMo CSD's
             `csd_mismatch_loss_beta`. Only used with `distillation_method="csd"`.
@@ -199,6 +202,7 @@ class AsyncDistillationConfig(_BaseConfig):
         "model_init_kwargs",
         "teacher_server_urls",
         "teacher_tokenizers",
+        "teacher_chat_template_kwargs",
         "chat_template_kwargs",
     ]
 
@@ -211,6 +215,10 @@ class AsyncDistillationConfig(_BaseConfig):
     teacher_tokenizers: dict[str, str] | None = field(
         default=None,
         metadata={"help": "Tokenizer name or local path for every teacher_server_urls key. Required for CSD."},
+    )
+    teacher_chat_template_kwargs: dict[str, dict[str, Any]] | None = field(
+        default=None,
+        metadata={"help": "Replacement chat template arguments by CSD teacher ID."},
     )
     csd_mismatch_weight: float = field(
         default=5.0,
@@ -454,14 +462,21 @@ class AsyncDistillationConfig(_BaseConfig):
                 raise ValueError(
                     "CSD requires `teacher_tokenizers` with exactly the same keys as `teacher_server_urls`."
                 )
+            if (
+                self.teacher_chat_template_kwargs
+                and not self.teacher_chat_template_kwargs.keys() <= self.teacher_server_urls.keys()
+            ):
+                raise ValueError("Unknown teacher ID in `teacher_chat_template_kwargs`.")
             if not self.add_tail_bucket:
                 raise ValueError("CSD requires `add_tail_bucket=True` for its REST category.")
             if self.teacher_top_k < 1:
                 raise ValueError("CSD requires `teacher_top_k >= 1`.")
             if not math.isfinite(self.csd_mismatch_weight) or self.csd_mismatch_weight <= 0:
                 raise ValueError("`csd_mismatch_weight` must be finite and positive.")
-        elif self.teacher_tokenizers is not None:
-            raise ValueError("`teacher_tokenizers` requires `distillation_method='csd'`.")
+        elif self.teacher_tokenizers is not None or self.teacher_chat_template_kwargs is not None:
+            raise ValueError(
+                "`teacher_tokenizers` and `teacher_chat_template_kwargs` require `distillation_method='csd'`."
+            )
 
         # Accelerator config: required for the async IterableDataset-backed dataloader to work correctly.
         # split_batches=True and dispatch_batches=True ensure that the main process drives the dataloader

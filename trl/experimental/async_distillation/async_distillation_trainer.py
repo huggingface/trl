@@ -1668,6 +1668,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 teacher_temperature=self.args.teacher_temperature,
                 distillation_method=self.args.distillation_method,
                 teacher_tokenizers=self.args.teacher_tokenizers,
+                teacher_chat_template_kwargs=self.args.teacher_chat_template_kwargs,
                 csd_mismatch_weight=self.args.csd_mismatch_weight,
                 trust_remote_code=self.args.trust_remote_code,
                 max_tokens=self.args.max_completion_length,
