@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .utils import device_ctx
+from .utils import device_ctx, supports_tf32
 
 
 def sparse_attention(query, key, value, indices, scaling):
@@ -64,7 +64,7 @@ def _key_tile(x, max_keys, share):
 
 def _precision(x):
     # Triton multiplies fp32 in TF32 by default, which is off by about 1e-3
-    return "ieee" if x.dtype == torch.float32 else "tf32"
+    return "ieee" if x.dtype == torch.float32 or not supports_tf32() else "tf32"
 
 
 class SparseAttention(torch.autograd.Function):

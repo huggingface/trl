@@ -23,3 +23,10 @@ def device_ctx(device: torch.device):
     if torch.compiler.is_compiling() or device.type not in ("cuda", "xpu"):
         return contextlib.nullcontext()
     return torch.get_device_module(device).device(device)
+
+
+def supports_tf32():
+    # On AMD, Triton only accepts TF32 on MI300 and raises on every other GPU
+    if not torch.version.hip or not torch.cuda.is_available():
+        return True
+    return torch.cuda.get_device_properties().gcnArchName.startswith("gfx942")
