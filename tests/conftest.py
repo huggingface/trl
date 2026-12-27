@@ -300,7 +300,11 @@ def cleanup_gpu():
         torch.cuda.empty_cache()
         if torch.version.cuda:
             # Kernels that spill registers raise the CUDA stack limit (0), and the driver keeps that memory until reset (#8789)
-            ctypes.CDLL("libcuda.so.1").cuCtxSetLimit(0, ctypes.c_size_t(1024))
+            libcuda_name = "nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1"
+            try:
+                ctypes.CDLL(libcuda_name).cuCtxSetLimit(0, ctypes.c_size_t(1024))
+            except OSError:
+                pass
     if is_torch_xpu_available():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
