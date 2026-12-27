@@ -72,7 +72,9 @@ class TestSelectiveActivationCheckpointing(TrlTestCase):
     model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
 
     def _forward_backward(self, selective):
-        model = AutoModelForCausalLM.from_pretrained(self.model_id, attn_implementation="sdpa").to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, attn_implementation="sdpa", use_cache=False).to(
+            torch_device
+        )
         model.train()
         if selective:
             enable_selective_activation_checkpointing(model)
@@ -103,7 +105,9 @@ class TestSelectiveActivationCheckpointing(TrlTestCase):
 
     def test_idempotent(self):
         """Enabling SAC twice on the same model must not stack wrappers."""
-        model = AutoModelForCausalLM.from_pretrained(self.model_id, attn_implementation="sdpa").to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, attn_implementation="sdpa", use_cache=False).to(
+            torch_device
+        )
         enable_selective_activation_checkpointing(model)
         if Version(transformers.__version__) >= Version("5.23.0"):
             once_wrapped = model.activation_checkpointing_enable

@@ -101,7 +101,9 @@ class TestDisableGradientCheckpointing:
 class TestUnwrapModelForGeneration:
     @pytest.mark.parametrize("use_reentrant", [True, False])
     def test_restores_gradient_checkpointing_kwargs(self, use_reentrant):
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", use_cache=False
+        ).to(torch_device)
         model.train()  # checkpointing only runs in training mode
         _enable_checkpointing(model, {"use_reentrant": use_reentrant})
         with unwrap_model_for_generation(
