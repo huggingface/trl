@@ -44,7 +44,7 @@ class TrainingCommand(Command):
 
     Parameters:
         name (`str`):
-            CLI subcommand name (e.g. `"dpo"`).
+            CLI subcommand name (e.g., `"dpo"`).
     """
 
     def __init__(self, name: str):
@@ -70,7 +70,7 @@ class TrainingCommand(Command):
         *_, config_remaining, cli_remaining = parser.parse_args_and_config(
             all_args, return_remaining_strings=True, separate_remaining_strings=True
         )
-        # Arguments the training script does not know are the launcher's (e.g. `--nproc_per_node 4`).
+        # Arguments the training script does not know are the launcher's (e.g., `--nproc_per_node 4`).
         launch_args = config_remaining + cli_remaining
         training_script_args = _subtract_subsequence(all_args, cli_remaining)
         training_script = str(resources.files("trl.scripts").joinpath(f"{self.name}.py"))

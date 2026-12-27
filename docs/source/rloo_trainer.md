@@ -158,7 +158,7 @@ While training and evaluating, we record the following metrics:
 
 Generation is often the main bottleneck when training with online methods. To accelerate generation, you can use [vLLM](https://github.com/vllm-project/vllm), a high-throughput, low-latency inference engine for LLMs. To enable it, first install the package with
 
-```shell
+```bash
 pip install trl[vllm]
 ```
 
@@ -186,8 +186,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
    ```bash
    VLLM_SERVER_DEV_MODE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
        --weight-transfer-config '{"backend": "nccl"}' \
-       --logprobs-mode processed_logprobs \
-       --max-logprobs -1
+       --logprobs-mode processed_logprobs
    ```
 
 2. **Enable server mode in your training script**:
@@ -217,7 +216,7 @@ In this mode, vLLM runs in a separate process (and using separate GPUs) and comm
 > If you still find you are getting out-of-memory errors set `vllm_enable_sleep_mode` to True and the vllm parameters and cache will be offloaded during the optimization step. For more information, see [Reducing Memory Usage with vLLM Sleep Mode](reducing_memory_usage#vllm-sleep-mode).
 
 > [!TIP]
-> By default, RLOO uses `MASTER_ADDR=localhost` and `MASTER_PORT=12345` for vLLM, but you can override these values by setting the environment variables accordingly.
+> By default, RLOO uses `MASTER_ADDR=localhost` and a free `MASTER_PORT` for vLLM, but you can override these values by setting the environment variables accordingly.
 
 For more information, see [Speeding up training with vLLM](speeding_up_training#vllm-for-fast-generation-in-online-methods).
 
@@ -231,7 +230,7 @@ When training large models like **Qwen2.5-72B**, you need several key optimizati
 
 Below is an example SLURM script to train a 70B model with RLOO on multiple nodes. This script trains a model on 4 nodes and uses the 5th node for vLLM-powered generation.
 
-```sh
+```bash
 #!/bin/bash
 #SBATCH --nodes=5
 #SBATCH --gres=gpu:8
@@ -256,8 +255,7 @@ srun --nodes=4 --ntasks=4 --nodelist="${NODELIST[@]:0:4}" torchrun \
 # Run vLLM server on the 5th node (Group 2)
 srun --nodes=1 --ntasks=1 --nodelist="${NODELIST[4]}" env VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen2.5-72B --gpu-memory-utilization 0.9 --tensor-parallel-size 8 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1 &
+    --logprobs-mode processed_logprobs &
 
 wait
 ```

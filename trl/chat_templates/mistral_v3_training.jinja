@@ -1,0 +1,20 @@
+{#- Training variant of the earlier Mistral chat template (see mistral_v3.jinja for the original).
+    Modifications vs the original:
+    - Added {% generation %} / {% endgeneration %} around the assistant message output to support
+      assistant-only loss masking in SFT training.
+-#}
+{{- bos_token }}
+{%- for message in messages %}
+    {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}
+        {{- raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}
+    {%- endif %}
+    {%- if message['role'] == 'user' %}
+        {{- '[INST] ' + message['content'] + ' [/INST]' }}
+    {%- elif message['role'] == 'assistant' %}
+        {%- generation %}
+        {{- message['content'] + eos_token}}
+        {%- endgeneration %}
+    {%- else %}
+        {{- raise_exception('Only user and assistant roles are supported!') }}
+    {%- endif %}
+{%- endfor %}

@@ -121,6 +121,12 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 "`top_p < 1.0` or `top_k > 0` needs the candidate set of every sampled token, which an agent-owned "
                 "loop does not record. Pass a `harness_adapter` so TRL samples each turn, or sample the full vocabulary."
             )
+        if harness_adapter is None and self.config.score_centering:
+            raise ValueError(
+                "`score_centering=True` needs the sampler's top log-probabilities of every sampled token, which an "
+                "agent-owned loop does not record. Pass a `harness_adapter` so TRL samples each turn, or set "
+                "`score_centering=False`."
+            )
         if harness_adapter is None:
             sampling_kwargs = {
                 "temperature": self.config.temperature,
@@ -153,7 +159,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         self._session_pool = ThreadPoolExecutor(
             max_workers=max(1, self.config.max_concurrent_rollouts), thread_name_prefix="harness-session"
         )
-        self._live_sessions: set = set()
+        self._live_sessions: dict = {}
         self._max_session_failures_per_slot = max_session_failures_per_slot
         self._max_session_backoff_s = max_session_backoff_s
         self._consecutive_session_failures = 0
@@ -201,10 +207,11 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             await stop_event.wait()
 
             def _close(session):
-                try:
-                    session.close()
-                except Exception:
-                    logger.warning("closing in-flight harness session on stop failed", exc_info=True)
+                if self._live_sessions.pop(session, False):
+                    try:
+                        session.close()
+                    except Exception:
+                        logger.warning("closing in-flight harness session on stop failed", exc_info=True)
 
             await asyncio.gather(*(asyncio.to_thread(_close, session) for session in list(self._live_sessions)))
 
@@ -235,7 +242,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         except Exception:
             logger.warning("harness session create failed; scoring rollout as unscorable", exc_info=True)
             return self._EMPTY_ROLLOUT, None
-        self._live_sessions.add(session)
+        self._live_sessions[session] = True
         timed_out = False
         trace: list[TraceEntry] = []
         tool_calls_by_name: dict[str, int] = {}
@@ -265,13 +272,13 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 ]
             else:
                 if not isinstance(session, TrainableSession):
-                    raise CaptureContractError("loop-owning training requires OpenEnv fetch_training_trace()")
+                    raise CaptureContractError("loop-owning training requires OpenEnv `fetch_training_trace()`")
                 loop_session = cast(TrainableSession, session)
                 exit_code = 0
                 try:
                     exit_code = loop_session.wait_for_completion()
                 except TimeoutError:
-                    logger.warning("harness agent timed out; training captured turns, timed_out flagged")
+                    logger.warning("harness agent timed out; training captured turns, `timed_out` flagged")
                     timed_out = True
                 try:
                     captured = loop_session.fetch_training_trace()
@@ -280,7 +287,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                     trace = entries
                 except (ValueError, TypeError, KeyError) as exc:
                     # A session that exited non-zero already reported a failed rollout, whose capture may be
-                    # untrainable (e.g. fatal validation findings). Drop it like a transport failure; a malformed
+                    # untrainable (e.g., fatal validation findings). Drop it like a transport failure; a malformed
                     # capture from a successful rollout still stops the worker.
                     if exit_code != 0:
                         logger.warning("capture of failed rollout (exit code %s) rejected: %s", exit_code, exc)
@@ -321,11 +328,11 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
             logger.warning("harness rollout failed; scoring as unscorable", exc_info=True)
             return self._EMPTY_ROLLOUT, None
         finally:
-            self._live_sessions.discard(session)
-            try:
-                session.close()
-            except Exception:
-                logger.warning("harness session close failed", exc_info=True)
+            if self._live_sessions.pop(session, False):
+                try:
+                    session.close()
+                except Exception:
+                    logger.warning("harness session close failed", exc_info=True)
 
     def _sample_turn(
         self, turns: list[TurnRecord], turn_times: list[tuple[float, float, list[str]]], messages, tools, sampling
@@ -444,8 +451,8 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
             Processing class used to process the data, as in [`AsyncGRPOTrainer`].
         harness_adapter (`HarnessAdapter`, *optional*):
             Adapter that lets TRL sample each turn of the session. If `None`, the agent owns its loop and TRL trains on
-            what the session captured, which requires sampling the full vocabulary (`top_p=1.0`, `top_k=0`). Used in
-            the rollout process, so it must be picklable.
+            what the session captured, which requires sampling the full vocabulary (`top_p=1.0`, `top_k=0`) and
+            `score_centering=False`. Used in the rollout process, so it must be picklable.
         rollout_reward_fn (`Callable[[HarnessRolloutOutcome], float | None]`, *optional*):
             Turns a finished session into a reward. Return `None` to mark the rollout unscorable. If `None`, the
             session's verifier reward is used. Called in the rollout process, so it must be picklable, like

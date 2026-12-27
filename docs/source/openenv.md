@@ -392,8 +392,7 @@ This runs vLLM in the same process as training, requiring only a single GPU. In 
 # Terminal 1: Start vLLM inference server
 CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve openenv/Qwen3-1.7B-Wordle-SFT --gpu-memory-utilization 0.9 --host 0.0.0.0 --port 8000 \
     --weight-transfer-config '{"backend": "nccl"}' \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 
 # Terminal 2: Run GRPO training with OpenEnv
 CUDA_VISIBLE_DEVICES=1 python examples/grpo_wordle/grpo_wordle.py --vllm-mode server --vllm-server-url http://localhost:8000 \
@@ -531,10 +530,7 @@ dataset = Dataset.from_dict({
 ```bash
 python examples/grpo_multi_env/grpo_multi_env.py \
     --wordle-url https://openenv-wordle.hf.space \
-    --catch-url https://openenv-openspiel-env.hf.space \
-    --vllm-mode colocate \
-    --gradient-accumulation-steps 4 \
-    --num-generations 8
+    --catch-url https://openenv-openspiel-env.hf.space
 ```
 
 > [!TIP]
@@ -680,7 +676,7 @@ Each rollout runs in its own isolated session, with its own sandbox and its own 
 
 ### Wiring
 
-`HarnessAsyncGRPOTrainer` takes the model, config and dataset like [`AsyncGRPOTrainer`], with a session factory in place of `reward_funcs`, `tools` and `environment_factory`. Without a `harness_adapter`, the agent owns its loop. The trainer builds the session factory with its own sampling policy, so you pass it a callable such as `partial(HarborSessionFactory, ...)` rather than a built factory. Each session returns an OpenEnv `TrainingTrace` containing exact engine tokens, behavior logprobs and prefilled masks. `rollout_reward_fn` is optional; without it, TRL uses the session's verifier reward.
+`HarnessAsyncGRPOTrainer` takes the model, config and dataset like [`AsyncGRPOTrainer`], with a session factory in place of `reward_funcs`, `tools` and `environment_factory`. Without a `harness_adapter`, the agent owns its loop. The trainer builds the session factory with its own sampling policy, so you pass it a callable such as `partial(HarborSessionFactory, ...)` rather than a built factory. Each session returns an OpenEnv `TrainingTrace` containing exact engine tokens, behavior logprobs and prefilled masks. The trace has no top log-probabilities, so without a `harness_adapter`, set `score_centering=False`. `rollout_reward_fn` is optional; without it, TRL uses the session's verifier reward.
 
 ```python
 from functools import partial
@@ -699,7 +695,9 @@ factory = partial(
     llm_url=vllm_url,
     model=model,
 )
-config = AsyncGRPOConfig(num_generations=8, max_concurrent_rollouts=8, vllm_server_base_url=vllm_url)
+config = AsyncGRPOConfig(
+    num_generations=8, max_concurrent_rollouts=8, score_centering=False, vllm_server_base_url=vllm_url
+)
 trainer = HarnessAsyncGRPOTrainer(
     model=model,
     harness_session_factory=factory,  # called by the trainer with its sampling policy

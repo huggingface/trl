@@ -97,7 +97,7 @@ class TestTrlParser(TrlTestCase):
 
     def test_init_with_config_field(self):
         """Test initialization with a 'config' field in the dataclass (should raise ValueError)."""
-        with pytest.raises(ValueError, match="has a field named 'config'"):
+        with pytest.raises(ValueError, match="has a field named `config`"):
             TrlParser(dataclass_types=[InvalidDataclass])
 
     def test_parse_args_and_config_with_valid_config(self, monkeypatch):

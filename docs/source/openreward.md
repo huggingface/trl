@@ -9,7 +9,7 @@ This guide covers **how to integrate OpenReward with TRL**. For more on the stan
 
 ## When to use OpenReward environments
 
-[`GRPOTrainer`] supports environment-based training via the `environment_factory` slot — see [OpenEnv](openenv) for the general contract. Use OpenReward when you want to train against an ORS-speaking environment: the [OpenReward catalog](https://openreward.ai) (e.g. `Eigent/SETA`, `kanishk/EndlessTerminals`, `nebius/SWE-rebench-V2`), an env you self-host on your own infra, or a local server you're developing.
+[`GRPOTrainer`] supports environment-based training via the `environment_factory` slot — see [OpenEnv](openenv) for the general contract. Use OpenReward when you want to train against an ORS-speaking environment: the [OpenReward catalog](https://openreward.ai) (e.g., `Eigent/SETA`, `kanishk/EndlessTerminals`, `nebius/SWE-rebench-V2`), an env you self-host on your own infra, or a local server you're developing.
 
 ## Installation
 
@@ -173,7 +173,7 @@ If a tool description contains characters that aren't safe to splice into Python
 
 ## Reward functions
 
-`spec.reward_funcs` defaults to an outcome-only reward — for each rollout it returns the last non-null reward observed during the trajectory. This is the right default for sparse-reward envs (e.g. SETA, where only `submit_solution` returns a non-null reward).
+`spec.reward_funcs` defaults to an outcome-only reward — for each rollout it returns the last non-null reward observed during the trajectory. This is the right default for sparse-reward envs (e.g., SETA, where only `submit_solution` returns a non-null reward).
 
 If no tool returns a non-null reward, the default reward function returns `None`, not `0.0`. This includes rollouts
 with no tool calls, only unscored tool calls, or only failed tool calls. An observed `0.0` or negative reward remains

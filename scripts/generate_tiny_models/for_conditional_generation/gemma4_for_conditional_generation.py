@@ -75,7 +75,7 @@ for k, v in vision_config.items():
     setattr(config.vision_config, k, v)
 config.text_config.layer_types = ["sliding_attention", "full_attention"]
 config.text_config.num_kv_shared_layers = 0
-config.text_config.global_head_dim = 8
+config.text_config.global_head_dim = 32  # vLLM's Triton attention requires at least 32
 config.text_config.hidden_size_per_layer_input = 16
 config.audio_config = None
 

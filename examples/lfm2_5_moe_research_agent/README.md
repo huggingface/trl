@@ -51,7 +51,7 @@ print(parse_response(tokenizer, output[0, len(prompt) :].tolist(), prefix=prompt
 
 Each [HotpotQA](https://huggingface.co/datasets/hotpotqa/hotpot_qa) question comes with ten Wikipedia articles: the two that hold the answer and eight distractors. The model never sees them directly. It gets the question and three tools, `search(query)` (titles and first sentences of the three best matches), `read(title)` and `submit_answer(answer)`, and has to find the first article, pull the bridge entity out of it, find the second one and submit a short answer. The reward is the exact match of the submitted answer and nothing else, so [`GRPOTrainer`] only pays for research that ends in the right answer. The environment is a plain Python class passed as `environment_factory` ([`wiki_library.py`](wiki_library.py)); its public methods become the tools.
 
-Measure the base model on 500 held-out validation questions (all labelled `hard` by HotpotQA), greedy, with the same tool loop and TRL's tool-call parser, then train:
+Measure the base model on 500 held-out validation questions (all labeled `hard` by HotpotQA), greedy, with the same tool loop and TRL's tool-call parser, then train:
 
 ```sh
 python examples/lfm2_5_moe_research_agent/2_evaluate.py --model LiquidAI/LFM2.5-8B-A1B --output base.jsonl

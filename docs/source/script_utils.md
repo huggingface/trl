@@ -1,4 +1,4 @@
-# Scripts Utilities
+# Script Utilities
 
 ## ScriptArguments
 

@@ -43,22 +43,19 @@ CUDA_VISIBLE_DEVICES=1 vllm serve BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Math
     --port 8001 \
     --max-model-len 19520 \
     --gpu-memory-utilization 0.42 \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 
 CUDA_VISIBLE_DEVICES=1 vllm serve BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-IF \
     --port 8003 \
     --max-model-len 19520 \
     --gpu-memory-utilization 0.42 \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 
 CUDA_VISIBLE_DEVICES=2 vllm serve BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-RL-Code \
     --port 8002 \
     --max-model-len 19520 \
     --gpu-memory-utilization 0.85 \
-    --logprobs-mode processed_logprobs \
-    --max-logprobs -1
+    --logprobs-mode processed_logprobs
 
 CUDA_VISIBLE_DEVICES=3 python examples/async_distillation_mopd/async_distillation_mopd.py
 """

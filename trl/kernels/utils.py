@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .online_dpo_config import OnlineDPOConfig
-from .online_dpo_trainer import OnlineDPOTrainer
+import contextlib
+
+import torch
 
 
-__all__ = ["OnlineDPOConfig", "OnlineDPOTrainer"]
+def device_ctx(device: torch.device):
+    # Only guard eager launches: Inductor emits its own device guards, and tracing a device switch inside an
+    # `autograd.Function` leaks side-effecting exchange nodes into the Dynamo graph.
+    if torch.compiler.is_compiling() or device.type not in ("cuda", "xpu"):
+        return contextlib.nullcontext()
+    return torch.get_device_module(device).device(device)

@@ -45,7 +45,6 @@ _import_structure = {
         "prepare_multimodal_messages",
         "unpair_preference_dataset",
     ],
-    "models": ["create_reference_model"],
     "scripts": ["DatasetMixtureConfig", "ScriptArguments", "TrlParser", "get_dataset", "init_zero_verbose"],
     "trainer": [
         "AsyncGRPOConfig",
@@ -95,7 +94,6 @@ if TYPE_CHECKING:
         prepare_multimodal_messages,
         unpair_preference_dataset,
     )
-    from .models import create_reference_model
     from .scripts import DatasetMixtureConfig, ScriptArguments, TrlParser, get_dataset, init_zero_verbose
     from .trainer import (
         AsyncGRPOConfig,

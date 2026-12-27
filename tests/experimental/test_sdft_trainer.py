@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import patch
+
 import pytest
 import torch
+import transformers
 from datasets import Dataset, DatasetDict
+from packaging.version import Version
 from transformers import AutoModelForCausalLM, TrainerCallback
 from transformers.utils import is_peft_available
 
@@ -148,6 +152,99 @@ class TestSDFTTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["train_loss"] is not None
         self._assert_any_trainable_param_changed(trainer.model, previous_trainable_params)
 
+    @pytest.mark.parametrize(
+        "prompts",
+        [
+            pytest.param(
+                [
+                    [{"role": "user", "content": "Solve 2+2."}],
+                    [{"role": "user", "content": "Name the capital of France."}],
+                ],
+                id="conversational",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template "
+                    "(huggingface/transformers#50103)",
+                ),
+            ),
+            pytest.param(
+                ["Solve 2+2.", "Name the capital of France."],
+                id="standard",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+        ],
+    )
+    def test_train_vlm_prompts_of_different_lengths(self, prompts):
+        dataset = Dataset.from_dict(
+            {"prompt": prompts, "privileged_context": ["Example answer: 4.", "Example answer: Paris."]}
+        )
+
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_completion_length=8,
+            max_steps=1,
+            num_generations=1,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.5.0"),
+        reason="Gemma4 models were introduced in transformers-5.5.0",
+    )
+    @pytest.mark.parametrize(
+        "prompts",
+        [
+            pytest.param(
+                [
+                    [{"role": "user", "content": "What is 2+2?"}],
+                    [{"role": "user", "content": "Name the capital of France."}],
+                ],
+                id="conversational",
+            ),
+            pytest.param(["What is 2+2?", "Name the capital of France."], id="standard"),
+        ],
+    )
+    def test_train_vlm_prompts_not_padded(self, prompts):
+        # Some processors pad by default: shorter prompts must not keep the pad tokens (huggingface/transformers#52162)
+        dataset = Dataset.from_dict(
+            {"prompt": prompts, "privileged_context": ["Example answer: 4.", "Example answer: Paris."]}
+        )
+
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_completion_length=8,
+            max_steps=1,
+            num_generations=1,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        with patch.object(SDFTTrainer, "compute_loss", wraps=trainer.compute_loss) as compute_loss:
+            trainer.train()
+
+        pad_token_id = trainer.processing_class.tokenizer.pad_token_id
+        for call in compute_loss.call_args_list:
+            inputs = call.args[1]
+            assert pad_token_id not in inputs["prompt_ids"][inputs["prompt_mask"].bool()]
+
     def test_teacher_model_like_model_instance(self):
         # A student passed as an instance has no `model_init_kwargs`: the teacher is built with its dtype and attention
         dataset = Dataset.from_dict(
@@ -224,7 +321,7 @@ class TestSDFTTrainer(TrlTestCase):
             train_dataset=dataset,
         )
 
-        with pytest.raises(ValueError, match="`privileged_context` must not be None"):
+        with pytest.raises(ValueError, match="`privileged_context` must not be `None`"):
             trainer.train()
 
     def test_train_with_generate_from_teacher(self):

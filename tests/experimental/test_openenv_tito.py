@@ -79,11 +79,11 @@ def test_lossless_capture_preserves_rewritten_tail_and_partial_mask():
     turns = convert(entries)
     rows, drifts = _chain_to_sequences(Rollout([], [], turns))
     assert len(rows) == 2 and drifts == [1]
-    assert rows[0].input_ids == [1, 2, 3, 4, 5]
-    assert rows[0].completion_mask == [0, 0, 1, 0, 1]
-    assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
-    assert rows[1].input_ids == [1, 2, 3, 4, 99, 6, 7]
-    assert rows[1].completion_mask == [0, 0, 0, 0, 0, 0, 1]
+    assert rows[0].input_ids.tolist() == [1, 2, 3, 4, 5]
+    assert rows[0].completion_mask.tolist() == [0, 0, 1, 0, 1]
+    assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
+    assert rows[1].input_ids.tolist() == [1, 2, 3, 4, 99, 6, 7]
+    assert rows[1].completion_mask.tolist() == [0, 0, 0, 0, 0, 0, 1]
     assert sum(sum(row.completion_mask) for row in rows) == 3
 
 
@@ -148,10 +148,10 @@ def make_loop(vllm_server_url):
         config_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in config_fields}
         config_kwargs.setdefault("temperature", 0.8)
         config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
+        config_kwargs.setdefault("score_centering", False)
         config = AsyncGRPOConfig(
             max_completion_length=32,
             max_concurrent_rollouts=8,
-            score_centering=False,
             report_to="none",
             **config_kwargs,
         )
@@ -228,7 +228,7 @@ def random_reward(outcome):
 @require_vllm
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm_server_url):
     trainer = openenv_harness.HarnessAsyncGRPOTrainer(
@@ -239,6 +239,7 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
             num_generations=2,
             max_steps=1,
             temperature=0.8,
+            score_centering=False,
             vllm_server_base_url=vllm_server_url,
             report_to="none",
         ),
@@ -258,6 +259,11 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
     with pytest.raises(ValueError, match="candidate set"):
         make_loop(top_p=0.95, top_k=512)
+
+
+def test_loop_owning_capture_rejects_score_centering(make_loop):
+    with pytest.raises(ValueError, match="score_centering"):
+        make_loop(score_centering=True)
 
 
 @pytest.mark.parametrize("temperature", [0.3, 0.8, 1.2])
@@ -339,8 +345,8 @@ def test_timeout_preserves_verifier_reward_and_tokens(make_loop):
     result, _ = loop._run_session([])
     rows, _ = _chain_to_sequences(result)
     assert result.reward == 0.25
-    assert rows[0].input_ids == [1, 2, 3]
-    assert rows[0].completion_mask == [0, 1, 0]
+    assert rows[0].input_ids.tolist() == [1, 2, 3]
+    assert rows[0].completion_mask.tolist() == [0, 1, 0]
 
 
 def test_capture_error_closes_other_inflight_sessions(make_loop):
@@ -353,6 +359,7 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
         released.append(blocking.closed.wait(3))
 
     blocking.wait_for_completion = wait
+    blocking.close = MagicMock(side_effect=blocking.close)
     broken = Session(captured_entry())
     broken.row["prompt_token_ids"] = []
 
@@ -368,6 +375,7 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
         loop._run()
     assert blocking.closed.is_set() and broken.closed.is_set()
     assert released == [True]
+    blocking.close.assert_called_once()
     assert loop._stop_event.is_set()
 
 
@@ -512,9 +520,9 @@ def test_harbor_producer_defaults_and_partial_masks_round_trip():
     assert factory.sampling == policy
     turns = openenv_harness._turns_from_training_trace(trace)
     rows, _ = _chain_to_sequences(Rollout([], [], turns))
-    assert rows[0].input_ids == [10, 11, 12, 13, 14]
-    assert rows[0].completion_mask == [0, 0, 1, 0, 1]
-    assert rows[0].old_log_probs[-3:] == [-0.1, -0.2, -0.3]
+    assert rows[0].input_ids.tolist() == [10, 11, 12, 13, 14]
+    assert rows[0].completion_mask.tolist() == [0, 0, 1, 0, 1]
+    assert rows[0].old_log_probs[-3:].tolist() == pytest.approx([-0.1, -0.2, -0.3])
 
 
 def test_reconciliation_error_reaches_worker_failure_channel(make_loop, monkeypatch):
@@ -580,9 +588,9 @@ def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward)
     assert actual.tool_call_count == 2  # Usage includes the zero-masked agent call.
     rows, _ = _chain_to_sequences(actual)
     assert len(rows) == 1
-    assert rows[0].input_ids == [10, 11, 12]
-    assert rows[0].completion_mask == [0, 1, 0]
-    assert rows[0].old_log_probs == [0.0, -0.1, -0.2]
+    assert rows[0].input_ids.tolist() == [10, 11, 12]
+    assert rows[0].completion_mask.tolist() == [0, 1, 0]
+    assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, -0.1, -0.2])
     env.close.assert_called_once()
 
 
