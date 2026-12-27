@@ -741,6 +741,14 @@ class TestBetaRange:
     `DistillationTrainer`/`GKDConfig`'s own bounds; values outside that range are never meaningful.
     """
 
+    @pytest.mark.parametrize("beta", [0.5, {"math": 1.0, "code": 0.0}])
+    def test_beta_from_cli(self, beta):
+        parser = transformers.HfArgumentParser(AsyncDistillationConfig)
+        (args,) = parser.parse_args_into_dataclasses(
+            ["--teacher_server_urls", json.dumps(TWO_TEACHERS), "--beta", json.dumps(beta)]
+        )
+        assert args.beta == beta
+
     @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0, {"default": 1.1}])
     def test_out_of_range_beta_raises(self, beta):
         with pytest.raises(ValueError, match=r"`beta` must be in \[0.0, 1.0\]"):

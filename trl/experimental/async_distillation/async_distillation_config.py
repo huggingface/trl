@@ -311,7 +311,7 @@ class AsyncDistillationConfig(_BaseConfig):
     )
 
     # Parameters that control the distillation loss
-    beta: float | str | dict[str, float] = field(
+    beta: float | str | dict[str, float] | None = field(
         default=0.0,
         metadata={
             "help": "Interpolation coefficient for the generalized JSD. At beta=0.0 (forward KL), the divergence is "
