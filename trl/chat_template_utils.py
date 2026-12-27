@@ -115,13 +115,15 @@ def clone_chat_template(
         model.generation_config.eos_token_id = tokenizer.eos_token_id
 
     # Resize model embeddings to include any new tokens, optionally rounding up to a multiple
-    model.resize_token_embeddings(
-        # After studying many tokenizers, we found that len(tokenizer.vocab) is the most reliable way to get the vocab
-        # size. Avoid using tokenizer.vocab_size or tokenizer.vocab_size + len(tokenizer.added_tokens_encoder),
-        # as handling of special and added tokens varies across tokenizers.
-        new_num_tokens=len(tokenizer.vocab),
-        pad_to_multiple_of=resize_to_multiple_of if resize_to_multiple_of is not None else None,
-    )
+    target_vocab_size = len(tokenizer.vocab)
+    if target_vocab_size > model.vocab_size:
+        model.resize_token_embeddings(
+            # After studying many tokenizers, we found that len(tokenizer.vocab) is the most reliable way to get the vocab
+            # size. Avoid using tokenizer.vocab_size or tokenizer.vocab_size + len(tokenizer.added_tokens_encoder),
+            # as handling of special and added tokens varies across tokenizers.
+            new_num_tokens=target_vocab_size,
+            pad_to_multiple_of=resize_to_multiple_of if resize_to_multiple_of is not None else None,
+        )
 
     # After resizing, the embedding matrix size may exceed the vocabulary size. Add dummy tokens to the tokenizer to
     # ensure vocabulary size matches the embedding matrix dimensions.
