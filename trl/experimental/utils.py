@@ -335,8 +335,8 @@ class DataCollatorForChatML:
             example_tool_ranges: list[tuple[int, int]] = []
 
             # With tools, the completion spans every assistant/tool turn (multi-turn tool calling), so the prompt is
-            # everything up to the first assistant turn — not just `messages[:-1]`. Tool-result messages inside the
-            # completion are masked below.
+            # everything up to the first assistant turn — not just `messages[:-1]`. The non-assistant messages inside
+            # the completion (tool results, later user turns) are masked below.
             if tools is not None and self.messages_key in example:
                 messages = example[self.messages_key]
                 first_assistant = next(
@@ -538,7 +538,7 @@ class DataCollatorForChatML:
     def _tool_byte_ranges(
         self, messages: list[dict], first_assistant: int, tools: Any, prompt_byte_len: int
     ) -> list[tuple[int, int]]:
-        """Completion-relative UTF-8 byte spans of tool-result (`role == "tool"`) messages.
+        """Completion-relative UTF-8 byte spans of the non-assistant messages (tool results, later user turns).
 
         Locates each tool message's rendered span via incremental prefix rendering (requires a prefix-preserving chat
         template), then rebases to completion bytes by subtracting the prompt byte length.
@@ -563,7 +563,7 @@ class DataCollatorForChatML:
                     chat_template=self.chat_template,
                 ).encode("utf-8")
             )
-            if messages[k].get("role") == "tool":
+            if messages[k].get("role") != "assistant":
                 ranges.append((prev_len - prompt_byte_len, cur_len - prompt_byte_len))
             prev_len = cur_len
         return ranges
@@ -657,8 +657,9 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
         raw_prompt_texts = [_raw_text_from_messages(example["prompt"]) for example in examples]
         raw_completion_texts = [_raw_text_from_messages(example["completion"]) for example in examples]
 
-        # Apply chat template for conversational data. Multi-turn tool completions (containing `tool`-role messages)
-        # keep a reference to their structured messages so the tool-result spans can be masked below.
+        # Apply chat template for conversational data. With tools, multi-turn completions (containing non-assistant
+        # messages such as tool results) keep a reference to their structured messages so those spans can be masked
+        # below.
         completion_messages: list[tuple[list[dict], list[dict], dict] | None] = [None] * len(examples)
         if is_conversational(examples[0]):
             for i, example in enumerate(examples):
@@ -671,7 +672,7 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
                     **(self.chat_template_kwargs or {}),
                     **(example.get("chat_template_kwargs") or {}),
                 }
-                if any(message.get("role") == "tool" for message in example["completion"]):
+                if self.tools and any(message.get("role") != "assistant" for message in example["completion"]):
                     completion_messages[i] = (
                         example["prompt"],
                         example["completion"],
@@ -772,7 +773,7 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
         labels[attention_mask == 0] = -100
         labels[completion_mask == 0] = -100
 
-        # Mask tool-result tokens for multi-turn tool completions. Ranges are indices among the completion tokens,
+        # Mask the non-assistant tokens (tool results, later user turns) of multi-turn tool completions. Ranges are indices among the completion tokens,
         # whose relative order survives flush_left and truncation, so they can be applied through `completion_mask`.
         for row, captured in enumerate(completion_messages):
             if captured is None:
@@ -844,7 +845,8 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
         rendered_prompt: str,
         chat_template_kwargs: dict,
     ) -> list[tuple[int, int]]:
-        """Token-index ranges, in completion-token order, covering tool-result (`role == "tool"`) messages.
+        """Token-index ranges, in completion-token order, covering the non-assistant messages (tool results, later user
+        turns).
 
         Renders each completion-message prefix (requires a prefix-preserving chat template) and counts its tokens, so
         the ranges live in the same tokenization space as the collated completion tokens and can be applied through
@@ -862,7 +864,7 @@ class DataCollatorForVisionLanguageChatML(DataCollatorMixin):
             )
             continuation = rendered[len(rendered_prompt) :]
             num_tokens = len(self.processor(text=[continuation], add_special_tokens=False)["input_ids"][0])
-            if completion_messages[k].get("role") == "tool":
+            if completion_messages[k].get("role") != "assistant":
                 ranges.append((prev_tokens, num_tokens))
             prev_tokens = num_tokens
         return ranges

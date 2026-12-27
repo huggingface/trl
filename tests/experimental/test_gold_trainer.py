@@ -3180,11 +3180,12 @@ def test_gold_tools_lmbda_below_one_requires_tool_data(tmp_path):
 )
 @require_response_parsing
 def test_gold_tools_lmbda_below_one_accepts_tool_data(tmp_path):
-    # A dataset that carries a full tool-calling conversation (tools column + tool_calls/tool messages) is accepted
-    # for off-policy (lmbda < 1) tool training.
+    # A dataset that carries tool-calling conversations (tools column + tool_calls/tool messages) is accepted for
+    # off-policy (lmbda < 1) tool training, even when its first row is an ordinary conversation.
     dataset = Dataset.from_dict(
         {
             "messages": [
+                [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}],
                 [
                     {"role": "user", "content": "What is 3 times 4?"},
                     {
@@ -3198,7 +3199,7 @@ def test_gold_tools_lmbda_below_one_accepts_tool_data(tmp_path):
                     {"role": "assistant", "content": "The answer is 12."},
                 ],
             ],
-            "tools": [_MULTIPLY_TOOL_SCHEMA],
+            "tools": [_MULTIPLY_TOOL_SCHEMA] * 2,
         }
     )
     trainer = GOLDTrainer(
@@ -3526,6 +3527,72 @@ def test_gold_offpolicy_tool_masking_with_non_prefix_preserving_template(tmp_pat
         assert "What is 3 times 4?" not in supervised, f"[{layout}] prompt supervised"
         # The prompt forwarded for on-policy generation stops at the first assistant turn.
         assert [m["role"] for m in batch["prompt"][0]] == ["user"], f"[{layout}] wrong forwarded prompt boundary"
+
+
+@pytest.mark.xfail(
+    condition=Version(transformers.__version__) < Version("5.0.0"),
+    reason="Tool parsing is not supported in transformers versions below 5.0.0",
+    strict=True,
+)
+@require_response_parsing
+def test_gold_offpolicy_tool_masking_masks_later_user_turns(tmp_path):
+    # A tool conversation that goes on past the first assistant turn puts the later user turns in the completion:
+    # they must be masked like the tool results, so only the assistant turns are supervised.
+    messages = [
+        {"role": "user", "content": "What is 3 times 4?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"type": "function", "function": {"name": "multiply", "arguments": {"a": 3, "b": 4}}}],
+        },
+        {"role": "tool", "name": "multiply", "content": "UNIQUE_TOOL_RESULT_12"},
+        {"role": "assistant", "content": "The answer is 12."},
+        {"role": "user", "content": "UNIQUE_FOLLOW_UP_QUESTION"},
+        {"role": "assistant", "content": "You are welcome."},
+    ]
+    dataset = Dataset.from_dict({"messages": [messages], "tools": [_MULTIPLY_TOOL_SCHEMA]})
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN3,
+        teacher_model=_TINY_QWEN3,
+        args=_gold_tool_config(tmp_path, lmbda=0.5, per_device_train_batch_size=1),
+        train_dataset=dataset,
+        processing_class=_tool_tokenizer(),
+        tools=[multiply],
+    )
+    batch = trainer.data_collator([trainer.train_dataset[0]])
+
+    input_ids = batch["input_ids"][0].tolist()
+    labels = batch["labels"][0].tolist()
+    supervised = trainer._tokenizer.decode([tok for tok, lab in zip(input_ids, labels, strict=True) if lab != -100])
+    assert "The answer is 12." in supervised and "You are welcome." in supervised
+    assert "UNIQUE_TOOL_RESULT_12" not in supervised
+    assert "UNIQUE_FOLLOW_UP_QUESTION" not in supervised
+
+
+def test_gold_tools_column_ignored_without_tools(tmp_path):
+    # Without `tools` or `environment_factory`, a dataset `tools` column must not switch on the tool-trajectory
+    # handling: the row trains on its last assistant turn, as in any other GOLD run.
+    messages = [
+        {"role": "user", "content": "What is 3 times 4?"},
+        {"role": "assistant", "content": "UNIQUE_FIRST_ANSWER"},
+        {"role": "user", "content": "And 5 times 6?"},
+        {"role": "assistant", "content": "UNIQUE_LAST_ANSWER"},
+    ]
+    dataset = Dataset.from_dict({"messages": [messages], "tools": [_MULTIPLY_TOOL_SCHEMA]})
+    trainer = GOLDTrainer(
+        model=_TINY_QWEN3,
+        teacher_model=_TINY_QWEN3,
+        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", lmbda=0.0, max_length=512),
+        train_dataset=dataset,
+    )
+
+    assert "tool_mask" not in trainer.train_dataset.column_names
+    batch = trainer.data_collator([trainer.train_dataset[0]])
+    input_ids = batch["input_ids"][0].tolist()
+    labels = batch["labels"][0].tolist()
+    supervised = trainer._tokenizer.decode([tok for tok, lab in zip(input_ids, labels, strict=True) if lab != -100])
+    assert "UNIQUE_LAST_ANSWER" in supervised
+    assert "UNIQUE_FIRST_ANSWER" not in supervised
 
 
 @pytest.mark.xfail(

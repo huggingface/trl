@@ -1425,7 +1425,7 @@ class GOLDTrainer(SFTTrainer):
                     # With tools, the on-policy path re-renders prompts from messages (tool schemas + environment
                     # observations), so the collator must forward the raw prompt message lists.
                     forward_prompt_messages=bool(tools or environment_factory),
-                    use_tools_column=True,
+                    use_tools_column=bool(tools or environment_factory),
                 )
 
         teacher_model_init_kwargs = dict(args.teacher_model_init_kwargs or {})
@@ -1528,20 +1528,15 @@ class GOLDTrainer(SFTTrainer):
                 raise ValueError("Using tools with GOLDTrainer is not supported together with `packing=True`.")
             # Off-policy slices (lmbda < 1) consume dataset completions, so the dataset must itself carry the
             # tool-calling conversation. Purely on-policy training (lmbda == 1) generates tool calls with the student
-            # and needs no tool data in the dataset.
+            # and needs no tool data in the dataset. Only the `tools` column is checked: a dataset can mix tool
+            # trajectories with ordinary conversations, so the first row need not contain a tool call.
             if args.lmbda < 1.0:
-                tool_messages = dataset_sample.get("completion") or dataset_sample.get("messages") or []
-                has_tool_message = any(
-                    isinstance(message, dict) and (message.get("role") == "tool" or message.get("tool_calls"))
-                    for message in tool_messages
-                )
-                if "tools" not in dataset_sample or not has_tool_message:
+                if "tools" not in dataset_sample:
                     raise ValueError(
                         "When training with `tools` and `lmbda < 1.0`, the training dataset must contain tool-calling "
-                        "data for the off-policy slices: a `tools` column and completion/messages that include at "
-                        "least one tool call (assistant `tool_calls`) or `tool` response. Set `lmbda=1.0` to train "
-                        "purely on-policy (student-generated tool calls), which does not require tool data in the "
-                        "dataset."
+                        "data for the off-policy slices: a `tools` column and completion/messages with tool calls "
+                        "(assistant `tool_calls`) and `tool` responses. Set `lmbda=1.0` to train purely on-policy "
+                        "(student-generated tool calls), which does not require tool data in the dataset."
                     )
                 # A pretokenized dataset skips GOLD's own tokenization (`tokenize_with_original_text`), which is what
                 # emits `tool_mask` — without it, the collator would silently supervise tool-result tokens.
@@ -3532,6 +3527,7 @@ class GOLDTrainer(SFTTrainer):
                 processing_class,
                 dataset_text_field,
                 max_length,
+                use_tools_column,
                 tool_chat_template,
                 use_privileged_context,
                 teacher_prompt_template,
@@ -3542,14 +3538,14 @@ class GOLDTrainer(SFTTrainer):
                 text.
                 """
                 result = {}
-                # Absolute UTF-8 byte spans of tool-result (`role == "tool"`) messages inside `full_text`. Used below
-                # to mask tool-result tokens out of the off-policy labels, mirroring the on-policy `tool_mask` and the
-                # VLM collator. `emit_tool_mask` is set for any row carrying a `tools` column, so every row of a tools
-                # dataset emits a `tool_mask` (all-ones when it has no tool results), keeping the dataset features
-                # homogeneous.
+                # Absolute UTF-8 byte spans of the non-assistant messages (tool results, later user turns) inside
+                # the completion of `full_text`. Used below to mask them out of the off-policy labels, mirroring the
+                # on-policy `tool_mask` and the VLM collator. The `tools` column is used only when the trainer has
+                # tools; then `emit_tool_mask` is set for any row carrying it, so every row of a tools dataset emits a
+                # `tool_mask` (all-ones when it has no tool results), keeping the dataset features homogeneous.
                 tool_ranges: list[tuple[int, int]] = []
-                emit_tool_mask = "tools" in example
-                tools = example.get("tools")
+                emit_tool_mask = use_tools_column and "tools" in example
+                tools = example.get("tools") if use_tools_column else None
                 # An empty tools list means no tools
                 tools = (json.loads(tools) if isinstance(tools, str) else tools) or None
 
@@ -3586,8 +3582,8 @@ class GOLDTrainer(SFTTrainer):
 
                         messages = example["prompt"] + example["completion"]
                         boundary = len(example["prompt"])
-                        if tools is not None and any(m.get("role") == "tool" for m in messages[boundary:]):
-                            # Locate each tool message's rendered byte span by incremental prefix rendering (the same
+                        if tools is not None and any(m.get("role") != "assistant" for m in messages[boundary:]):
+                            # Locate each non-assistant message's rendered byte span by incremental prefix rendering (the same
                             # technique the collators use; requires the prefix-preserving `tool_chat_template`).
                             # Rendered with the same `tools=` and template as `full_text`, so the byte coordinates
                             # stay aligned with `full_offs`.
@@ -3611,7 +3607,7 @@ class GOLDTrainer(SFTTrainer):
                                         **render_kwargs,
                                     ).encode("utf-8")
                                 )
-                                if messages[k].get("role") == "tool":
+                                if messages[k].get("role") != "assistant":
                                     tool_ranges.append((prev, cur))
                                 prev = cur
                     else:
@@ -3810,6 +3806,7 @@ class GOLDTrainer(SFTTrainer):
                     "processing_class": processing_class,
                     "dataset_text_field": args.dataset_text_field,
                     "max_length": args.max_length,
+                    "use_tools_column": bool(self.tools),
                     "tool_chat_template": self._tool_chat_template,
                     "use_extended_uld": args.use_extended_uld or args.xtoken_loss_type != "none",
                     "use_privileged_context": self.use_privileged_context,

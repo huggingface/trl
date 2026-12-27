@@ -48,6 +48,7 @@ import zipfile
 from pathlib import Path
 
 import torch
+from accelerate import PartialState
 from datasets import Dataset
 from peft import LoraConfig
 from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -270,9 +271,11 @@ if __name__ == "__main__":
     # ──────────────────────────────────────────────
     # Dataset
     # ──────────────────────────────────────────────
-    dataset = build_vlm_dataset(list(SEARCH_VL_DOMAINS), cli_args.max_conversations).train_test_split(
-        test_size=0.05, seed=42
-    )
+    # The main process downloads and extracts the images first, so other processes never read a partial extraction
+    with PartialState().main_process_first():
+        dataset = build_vlm_dataset(list(SEARCH_VL_DOMAINS), cli_args.max_conversations).train_test_split(
+            test_size=0.05, seed=42
+        )
     train_dataset, eval_dataset = dataset["train"], dataset["test"]
 
     # ──────────────────────────────────────────────
