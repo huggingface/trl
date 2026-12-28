@@ -1946,8 +1946,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
 
         # Per-step accounting, accumulated across the micro-batches of one optimizer step and flushed in
         # `_log_step_metrics`. The counts are batch-wide (the collator broadcasts one value per rank), so they are read
-        # off rank-local inputs without a collective. Sample and packing metrics are NOT gathered here — rank 0 already
-        # logged them in the collator.
+        # off rank-local inputs without a collective. Sample and packing metrics are NOT gathered here — the collator
+        # queues them per micro-batch and `training_step` adds them when it trains that micro-batch.
         n_forward_tokens = float(inputs["global_n_forward_tokens"][0])
         mean_seq_len = float(inputs["mean_seq_len"][0])
         self._step_forward_tokens += n_forward_tokens

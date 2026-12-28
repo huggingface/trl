@@ -7048,6 +7048,8 @@ class _TrainedRewardsTrainer(AsyncGRPOTrainer):
 )
 @pytest.mark.usefixtures("stub_weight_transfer")
 class TestTrainedMetricsWindow(TrlTestCase):
+    """Sample metrics are logged with the step that trains the samples, not the step during which they are collated."""
+
     @pytest.mark.parametrize(
         ("gradient_accumulation_steps", "logging_steps"),
         [pytest.param(1, 1, id="ga1-log1"), pytest.param(3, 2, id="ga3-log2")],
@@ -7058,12 +7060,12 @@ class TestTrainedMetricsWindow(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         args = AsyncGRPOConfig(
             output_dir=self.tmp_dir,
-            learning_rate=0.0,
+            learning_rate=0.0,  # the test checks the logged metrics, not the updated weights
             per_device_train_batch_size=3,
             num_generations=3,
             max_completion_length=8,
             token_budget=64,
-            gradient_accumulation_steps=gradient_accumulation_steps,
+            gradient_accumulation_steps=gradient_accumulation_steps,  # with 3, a window spans several micro-batches
             logging_steps=logging_steps,
             max_steps=6,
             max_staleness=1,
