@@ -5048,7 +5048,7 @@ class TestTreePacking(TrlTestCase):
 
         assert len(packed["tree_kv_index"]) == sum(len(forked) for forked in self.FORKS)
         assert packed["tree_cu_chains_q"].tolist() == [0, 5, 8, 10]
-        assert packed["tree_cu_chains_k"].tolist() == [0, 5, 10, 15]
+        assert packed["tree_kv_index"].tolist() == [0, 1, 2, 3, 4, 0, 1, 5, 6, 7, 0, 1, 5, 8, 9]
 
     def test_groups_share_a_common_prefix(self):
         rows = [_tree_sample([1, 2, 3, last], n_prompt=1, group_id=g) for g, last in ((0, 4), (1, 5))]
