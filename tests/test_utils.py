@@ -2080,11 +2080,13 @@ class TestAddFusedLMHead:
             "trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=torch_device
         )
         input_ids = torch.randint(0, model.config.vocab_size, (2, 6), device=torch_device)
-        expected = model.generate(input_ids, max_new_tokens=8, do_sample=False)
+        attention_mask = torch.ones_like(input_ids)
+        expected = model.generate(input_ids, attention_mask=attention_mask, max_new_tokens=8, do_sample=False)
 
         add_fused_lm_head(model)
 
-        torch.testing.assert_close(model.generate(input_ids, max_new_tokens=8, do_sample=False), expected)
+        output = model.generate(input_ids, attention_mask=attention_mask, max_new_tokens=8, do_sample=False)
+        torch.testing.assert_close(output, expected)
 
     def test_log_sum_sq_probs(self):
         model = AutoModelForCausalLM.from_pretrained(
