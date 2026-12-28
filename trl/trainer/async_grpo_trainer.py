@@ -2720,8 +2720,9 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
     When the next sample fits in no row, the current micro-batch is emitted — a list of `num_processes` groups, already
     partitioned per rank — and a fresh one is started with that sample. The number of samples per row is therefore
     dynamic: short samples pack many per row, long ones pack few, while every row stays within `token_budget` tokens.
-    This bounds peak memory independently of `per_device_train_batch_size` and keeps the rows cost-balanced so no rank
-    straggles at the per-micro-batch all-reduce.
+    This keeps the rows cost-balanced so no rank straggles at the per-micro-batch all-reduce. It does not bound peak
+    memory: attention gathers one K/V path per distinct sample, whose summed length can far exceed the row's tokens
+    when many samples share a long prefix.
 
     The budget counts *unique* tokens, so it fits more samples than their raw length suggests: a sample costs only what
     it does not already share with its row. It also bounds the row's loss terms, which packing does not shrink —
