@@ -56,6 +56,7 @@ from trl.chat_template_utils import (
     olmo3_instruct_chat_template,
     olmo3_instruct_v2_chat_template,
     olmo3_instruct_v3_chat_template,
+    qwen3_5_template,
 )
 from trl.generation.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
@@ -7269,6 +7270,118 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`",
+    )
+    @require_response_parsing
+    def test_train_with_tools_text_response_multimodal_prompt_packed_tiles(self):
+        # MiniCPM-V packs every tile along the last dim of pixel_values (#9010)
+        processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7")
+        # Same tool-call format as Qwen3.5
+        processor.tokenizer.response_template = qwen3_5_template
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=512,
+            # transformers 5.24 to 5.27 fail on the router logits (huggingface/transformers#51943)
+            router_aux_loss_coef=0.0,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+            tools=[screenshot_tool],
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=[
+                "<tool_call>\n<function=screenshot_tool>\n</function>\n</tool_call><|im_end|>",
+                "I don't know any tool<|im_end|>",
+            ],
+        )
+        first_turn = {}
+
+        def generate(input_ids, **kwargs):
+            if input_ids.shape[0] == 2:
+                first_turn.update(kwargs)
+            else:  # the turn after the tool call: the tiles of this prompt's image only
+                num_tiles = kwargs["target_sizes"].shape[0]
+                assert 2 * num_tiles == first_turn["target_sizes"].shape[0]
+                width = kwargs["pixel_values"].shape[-1]
+                assert 2 * width == first_turn["pixel_values"].shape[-1]
+                assert torch.equal(kwargs["target_sizes"], first_turn["target_sizes"][:num_tiles])
+                assert torch.equal(kwargs["pixel_values"], first_turn["pixel_values"][..., :width])
+            return script.generate(input_ids, **kwargs)
+
+        with patch.object(trainer.model, "generate", generate):
+            trainer.train()
+
+        assert script.turns_after_tool > 0
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1 / 2)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_with_environment_factory_multimodal_prompt_packed_tiles(self):
+        # MiniCPM-V packs every tile along the last dim of pixel_values (#9010)
+        processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7")
+        # Same tool-call format as Qwen3.5
+        processor.tokenizer.response_template = qwen3_5_template
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 prompts per batch
+            num_generations=2,
+            max_completion_length=128,
+            max_steps=1,
+            # transformers 5.24 to 5.27 fail on the router logits (huggingface/transformers#51943)
+            router_aux_loss_coef=0.0,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=[
+                "<tool_call>\n<function=increment>\n<parameter=step>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"
+            ],
+        )
+
+        def generate(input_ids, **kwargs):
+            # The tiles of every prompt, packed in one row
+            pixel_values, target_sizes = kwargs["pixel_values"], kwargs["target_sizes"]
+            assert pixel_values.shape[0] == 1
+            assert pixel_values.shape[-1] == target_sizes.prod(-1).sum() * pixel_values.shape[2]
+            return script.generate(input_ids, **kwargs)
+
+        with patch.object(trainer.model, "generate", generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 4  # every rollout continues after its tool call
 
     @pytest.mark.parametrize("eos_token", ["<eos>", "<turn|>"])
     @pytest.mark.skipif(

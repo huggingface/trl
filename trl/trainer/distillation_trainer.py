@@ -1301,6 +1301,9 @@ class DistillationTrainer(_BaseTrainer):
                 for k, v in multimodal_fields.items():
                     if not isinstance(v[0], torch.Tensor):
                         merged_fields[k] = [row for prompt_v in v for row in prompt_v]
+                    elif k == "pixel_values" and "target_sizes" in multimodal_fields:
+                        # MiniCPM-V packs pixel_values along the last dim (#8900)
+                        merged_fields[k] = torch.cat(v, dim=-1)
                     else:
                         # Pixtral sizes pixel_values to the images of each prompt (#9218)
                         merged_fields[k] = pad([row for prompt_v in v for row in prompt_v], padding_value=0)
@@ -1654,6 +1657,14 @@ class DistillationTrainer(_BaseTrainer):
                     if self.processing_class.image_processor.use_thumbnail:
                         tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
                     num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
+                    multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
+                # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#9010)
+                elif images is not None and "target_sizes" in multimodal_fields:
+                    num_images = multimodal_fields["num_images"]
+                    num_patches = torch.tensor(
+                        self.processing_class.image_processor(images=images)["num_patches_per_image"]
+                    )
+                    num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
                     multimodal_fields = {**multimodal_fields, "num_tiles": num_tiles}
                 split_fields = split_pixel_values_by_grid(multimodal_fields)
                 loop_multimodal_fields = {}

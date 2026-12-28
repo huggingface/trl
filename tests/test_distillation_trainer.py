@@ -30,12 +30,18 @@ from huggingface_hub import hf_hub_download
 from packaging.version import Version
 from safetensors.torch import load_file
 from torch.distributed.fsdp import FSDPModule, FullyShardedDataParallel
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoProcessor,
+    BitsAndBytesConfig,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl import DistillationConfig, DistillationTrainer
-from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
+from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE, qwen3_5_template
 from trl.trainer.distillation_trainer import _chunked_divergence_loss
 
 from .testing_utils import (
@@ -3935,6 +3941,111 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert torch.isfinite(torch.tensor(train_loss))
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`",
+    )
+    @require_response_parsing
+    def test_train_with_tools_text_response_multimodal_prompt_packed_tiles(self):
+        # MiniCPM-V packs every tile along the last dim of pixel_values (#9010)
+        def screenshot_tool() -> str:
+            """Simple text-returning tool."""
+            return "The image shows a red square."
+
+        processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7")
+        # Same tool-call format as Qwen3.5
+        processor.tokenizer.response_template = qwen3_5_template
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=512,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            teacher_model="trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+            tools=[screenshot_tool],
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=["<tool_call>\n<function=screenshot_tool>\n</function>\n</tool_call><|im_end|>"],
+        )
+        turns = []
+
+        def generate(input_ids, **kwargs):
+            turns.append(kwargs)
+            return script.generate(input_ids, **kwargs)
+
+        with patch.object(trainer.model, "generate", generate):
+            trainer.train()
+
+        # Every prompt calls the tool, so both turns get the same tiles
+        for first_turn, after_tool in zip(turns[::2], turns[1::2], strict=True):
+            assert torch.equal(after_tool["target_sizes"], first_turn["target_sizes"])
+            assert torch.equal(after_tool["pixel_values"], first_turn["pixel_values"])
+        assert script.turns_after_tool > 0
+        train_loss = trainer.state.log_history[-1]["train_loss"]
+        assert train_loss is not None
+        assert torch.isfinite(torch.tensor(train_loss))
+        assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
+        assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="Before transformers 5.23, the MiniCPM-V processor ignores `return_tensors=None`",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_with_environment_factory_multimodal_prompt_packed_tiles(self):
+        # MiniCPM-V packs every tile along the last dim of pixel_values (#9010)
+        processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7")
+        # Same tool-call format as Qwen3.5
+        processor.tokenizer.response_template = qwen3_5_template
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both images in one batch
+            max_completion_length=128,
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            teacher_model="trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=[
+                "<tool_call>\n<function=increment>\n<parameter=step>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"
+            ],
+        )
+
+        def generate(input_ids, **kwargs):
+            # The tiles of every prompt, packed in one row
+            pixel_values, target_sizes = kwargs["pixel_values"], kwargs["target_sizes"]
+            assert pixel_values.shape[0] == 1
+            assert pixel_values.shape[-1] == target_sizes.prod(-1).sum() * pixel_values.shape[2]
+            return script.generate(input_ids, **kwargs)
+
+        with patch.object(trainer.model, "generate", generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 2  # every rollout continues after its tool call
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.23.0"),
