@@ -110,7 +110,7 @@ class TestUnwrapModelForGeneration:
             pass
 
         input_ids = torch.randint(0, model.config.vocab_size, (1, 8), device=torch_device)
-        loss = model(input_ids=input_ids, labels=input_ids).loss
+        loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
         # Only non-reentrant checkpointing supports `torch.autograd.grad`, so this tells which one is enabled
         if use_reentrant:
             with pytest.raises(RuntimeError, match=r"\.grad\(\)"):
