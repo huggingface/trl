@@ -1301,9 +1301,6 @@ class DistillationTrainer(_BaseTrainer):
                 for k, v in multimodal_fields.items():
                     if not isinstance(v[0], torch.Tensor):
                         merged_fields[k] = [row for prompt_v in v for row in prompt_v]
-                    elif k == "pixel_values" and "target_sizes" in multimodal_fields:
-                        # MiniCPM-V packs pixel_values along the last dim (#8900)
-                        merged_fields[k] = torch.cat(v, dim=-1)
                     else:
                         # Pixtral sizes pixel_values to the images of each prompt (#9218)
                         merged_fields[k] = pad([row for prompt_v in v for row in prompt_v], padding_value=0)
