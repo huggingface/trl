@@ -866,9 +866,8 @@ class TestSFTTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
         training_args = SFTConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
             max_steps=3,
-            learning_rate=5e-2,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             report_to="none",
         )
         trainer = SFTTrainer(
@@ -915,9 +914,9 @@ class TestSFTTrainer(TrlTestCase):
         )
         training_args = SFTConfig(
             output_dir=os.environ["TRL_TEST_LM_HEAD_LORA_OUTPUT_DIR"],
-            per_device_train_batch_size=1,
+            per_device_train_batch_size=1,  # one example per rank, so the ranks score a different number of chunks
             max_steps=3,
-            learning_rate=5e-2,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             save_strategy="no",
             report_to="none",
             **json.loads(os.environ["TRL_TEST_LM_HEAD_LORA_CONFIG"]),

@@ -2261,7 +2261,8 @@ def add_fused_lm_head(
     With `fused_lm_head=True`, the forward runs the backbone and projects through the LM head, in tiles, only the
     positions whose next-token label is not `-100`, and returns a [`FusedCausalLMOutput`]. Pre-shifted `shift_labels`,
     as passed under context or sequence parallelism, are scored without shifting. Without it, the forward is the
-    original one, so generation is unchanged. Add the head before wrapping the model with PEFT.
+    original one, so generation is unchanged. Works on the base model, whether added before or after wrapping it with
+    PEFT.
 
     `support_ids`, a `(batch, seq_len, K)` tensor of token ids padded with `-1`, is the support each token was sampled
     from: the tokens left after top-k/top-p truncation. Given, the log-probabilities are normalized over that set

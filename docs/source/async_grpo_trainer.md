@@ -66,7 +66,7 @@ Some argument combinations are intentionally restricted in the current [`AsyncGR
 - The trainer needs `transformers>=5.2.0`.
 - Sharded training uses FSDP2. DeepSpeed is not supported, and neither are context and sequence parallelism (`cp_size > 1` or `sp_size > 1` in `parallelism_config`).
 - `use_liger_kernel=True` is not supported.
-- PEFT adapters targeting `lm_head` are not supported.
+- PEFT adapters targeting `lm_head` or `embed_tokens` cannot use adapter-only vLLM sync, which vLLM restricts: the trainer falls back to merged-weight sync with a warning.
 - Models with attention sinks are not supported. The only non-attention layers supported are the gated DeltaNet layers of hybrid models (Qwen3.5, Qwen3.6, Qwen3-Next, ...) and the Mamba2 layers of Nemotron-H hybrids (Nemotron 3), which need `transformers>=5.15.0`, and the short convolutions of LFM2, which need `transformers>=5.22.0`.
 - Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
 - Images are not supported, see [Training vision language models](#training-vision-language-models).
