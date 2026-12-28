@@ -377,10 +377,9 @@ On two rollouts of one prompt, where `p` is the prompt and `a`, `b` the two comp
                     position_ids  0  1 |  2  3  4 |  2  3  4    runs on 8 instead of 10
                     segment      S0    | S1       | S2
 
-4. Attention        segment   queries    keys and values: the segment's path in the trie
-   (one call)       S0        p1 p2      p1 p2              index 0 1
-                    S1        p3 a1 a2   p1 p2 p3 a1 a2     index 0 1 2 3 4
-                    S2        p3 b1 b2   p1 p2 p3 b1 b2     index 0 1 5 6 7
+4. Attention        chain     queries          keys and values: the chain's path in the trie
+   (one call)       S0 + S1   p1 p2 p3 a1 a2   p1 p2 p3 a1 a2     index 0 1 2 3 4
+                    S2        p3 b1 b2         p1 p2 p3 b1 b2     index 0 1 5 6 7
 
 5. Loss             r0: a1 a2 predicted at index 2 3   each trained token is predicted at the index
                     r1: b1 b2 predicted at index 5 6   of the token before it in its rollout
