@@ -4376,6 +4376,56 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
 
+    @pytest.mark.parametrize(
+        ("generation_kwargs", "after_tool", "expected_clipped_ratio"),
+        [
+            pytest.param({"max_new_tokens": 512}, "word " * 100, 1.0, id="cut-by-max-completion-length"),
+            pytest.param({"max_new_tokens": 32}, "Done!\n", 0.0, id="last-turn-ended-on-its-own"),
+        ],
+    )
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+        strict=True,
+    )
+    @require_response_parsing
+    def test_train_counts_a_tool_completion_cut_by_max_completion_length(
+        self, generation_kwargs, after_tool, expected_clipped_ratio
+    ):
+        # With tools, `max_completion_length` caps the whole completion while each turn gets the generation budget.
+        # A budget above `max_completion_length` lets the tool loop cut the last turn at the cap; a budget below it lets
+        # the whole completion pass the budget when the last turn ends on its own before reaching it.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,  # the tool loop cuts the whole completion at this cap
+            generation_kwargs=generation_kwargs,
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                '<tool_call>\n{"name": "multiply_tool", "arguments": {"a": 3, "b": 4}}\n</tool_call><|im_end|>'
+            ],
+            after_tool=after_tool,
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["completions/clipped_ratio"] == expected_clipped_ratio
+
     @require_vllm
     def test_vllm_server_truncation_uses_the_server_context_limit(self):
         # A server started with `--max-model-len` below the model's configured context cuts completions at that limit
