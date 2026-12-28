@@ -16,8 +16,8 @@ import functools
 import time
 from collections.abc import Callable
 
-from transformers import Trainer
-from transformers.integrations import is_mlflow_available, is_trackio_available, is_wandb_available
+from transformers import Trainer, is_trackio_available, is_wandb_available
+from transformers.integrations import is_mlflow_available
 
 
 if is_mlflow_available():

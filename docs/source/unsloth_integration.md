@@ -18,7 +18,7 @@ The library provides a streamlined, Hugging Face compatible workflow for trainin
 
 Local Installation (Linux recommended):
 
-```sh
+```bash
 pip install unsloth
 ```
 
@@ -73,7 +73,7 @@ The saved model is fully compatible with Hugging Face's transformers library. Le
 
 ### Docker install
 
-```sh
+```bash
 docker run -d -e JUPYTER_PASSWORD="mypassword" \
   -p 8888:8888 -p 2222:22 \
   -v $(pwd)/work:/workspace/work \

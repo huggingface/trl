@@ -171,7 +171,6 @@ class TestActivationOffloading(TrlTestCase):
         for g1, g2 in zip(grads1, grads2, strict=True):
             torch.testing.assert_close(g1, g2)
 
-    @require_torch_accelerator
     @pytest.mark.parametrize("use_streams", [False, True])
     @pytest.mark.parametrize(
         ("view", "dense"),
@@ -184,6 +183,7 @@ class TestActivationOffloading(TrlTestCase):
         ],
         ids=["transposed", "offset", "gaps", "offset_and_gaps", "transposed_offset"],
     )
+    @require_torch_accelerator
     def test_saved_views_are_restored(self, use_streams, view, dense):
         """Backward gets a saved view's values back, and a dense view also its strides."""
         restored = []
@@ -212,8 +212,8 @@ class TestActivationOffloading(TrlTestCase):
         if dense:
             assert stride == view(x).stride()
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="SDPA memory-efficient attention requires CUDA")
     @pytest.mark.parametrize("use_streams", [False, True])
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="SDPA memory-efficient attention requires CUDA")
     def test_sdpa_efficient_attention_gradients(self, use_streams):
         """SDPA's memory-efficient attention backward depends on the layout of the transposed query and output it saves."""
         torch.manual_seed(0)

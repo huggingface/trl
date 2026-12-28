@@ -18,7 +18,7 @@ import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
-from accelerate.utils import gather_object, is_wandb_available
+from accelerate.utils import gather_object
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -28,6 +28,7 @@ from transformers import (
     TrainerControl,
     TrainerState,
     TrainingArguments,
+    is_wandb_available,
 )
 from transformers.trainer_utils import has_length
 from transformers.utils import is_rich_available
@@ -453,7 +454,7 @@ class WeaveCallback(TrainerCallback):
         """Initialize Weave and EvaluationLogger if not already initialized."""
         if not self._weave_initialized:
             if not is_weave_available():
-                logger.warning("Weave is not available. Please install weave to enable logging: `pip install weave`")
+                logger.warning("Weave is not available. Please install weave to enable logging: `pip install weave`.")
                 return
 
             if wc := weave_client_context.get_weave_client():

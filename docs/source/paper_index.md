@@ -772,7 +772,7 @@ training_args = AsyncGRPOConfig(
 
 s3 trains a team of agents that share one model and talk through a message board. A whole team episode gets one reward, \\( R = S \left(1 - \lambda \min\left(1, \frac{\sum_i |\tau_i|}{N L}\right)\right) \\), with  \\( S \\) the team's success and a token cost  \\( \lambda = 0.25 \\). Advantages are standardized over  \\( G \\) team attempts at the same problem, and every agent's tokens get its team's advantage. The [`async_grpo_s3_aggregation`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_s3_aggregation) example reproduces the paper's information aggregation task with the [`AsyncGRPOTrainer`]: one rollout is one team episode, its agents' turns become the team's training rows, `compute_advantages` divides each team's advantage by its length, and the trainer replaces TRL's per-micro-batch token mean with the paper's mean over the update's teams.
 
-```sh
+```bash
 python examples/async_grpo_s3_aggregation/async_grpo_s3_aggregation.py --vllm-url http://127.0.0.1:8000
 ```
 
@@ -1334,7 +1334,7 @@ Papers relating to the [`SFTTrainer`]
 
 TailSFT preserves response coverage for subsequent reinforcement learning by filtering the sequences whose length-normalized loss has improved the most relative to the initial policy. The [`tail_sft_gsm8k`](https://github.com/huggingface/trl/tree/main/examples/tail_sft_gsm8k) example implements the paper's distributed selection-batch filtering by subclassing [`SFTTrainer`]. It records each sequence's initial-policy loss before training and filters examples independently in every selection batch.
 
-```sh
+```bash
 python examples/tail_sft_gsm8k/tail_sft.py
 ```
 
@@ -1480,7 +1480,7 @@ trainer = SFTTrainer(
 
 Weight-Decomposed Low-Rank Adaptation (DoRA) can improve the performance of LoRA, especially at low ranks. DoRA decomposes pre-trained weight into two component: magnitude and direction. Direction is handled by normal LoRA, and magnitude is learnable parameters. TRL integrate DoRA via the [PEFT library](https://huggingface.co/docs/peft/index) and can be easily enable through setting `use_dora=True` to the [`~peft.LoraConfig`].
 
-``` python
+```python
 from peft import LoraConfig
 
 config = LoraConfig(use_dora=True, ...)
@@ -1677,15 +1677,11 @@ dataset = dataset.map(add_margin)
 
 ## Online Direct Preference Optimization
 
-Papers relating to the [`experimental.online_dpo.OnlineDPOTrainer`]
-
 ### Direct Language Model Alignment from Online AI Feedback
 
 **📜 Paper**: https://huggingface.co/papers/2402.04792
 
-Online DPO improves direct alignment from preferences methods by providing real-time feedback from a model, outperforming both DPO and PPO methods.
-
-To use Online DPO, you can use the [`experimental.online_dpo.OnlineDPOTrainer`].
+Online DPO improves direct alignment from preferences methods by providing real-time feedback from a model, outperforming both DPO and PPO methods. TRL shipped an implementation as `OnlineDPOTrainer` up to v1.20; it is no longer part of the library and remains available in the git history.
 
 ### Exploratory Preference Optimization: Harnessing Implicit Q*-Approximation for Sample-Efficient RLHF
 
@@ -2021,6 +2017,6 @@ TRL supports ZeRO via the [DeepSpeed integration](deepspeed_integration). To use
 
 set `deepspeed="zero3.json"` in the training config, and launch the training script with torchrun.
 
-```sh
+```bash
 torchrun --nproc_per_node 2 train.py
 ```

@@ -15,7 +15,7 @@
     title: Dataset Formats
   - local: paper_index
     title: Paper Index
-  title: Conceptual Guides
+  title: Conceptual guides
 - sections: # Sorted alphabetically
   - local: async_grpo_trainer
     title: Asynchronous GRPO
@@ -117,8 +117,6 @@
     title: IW-OPD
   - local: merge_model_callback
     title: MergeModelCallback
-  - local: online_dpo_trainer
-    title: Online DPO
   - local: orpo_trainer
     title: ORPO
   - local: sdft_trainer

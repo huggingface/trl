@@ -480,10 +480,19 @@ class TestApplyChatTemplate(TrlTestCase):
                 reason="LFM2-MoE requires transformers>=5.0.0",
             ),
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
         pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -578,6 +587,14 @@ class TestApplyChatTemplate(TrlTestCase):
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.26.0"),
                 reason="Qwen4 models were introduced in transformers-5.26.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+            id="glm5.3-flash",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.18.0"),
+                reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
             ),
         ),
         pytest.param(

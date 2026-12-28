@@ -36,8 +36,9 @@ class DistillationConfig(_BaseConfig):
         > Parameters that control the model and the teacher model
 
         model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
-            Keyword arguments for `AutoModelForCausalLM.from_pretrained`, used when the `model` argument of the trainer
-            is provided as a string. The `revision` value is also used when loading the processing class.
+            Keyword arguments for [`~transformers.AutoModelForCausalLM.from_pretrained`], used when the `model`
+            argument of the [`DistillationTrainer`] is provided as a string. The `revision` value is also used when
+            loading the processing class.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             Whether to allow loading models and tokenizers that ship custom Python code from the Hub. Forwarded to
             [`~transformers.AutoModelForCausalLM.from_pretrained`] and [`~transformers.AutoTokenizer.from_pretrained`],
@@ -49,10 +50,10 @@ class DistillationConfig(_BaseConfig):
         teacher_model_revision (`str`, *optional*):
             Model revision of the teacher model (e.g., branch name, tag, or commit hash).
         teacher_model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
-            Keyword arguments passed to `AutoModelForCausalLM.from_pretrained` when instantiating the teacher model
-            from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from teacher ID to loading
-            kwargs instead, e.g., `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`. Omitted teachers use
-            the default loading kwargs.
+            Keyword arguments passed to [`~transformers.AutoModelForCausalLM.from_pretrained`] when instantiating the
+            teacher model from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from teacher
+            ID to loading kwargs instead, e.g., `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`.
+            Omitted teachers use the default loading kwargs.
         disable_dropout (`bool`, *optional*, defaults to `False`):
             Whether to disable dropout in the student model during training.
 
@@ -194,8 +195,8 @@ class DistillationConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Keyword arguments for `AutoModelForCausalLM.from_pretrained`, used when the `model` argument "
-            "of the trainer is provided as a string. The `revision` value is also used when loading the processing "
-            "class."
+            "of the `DistillationTrainer` is provided as a string. The `revision` value is also used when loading "
+            "the processing class."
         },
     )
     trust_remote_code: bool = field(

@@ -650,6 +650,40 @@ olmo3_template = {
     },
 }
 
+minicpm5_template = {
+    # One `<function>` block per call; strings with `<`, `&` or newlines are wrapped in CDATA, which may hold any tag:
+    # `<function name="write"><param name="path">a.html</param><param name="text"><![CDATA[<b>]]></param></function>`
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "reasoning_content": {
+            "open": "<think>",
+            "close_pattern": r"</think>\s*",
+            "content": "text",
+        },
+        "tool_calls": {
+            "open_pattern": r'<function name="(?P<name>[^"]+)">',
+            "close_pattern": r'</function>(?!(?:(?!"><!\[CDATA\[).)*\]\]></param>)\s*',  # not inside CDATA
+            "repeats": True,
+            "content": "xml-inline",
+            "content_args": {
+                "tag_pattern": r'<param name="(?P<key>[^"]+)">(?:<!\[CDATA\[)?'
+                r"(?P<value>(?<=<!\[CDATA\[).*?(?=\]\]></param>)|(?<!<!\[CDATA\[).*?(?=</param>))(?:\]\]>)?</param>",
+                # Lists and dicts are Python literals (`['a', 'b']`), and the whitespace of a string is part of it
+                "value_parser": {
+                    "name": "json",
+                    "args": {"string_delims": [["'", "'"]], "allow_non_json": True, "strip": False},
+                },
+            },
+            "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+        },
+        "content": {
+            "close_pattern": r"<\|im_end\|>\s*|</s>$",
+            "content": "text",
+        },
+    },
+}
+
 # Gemma 4 frames each field with its own sentinels (`<|channel>thought\n...<channel|>`, one
 # `<|tool_call>call:<name>{...}<tool_call|>` block per call, content up to `<turn|>`/`<|tool_response>`/`<eos>`). Tool
 # arguments are JSON with unquoted keys and `<|"|>`-delimited strings, hence the `json` parser config. Mirrors the
@@ -857,9 +891,15 @@ lfm2_2_5_v3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3.jinja").read_tex
 
 lfm2_2_5_v4_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v4.jinja").read_text(encoding="utf-8")
 
+lfm2_2_5_v5_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v5.jinja").read_text(encoding="utf-8")
+
 lfm2_2_5_vl_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl.jinja").read_text(encoding="utf-8")
 
 lfm2_2_5_vl_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_vl_v2.jinja").read_text(encoding="utf-8")
+
+lfm3_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3.jinja").read_text(encoding="utf-8")
+
+lfm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_v2.jinja").read_text(encoding="utf-8")
 
 llama3_chat_template = (_CHAT_TEMPLATES_DIR / "llama3.jinja").read_text(encoding="utf-8")
 
@@ -990,6 +1030,8 @@ smollm3_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smollm3_v2.jinja").read_text(
 smolvlm_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm.jinja").read_text(encoding="utf-8")
 
 smolvlm_v2_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_v2.jinja").read_text(encoding="utf-8")
+
+tinyllama_chat_template = (_CHAT_TEMPLATES_DIR / "tinyllama.jinja").read_text(encoding="utf-8")
 
 # Stored chat templates, keyed without the single trailing newline that Jinja drops when rendering (#8502)
 _STORED_CHAT_TEMPLATES = {
@@ -1178,6 +1220,7 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         lfm2_2_5_v3_chat_template,
         lfm2_2_5_v3_training_chat_template,
         lfm2_2_5_v4_chat_template,
+        lfm2_2_5_v5_chat_template,
         lfm2_2_5_vl_chat_template,
     ]:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
@@ -1194,6 +1237,10 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         # Only the new-style template; the legacy `response_schema` is being removed upstream
         # (huggingface/transformers#47320).
         schema, template = None, olmo3_template
+    elif chat_template in [minicpm5_chat_template, minicpm5_training_chat_template]:
+        # Only the new-style template; the legacy `response_schema` is being removed upstream
+        # (huggingface/transformers#47320).
+        schema, template = None, minicpm5_template
     elif chat_template in [
         gemma4_chat_template,
         gemma4_v2_chat_template,
@@ -1590,6 +1637,8 @@ lfm2_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_v3_training.jinja"
 
 lfm2_2_5_v3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm2_2_5_v3_training.jinja").read_text(encoding="utf-8")
 
+lfm3_training_chat_template = (_CHAT_TEMPLATES_DIR / "lfm3_training.jinja").read_text(encoding="utf-8")
+
 llama3_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_training.jinja").read_text(encoding="utf-8")
 
 llama3_1_training_chat_template = (_CHAT_TEMPLATES_DIR / "llama3_1_training.jinja").read_text(encoding="utf-8")
@@ -1744,6 +1793,8 @@ smolvlm_training_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_training.jinja"
 
 smolvlm_v2_training_chat_template = (_CHAT_TEMPLATES_DIR / "smolvlm_v2_training.jinja").read_text(encoding="utf-8")
 
+tinyllama_training_chat_template = (_CHAT_TEMPLATES_DIR / "tinyllama_training.jinja").read_text(encoding="utf-8")
+
 
 def get_training_chat_template(
     processing_class: PreTrainedTokenizerBase | ProcessorMixin | None = None,
@@ -1817,7 +1868,7 @@ def get_training_chat_template(
         )
         processing_class = tokenizer
     if processing_class is None:
-        raise TypeError("`get_training_chat_template()` missing required argument: `processing_class`")
+        raise TypeError("`get_training_chat_template()` missing required argument: `processing_class`.")
 
     # A chat template shipped as named variants loads as a dict, whose `default` variant is the one stored here
     chat_template = processing_class.chat_template
@@ -1962,6 +2013,17 @@ def get_training_chat_template(
 
     if chat_template == lfm2_2_5_v3_chat_template:
         return lfm2_2_5_v3_training_chat_template
+
+    # The Hub revision adopted `lfm2_2_5_v3_training.jinja` as is (#9009)
+    if chat_template == lfm2_2_5_v5_chat_template:
+        return lfm2_2_5_v3_training_chat_template
+
+    if chat_template == lfm3_chat_template:
+        return lfm3_training_chat_template
+
+    # The Hub revision adopted `lfm3_training.jinja` as is (#9011)
+    if chat_template == lfm3_v2_chat_template:
+        return lfm3_training_chat_template
 
     if chat_template == llama3_chat_template:
         return llama3_training_chat_template
@@ -2142,6 +2204,9 @@ def get_training_chat_template(
     if chat_template == smolvlm_v2_chat_template:
         return smolvlm_v2_training_chat_template
 
+    if chat_template == tinyllama_chat_template:
+        return tinyllama_training_chat_template
+
     # Otherwise, check if patching is needed. Prefix-preservation only matters when the template actually supports
     # tools (the check itself renders a tool message), so skip it otherwise.
     prefix_ok = (
@@ -2259,7 +2324,7 @@ def parse_response(
         else:
             parsed = tokenizer.parse_response(ids)
         if parsed is None:  # this can happen if the response is heavily truncated and even the content is lost
-            raise ValueError("`parse_response` returned `None`")
+            raise ValueError("`parse_response` returned `None`.")
         # Hotfix: remove incorrectly appended EOS token from tool calls
         # See https://github.com/huggingface/transformers/issues/42249
         if isinstance(parsed.get("content"), str):

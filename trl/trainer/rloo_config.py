@@ -39,8 +39,9 @@ class RLOOConfig(_BaseConfig):
 
         model_init_kwargs (`str` or `dict[str, Any]`, *optional*):
             Keyword arguments for [`~transformers.AutoModelForCausalLM.from_pretrained`], used when the `model`
-            argument of the [`RLOOTrainer`] is provided as a string. The `revision` value is also used when loading the
-            processing class.
+            argument of the [`RLOOTrainer`] is provided as a string, and to load the reference model and the reward
+            models given as strings (without `revision`). The `revision` value is also used when loading the processing
+            class.
         trust_remote_code (`bool`, *optional*, defaults to `False`):
             Whether to allow loading models and tokenizers that ship custom Python code from the Hub. Forwarded to
             [`~transformers.AutoModelForCausalLM.from_pretrained`] and [`~transformers.AutoProcessor.from_pretrained`].
@@ -691,7 +692,7 @@ class RLOOConfig(_BaseConfig):
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
             raise ValueError(
-                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time"
+                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time."
             )
 
         if self.do_eval and self.eval_strategy != "no":
