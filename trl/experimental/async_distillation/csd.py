@@ -20,6 +20,7 @@ Adapted from NVIDIA-NeMo/RL PR #4680 at 83248b478, specifically `tools/csd/build
 `nemo_rl/algorithms/loss/csd.py`. TRL builds the tables once per tokenizer pair in the CPU rollout worker.
 """
 
+import copy
 import math
 from collections import defaultdict
 
@@ -27,6 +28,8 @@ import numpy as np
 import torch
 from tokenizers.decoders import ByteLevel
 from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
+from tokenizers.pre_tokenizers import Sequence
 from transformers import PreTrainedTokenizerFast
 
 from ...chat_template_utils import get_chat_template_end_of_turn_token_id
@@ -239,6 +242,16 @@ class CSDTargetBuilder:
         self.top_k = top_k
         require_supported_tokenizer(student_tokenizer, label="student tokenizer")
         require_supported_tokenizer(teacher_tokenizer, label="teacher tokenizer")
+        # A completion continues the rendered prompt. Only the prompt may need an automatic leading space.
+        self.completion_tokenizer = teacher_tokenizer
+        pre = teacher_tokenizer.backend_tokenizer.pre_tokenizer
+        for i, step in enumerate(pre if isinstance(pre, Sequence) else [pre]):
+            if isinstance(step, ByteLevelPreTokenizer) and step.add_prefix_space:
+                self.completion_tokenizer = copy.deepcopy(teacher_tokenizer)
+                cloned = self.completion_tokenizer.backend_tokenizer.pre_tokenizer
+                byte_level = cloned[i] if isinstance(cloned, Sequence) else cloned
+                byte_level.add_prefix_space = False
+                break
         self.reverse = list(_token_chains(teacher_tokenizer, student_tokenizer))
         self.common = {}
         self.prefix = defaultdict(list)
@@ -279,10 +292,16 @@ class CSDTargetBuilder:
         """Retokenize the generated content and pair the terminal token separately from the byte alignment."""
         has_stop = bool(student_ids) and student_ids[-1] in eos_token_ids
         content_ids = student_ids[:-1] if has_stop else student_ids
+        # Decoding silently drops padded lm_head IDs and could merge text across the gap.
+        for i, token_id in enumerate(content_ids):
+            if token_id >= len(self.student_surfaces):
+                content_ids = content_ids[:i]
+                has_stop = False
+                break
         content = self.student_tokenizer.decode(
             content_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
-        teacher_ids = self.teacher_tokenizer.encode(content, add_special_tokens=False)
+        teacher_ids = self.completion_tokenizer.encode(content, add_special_tokens=False)
         chunks = self.align(content_ids, teacher_ids)
         # A stop after mismatched content would be scored under a different teacher prefix.
         aligned = (chunks[-1][1], chunks[-1][3]) if chunks else (0, 0)
@@ -301,11 +320,6 @@ class CSDTargetBuilder:
         The inputs contain assistant content only. Terminal special tokens are paired separately by the caller. A byte
         mismatch invalidates that chunk and all later chunks, which would have different conditioning prefixes.
         """
-        if student_ids and max(student_ids) >= len(self.student_surfaces):
-            raise ValueError(
-                "CSD received a generated ID outside the student tokenizer vocabulary. "
-                "Check that the served student and tokenizer match, including added tokens and padded lm_head columns."
-            )
         s_parts = [self.student_surfaces[i] for i in student_ids]
         t_parts = [self.teacher_surfaces[i] for i in teacher_ids]
         s_ends = np.cumsum([len(part) for part in s_parts])

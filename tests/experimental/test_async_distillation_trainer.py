@@ -2520,6 +2520,24 @@ def csd_builder():
 
 
 class TestCSDTargetBuilder:
+    def test_padded_student_id_ends_alignment(self, csd_builder):
+        student = csd_builder.student_tokenizer
+        ids = student.encode("ab") + [len(student)] + student.encode("c") + [student.eos_token_id]
+        teacher_ids, chunks = csd_builder.prepare_completion(ids, [student.eos_token_id])
+        assert csd_builder.teacher_tokenizer.decode(teacher_ids) == "ab"
+        assert chunks == [(0, 1, 0, 2)]
+
+    def test_completion_does_not_add_teacher_prefix_space(self):
+        student, teacher = _csd_tokenizer(), _csd_tokenizer(teacher=True)
+        teacher.backend_tokenizer.pre_tokenizer = ByteLevelPreTokenizer(add_prefix_space=True)
+        builder = CSDTargetBuilder(student, teacher, top_k=1)
+        for text in ("abc", " abc"):
+            ids = student.encode(text)
+            teacher_ids, chunks = builder.prepare_completion(ids, [])
+            assert teacher.decode(teacher_ids) == text
+            assert chunks[-1][1] == len(ids)
+        assert teacher.decode(teacher.encode("abc")) == " abc"
+
     def test_maps_chat_template_end_of_turn(self):
         student = _csd_tokenizer()
         teacher = _csd_tokenizer(teacher=True)
