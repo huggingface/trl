@@ -349,12 +349,12 @@ class TreeRow:
             "sampler_log_probs": torch.from_numpy(sampler_log_probs),
             "tree_kv_index": torch.tensor(kv_index, dtype=torch.long),
             "tree_cu_seqlens_q": torch.tensor(offsets, dtype=torch.int32),
-            "tree_cu_chains_q": torch.tensor(cu_chains_q, dtype=torch.int32),
-            "tree_cu_chains_k": torch.tensor(cu_chains_k, dtype=torch.int32),
+            "tree_cu_chains_q": torch.tensor(np.cumsum([0, *map(len, input_ids)]), dtype=torch.int32),
+            "tree_cu_chains_k": torch.tensor(np.cumsum([0, *map(len, paths)]), dtype=torch.int32),
             "tree_segment_parents": torch.tensor(parents, dtype=torch.int32),
             "tree_segment_depths": torch.tensor(depths, dtype=torch.int32),
             "tree_sizes": torch.tensor(
-                [max(np.diff(cu_chains_q)), max(map(len, paths)), len(kv_index), len(paths)]
+                [max(map(len, input_ids)), max(map(len, paths)), len(kv_index), len(paths)]
                 + [sum(-(-length // 64) for length in lengths)]
                 + [depths.count(depth) for depth in range(max(depths) + 1)]
             ),
