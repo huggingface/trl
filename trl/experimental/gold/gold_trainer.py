@@ -104,7 +104,7 @@ def print_prompt_completions_sample_uld(
     prompts: list[str],
     completions: list[str],
     step: int,
-    num_samples: int = None,
+    num_samples: int | None = None,
 ) -> None:
     """
     Print out a sample of model completions to the console.

@@ -780,7 +780,7 @@ def print_prompt_completions_sample(
     rewards: dict[str, list[float]],
     advantages: list[float] | None,
     step: int,
-    num_samples: int = None,
+    num_samples: int | None = None,
     extra: dict[str, list] | None = None,
 ) -> None:
     """
