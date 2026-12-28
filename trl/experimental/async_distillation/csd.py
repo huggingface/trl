@@ -298,8 +298,8 @@ class CSDTargetBuilder:
     def align(self, student_ids, teacher_ids):
         """Return half-open token spans covering identical byte strings.
 
-        The inputs contain assistant content only. Terminal special tokens are paired separately by the caller. A
-        byte mismatch invalidates that chunk and all later chunks, which would have different conditioning prefixes.
+        The inputs contain assistant content only. Terminal special tokens are paired separately by the caller. A byte
+        mismatch invalidates that chunk and all later chunks, which would have different conditioning prefixes.
         """
         if student_ids and max(student_ids) >= len(self.student_surfaces):
             raise ValueError(
