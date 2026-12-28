@@ -14,8 +14,11 @@
 
 import json
 import os
+import zipfile
+from pathlib import Path
 from unittest.mock import call, patch
 
+import pandas as pd
 import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig, Trainer, TrainingArguments
@@ -83,9 +86,11 @@ class TestLogCompletionsCallback(TrlTestCase):
         assert self.dataset["test"][0]["prompt"] in completions["data"][0]
 
     @require_comet
-    def test_basic_comet(self):
+    def test_basic_comet(self, monkeypatch):
         import comet_ml
 
+        monkeypatch.setenv("COMET_START_ONLINE", "0")
+        monkeypatch.setenv("COMET_OFFLINE_DIRECTORY", self.tmp_dir)
         training_args = TrainingArguments(
             output_dir=self.tmp_dir,
             eval_strategy="steps",
@@ -110,15 +115,26 @@ class TestLogCompletionsCallback(TrlTestCase):
         assert experiment is not None
         experiment.end()
 
-        # get experiment assets and check that all required tables was logged
-        steps = len(self.dataset["train"]) + len(self.dataset["test"])
-        tables_logged = int(steps / 2) + 1  # +1 to include zero step
+        # Get the tables from the offline archive
+        archive_path = next(Path(self.tmp_dir).glob(f"{experiment.id}*.zip"))
+        with zipfile.ZipFile(archive_path) as archive:
+            messages = [json.loads(line) for line in archive.read("messages.json").splitlines()]
+            uploads = [message["payload"] for message in messages if message["type"] == "file_upload"]
+            tables = [upload for upload in uploads if upload["upload_type"] == "dataframe"]
 
-        api_experiment = comet_ml.APIExperiment(previous_experiment=experiment.id)
-        tables = api_experiment.get_asset_list("dataframe")
-        assert tables is not None
-        assert len(tables) == tables_logged
-        assert all(table["fileName"] == "completions.csv" for table in tables)
+            # Check that a table was logged every 2 steps, out of 12
+            assert len(tables) == 6
+            assert all(table["additional_params"]["fileName"] == "completions.csv" for table in tables)
+
+            completions = pd.read_csv(archive.open(tables[-1]["file_path"]))
+
+        # Check that the columns are correct
+        assert "step" in completions.columns
+        assert "prompt" in completions.columns
+        assert "completion" in completions.columns
+
+        # Check that the prompt is in the log
+        assert self.dataset["test"][0]["prompt"] in completions["prompt"].tolist()
 
 
 class TestBEMACallback(TrlTestCase):
