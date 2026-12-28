@@ -74,7 +74,9 @@ if is_wandb_available():
     import wandb
 
 
-def _print_completions_sample(prompts: list[str], completions: list[str], step: int, num_samples: int = None) -> None:
+def _print_completions_sample(
+    prompts: list[str], completions: list[str], step: int, num_samples: int | None = None
+) -> None:
     """Print a sample of prompt-completion pairs using rich."""
     if not is_rich_available():
         return
