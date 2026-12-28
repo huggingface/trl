@@ -26,6 +26,18 @@ MOPD is not part of the [2306.13649](https://huggingface.co/papers/2306.13649) p
 > [!WARNING]
 > Every teacher must share the student's tokenizer. Completions travel to the teachers as raw token ids, and the candidate ids a teacher reports back index the student's own vocabulary directly in `compute_loss`. Teachers from the same model family as the student (as in the MOPD example, where a SmolLM3 student is fused from SmolLM3 experts trained from the same checkpoint) satisfy this; a teacher with a different vocabulary trains the student against the wrong tokens, silently unless its vocabulary is larger than the student's.
 
+### Choose a divergence per teacher
+
+A scalar `beta` applies to every teacher. To mix objectives in a packed batch, pass a dictionary with exactly the keys in `teacher_server_urls`: the row's `teacher_id` then selects both the scoring server and the divergence. For example, `beta={"math": 1.0, "code": 0.0}` uses reverse KL for math and forward KL for code, since which divergence works best depends on the student, the teacher and the task ([Which Tokens, in What Order, and How Fast?](https://huggingface.co/papers/2611.23397)).
+
+| `beta`                  | Divergence                                                  | Candidates                                              |
+| ----------------------- | ----------------------------------------------------------- | ------------------------------------------------------- |
+| `0.0` (default)         | Forward KL, teacher to student                              | All reported candidates                                 |
+| Between `0.0` and `1.0` | Generalized Jensen–Shannon divergence, symmetric at `0.5`   | Teacher's top token and the sampled token, deduplicated |
+| `1.0`                   | Reverse KL, student to teacher                              | Sampled token only                                      |
+
+The losses of all teachers are summed before dividing by the step's completion token count, so `beta` only selects the objective: to change how much a domain weighs, adjust the dataset mix. `teacher/<id>/jsd` reports each teacher's own divergence, so teachers with different `beta`s are on different scales.
+
 **Checkpoint and resume**: `ignore_data_skip` defaults to `True`; the base Trainer's skip-and-replay loop does not apply to a live rollout queue. Instead, the index of the first prompt not yet trained on is saved to `rollout_state.json` alongside each checkpoint and restored on resume, so the worker fast-forwards to that prompt without replaying samples. It is the *trained* position, not the generator's: the worker runs ahead of training by the rollout queue depth, and those buffered samples are lost when the run ends, so resuming from the generator's position would skip prompts that were generated but never trained on. Rollouts finish out of order, so some prompts after that index may already be trained: their positions are saved too, and the worker skips them on resume instead of generating them again. Streaming datasets (`IterableDataset`) cannot be repositioned; their worker restarts from prompt 0 on resume. Under FSDP with `bf16=True` (the default) or `fp16=True`, `model.safetensors` is written in that dtype even though the master weights are fp32, so a pushed checkpoint is the size of the served model, not twice it; the fp32 master weights and optimizer state still go to the resume files (`pytorch_model_fsdp.bin`, `optimizer.bin`), which are what a resume reads, so resuming is unaffected. Without FSDP the checkpoint is also the resume file, so it keeps the master dtype.
 
 ## How it differs from [`DistillationTrainer`]
