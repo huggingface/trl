@@ -80,7 +80,7 @@ class DistributedBackend:
             module (`torch.nn.Module`):
                 The FSDP-wrapped module.
             **kwargs:
-                Forwarded to ``FSDP.summon_full_params`` (e.g. ``recurse``, ``writeback``).
+                Forwarded to ``FSDP.summon_full_params`` (e.g., ``recurse``, ``writeback``).
         """
         if self.fsdp_version == 1:
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP

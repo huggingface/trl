@@ -2,7 +2,7 @@
 
 TRL is a comprehensive library for post-training foundation models using techniques like Supervised Fine-Tuning (SFT), Group Relative Policy Optimization (GRPO), Direct Preference Optimization (DPO).
 
-## Quick Examples
+## Quick examples
 
 Get started instantly with TRL's most popular trainers. Each example uses compact models for quick experimentation.
 
@@ -64,7 +64,7 @@ trainer = RewardTrainer(
 trainer.train()
 ```
 
-## Command Line Interface
+## Command line interface
 
 Skip the code entirely - train directly from your terminal:
 
@@ -82,15 +82,15 @@ trl reward --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
     --dataset_name trl-lib/ultrafeedback_binarized
 ```
 
-## What's Next?
+## What's next?
 
-### 📚 Learn More
+### 📚 Learn more
 
 - [SFT Trainer](sft_trainer) - Complete SFT guide
 - [DPO Trainer](dpo_trainer) - Preference alignment
 - [GRPO Trainer](grpo_trainer) - Group relative policy optimization
 
-### 🚀 Scale Up
+### 🚀 Scale up
 
 - [Distributed Training](distributing_training) - Multi-GPU setups
 - [Memory Optimization](reducing_memory_usage) - Efficient training
@@ -103,7 +103,7 @@ trl reward --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
 
 ## Troubleshooting
 
-### Out of Memory?
+### Out of memory?
 
 Reduce batch size and enable optimizations:
 

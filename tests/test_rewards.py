@@ -263,7 +263,7 @@ class TestAccuracyReward:
 
     @require_math_latex
     def test_accuracy_reward_after_grading_process_died(self):
-        """If the grading process died (e.g. out of memory), the next call starts a new one."""
+        """If the grading process died (e.g., out of memory), the next call starts a new one."""
         from trl.rewards import accuracy_rewards
 
         completions = [[{"content": r"\boxed{\frac{1}{3}}"}]]

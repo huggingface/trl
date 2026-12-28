@@ -47,7 +47,7 @@ training_args = SFTConfig(
     fsdp=True,
     fsdp_config={"cpu_ram_efficient_loading": True},
     model_init_kwargs={
-        # Flash Attention 3 from the Hub runs on Hopper and keeps packed sequences apart.
+        # FlashAttention-3 from the Hub runs on Hopper and keeps packed sequences apart.
         "attn_implementation": "kernels-community/vllm-flash-attn3",
     },
     per_device_train_batch_size=4,

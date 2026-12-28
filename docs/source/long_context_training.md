@@ -10,13 +10,13 @@ The example in this guide trains on exactly one such sequence per step, on a sin
 
 You need one node with 8 H100s (or better), and `transformers>=5.23.0`: the example uses activation checkpointing's `offload`, under the name that release gives it.
 
-```sh
+```bash
 torchrun --nproc_per_node 8 examples/sft_qwen3_8b_1m_context/sft_qwen3_8b_1m_context.py
 ```
 
 The script fine-tunes Qwen3-8B on books from [PG-19](https://huggingface.co/datasets/emozilla/pg19), joined end to end until each one is about a million tokens long. After ten minutes or so of loading and tokenizing, the first step lands:
 
-```
+```text
 {'loss': 4.311, 'grad_norm': 29.25, 'num_tokens': 1049000.0, 'epoch': 0.25}
   8%|▊ | 1/12 [06:20<1:09:41, 380.10s/it]
 ```
@@ -151,7 +151,7 @@ down_proj(act_fn(gate_proj(x)) * up_proj(x))
 
 four tensors are built at the full intermediate width, and the standard implementation keeps all four until the backward has walked past them. At a million tokens, on a model whose MLP widens every token from 2560 to 9728:
 
-```
+```text
 gate_proj(x)                             19 GB = 1,048,576 x 9728 x 2 bytes
 act_fn(gate_proj(x))                     19 GB
 up_proj(x)                               19 GB
@@ -178,7 +178,6 @@ There are two ways to run that exchange, context parallelism (CP) and Ulysses se
 | What gets split | the tokens | the attention heads |
 | How far it scales | any number of GPUs | up to the number of KV heads, 8 here |
 | Attention | SDPA, causal only | SDPA or FlashAttention |
-| Requires | accelerate 1.11 | accelerate 1.12, DeepSpeed 0.18.1 |
 
 **On FSDP2, use CP.** Each GPU keeps its own slice, and the other slices come to it in turn, so every token eventually sees every earlier token.
 

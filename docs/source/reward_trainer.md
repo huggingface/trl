@@ -186,6 +186,7 @@ trainer = RewardTrainer(
 )
 
 trainer.train()
+trainer.save_model("Qwen3-4B-Reward-LoRA")
 ```
 
 You can also continue training your [`~peft.PeftModel`]. For that, first load a `PeftModel` outside [`RewardTrainer`] and pass it directly to the trainer without the `peft_config` argument being passed.
@@ -193,10 +194,10 @@ You can also continue training your [`~peft.PeftModel`]. For that, first load a 
 ```python
 from datasets import load_dataset
 from trl import RewardTrainer
-from peft import AutoPeftModelForCausalLM
+from peft import AutoPeftModelForSequenceClassification
 
-model = AutoPeftModelForCausalLM.from_pretrained("trl-lib/Qwen3-4B-Reward-LoRA", is_trainable=True)
-dataset = load_dataset("trl-lib/Capybara", split="train")
+model = AutoPeftModelForSequenceClassification.from_pretrained("Qwen3-4B-Reward-LoRA", num_labels=1, is_trainable=True)
+dataset = load_dataset("trl-lib/ultrafeedback_binarized", split="train")
 
 trainer = RewardTrainer(
     model=model,
@@ -213,7 +214,7 @@ trainer.train()
 > RewardConfig(learning_rate=1e-3, ...)
 > ```
 
-## Tool Calling with Reward Modeling
+## Tool calling with reward modeling
 
 The [`RewardTrainer`] fully supports fine-tuning models with _tool calling_ capabilities. In this case, each dataset example should include:
 

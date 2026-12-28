@@ -26,14 +26,14 @@ We receive a high volume of reports. To be triaged, a report **must** follow the
 One sentence: what the vulnerability is and where.
 
 ### Affected version / commit
-Exact released version or commit SHA you reproduced on (e.g. v4.57.0 / a1b2c3d).
+Exact released version or commit SHA you reproduced on (e.g., v4.57.0 / a1b2c3d).
 Not "latest" or "main".
 
 ### Affected component
-The public API, module, or entry point involved (e.g. `AutoModel.from_pretrained`).
+The public API, module, or entry point involved (e.g., `AutoModel.from_pretrained`).
 
 ### Vulnerability class
-Type and CWE if known (e.g. deserialization / CWE-502, path traversal / CWE-22).
+Type and CWE if known (e.g., deserialization / CWE-502, path traversal / CWE-22).
 
 ### Attack vector & preconditions
 - How is the vulnerable code reached? (which API call / input / config)
@@ -73,9 +73,9 @@ Understanding these saves everyone time — most of what we close as not-a-vulne
 **Loading artifacts you did not create is a trust decision.** Models, datasets, tokenizers, and configuration files can carry code or instructions that run when loaded. That a maliciously crafted artifact can execute code, read local files, or otherwise act when you load it is the **documented risk of loading untrusted content** — not a vulnerability in this library. Protect yourself by:
 - preferring the `safetensors` format over pickle-based formats,
 - pinning a specific, reviewed revision,
-- enabling remote-code execution (e.g. `trust_remote_code=True`) only for repositories you have inspected.
+- enabling remote-code execution (e.g., `trust_remote_code=True`) only for repositories you have inspected.
 
-We *will* treat as a vulnerability anything that breaks one of these protections — e.g. code executing despite `safetensors`-only loading, or a pinned revision being bypassed.
+We *will* treat as a vulnerability anything that breaks one of these protections — e.g., code executing despite `safetensors`-only loading, or a pinned revision being bypassed.
 
 **Conversion, CLI, and developer utilities are operator tools.** Scripts you run yourself against inputs you chose (format converters, training/utility CLIs, dev helpers) are not a library API attack surface. Behaviors such as a script deserializing a file you pointed it at are within the operator's trust.
 
@@ -86,7 +86,7 @@ We *will* treat as a vulnerability anything that breaks one of these protections
 We treat as vulnerabilities issues in the **published package code** — the library's own API surface — that an attacker can trigger without the victim having opted into a documented risk. For example:
 
 - code execution, memory corruption, or file access reachable through a normal API call on input that is **not** an untrusted model/artifact the user chose to load;
-- a control we advertise being bypassed (e.g. code running despite `safetensors`-only loading, or a pinned revision being ignored);
+- a control we advertise being bypassed (e.g., code running despite `safetensors`-only loading, or a pinned revision being ignored);
 - exposure or mishandling of credentials, tokens, or another user's data by the library;
 - a real escape from a backend we **document as a sandbox** (see trust boundaries);
 - CI/CD or supply-chain issues in this repository.

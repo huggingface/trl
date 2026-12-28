@@ -144,7 +144,6 @@ def start_teacher(name: str, port: int, device: str, memory: float, args: argpar
         "--max-model-len", str(args.max_model_len + 64),
         "--gpu-memory-utilization", str(memory),
         "--logprobs-mode", "processed_logprobs",
-        "--max-logprobs", "-1",
     ]  # fmt: skip
     log = logs / f"vllm-{name}.log"
     return _spawn(cmd, log, env={"CUDA_VISIBLE_DEVICES": device}), f"http://127.0.0.1:{port}", log

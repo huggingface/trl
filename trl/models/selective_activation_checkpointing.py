@@ -24,7 +24,7 @@ from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint
 # Exact aten overloads for the SDPA backends (flash, memory-efficient, cuDNN, and the CPU fallback). Matched by
 # identity, as recommended in https://pytorch.org/blog/activation-checkpointing-techniques (not every name exists in
 # every torch build, hence the `getattr` default). Flash-attn's custom kernels are a separate case: they register
-# under hashed namespaces (e.g. `_flash_attn2_cuda_f12afc9::varlen_fwd`) and so can only be matched by substring.
+# under hashed namespaces (e.g., `_flash_attn2_cuda_f12afc9::varlen_fwd`) and so can only be matched by substring.
 _ATEN_ATTENTION_PACKET_NAMES = (
     "_scaled_dot_product_flash_attention",
     "_scaled_dot_product_efficient_attention",
@@ -69,7 +69,7 @@ def enable_selective_activation_checkpointing(model: nn.Module) -> None:
 
     Wrapping the model instance's method (rather than passing a `context_fn` through the config) keeps the
     non-serializable callable out of [`~transformers.TrainingArguments`] and covers every enable call site. The wrapper
-    is idempotent, so calling this twice on the same model (e.g. across repeated `Trainer` inits in tests) is a no-op
+    is idempotent, so calling this twice on the same model (e.g., across repeated `Trainer` inits in tests) is a no-op
     the second time.
 
     Args:
@@ -93,6 +93,11 @@ def enable_selective_activation_checkpointing(model: nn.Module) -> None:
         # SAC intercepts saved tensors, which only happens under non-reentrant checkpointing.
         checkpointing_kwargs["use_reentrant"] = False
         checkpointing_kwargs["context_fn"] = context_fn
+        # Activation offloading wraps the SAC region in a `saved_tensors_hooks` context, and from torch 2.16 the
+        # checkpoint must then say whether the tensors SAC saves go through the hooks. `False` keeps the behavior of
+        # earlier versions. The argument exists since torch 2.14.
+        if Version(torch.__version__) >= Version("2.14.0"):
+            checkpointing_kwargs.setdefault("respect_saved_tensors_hooks", False)
         return checkpointing_kwargs
 
     if renamed:

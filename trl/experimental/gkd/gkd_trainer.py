@@ -37,7 +37,7 @@ from transformers.trainer_utils import EvalPrediction
 from transformers.utils import is_peft_available
 
 from ...models import prepare_deepspeed
-from ...models.utils import unwrap_model_for_generation
+from ...models.utils import prepare_fsdp_teacher, unwrap_model_for_generation
 from ...trainer.sft_trainer import SFTTrainer
 from ...trainer.utils import disable_dropout_in_model
 from ..utils import DataCollatorForChatML, empty_cache
@@ -160,7 +160,8 @@ class GKDTrainer(SFTTrainer):
             teacher_model_init_kwargs = {}
         elif not isinstance(teacher_model, str):
             raise ValueError(
-                "You passed teacher_model_init_kwargs to the GKDConfig, but your teacher_model is already instantiated."
+                "You passed `teacher_model_init_kwargs` to the `GKDConfig`, but your `teacher_model` is already "
+                "instantiated."
             )
         else:
             teacher_model_init_kwargs = args.teacher_model_init_kwargs
@@ -178,9 +179,9 @@ class GKDTrainer(SFTTrainer):
         teacher_vocab_size = teacher_model.config.get_text_config().vocab_size
         if student_vocab_size != teacher_vocab_size:
             raise ValueError(
-                f"The student model has vocab_size {student_vocab_size} but the teacher model has "
-                f"vocab_size {teacher_vocab_size}. GKD compares the teacher's full next-token "
-                f"distribution, which requires a shared vocabulary. Use a teacher with the same vocab_size, or "
+                f"The student model has `vocab_size` {student_vocab_size} but the teacher model has "
+                f"`vocab_size` {teacher_vocab_size}. GKD compares the teacher's full next-token "
+                f"distribution, which requires a shared vocabulary. Use a teacher with the same `vocab_size`, or "
                 f"GOLD for cross-tokenizer distillation."
             )
 
@@ -190,8 +191,13 @@ class GKDTrainer(SFTTrainer):
 
         if self.is_deepspeed_enabled:
             self.teacher_model = prepare_deepspeed(teacher_model, self.accelerator)
+        elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
+            self.teacher_model = prepare_fsdp_teacher(teacher_model, self.accelerator, device_placement=True)
         else:
-            self.teacher_model = self.accelerator.prepare_model(teacher_model, evaluation_mode=True)
+            # FSDP1 generation bypasses the root wrapper, so keep the teacher as a device-placed replica.
+            self.teacher_model = self.accelerator.prepare_model(
+                teacher_model, evaluation_mode=True, device_placement=True
+            )
 
         self.lmbda = args.lmbda
         self.beta = args.beta
@@ -267,6 +273,9 @@ class GKDTrainer(SFTTrainer):
             loss: Scalar tensor with the generalized JSD loss
         """
 
+        student_logits = student_logits.float()
+        teacher_logits = teacher_logits.float()
+
         # Apply temperature scaling
         student_logits = student_logits / temperature
         teacher_logits = teacher_logits / temperature
@@ -310,7 +319,7 @@ class GKDTrainer(SFTTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if labels is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
