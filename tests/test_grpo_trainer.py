@@ -71,6 +71,7 @@ from .testing_utils import (
     require_peft,
     require_response_parsing,
     require_torch_accelerator,
+    require_triton,
     require_vision,
     require_vllm,
     require_wandb,
@@ -1374,6 +1375,152 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_train_multiple_iterations_reuses_first_iteration_logps(self):
+        # When iteration 0 finishes before any optimizer step, `_compute_loss` captures `old_per_token_logps` from
+        # the training forward pass instead of running a separate upfront no-grad pass (#8754).
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        recorded = []
+
+        class RecordingGRPOTrainer(GRPOTrainer):
+            def _get_per_token_logps_and_entropies(self, model, *args, **kwargs):
+                result = super()._get_per_token_logps_and_entropies(model, *args, **kwargs)
+                recorded.append((torch.is_grad_enabled(), result[0].detach().clone()))
+                return result
+
+            def _compute_loss(self, model, inputs):
+                loss = super()._compute_loss(model, inputs)
+                recorded.append(("old", inputs["old_per_token_logps"].detach().clone()))
+                return loss
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=8,
+            num_iterations=2,
+            max_steps=2,
+            report_to="none",
+        )
+        trainer = RecordingGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=lambda completions, **kwargs: [float(i) for i in range(len(completions))],
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        # No upfront no-grad forward pass should have run for old_per_token_logps
+        forward_calls = [item for item in recorded if isinstance(item[0], bool)]
+        old_calls = [item[1] for item in recorded if item[0] == "old"]
+        assert len(forward_calls) == 2
+        assert all(grad_enabled for grad_enabled, _ in forward_calls)
+        assert len(old_calls) == 2
+        # Iteration 0: saved old_per_token_logps matches training log-probs identically
+        torch.testing.assert_close(forward_calls[0][1], old_calls[0], atol=0.0, rtol=0.0)
+        # Iteration 1: reuses iteration 0's cached old_per_token_logps even though weights updated
+        torch.testing.assert_close(old_calls[1], old_calls[0], atol=0.0, rtol=0.0)
+        assert not torch.equal(forward_calls[1][1], old_calls[1])
+
+    def test_train_multiple_iterations_upfront_logps_when_spg_exceeds_gas(self):
+        # When an optimizer step occurs before iteration 0 finishes (steps_per_generation > gradient_accumulation_steps),
+        # upfront `old_per_token_logps` must still be computed before the first optimizer update so later microbatches
+        # receive pre-update log-probs rather than their own post-update `per_token_logps.detach()`.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        nograd_calls = 0
+        microbatch_diffs = []
+
+        class TrackingGRPOTrainer(GRPOTrainer):
+            def _get_per_token_logps_and_entropies(self, model, *args, **kwargs):
+                nonlocal nograd_calls
+                result = super()._get_per_token_logps_and_entropies(model, *args, **kwargs)
+                if torch.is_grad_enabled():
+                    self._last_training_logps = result[0].detach()
+                else:
+                    nograd_calls += 1
+                return result
+
+            def _compute_loss(self, model, inputs):
+                loss = super()._compute_loss(model, inputs)
+                mask = inputs["completion_mask"].bool()
+                diff = (self._last_training_logps.float() - inputs["old_per_token_logps"].float())[mask].abs()
+                microbatch_diffs.append(diff.max().item())
+                return loss
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            steps_per_generation=2,
+            gradient_accumulation_steps=1,
+            num_iterations=2,
+            max_completion_length=8,
+            max_steps=2,
+            report_to="none",
+        )
+        trainer = TrackingGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=lambda completions, **kwargs: [float(i) for i in range(len(completions))],
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert nograd_calls == 1
+        assert len(microbatch_diffs) == 2
+        # Microbatch 1 runs after step 0's optimizer update, so its current log-probs differ from pre-update old log-probs
+        assert microbatch_diffs[1] > 0.0
+
+    @require_torch_accelerator
+    @require_triton
+    def test_train_multiple_iterations_torch_compile_first_iteration_logps_match(self):
+        # Regression test for #8754: with torch_compile=True and num_iterations > 1, iteration 0 log-probs must
+        # match `old_per_token_logps` exactly and iteration 1 must reuse those exact iteration-0 log-probs.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        step_deltas = []
+        saved_old = []
+
+        class ReproTrainer(GRPOTrainer):
+            def _get_per_token_logps_and_entropies(self, *args, **kwargs):
+                result = super()._get_per_token_logps_and_entropies(*args, **kwargs)
+                if torch.is_grad_enabled():
+                    self._last_training_logps = result[0].detach()
+                return result
+
+            def _compute_loss(self, model, inputs):
+                loss = super()._compute_loss(model, inputs)
+                mask = inputs["completion_mask"].bool()
+                delta = (self._last_training_logps.float() - inputs["old_per_token_logps"].float())[mask].abs()
+                step_deltas.append(delta.max().item())
+                saved_old.append(inputs["old_per_token_logps"].detach().clone())
+                return loss
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.01,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=8,
+            num_iterations=2,
+            max_steps=2,
+            bf16=is_bf16_supported(),
+            torch_compile=True,
+            report_to="none",
+        )
+        trainer = ReproTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=lambda completions, **kwargs: [float(i) for i in range(len(completions))],
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert len(step_deltas) == 2
+        assert step_deltas[0] == 0.0
+        torch.testing.assert_close(saved_old[1], saved_old[0], atol=0.0, rtol=0.0)
+        assert step_deltas[1] > 0.0
 
     def test_resume_from_checkpoint_inside_generation_block(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")

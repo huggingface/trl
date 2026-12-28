@@ -73,10 +73,20 @@ class GMPOTrainer(GRPOTrainer):
             entropy_mask = None
 
         advantages = inputs["advantages"]
-        # When num_iterations == 1 and steps_per_generation <= gradient_accumulation_steps,
-        # old_per_token_logps == per_token_logps, so we skip its computation and use per_token_logps.detach() instead.
+        # When iteration 0 runs before any optimizer step, old_per_token_logps equals per_token_logps.detach().
+        # Cache it on the buffered microbatch so subsequent iterations (`num_iterations > 1`) reuse the exact
+        # log-probs produced by the training forward pass.
         old_per_token_logps = inputs.get("old_per_token_logps")
-        old_per_token_logps = per_token_logps.detach() if old_per_token_logps is None else old_per_token_logps
+        if old_per_token_logps is None:
+            old_per_token_logps = per_token_logps.detach()
+            generate_every = self.args.steps_per_generation * self.num_iterations
+            if (
+                self.model.training
+                and self._buffered_inputs is not None
+                and any(inputs is batch for batch in self._buffered_inputs)
+                and self.args.gradient_accumulation_steps % generate_every != 0
+            ):
+                inputs["old_per_token_logps"] = old_per_token_logps
 
         # GMPO Objective
         # Per-token log importance ratio

@@ -3025,33 +3025,22 @@ class GRPOTrainer(_BaseTrainer):
         # When gradient checkpointing is enabled with use_reentrant=True (non default), calling the model inside a
         # torch.no_grad() block triggers a harmless PyTorch warning ("None of the inputs have requires_grad=True").
         # Temporarily disable checkpointing to avoid this warning during inference.
-        with torch.no_grad(), disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs):
-            # If the generation and optimization steps are misaligned—i.e., if generation does not occur at the end of
-            # a full optimizer step (when gradient_accumulation_steps is not a multiple of generate_every)—then the
-            # samples may come from an earlier version of the model. In that case, we need to track old_per_token_logps
-            # for importance sampling. If the steps are aligned, importance sampling isn't necessary and we set
-            # old_per_token_logps to None.
-            generate_every = self.args.steps_per_generation * self.num_iterations  # generation frequency
-            if self.args.gradient_accumulation_steps % generate_every != 0:
-                old_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
-                    self.model,
-                    prompt_completion_ids,
-                    attention_mask,
-                    logits_to_keep,
-                    batch_size=batch_size,
-                    num_images=num_images,
-                    num_tiles=num_tiles,
-                    sampling_mask=sampling_mask,
-                    **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
-                )
-            else:
-                old_per_token_logps = None
-
-            # Compute the per-token log probabilities for the reference model
-            if self.beta != 0.0:
-                if self.ref_model is not None:
-                    ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
-                        self.ref_model,
+        # Compute old_per_token_logps upfront only if an optimizer step occurs before a microbatch's first training
+        # forward pass. Otherwise, iteration 0 runs at the generation weights and `_compute_loss` captures
+        # `per_token_logps.detach()` directly — avoiding a redundant forward pass and eliminating eager-vs-compiled /
+        # inference-vs-training graph drift when `torch_compile=True` (#8754).
+        generate_every = self.args.steps_per_generation * self.num_iterations  # generation frequency
+        gas = self.args.gradient_accumulation_steps
+        needs_old_logps = (
+            mode == "train" and gas % generate_every != 0 and (self._step % gas) + self.args.steps_per_generation > gas
+        )
+        old_per_token_logps = None
+        ref_per_token_logps = None
+        if needs_old_logps or self.beta != 0.0:
+            with torch.no_grad(), disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs):
+                if needs_old_logps:
+                    old_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                        self.model,
                         prompt_completion_ids,
                         attention_mask,
                         logits_to_keep,
@@ -3061,14 +3050,12 @@ class GRPOTrainer(_BaseTrainer):
                         sampling_mask=sampling_mask,
                         **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                     )
-                else:
-                    # When training a PEFT adapter, how we obtain the reference depends on the setup:
-                    # - Adapter that starts as the base model: disabling adapters yields it.
-                    # - Otherwise (pretrained adapter, PiSSA, ...): an initial copy is loaded under the name "ref".
-                    model = self.accelerator.unwrap_model(self.model)
-                    with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
+
+                # Compute the per-token log probabilities for the reference model
+                if self.beta != 0.0:
+                    if self.ref_model is not None:
                         ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
-                            self.model,
+                            self.ref_model,
                             prompt_completion_ids,
                             attention_mask,
                             logits_to_keep,
@@ -3078,8 +3065,23 @@ class GRPOTrainer(_BaseTrainer):
                             sampling_mask=sampling_mask,
                             **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
                         )
-            else:
-                ref_per_token_logps = None
+                    else:
+                        # When training a PEFT adapter, how we obtain the reference depends on the setup:
+                        # - Adapter that starts as the base model: disabling adapters yields it.
+                        # - Otherwise (pretrained adapter, PiSSA, ...): an initial copy is loaded under the name "ref".
+                        model = self.accelerator.unwrap_model(self.model)
+                        with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
+                            ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                                self.model,
+                                prompt_completion_ids,
+                                attention_mask,
+                                logits_to_keep,
+                                batch_size=batch_size,
+                                num_images=num_images,
+                                num_tiles=num_tiles,
+                                sampling_mask=sampling_mask,
+                                **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
+                            )
 
         # Merge extra_fields from rollout_func into inputs for reward functions
         if extra_fields:
@@ -3387,11 +3389,20 @@ class GRPOTrainer(_BaseTrainer):
         # provide advantages with shape (B, T), we *conditionally* unsqueeze the tensor.
         if advantages.dim() == 1:
             advantages = advantages.unsqueeze(1)
-        # When num_iterations == 1 and steps_per_generation <= gradient_accumulation_steps,
-        # old_per_token_logps == per_token_logps. In this case we can skip its computation
-        # (see _generate_and_score_completions) and instead use per_token_logps.detach().
+        # When iteration 0 runs before any optimizer step, old_per_token_logps equals per_token_logps.detach().
+        # Cache it on the buffered microbatch so subsequent iterations (`num_iterations > 1`) reuse the exact
+        # log-probs produced by the training forward pass instead of a separate upfront no-grad pass.
         old_per_token_logps = inputs.get("old_per_token_logps")
-        old_per_token_logps = per_token_logps.detach() if old_per_token_logps is None else old_per_token_logps
+        if old_per_token_logps is None:
+            old_per_token_logps = per_token_logps.detach()
+            generate_every = self.args.steps_per_generation * self.num_iterations
+            if (
+                self.model.training
+                and self._buffered_inputs is not None
+                and any(inputs is batch for batch in self._buffered_inputs)
+                and self.args.gradient_accumulation_steps % generate_every != 0
+            ):
+                inputs["old_per_token_logps"] = old_per_token_logps
 
         # Compute the importance sampling ratio when using vLLM, to correct for potential distribution mismatch
         vllm_importance_sampling_ratio = None
