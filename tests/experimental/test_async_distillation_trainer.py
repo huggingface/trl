@@ -2065,7 +2065,11 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
 
     @pytest.mark.parametrize(
         ("max_staleness", "max_loras", "servable_after_five"),
-        [(1, 3, ["trl-policy-v4", "trl-policy-v5"]), (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)])],
+        [
+            (0, 2, ["trl-policy-v5"]),
+            (1, 3, ["trl-policy-v4", "trl-policy-v5"]),
+            (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)]),
+        ],
     )
     def test_adapter_sync_keeps_max_staleness_plus_one_versions_servable(
         self, fake_vllm, max_staleness, max_loras, servable_after_five
