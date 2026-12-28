@@ -56,6 +56,7 @@ from .vllm_client import VLLMClient
 if is_peft_available():
     from peft import LoraConfig
     from peft.tuners.lora import LoraLayer, ParamWrapper
+    from peft.tuners.tuners_utils import BaseTunerLayer
     from peft.utils import ModulesToSaveWrapper
 
 if is_vllm_available():
@@ -271,10 +272,9 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
             f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
         )
-    target_modules = peft_config.target_modules or []
-    if isinstance(target_modules, str):  # a regex matching module names, rather than a collection of them
-        target_modules = [target_modules]
-    if any("lm_head" in module or "embed_tokens" in module for module in target_modules):
+    if isinstance(model.get_output_embeddings(), BaseTunerLayer) or isinstance(
+        model.get_input_embeddings(), BaseTunerLayer
+    ):
         raise ValueError(
             f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
             f"on those layers and drops the head delta from `prompt_logprobs` entirely "

@@ -1606,8 +1606,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     @require_peft
     def test_peft_modules_to_save_lm_head_allowed(self, make_vllm_server):
         # `modules_to_save=["lm_head"]` makes the head a fully trained copy (ModulesToSaveWrapper, not a tuner layer),
-        # so `lm_head.weight` resolves to the trained weight and the chunked projection trains it correctly. This is the documented
-        # workaround in the guard's error message, so it must stay unblocked.
+        # so `lm_head.weight` resolves to the trained weight and the chunked projection trains it correctly.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = AsyncGRPOConfig(
@@ -6978,6 +6977,8 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             ({"target_modules": None, "target_parameters": ["mlp.gate_proj.weight"]}, "is_3d_lora_weight"),
             ({"target_modules": ["q_proj", "lm_head"]}, "head or the embeddings"),
             ({"target_modules": ["q_proj", "embed_tokens"]}, "head or the embeddings"),
+            ({"target_modules": r".*_head$"}, "head or the embeddings"),
+            ({"target_modules": r".*embed.*"}, "head or the embeddings"),
         ],
     )
     def test_unservable_adapter_rejected(self, lora_kwargs, match):
@@ -6985,8 +6986,8 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             self._validate(**lora_kwargs)
 
     def test_regex_target_modules_do_not_crash(self):
-        # `target_modules` may be a regex string rather than a collection; iterating it character by character would
-        # both miss the check and never raise.
+        # `target_modules` may be a regex string rather than a collection; the head and embedding checks must match
+        # the adapted modules rather than the string itself.
         config = self._validate(target_modules=".*(q_proj|v_proj)$")
         assert config.target_modules == ".*(q_proj|v_proj)$"
 
