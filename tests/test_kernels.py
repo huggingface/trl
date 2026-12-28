@@ -947,20 +947,24 @@ class TestSparseAttention:
         return indices.unsqueeze(0)
 
     @pytest.mark.parametrize(
-        ("query_heads", "key_value_heads", "head_dim"),
-        [(16, 2, 256), (4, 2, 64), (2, 2, 128)],
-        ids=["qwen4", "gqa", "mha"],
+        ("query_heads", "key_value_heads", "head_dim", "value_head_dim"),
+        [(16, 2, 256, 256), (4, 2, 64, 64), (2, 2, 128, 128), (2, 2, 128, 64)],
+        ids=["qwen4", "gqa", "mha", "smaller-value"],
     )
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-    def test_matches_masked_sdpa(self, query_heads, key_value_heads, head_dim, dtype):
+    def test_matches_masked_sdpa(self, query_heads, key_value_heads, head_dim, value_head_dim, dtype):
         generator = torch.Generator().manual_seed(0)
         tokens, keys = 200, 70
         indices = self.random_indices(tokens, keys, generator).to(torch_device)
         query, key, value = (
-            torch.randn(1, heads, tokens, head_dim, generator=generator).to(torch_device, dtype).requires_grad_()
-            for heads in (query_heads, key_value_heads, key_value_heads)
+            torch.randn(1, heads, tokens, dim, generator=generator).to(torch_device, dtype).requires_grad_()
+            for heads, dim in (
+                (query_heads, head_dim),
+                (key_value_heads, head_dim),
+                (key_value_heads, value_head_dim),
+            )
         )
-        grad = torch.randn(1, tokens, query_heads, head_dim, generator=generator).to(torch_device, dtype)
+        grad = torch.randn(1, tokens, query_heads, value_head_dim, generator=generator).to(torch_device, dtype)
         scaling = head_dim**-0.5
 
         output = sparse_attention(query, key, value, indices, scaling)

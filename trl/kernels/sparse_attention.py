@@ -33,21 +33,24 @@ def sparse_attention(query, key, value, indices, scaling):
         key (`torch.Tensor`):
             `(1, key_value_heads, tokens, head_dim)`.
         value (`torch.Tensor`):
-            `(1, key_value_heads, tokens, head_dim)`.
+            `(1, key_value_heads, tokens, value_head_dim)`, with `value_head_dim <= head_dim`.
         indices (`torch.Tensor`):
             `(1, tokens, keys)`: the key positions each query attends to, `-1` for none.
         scaling (`float`):
             Softmax scale.
 
     Returns:
-        `torch.Tensor`: `(1, tokens, query_heads, head_dim)`, as transformers' attention functions return it.
+        `torch.Tensor`: `(1, tokens, query_heads, value_head_dim)`, as transformers' attention functions return it.
     """
     if query.shape[0] != 1:
         raise ValueError(f"`sparse_attention` takes a single packed row, but got a batch of {query.shape[0]}.")
+    value_head_dim = value.shape[-1]
+    # The kernels take a single head dim
+    value = torch.nn.functional.pad(value, (0, query.shape[-1] - value_head_dim))
     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
     # Padded to whole key tiles, so the kernels load them unmasked (a masked load fails to compile in Triton 3.2)
     indices = torch.nn.functional.pad(indices[0].to(torch.int32), (0, -indices.shape[-1] % 64), value=-1)
-    return SparseAttention.apply(q, k, v, indices.contiguous(), scaling).unsqueeze(0)
+    return SparseAttention.apply(q, k, v, indices.contiguous(), scaling)[..., :value_head_dim].unsqueeze(0)
 
 
 @cache
