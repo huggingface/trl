@@ -246,13 +246,20 @@ class TestDistributed(TrlTestCase):
         )
 
         checkpoint = os.path.join(self.tmp_dir, "checkpoint-1")
-        with safe_open(os.path.join(checkpoint, "model.safetensors"), "pt") as f:
-            assert {f.get_slice(key).get_dtype() for key in f.keys()} == {"BF16"}
-        with open(os.path.join(checkpoint, "config.json")) as f:
-            assert json.load(f)["dtype"] == "bfloat16"
-        assert AutoModelForCausalLM.from_pretrained(checkpoint, dtype="auto").dtype == torch.bfloat16
         master = torch.load(os.path.join(checkpoint, "pytorch_model_fsdp.bin"), map_location="cpu", weights_only=True)
         assert {tensor.dtype for tensor in master.values() if tensor.is_floating_point()} == {torch.float32}
+        with open(os.path.join(checkpoint, "config.json")) as f:
+            assert json.load(f)["dtype"] == "bfloat16"
+        reloaded = AutoModelForCausalLM.from_pretrained(checkpoint, dtype="auto")
+        assert reloaded.dtype == torch.bfloat16
+        fp32_keys = {k for k, v in reloaded.state_dict().items() if v.dtype == torch.float32}
+        assert fp32_keys  # glm4-moe keeps router weights (`_keep_in_fp32_modules_strict`) in fp32
+        with safe_open(os.path.join(checkpoint, "model.safetensors"), "pt") as f:
+            saved_dtypes = {key: f.get_slice(key).get_dtype() for key in f.keys()}
+            assert {key for key, dtype in saved_dtypes.items() if dtype == "F32"} == fp32_keys
+            assert {dtype for key, dtype in saved_dtypes.items() if key not in fp32_keys} == {"BF16"}
+            for key in fp32_keys:
+                assert torch.equal(f.get_tensor(key), master[key])
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.19.0"), reason="expert parallelism needs transformers>=5.19.0"
