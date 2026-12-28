@@ -4435,7 +4435,7 @@ class TestGRPOTrainer(TrlTestCase):
             report_to="none",
             use_vllm=True,
             vllm_mode="server",
-            max_completion_length=8,
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
         )
         server_info = {
             "model_config": {"logprobs_mode": "processed_logprobs", "quantization": None},
