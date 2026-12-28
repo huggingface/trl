@@ -251,6 +251,8 @@ class FakeVLLMServer:
             return 200, {}
         if path == "/v1/load_lora_adapter":
             return self._load(body["lora_name"], body["lora_path"], body.get("load_inplace", False))
+        if path == "/v1/completions" and isinstance(body["prompt"], str):
+            return 200, {"choices": [{"text": ""}]}
         if path == "/v1/unload_lora_adapter":
             if self.lora_config is None:
                 return 404, {"detail": "Not Found"}
