@@ -7547,3 +7547,32 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert script.turns_after_tool == 2  # both rollouts continue after their tool call
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory_image_sizes(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 prompts per batch
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None

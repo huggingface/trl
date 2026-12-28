@@ -949,8 +949,21 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
+def _revert_weight_conversion(
+    model: torch.nn.Module, name: str, tensor: torch.Tensor
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield the checkpoint names and tensors that transformers converted `tensor` from on load."""
+    # vLLM takes the checkpoint names and layout, which transformers converts on load from 5.0 (#9027)
+    if Version(transformers.__version__) >= Version("5.0.0"):
+        from transformers.core_model_loading import revert_weight_conversion
+
+        yield from revert_weight_conversion(model, {name: tensor}).items()
+    else:
+        yield name, tensor
+
+
 def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by transformers name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -1642,10 +1655,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 # Collect weight metadata once, names/dtypes/shapes are fixed for the lifetime of training.
                 # DTensor.shape returns the global shape without triggering any all-gather.
                 weight_names, weight_dtype_names, weight_shapes = [], [], []
+                base_model = model.get_base_model() if is_peft_model(model) else model
                 for name, param in _iter_vllm_named_params(model):
-                    weight_names.append(name)
-                    weight_dtype_names.append(str(param.dtype).split(".")[-1])
-                    weight_shapes.append(list(param.shape))
+                    # Reverted on the meta device, which gives the checkpoint names and shapes without gathering
+                    meta = torch.empty(param.shape, dtype=param.dtype, device="meta")
+                    for checkpoint_name, tensor in _revert_weight_conversion(base_model, name, meta):
+                        weight_names.append(checkpoint_name)
+                        weight_dtype_names.append(str(tensor.dtype).split(".")[-1])
+                        weight_shapes.append(list(tensor.shape))
                 self.weight_transfer = WeightTransferClient(
                     vllm_client=self.vllm_client,
                     weight_update_info={
@@ -1891,33 +1908,88 @@ class AsyncDistillationTrainer(_BaseTrainer):
             lm_head_bias = lm_head_bias[:vocab_size]
 
         num_teachers = len(self._teacher_ids)
-        positions = completion_mask[0].bool().nonzero(as_tuple=True)[0]
-        target_ids = teacher_topk_ids[0][positions]
-        teacher_target_logps = teacher_topk_logprobs[0][positions]
-        actual_ids = input_ids[0, 1:][positions]
-        if self.args.distillation_method == "csd":
-            csd_prefix_lengths = inputs["csd_prefix_lengths"][mask_bool][1:][positions]
-            csd_weights = inputs["csd_weights"][mask_bool][1:][positions]
-            local_count = (csd_weights > 0).sum().float()
+        if isinstance(self.args.beta, dict):
+            betas = [self.args.beta[tid] for tid in self._teacher_ids]
         else:
-            valid_candidate_mask = target_ids != -1
-            if self.args.beta != 0.0:
-                # Narrow the support to the candidates a mixture/reverse-KL divergence needs, mirroring
-                # `ServerDistillationTrainer`'s beta>0 path (including its beta==1.0 special case).
-                target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
-                    target_ids, teacher_target_logps, actual_ids, valid_candidate_mask, self.args.beta
-                )
-            # Missing teacher scores would produce a synthetic all-tail distribution.
-            valid = valid_candidate_mask.any(dim=-1)
-            positions = positions[valid]
-            target_ids = target_ids[valid]
-            teacher_target_logps = teacher_target_logps[valid]
-            valid_candidate_mask = valid_candidate_mask[valid]
-            local_count = valid.sum().float()
-        hidden_valid = hidden_states[positions]
-        teacher_id_idx_valid = teacher_id_idx[0][positions] if teacher_id_idx is not None else None
+            betas = [self.args.beta]
+        if self.args.distillation_method == "csd":
+            csd_prefix_lengths = inputs["csd_prefix_lengths"][mask_bool][1:]
+            csd_weights = inputs["csd_weights"][mask_bool][1:]
 
-        if hidden_valid.size(0) == 0:
+        # Each completion belongs to one teacher, so selecting its positions preserves whole CSD prefix chains.
+        # A shared beta keeps the packed batch together. Normalize once across all teachers below.
+        results = []
+        local_count = hidden_states.new_zeros((), dtype=torch.float32)
+        for idx, beta in enumerate(betas):
+            positions = completion_mask[0].bool()
+            if len(betas) > 1:
+                positions = positions & (teacher_id_idx[0] == idx)
+            positions = positions.nonzero(as_tuple=True)[0]
+            target_ids = teacher_topk_ids[0][positions]
+            teacher_target_logps = teacher_topk_logprobs[0][positions]
+            actual_ids = input_ids[0, 1:][positions]
+            if self.args.distillation_method == "csd":
+                local_count += (csd_weights[positions] > 0).sum()
+            else:
+                valid_candidate_mask = target_ids != -1
+                if beta != 0.0:
+                    target_ids, teacher_target_logps, valid_candidate_mask = _narrow_top1_actual_support(
+                        target_ids, teacher_target_logps, actual_ids, valid_candidate_mask, beta
+                    )
+                # Missing teacher scores would produce a synthetic all-tail distribution.
+                valid = valid_candidate_mask.any(dim=-1)
+                positions = positions[valid]
+                target_ids = target_ids[valid]
+                teacher_target_logps = teacher_target_logps[valid]
+                valid_candidate_mask = valid_candidate_mask[valid]
+                local_count += valid.sum()
+            hidden_valid = hidden_states[positions]
+            if hidden_valid.size(0) == 0:
+                continue
+            teacher_id_idx_valid = teacher_id_idx[0][positions] if teacher_id_idx is not None else None
+            if self.args.distillation_method == "csd":
+                result = _chunked_csd_loss(
+                    hidden_valid,
+                    lm_head_weight,
+                    lm_head_bias,
+                    logit_scale,
+                    final_logit_softcapping,
+                    target_ids,
+                    teacher_target_logps,
+                    actual_ids,
+                    csd_prefix_lengths[positions],
+                    csd_weights[positions],
+                    beta,
+                    self.args.teacher_temperature,
+                    teacher_id_idx_valid,
+                    num_teachers,
+                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
+                )
+            else:
+                result = _chunked_jsd_loss(
+                    hidden_valid,
+                    lm_head_weight,
+                    lm_head_bias,
+                    logit_scale,
+                    final_logit_softcapping,
+                    target_ids,
+                    teacher_target_logps,
+                    valid_candidate_mask,
+                    beta,
+                    self.args.teacher_temperature,
+                    self.args.add_tail_bucket,
+                    teacher_id_idx_valid,
+                    num_teachers,
+                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
+                )
+
+            results.append(result)
+
+        if results:
+            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
+                sum(values) for values in zip(*results, strict=True)
+            )
+        else:
             # Whole micro-batch has no usable teacher signal. Keep the loss connected to the autograd graph through
             # every trainable parameter (backbone via `hidden_states`, `lm_head` via `lm_head_weight`) so
             # `.backward()` succeeds and DDP/FSDP gradient sync doesn't hang on a "missing" parameter's grad.
@@ -1928,45 +2000,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
             local_entropy_sum = local_count.new_zeros(())
             local_teacher_entropy_sum = local_count.new_zeros(())
             local_per_teacher_stats = local_count.new_zeros(3 * num_teachers)
-        elif self.args.distillation_method == "csd":
-            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
-                _chunked_csd_loss(
-                    hidden_valid,
-                    lm_head_weight,
-                    lm_head_bias,
-                    logit_scale,
-                    final_logit_softcapping,
-                    target_ids,
-                    teacher_target_logps,
-                    actual_ids,
-                    csd_prefix_lengths,
-                    csd_weights,
-                    self.args.beta,
-                    self.args.teacher_temperature,
-                    teacher_id_idx_valid,
-                    num_teachers,
-                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
-                )
-            )
-        else:
-            loss, local_jsd_sum, local_entropy_sum, local_teacher_entropy_sum, local_per_teacher_stats = (
-                _chunked_jsd_loss(
-                    hidden_valid,
-                    lm_head_weight,
-                    lm_head_bias,
-                    logit_scale,
-                    final_logit_softcapping,
-                    target_ids,
-                    teacher_target_logps,
-                    valid_candidate_mask,
-                    self.args.beta,
-                    self.args.teacher_temperature,
-                    self.args.add_tail_bucket,
-                    teacher_id_idx_valid,
-                    num_teachers,
-                    _CHUNKED_LM_HEAD_CHUNK_SIZE,
-                )
-            )
         # DDP/FSDP averages gradients across processes. A direct call on one micro-batch is its own window.
         if num_items_in_batch is None:
             count_key = "global_n_chunks" if self.args.distillation_method == "csd" else "global_n_tokens"
@@ -2195,6 +2228,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 for module in model.modules()
                 if isinstance(module, LoraLayer)
             }
+        base_model = model.get_base_model() if is_peft_model(model) else model
         for name, param in _iter_vllm_named_params(model):
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
@@ -2205,7 +2239,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
             if param.is_cpu:
                 param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
-            yield name, full
+            yield from _revert_weight_conversion(base_model, name, full)
 
     def _sync_weight(self):
         """Publish the current policy to vLLM, then bump the version the rollout worker requests.
@@ -2309,6 +2343,11 @@ class AsyncDistillationTrainer(_BaseTrainer):
             # adapter it requests from `model_version`, so bumping first would name one that is not loaded yet.
             self.vllm_client.load_lora_adapter(f"{self._lora_name}-v{version}", adapter_dir)
             self.vllm_client.resume()
+            # Move new requests to the new adapter before retiring any: at `max_staleness=0` the version that falls
+            # out of the window is the one the rollout worker names until it is told about the new one.
+            self.model_version = version
+            if self.rollout_worker:
+                self.rollout_worker.update_model_version(self.model_version)
             stale_version = version - (self.args.max_staleness + 1)
             if stale_version > 0:
                 self.vllm_client.unload_lora_adapter(f"{self._lora_name}-v{stale_version}")
@@ -2317,9 +2356,6 @@ class AsyncDistillationTrainer(_BaseTrainer):
             if stale_version > 1:
                 stale_dir = f"{self._lora_name}-v{stale_version - 1}"
                 shutil.rmtree(os.path.join(self._lora_dir, stale_dir), ignore_errors=True)
-            self.model_version = version
-            if self.rollout_worker:
-                self.rollout_worker.update_model_version(self.model_version)
         return t_pause, t_barrier, t_transfer
 
     def _save(self, output_dir=None, state_dict=None):

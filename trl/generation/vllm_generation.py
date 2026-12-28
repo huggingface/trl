@@ -504,7 +504,7 @@ class VLLMGeneration:
         top_k (`int`, *optional*, defaults to `0`):
             Top-k sampling parameter. It controls the number of top tokens to consider. Defaults to `0` to consider all
             tokens.
-        min_p (`float`, *optional*, defaults to `0.0`):
+        min_p (`float` or `None`, *optional*, defaults to `0.0`):
             Min-p sampling parameter. It represents the minimum probability for a token to be considered, relative to
             the probability of the most likely token. Default `0.0` means min-p is disabled.
         max_completion_length (`int`, *optional*, defaults to `16`):
@@ -553,7 +553,7 @@ class VLLMGeneration:
         temperature: float = 1.0,
         top_p: float = 1.0,
         top_k: int = 0,
-        min_p: float = 0.0,
+        min_p: float | None = 0.0,
         max_completion_length: int = 16,
         logprobs: int | None = 0,
         generation_kwargs: dict | None = None,
@@ -858,8 +858,9 @@ class VLLMGeneration:
         if Version(transformers.__version__) >= Version("5.0.0"):
             from transformers.core_model_loading import revert_weight_conversion
 
+            base_model = self.model.get_base_model() if is_peft_model(self.model) else self.model
             for name, param in self._iter_model_params():
-                yield from revert_weight_conversion(self.model, {name: param}).items()
+                yield from revert_weight_conversion(base_model, {name: param}).items()
         else:
             yield from self._iter_model_params()
 

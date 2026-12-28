@@ -20,7 +20,9 @@ import pytest
 import torch
 import transformers
 from accelerate import Accelerator
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
+from safetensors import safe_open
 from safetensors.torch import load_file
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard, distribute_tensor
 from transformers import (
@@ -35,6 +37,7 @@ from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl.generation.vllm_generation import VLLMGeneration
+from trl.trainer.utils import create_model_from_path
 
 from .testing_utils import TrlTestCase, require_bitsandbytes, require_peft, require_torch_accelerator, require_vllm
 
@@ -87,6 +90,35 @@ class TestVLLMGenerationDTensor(TrlTestCase):
             torch.testing.assert_close(weight, expected)
         finally:
             torch.distributed.destroy_process_group()
+
+    @require_peft
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"), reason="Inkling 2 requires transformers>=5.23.0"
+    )
+    def test_sync_merged_peft_weights_under_checkpoint_names(self):
+        # An FP8 checkpoint, loaded dequantized, whose weights transformers renames on load (#9027)
+        model_id = "trl-internal-testing/tiny-Inkling2ForConditionalGeneration"
+        model = create_model_from_path(model_id, architecture=AutoModelForImageTextToText, dtype="float32")
+        model = get_peft_model(model, LoraConfig(target_modules="all-linear"))
+        processor = AutoProcessor.from_pretrained(model_id)
+
+        received = {}
+        with (
+            # vLLM < 0.33: the weights go through `update_named_params`, which the mocked client records
+            patch(
+                "trl.generation.vllm_generation.is_vllm_available",
+                side_effect=lambda min_version=None: min_version is None,
+            ),
+            patch("trl.generation.vllm_generation.VLLMClient") as client,
+        ):
+            client.return_value.update_named_params.side_effect = lambda metadata, params: received.update(params)
+            # A server started without `--enable-lora`, so a PEFT model syncs merged weights
+            client.return_value.get_server_info.return_value = {"lora_config": None}
+            generation = VLLMGeneration(model, Accelerator(), processor, mode="server")
+            generation.sync_weights()
+
+        with safe_open(hf_hub_download(model_id, "model.safetensors"), "pt") as f:
+            assert received and received.keys() <= set(f.keys())
 
 
 @require_peft
