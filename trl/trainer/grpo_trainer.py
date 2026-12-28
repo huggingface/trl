@@ -3031,8 +3031,18 @@ class GRPOTrainer(_BaseTrainer):
         # inference-vs-training graph drift when `torch_compile=True` (#8754).
         generate_every = self.args.steps_per_generation * self.num_iterations  # generation frequency
         gas = self.args.gradient_accumulation_steps
+        current_gas = getattr(self, "current_gradient_accumulation_steps", gas)
+        # Iteration 0 runs completely at the generation weights when there is only one microbatch per generation, or
+        # when the current accumulation window is unshortened and has enough steps left before the next optimizer step
+        # (checking `self._step // gas == self.state.global_step` guards against prior partial end-of-epoch windows).
+        aligned_with_accum_window = self._step // gas == self.state.global_step
+        iter0_before_opt_step = self.args.steps_per_generation == 1 or (
+            aligned_with_accum_window and (self._step % gas) + self.args.steps_per_generation <= current_gas
+        )
         needs_old_logps = (
-            mode == "train" and gas % generate_every != 0 and (self._step % gas) + self.args.steps_per_generation > gas
+            mode == "train"
+            and (gas % generate_every != 0 or current_gas < gas or not aligned_with_accum_window)
+            and not iter0_before_opt_step
         )
         old_per_token_logps = None
         ref_per_token_logps = None
@@ -3395,12 +3405,11 @@ class GRPOTrainer(_BaseTrainer):
         old_per_token_logps = inputs.get("old_per_token_logps")
         if old_per_token_logps is None:
             old_per_token_logps = per_token_logps.detach()
-            generate_every = self.args.steps_per_generation * self.num_iterations
             if (
                 self.model.training
+                and self.num_iterations > 1
                 and self._buffered_inputs is not None
                 and any(inputs is batch for batch in self._buffered_inputs)
-                and self.args.gradient_accumulation_steps % generate_every != 0
             ):
                 inputs["old_per_token_logps"] = old_per_token_logps
 

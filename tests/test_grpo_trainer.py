@@ -1473,6 +1473,51 @@ class TestGRPOTrainer(TrlTestCase):
         # Microbatch 1 runs after step 0's optimizer update, so its current log-probs differ from pre-update old log-probs
         assert microbatch_diffs[1] > 0.0
 
+    def test_train_multiple_iterations_upfront_logps_on_partial_accum_window(self):
+        # When `current_gradient_accumulation_steps` is shortened at the end of an epoch (or prior partial windows
+        # shifted `_step` relative to `global_step * gas`), `steps_per_generation > 1` must compute upfront
+        # `old_per_token_logps` instead of assuming a full accumulation window remains.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            steps_per_generation=2,
+            gradient_accumulation_steps=4,
+            num_iterations=2,
+            max_completion_length=4,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.model.train()
+        sample_batch = [dataset[0]] * 4
+
+        # Shortened trailing accumulation window (`current_gas=1 < spg=2`) must compute old_per_token_logps upfront
+        trainer._step = 0
+        trainer.state.global_step = 0
+        trainer.current_gradient_accumulation_steps = 1
+        out_short = trainer._generate_and_score_completions(sample_batch)
+        assert "old_per_token_logps" in out_short
+
+        # Drift after an earlier partial epoch window (`_step // gas != global_step`) must also compute upfront
+        trainer._step = 5
+        trainer.state.global_step = 2
+        trainer.current_gradient_accumulation_steps = 4
+        out_drifted = trainer._generate_and_score_completions(sample_batch)
+        assert "old_per_token_logps" in out_drifted
+
+        # Unshortened, aligned window (`_step=0, global_step=0, current_gas=4 >= spg=2`) defers to iteration 0
+        trainer._step = 0
+        trainer.state.global_step = 0
+        trainer.current_gradient_accumulation_steps = 4
+        out_aligned = trainer._generate_and_score_completions(sample_batch)
+        assert "old_per_token_logps" not in out_aligned
+
     @require_torch_accelerator
     @require_triton
     def test_train_multiple_iterations_torch_compile_first_iteration_logps_match(self):
