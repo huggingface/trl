@@ -286,26 +286,21 @@ class TreeRow:
         is_branch[[node for node in children if node != -1]] = True
         packed = np.empty(len(self.tokens), dtype=np.int64)  # node -> its packed position
         input_ids, position_ids, offsets, parents, depths = [], [], [0], [], []
-        paths, cu_chains_q, cu_chains_k = [], [0], [0]
-        no_path = np.zeros(0, dtype=np.int64)
-        # (chain, segment it follows, path of the chain it hangs off)
-        stack = [(c, -1, no_path) for c in reversed(children[-1])]
+        paths = []
+        stack = [(c, -1) for c in reversed(children[-1])]  # (chain, segment it follows)
         while stack:
-            c, parent, parent_path = stack.pop()
+            c, parent = stack.pop()
             start, end, depth = self.chain_offsets[c], self.chain_offsets[c + 1], self.chain_depths[c]
             packed[start:end] = np.arange(offsets[-1], offsets[-1] + end - start)
             input_ids.append(self.tokens[start:end])
             position_ids.append(np.arange(depth, depth + end - start))
-            path = np.concatenate([parent_path[:depth], packed[start:end]])
-            paths.append(path)
-            cu_chains_q.append(cu_chains_q[-1] + end - start)
-            cu_chains_k.append(cu_chains_k[-1] + len(path))
+            paths.append(packed[self._nodes(end - 1)])
             for last in [*(start + np.flatnonzero(is_branch[start : end - 1])).tolist(), end - 1]:
                 segment = len(parents)
                 parents.append(parent)
                 depths.append(0 if parent == -1 else depths[parent] + 1)
                 offsets.append(int(packed[last]) + 1)
-                stack.extend((child, segment, path) for child in reversed(children.get(last, [])))
+                stack.extend((child, segment) for child in reversed(children.get(last, [])))
                 parent = segment
 
         lengths = [end - start for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
