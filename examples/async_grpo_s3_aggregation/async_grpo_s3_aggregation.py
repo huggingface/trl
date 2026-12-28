@@ -115,7 +115,8 @@ class TeamRolloutLoop(AsyncRolloutLoop):
         self._rng = random.Random(os.getpid())
         # every agent of every team can have a request in flight: size the HTTP pool for all of them, not one per team
         self.session = self._team_session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=c.max_concurrent_rollouts * c.team_agents + 1),
+            # vLLM closes a connection idle for 5 s by default: drop it first, so no request lands on a closing one
+            connector=aiohttp.TCPConnector(limit=c.max_concurrent_rollouts * c.team_agents + 1, keepalive_timeout=4),
             timeout=self.session.timeout,
         )
 
