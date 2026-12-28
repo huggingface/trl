@@ -1990,7 +1990,7 @@ class DistillationTrainer(_BaseTrainer):
         if "images" in inputs[0]:
             images = [example.get("images") for example in inputs]
         elif "image" in inputs[0]:
-            images = [[example.get("image")] if example.get("image") is not None else None for example in inputs]
+            images = [[example.get("image")] if example.get("image") is not None else [] for example in inputs]
         else:
             images = None
         # Transformers requires at least one image in the batch, otherwise it throws an error
