@@ -277,13 +277,6 @@ filterwarnings = [
     # Remove once: no supported torch version resolves triton 3.9
     "ignore:TRITON_DEFAULT_FP_FUSION is unset:UserWarning",
 
-    # opentelemetry 1.46 deprecates `opentelemetry._logs`, which wandb imports (upstream, not actionable in TRL)
-    # Triggered by every test run with wandb installed, since TRL imports it whenever it is available
-    # Tracking issue: https://github.com/huggingface/trl/issues/9083
-    # Upstream issue: https://github.com/wandb/wandb/issues/13680
-    # Remove once: wandb no longer imports `opentelemetry._logs`
-    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
-
     # The GLM-4V processors (GLM-4.1V, GLM-4.6V, GLM-5.3) pass torch tensor rows to `np.array`, and torch's
     # `Tensor.__array__` doesn't accept NumPy 2's `copy` keyword (upstream, not actionable in TRL)
     # Triggered by the GLM-5.3-Flash cases of the VLM tests, whose processors return torch tensors
