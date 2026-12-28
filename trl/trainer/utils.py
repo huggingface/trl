@@ -1318,6 +1318,10 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
         num_tiles = batch["num_tiles"]
         return {**batch, "pixel_values": list(torch.split(pixel_values, num_tiles, dim=0))}
 
+    # Pixtral can return lists, one entry per image (#9274)
+    if isinstance(pixel_values, list):
+        pixel_values = torch.stack(pixel_values)
+
     # Models without extra metadata store pixel_values either flat, one row per image (e.g., LLaVA), or already
     # padded to one row per sample (e.g., Idefics, SmolVLM). Only the flat layout needs splitting.
     if pixel_values.size(0) != sum(num_images):
@@ -1325,7 +1329,8 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, torc
 
     batch = {**batch, "pixel_values": list(torch.split(pixel_values, num_images, dim=0))}
     if "image_sizes" in batch:
-        batch = {**batch, "image_sizes": list(torch.split(batch["image_sizes"], num_images, dim=0))}
+        image_sizes = torch.as_tensor(batch["image_sizes"])
+        batch = {**batch, "image_sizes": list(torch.split(image_sizes, num_images, dim=0))}
     return batch
 
 
