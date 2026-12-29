@@ -26,9 +26,10 @@ _compiled_create_block_mask = torch.compile(create_block_mask)
 class TreePaths:
     """A tree-packed row's paths, built once per forward when a layer first needs them, and shared by every layer."""
 
-    def __init__(self, cu_q, parents, depths, cu_k):
-        self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
+    def __init__(self, cu_q, parents, depths, position_ids):
+        self.cu_q, self.parents, self.depths = cu_q.long(), parents, depths
         self.n_tokens = int(self.cu_q[-1])
+        self.depth = position_ids[: self.n_tokens]  # each token's position in its own sample
         self._sources, self._groups, self._block_masks = {}, {}, {}
 
     def sources(self, width):
@@ -66,15 +67,6 @@ class TreePaths:
         """`(len(queries), len(keys))`: whether each key is on each query's path, at or before it."""
         queries, keys = queries.unsqueeze(1), keys.unsqueeze(0)
         return (keys <= queries) & (queries < self.reach[keys])
-
-    @cached_property
-    def depth(self):
-        """Each token's position in its own sample."""
-        tokens = torch.arange(self.n_tokens, device=self.cu_q.device)
-        segment = torch.arange(len(self.parents), device=tokens.device).repeat_interleave(
-            self.cu_q.diff(), output_size=self.n_tokens
-        )
-        return self.cu_k.long().diff()[segment] - (self.cu_q[segment + 1] - tokens)
 
     def groups(self, group_size):
         """

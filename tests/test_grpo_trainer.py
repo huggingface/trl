@@ -79,7 +79,7 @@ from .testing_utils import (
 
 if is_peft_available():
     import peft
-    from peft import LoraConfig, PromptTuningConfig, get_peft_model
+    from peft import IA3Config, LoraConfig, PromptTuningConfig, get_peft_model
     from peft.tuners.lora.config import CordaConfig
     from peft.tuners.lora.corda import preprocess_corda
     from peft.utils import TaskType
@@ -586,17 +586,7 @@ class TestGRPOTrainer(TrlTestCase):
                     reason="Beam was introduced in transformers-5.20.1",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Cohere2ForCausalLM",
-                id="cohere2",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
             pytest.param(
                 "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -617,17 +607,7 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",
@@ -675,17 +655,7 @@ class TestGRPOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
-            pytest.param(
-                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
-                id="minicpm5",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
@@ -1804,9 +1774,9 @@ class TestGRPOTrainer(TrlTestCase):
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,
-            per_device_train_batch_size=3,
-            num_generations=3,
-            max_completion_length=8,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
 
@@ -1833,6 +1803,134 @@ class TestGRPOTrainer(TrlTestCase):
                 ref_logits = trainer.model(input_ids.to(trainer.model.device)).logits
         torch.testing.assert_close(logits.cpu(), expected_logits)
         torch.testing.assert_close(ref_logits.cpu(), expected_logits)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_embedding_lora_weights(self):
+        # Embedding LoRA parameters end with `.default` (ParameterDict), not `.default.weight`; verify the frozen
+        # `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(r=4, target_modules=["embed_tokens", "q_proj"], task_type=TaskType.CAUSAL_LM)
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_embedding_A.default" in name or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert "ref" in trainer.model.peft_config
+        params = dict(trainer.model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_A.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_A.ref"],
+        )
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.lora_embedding_B.default"],
+            params["base_model.model.model.embed_tokens.lora_embedding_B.ref"],
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_trainable_token_indices_weights(self):
+        # `trainable_token_indices` stores deltas in `trainable_tokens_delta.default` (ParameterDict); verify the
+        # frozen `ref` copy matches the pretrained `default` adapter exactly.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        lora_config = LoraConfig(
+            r=4, target_modules=["q_proj"], trainable_token_indices=[1, 2], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, lora_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith("trainable_tokens_delta.default") or "lora_B.default" in name:
+                    param.fill_(0.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert "ref" in trainer.model.peft_config
+        params = dict(trainer.model.named_parameters())
+        assert torch.equal(
+            params["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.default"],
+            params["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.ref"],
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
+
+    @require_peft
+    def test_peft_ref_adapter_copies_ia3_weights(self):
+        # IA3 parameters (`ia3_l.default`) are stored in a ParameterDict; verify the frozen `ref` copy matches.
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        ia3_config = IA3Config(
+            target_modules=["q_proj", "v_proj"], feedforward_modules=[], task_type=TaskType.CAUSAL_LM
+        )
+        model = get_peft_model(model, ia3_config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith(".default"):
+                    param.fill_(2.5)
+
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert "ref" in trainer.model.peft_config
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=trainer.model.device)
+        with torch.no_grad():
+            with use_adapter(trainer.model, "default"):
+                default_logits = trainer.model(input_ids=input_ids).logits
+            with use_adapter(trainer.model, "ref"):
+                ref_logits = trainer.model(input_ids=input_ids).logits
+        torch.testing.assert_close(default_logits, ref_logits, atol=0, rtol=0)
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.0.0"),
@@ -3574,7 +3672,6 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    # FlashAttention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.8.0"),
         reason="transformers continuous batching requires transformers>=5.8.0",
@@ -3599,7 +3696,7 @@ class TestGRPOTrainer(TrlTestCase):
             transformers_continuous_batching_config={"num_blocks": 16},  # reduce the KV cache size, see #7824
         )
         trainer = GRPOTrainer(
-            model="trl-internal-testing/small-Qwen3ForCausalLM",
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -3656,6 +3753,47 @@ class TestGRPOTrainer(TrlTestCase):
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize("num_generations", [6, 12])
+    def test_train_sum_then_normalize_constant_rewards(self, num_generations):
+        """A reward that is constant within its group must not leak a residue into the advantages.
+
+        The groups' constants (0.3 and 0.9) have different float32 `nanmean` residues, and `sum_then_normalize` turns
+        them into advantages of order 0.6 to 0.8, which look like real signal and pass the zero-variance filter.
+        """
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        # Each group gets a constant reward, alternating between two values from one group to the next.
+        constants = {0: 0.3, 1: 0.9}
+
+        def constant_reward(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        def constant_reward_2(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=num_generations,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
+            multi_objective_aggregation="sum_then_normalize",
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=[constant_reward, constant_reward_2],
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        log = trainer.state.log_history[-1]
+        # Every reward is constant within its group, so every advantage is 0 and the step is filtered as zero-variance
+        assert log["frac_reward_zero_std"] == 1.0
+
+    @pytest.mark.parametrize("num_generations", [6, 12])
     def test_train_normalize_then_sum_constant_rewards(self, num_generations):
         """A reward that is constant within its group must not leak a residue into the advantages.
 
@@ -3676,12 +3814,12 @@ class TestGRPOTrainer(TrlTestCase):
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            num_generations=num_generations,
-            max_completion_length=8,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=num_generations,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
             multi_objective_aggregation="normalize_then_sum",
-            max_steps=1,
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -6166,6 +6304,34 @@ class TestGRPOTrainerVLM(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_train_gemma_pan_and_scan(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
+        processor = AutoProcessor.from_pretrained(
+            model_id, do_pan_and_scan=True, pan_and_scan_min_crop_size=16, pan_and_scan_min_ratio_to_activate=1.2
+        )
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model=model_id,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
     @require_vision
     @require_kernels
     @pytest.mark.skipif(
@@ -6828,11 +6994,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
         ],
     )
-    @pytest.mark.xfail(
-        Version(transformers.__version__) < Version("4.57.0"),
-        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
-        strict=True,
-    )
     def test_train_vlm_multi_image(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
 
@@ -7052,7 +7213,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
     )
     @require_response_parsing
     def test_train_with_tools_text_response_multimodal_prompt_tiled(self):
-        # LFM2-VL splits each image into tiles, so the turn after the tool call needs the tile counts (#8935)
+        # LFM2-VL splits each image into tiles: each turn gets the tiles of its own prompts' images (#8935)
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
 
         training_args = GRPOConfig(
@@ -7341,3 +7502,69 @@ class TestGRPOTrainerVLM(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,
+            max_completion_length=128,
+            max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=['[TOOL_CALLS]increment[ARGS]{"step": 1}</s>'],
+            after_tool="Done!</s>",
+            tool_response_marker="[TOOL_RESULTS]",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 2  # both rollouts continue after their tool call
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory_image_sizes(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 prompts per batch
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
