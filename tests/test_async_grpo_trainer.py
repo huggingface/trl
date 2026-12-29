@@ -5593,8 +5593,8 @@ class TestTreePackingParity(TrlTestCase):
             completions = [[1000 + 100 * i + j for j in range(24)] for i in range(4)]
             completions += [completions[0][:12] + [2000 + 100 * i + j for j in range(12)] for i in range(2)]
             for i, completion in enumerate(completions):
-                sample = _tree_sample(prompt + completion, len(prompt), advantage=i - 2.5, group_id=group_id)
-                sample["old_log_probs"] = np.full(len(sample["input_ids"]), -12.0, dtype=np.float32)
+                # Advantages that don't sum to zero keep the loss away from 0, where only atol would apply (#9269)
+                sample = _tree_sample(prompt + completion, len(prompt), advantage=i - 1.5, group_id=group_id)
                 if truncated:
                     # Each completion token was drawn from a candidate set of 1 to 4 ids that holds it. The set depends
                     # only on the token and its position, so samples sharing a prefix agree on it.
@@ -5602,7 +5602,6 @@ class TestTreePackingParity(TrlTestCase):
                     for p in range(len(prompt), len(sample["input_ids"])):
                         candidates += [int(sample["input_ids"][p]) + k for k in range(1 + p % 4)]
                         sample["sampling_mask_counts"][p] = 1 + p % 4
-                        sample["old_log_probs"][p] = -np.log(1 + p % 4)
                     sample["sampling_mask"] = np.array(candidates, dtype=np.int64)
                 samples.append(sample)
         return samples
@@ -5630,6 +5629,15 @@ class TestTreePackingParity(TrlTestCase):
             elif not param.any():
                 torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
         samples = self._samples(truncated)
+        # Sampler log-probs from the policy keep the importance ratios near 1: large ones amplify bf16 noise (#9269)
+        batch = DataCollatorForRollout(pad_token_id=0)([[_tree_row(samples)]])
+        captured = []
+        with model.register_forward_hook(lambda _module, _inputs, outputs: captured.append(outputs.log_probs)):
+            trainer.compute_loss(model, {key: value.to(torch_device) for key, value in batch.items()})
+        token_index = batch["token_index"][batch["token_index"] >= 0]
+        log_probs = captured[0].detach().flatten()[token_index.to(torch_device)].float().cpu().numpy()
+        for sample, sample_log_probs in zip(samples, np.split(log_probs, len(samples)), strict=True):
+            sample["old_log_probs"][-len(sample_log_probs) :] = sample_log_probs
         collator = DataCollatorForRollout(pad_token_id=0)
         # The per-sample reference uses the kernel that tree attention picks for this device, and Inkling 2 its eager
         # attention for the relative bias and sinks.
