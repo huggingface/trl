@@ -1175,9 +1175,31 @@ class TestExtractPrompt(TrlTestCase):
         example_extracted_prompt = extract_prompt(self.example_implicit_prompt_standard)
         assert example_extracted_prompt == self.example_explicit_prompt_standard, (
             "The prompt is not correctly extracted from the dataset."
-        )
+            )
 
-    def test_maybe_extract_prompt_standard(self):
+        def test_extract_prompt_edge_cases(self):
+            # Identical chosen/rejected: the whole sequence is the prompt
+            assert extract_prompt({"chosen": "The sky is blue.", "rejected": "The sky is blue."}) == {
+                "prompt": "The sky is blue.",
+                "chosen": "",
+                "rejected": "",
+            }
+            # One sequence is a prefix of the other: the shorter sequence is the prompt
+            assert extract_prompt({"chosen": "The sky is blue.", "rejected": "The sky is"}) == {
+                "prompt": "The sky is",
+                "chosen": " blue.",
+                "rejected": "",
+            }
+            # No common prefix: the prompt is empty
+            assert extract_prompt({"chosen": "blue ", "rejected": "green "}) == {
+                "prompt": "",
+                "chosen": "blue ",
+                "rejected": "green ",
+            }
+            # Empty input should not crash
+            assert extract_prompt({"chosen": "", "rejected": "x"}) == {"prompt": "", "chosen": "", "rejected": "x"}
+
+        def test_maybe_extract_prompt_standard(self):
         # Test that the prompt is correctly extracted from the dataset with maybe_extract_prompt
         example_extracted_prompt = maybe_extract_prompt(self.example_implicit_prompt_standard)
         assert example_extracted_prompt == self.example_explicit_prompt_standard, (
