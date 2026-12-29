@@ -7533,6 +7533,28 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
             assert unloaded != named
             assert named_is_loaded
 
+    @require_peft
+    @require_bitsandbytes
+    def test_adapter_sync_with_qlora_base(self, server):
+        trainer = self._build(
+            server,
+            self._lora_config(),
+            lora_config=SERVER_LORA_CONFIG,
+            quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+        )
+        assert trainer.model.is_loaded_in_4bit
+
+        trainer._sync_weight()
+
+        # Adapter sync sends the adapter alone: the quantized base stays in the trainer, and the server gets a
+        # loadable adapter directory
+        assert trainer.weight_transfer is None
+        assert list(server.loaded) == ["trl-policy-v1"]
+        path = server.loaded["trl-policy-v1"]
+        with safe_open(os.path.join(path, "adapter_model.safetensors"), "pt") as f:
+            assert f.keys()
+            assert all("lora_" in key for key in f.keys())
+
     # --- merged fallback ---------------------------------------------------------------------------------------
 
     def test_merged_sync_sends_base_names_only(self, server):
@@ -7698,6 +7720,13 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # The training model keeps its packed 4-bit base weight
         for module in lora_layers.values():
             assert isinstance(module.get_base_layer().weight, bnb.nn.Params4bit)
+
+    @require_peft
+    @require_bitsandbytes
+    def test_merged_sync_with_8bit_base_raises(self, server):
+        # The merged sync dequantizes 4-bit weights only: an 8-bit weight would go out as raw int8 codes
+        with pytest.raises(ValueError, match="bitsandbytes 4-bit weights only"):
+            self._build(server, self._lora_config(), quantization_config=BitsAndBytesConfig(load_in_8bit=True))
 
 
 def _tensors_handed_to_producer(info, stream):

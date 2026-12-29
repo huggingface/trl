@@ -34,7 +34,13 @@ from datasets import Dataset, load_dataset
 from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, TrainerControl
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    TrainerControl,
+)
 from transformers.testing_utils import torch_device
 
 from trl.experimental.async_distillation import AsyncDistillationConfig, AsyncDistillationTrainer
@@ -65,7 +71,14 @@ from trl.experimental.server_distillation.server_distillation_trainer import (
 )
 from trl.trainer.base_trainer import _BaseTrainer
 
-from ..testing_utils import TrlTestCase, is_ampere_or_newer, is_bf16_supported, require_peft, require_vllm
+from ..testing_utils import (
+    TrlTestCase,
+    is_ampere_or_newer,
+    is_bf16_supported,
+    require_bitsandbytes,
+    require_peft,
+    require_vllm,
+)
 
 
 TEACHER_TOP_K = 4
@@ -2185,6 +2198,17 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             expected = base_weights[name] + module.get_delta_weight("default")
             assert torch.equal(sent[name], expected.to(sent[name].dtype)), name
             assert torch.equal(module.get_base_layer().weight, base_weights[name]), name
+
+    @require_peft
+    @require_bitsandbytes
+    def test_merged_sync_with_8bit_base_raises(self, fake_vllm):
+        # The merged sync dequantizes 4-bit weights only: an 8-bit weight would go out as raw int8 codes
+        with pytest.raises(ValueError, match="bitsandbytes 4-bit weights only"):
+            self._build(
+                fake_vllm,
+                self._lora_config(),
+                model_init_kwargs={"quantization_config": BitsAndBytesConfig(load_in_8bit=True)},
+            )
 
 
 def _tensors_handed_to_producer(info, stream):

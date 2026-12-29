@@ -3891,6 +3891,16 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
                     "base weights with the LoRA deltas merged in."
                 )
+        # vLLM holds the model unquantized, and only bitsandbytes 4-bit weights are sent dequantized: an 8-bit weight
+        # would go out as raw int8 codes
+        if not self._lora_sync and is_bitsandbytes_available():
+            for module in model.modules():
+                if isinstance(module, bnb.nn.Linear8bitLt):
+                    raise ValueError(
+                        "Syncing merged weights to vLLM supports bitsandbytes 4-bit weights only: 8-bit weights are "
+                        "not sent dequantized. Load the model in 4-bit, or start the vLLM server with `--enable-lora` "
+                        "to sync the adapter only."
+                    )
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self._lora_sync:
