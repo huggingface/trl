@@ -3046,11 +3046,16 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
             f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
         )
-    if isinstance(model.get_output_embeddings(), BaseTunerLayer) or isinstance(
-        model.get_input_embeddings(), BaseTunerLayer
+    # PEFT keeps wrappers for inactive adapters, so check which adapters are actually installed on each layer.
+    # A merged adapter also changes the base weights that vLLM would otherwise load from the original checkpoint.
+    if any(
+        isinstance(layer, BaseTunerLayer)
+        and (model.active_adapters[0] in layer._get_available_adapters() or layer.merged)
+        for layer in (model.get_output_embeddings(), model.get_input_embeddings())
     ):
         raise ValueError(
-            f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
+            f"An active or merged adapter targets the head or the embeddings (`target_modules={peft_config.target_modules}`). "
+            f"vLLM restricts LoRA "
             f"on those layers and drops the head delta from `prompt_logprobs` entirely "
             f"(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
             f"every logprob. Sync merged weights instead."
