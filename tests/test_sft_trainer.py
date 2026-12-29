@@ -3313,7 +3313,7 @@ class TestSFTTrainer(TrlTestCase):
                         Version(transformers.__version__) < Version("5.0.0"),
                         reason="LFM2.5-VL requires transformers>=5.0.0",
                     ),
-                    # SigLIP2 got Flash Attention support in transformers 5.25.0 (#8504): strict, so 5.25.0+ fails loudly
+                    # SigLIP2 supports Flash Attention from transformers 5.25.0 (#8504)
                     pytest.mark.xfail(
                         Version("5.24.0") <= Version(transformers.__version__) < Version("5.25.0")
                         and not Version(transformers.__version__).is_devrelease,
