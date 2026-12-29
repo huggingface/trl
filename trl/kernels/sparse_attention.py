@@ -45,6 +45,11 @@ def sparse_attention(query, key, value, indices, scaling):
     if query.shape[0] != 1:
         raise ValueError(f"`sparse_attention` takes a single packed row, but got a batch of {query.shape[0]}.")
     value_head_dim = value.shape[-1]
+    if value_head_dim > query.shape[-1]:
+        raise ValueError(
+            f"`sparse_attention` takes a value head dim up to the query head dim ({query.shape[-1]}), but got "
+            f"{value_head_dim}."
+        )
     # The kernels take a single head dim
     value = torch.nn.functional.pad(value, (0, query.shape[-1] - value_head_dim))
     q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))

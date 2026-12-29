@@ -5529,8 +5529,14 @@ class TestTreeIndexedAttention(TrlTestCase):
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", {}, id="glm4-moe"),
         pytest.param(
             "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
-            # All keys kept: many scores tie, and devices break ties differently
-            {"dtype": torch.float32, "index_topk": 512},
+            {
+                "dtype": torch.float32,
+                # All keys kept: many scores tie, and devices break ties differently
+                "index_topk": 512,
+                # Equal to the query head dim, like the real model
+                "v_head_dim": 16,
+                "ignore_mismatched_sizes": True,
+            },
             id="glm-moe-dsa",
             marks=pytest.mark.skipif(
                 Version(transformers.__version__) < Version("5.27.0"),

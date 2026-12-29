@@ -998,6 +998,13 @@ class TestSparseAttention:
         with pytest.raises(ValueError, match="single packed row"):
             sparse_attention(query, key, value, indices, 0.125)
 
+    def test_rejects_value_head_dim_above_query_head_dim(self):
+        query, key = (torch.randn(1, 2, 4, 64, device=torch_device) for _ in range(2))
+        value = torch.randn(1, 2, 4, 128, device=torch_device)
+        indices = torch.zeros(1, 4, 1, dtype=torch.long, device=torch_device)
+        with pytest.raises(ValueError, match="value head dim up to the query head dim"):
+            sparse_attention(query, key, value, indices, 0.125)
+
 
 @require_torch_accelerator
 @require_triton
