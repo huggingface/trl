@@ -204,6 +204,17 @@ class TestAccuracyReward:
         assert rewards[0] == 0.0
 
     @require_math_latex
+    def test_accuracy_reward_raw_latex_solution(self):
+        """Test accuracy_reward with a raw LaTeX solution that has no `$` or `\\boxed{}` anchor."""
+        completions = [
+            [{"content": r"\boxed{24\sqrt{3}}"}],
+            [{"content": r"\boxed{24}"}],
+        ]
+        solutions = [r"24\sqrt{3}", r"24\sqrt{3}"]
+        rewards = accuracy_reward(completions, solutions)
+        assert rewards == [1.0, 0.0]
+
+    @require_math_latex
     def test_accuracy_reward_unparsable_gold(self):
         """Test accuracy_reward with an unparsable gold solution."""
         completion = [

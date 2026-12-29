@@ -35,7 +35,11 @@ GRADE_TIMEOUT = 30
 
 def _grade(solution: str, content: str) -> tuple[float | None, str, str]:
     """Parse and verify one answer against its solution, returning the reward and the parsed strings to log."""
-    gold_parsed = parse(solution, parsing_timeout=10)
+    # `solution` is raw LaTeX, without the `\boxed{}` anchor the completion carries. math-verify only extracts LaTeX
+    # from `$...$`, `\[...\]`, `\(...\)` or `\boxed{}`, so a solution with LaTeX commands would otherwise fall back to
+    # the first bare number (e.g. `24\sqrt{3}` parsed as `24`, making a correct answer score 0 and `24` score 1).
+    gold = rf"\boxed{{{solution}}}" if "\\" in solution else solution
+    gold_parsed = parse(gold, parsing_timeout=10)
     if len(gold_parsed) == 0:
         # If the gold solution cannot be parsed, we assign `None` to skip this example
         return None, "[unparseable]", "[skipped]"
