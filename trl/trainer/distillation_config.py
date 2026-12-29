@@ -236,7 +236,7 @@ class DistillationConfig(_BaseConfig):
     # Parameters that control the data preprocessing
     # The default `remove_unused_columns` is overwritten from the parent class: distillation trains on the raw
     # `prompt` column and generates completions on-policy, so no columns are dropped.
-    remove_unused_columns: bool | None = field(
+    remove_unused_columns: bool = field(
         default=False,
         metadata={
             "help": "Whether to remove dataset columns other than 'prompt', 'image', 'images', 'teacher_id', and "
@@ -260,7 +260,7 @@ class DistillationConfig(_BaseConfig):
             "is not compatible with vLLM generation."
         },
     )
-    shuffle_dataset: bool | None = field(
+    shuffle_dataset: bool = field(
         default=True,
         metadata={"help": "Whether to shuffle the training dataset."},
     )
