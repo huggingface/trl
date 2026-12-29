@@ -6221,11 +6221,51 @@ def _run(*, turns, max_iters=None):
     return rollout, rows
 
 
+class TestGenerateOneTurnAcrossSync(TrlTestCase):
+    def test_a_retry_after_a_sync_names_the_new_adapter(self):
+        # Regression: a retried request resent the adapter it named first. When a weight sync retired that adapter
+        # between two attempts, the retry got a 404 ("The model `trl-policy-vN` does not exist") and the run stopped.
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        loop = _rollout_loop(lora_name="trl-policy")
+        loop._model_version_value.value = 1
+        requested = []
+
+        async def completions(request):
+            model = (await request.json())["model"]
+            requested.append(model)
+            if len(requested) == 1:
+                # The server fails once, and a sync to v2 that retires v1 lands before the retry
+                loop._model_version_value.value = 2
+                return web.Response(status=503)
+            if model != "trl-policy-v2":
+                return web.json_response({"error": f"The model `{model}` does not exist."}, status=404)
+            return web.json_response(
+                {"choices": [{"token_ids": [7, 8], "logprobs": {"token_logprobs": [-0.1, -0.1]}}]}
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/completions", completions)
+
+        async def run():
+            async with TestServer(app) as server, aiohttp.ClientSession() as session:
+                loop.vllm_server_url = str(server.make_url("")).rstrip("/")
+                loop.session = session
+                return await loop.generate_one_turn([1, 2, 3])
+
+        turn = asyncio.run(run())
+
+        assert requested == ["trl-policy-v1", "trl-policy-v2"]
+        assert list(turn.output_ids) == [7, 8]
+
+
 class TestGenerateOneTurn(TrlTestCase):
     def _generate(self, loop, response):
         requests = []
 
-        async def fake_post(path, payload, timeout):
+        async def fake_post(path, payload, timeout, max_retries=3):
             requests.append((path, payload))
             return response
 
