@@ -911,7 +911,8 @@ class SFTTrainer(_BaseTrainer):
             raise ValueError(
                 "Packing is not supported for vision datasets. Please set `packing=False` in the `SFTConfig`."
             )
-        # Multimodal RoPE drops the text position_ids, so packed examples attend to each other (transformers#51789)
+        # Multimodal RoPE drops the text position_ids, so packed examples attend to each other (transformers#51789).
+        # transformers < 5 sets `rope_scaling` on the text config only when the model defines one
         if (
             self._is_vision_dataset
             and args.padding_free

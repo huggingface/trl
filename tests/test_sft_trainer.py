@@ -2210,6 +2210,11 @@ class TestSFTTrainer(TrlTestCase):
             SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
     @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+    )
     def test_padding_free_vision_rejects_llava_flash_attention(self):
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
