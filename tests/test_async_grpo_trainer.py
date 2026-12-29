@@ -4832,6 +4832,7 @@ def _rollout_sample(length: int, advantage: float = 0.0, reward: float = 0.0) ->
         "sampler_log_probs": np.full((length, 0), -np.inf, dtype=np.float32),
         "advantage": advantage,
         "group_id": int(input_ids[0]),
+        "model_version": 0,
         "metrics": {"reward": reward},
     }
 
@@ -4891,14 +4892,14 @@ class TestPackingAwareBatching(TrlTestCase):
             lengths = [len(sample["input_ids"]) for group in groups for sample in group]
             assert all(length <= 8 for length in lengths)  # the oversized sample (12) was dropped
 
-    def test_token_budget_batcher_balances_a_long_sample_arriving_last(self):
-        # In arrival order, the 6-token sample joins a row of two 3-token samples: 12 tokens against 6
+    def test_token_budget_batcher_closes_the_step_at_the_first_sample_that_fits_no_row(self):
+        # Each sample goes to the row it leaves most loaded among those it fits, so the rows fill together
         source = iter([_rollout_sample(n) for n in (3, 3, 3, 3, 6, 8)])
         batcher = TokenBudgetBatcher(source, num_processes=2, token_budget=12, metrics=defaultdict(list))
 
         micro_batch = next(_micro_batches(batcher))
 
-        assert [_row_tokens(group) for group in micro_batch] == [9, 9]
+        assert [_row_tokens(group) for group in micro_batch] == [12, 11]
 
     def test_collator_pads_unequal_rows(self):
         # The planner hands the collator a pre-partitioned micro-batch, wrapped in a length-1 list by the dataloader.
@@ -5011,6 +5012,7 @@ def _tree_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0, group
         "sampler_log_probs": np.full((len(tokens), 0), -np.inf, dtype=np.float32),
         "advantage": advantage,
         "group_id": group_id,
+        "model_version": 0,
         "metrics": {"reward": 0.0},
     }
 
@@ -5193,7 +5195,8 @@ class TestTreePacking(TrlTestCase):
 
         micro_batch = next(_micro_batches(batcher))
 
-        assert [sorted(len(s["input_ids"]) for s in group) for group in micro_batch] == [[2, 2, 6], [2, 2, 6]]
+        # The fill stops at the 3, the first sample that fits no row, which closes the step with it
+        assert [[len(s["input_ids"]) for s in group] for group in micro_batch] == [[6, 2, 2], [6, 3]]
 
     def test_a_step_emits_rows_of_similar_load_together(self):
         stream = self._unshared([2] * 5 + [10] + [2] * 5 + [10] + [3])
@@ -5202,7 +5205,7 @@ class TestTreePacking(TrlTestCase):
         heavy, light = itertools.islice(_micro_batches(batcher), 2)
 
         assert [[len(s["input_ids"]) for s in group] for group in heavy] == [[10], [10]]
-        assert [[len(s["input_ids"]) for s in group] for group in light] == [[2] * 5, [2] * 5]
+        assert [[len(s["input_ids"]) for s in group] for group in light] == [[2] * 5, [3, 2, 2, 2]]
 
     def test_a_sample_that_fits_no_row_goes_first_in_the_next_step(self):
         stream = self._unshared([6, 6, 5, 3] + [2] * 10)
@@ -5210,8 +5213,46 @@ class TestTreePacking(TrlTestCase):
 
         first, second = itertools.islice(_micro_batches(batcher), 2)
 
-        assert [[len(s["input_ids"]) for s in group] for group in first] == [[6, 3], [6]]
+        assert [[len(s["input_ids"]) for s in group] for group in first] == [[6], [6]]
         assert any(sample is stream[2] for group in second for sample in group)
+
+    def test_a_shared_prompt_is_counted_once_per_row(self):
+        # Every sample holds the same 10-token system prompt and 2 tokens of its own. A row fits three: 10 + 2 + 2 +
+        # 2 = 16 unique tokens and 6 trained. Counted once for the whole step, the prompt would leave room for 20 more
+        # samples that the split then has to carry to the next step.
+        stream = [_tree_sample(list(range(10)) + [100 + g, 200 + g], n_prompt=10, group_id=g) for g in range(40)]
+        reads = 0
+
+        def counted(source):
+            nonlocal reads
+            for sample in source:
+                reads += 1
+                yield sample
+
+        batcher = TokenBudgetBatcher(counted(iter(stream)), 2, 20, defaultdict(list))
+        micro_batch = next(_micro_batches(batcher))
+
+        assert [[len(s["input_ids"]) for s in group] for group in micro_batch] == [[12] * 3] * 2
+        assert reads == 7  # the six samples of the step, then the one that fits no row
+
+    def test_a_sample_carried_to_the_next_step_is_dropped_once_stale(self):
+        # The 5 fits no row once both rows hold a 6, so it is carried to the next step. One weight sync happens before
+        # that step is planned, so the sample is one version behind a policy that accepts none.
+        PartialState()  # the drop path logs via accelerate's logger, which needs an initialized state
+        stream = self._unshared([6, 6, 5, 3] + [2] * 10)
+        version = [0]
+        batcher = TokenBudgetBatcher(
+            iter(stream), 2, 10, defaultdict(list), model_version_fn=lambda: version[0], max_staleness=0
+        )
+        micro_batches = _micro_batches(batcher)
+
+        first = next(micro_batches)
+        version[0] = 1  # the optimizer step of step 1, then the weight sync
+        second = next(micro_batches)
+
+        assert [[len(s["input_ids"]) for s in group] for group in first] == [[6], [6]]
+        assert not any(sample is stream[2] for group in second for sample in group)
+        assert batcher.metrics["sample/dropped_stale_count"] == [1.0]
 
     def test_a_sample_that_would_take_its_row_past_its_share_waits_for_the_next_step(self):
         # Three 6s on two ranks: the third would double one rank's time, so it waits for the next step
@@ -5220,7 +5261,7 @@ class TestTreePacking(TrlTestCase):
 
         first, second = itertools.islice(_micro_batches(batcher), 2)
 
-        assert [[len(s["input_ids"]) for s in group] for group in first] == [[6], [6]]
+        assert [[len(s["input_ids"]) for s in group] for group in first] == [[8], [6]]
         assert any(sample is stream[2] for group in second for sample in group)
 
     def test_a_group_stays_on_one_row_within_its_share(self):
