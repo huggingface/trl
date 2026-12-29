@@ -507,3 +507,5 @@ run_uv_job(
 
 > [!NOTE]
 > The [TRL Jobs](https://github.com/huggingface/trl-jobs) wrapper launches the TRL scripts on Jobs with preset configurations for some models, for example `trl-jobs sft --model_name Qwen/Qwen3-0.6B --dataset_name trl-lib/Capybara`.
+
+The [TRL Recipes](https://huggingface.co/spaces/trl-lib/trl-recipes) Space collects end-to-end training recipes, each with the command to launch it on Jobs.

@@ -4,6 +4,8 @@ The [`examples/`](https://github.com/huggingface/trl/tree/main/examples) directo
 
 Basic single-trainer training scripts are not examples: they live in [`trl/scripts`](https://github.com/huggingface/trl/tree/main/trl/scripts) and are exposed through the [command line interface](clis) (`trl sft`, `trl dpo`, `trl grpo`, …). Each trainer's documentation page also contains a complete runnable snippet.
 
+For end-to-end training recipes with ready-to-run launch commands for [Hugging Face Jobs](jobs_training) and local GPUs, browse the [TRL Recipes](https://huggingface.co/spaces/trl-lib/trl-recipes) Space.
+
 Shared resources sit at the root of `examples/`:
 
 - [`examples/deepspeed_configs`](https://github.com/huggingface/trl/tree/main/examples/deepspeed_configs): DeepSpeed ZeRO configuration files, passed with `--deepspeed`, used by many examples.
