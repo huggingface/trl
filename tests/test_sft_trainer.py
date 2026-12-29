@@ -407,6 +407,54 @@ class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
         if completion_only_loss:
             assert 0 < (result["labels"] != -100).sum() < result["labels"].numel()
 
+    @pytest.mark.parametrize(
+        "processor_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+        ],
+    )
+    @require_vision
+    def test_pad_to_multiple_of_and_padding_free(self, processor_id):
+        """The flattened row is padded to a multiple of `pad_to_multiple_of`, and the padding forms its own sequence."""
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        processor = AutoProcessor.from_pretrained(processor_id)
+        examples = [copy.deepcopy(dataset[0]), copy.deepcopy(dataset[1])]
+        collator = DataCollatorForVisionLanguageModeling(processor, max_length=None)
+        lengths = [collator([copy.deepcopy(example)])["input_ids"].shape[1] for example in examples]
+        collator.padding_free = True
+        collator.pad_to_multiple_of = 64
+
+        result = collator(copy.deepcopy(examples))
+
+        total_length = sum(lengths)
+        padded_length = result["input_ids"].shape[1]
+        assert padded_length % 64 == 0
+        assert padded_length >= total_length
+        if padded_length == total_length:  # already a multiple, pick a larger one
+            collator.pad_to_multiple_of = 2 * padded_length
+            result = collator(copy.deepcopy(examples))
+            padded_length = result["input_ids"].shape[1]
+        # Padding tokens
+        torch.testing.assert_close(
+            result["input_ids"][:, total_length:],
+            torch.full((1, padded_length - total_length), processor.tokenizer.pad_token_id),
+        )
+        # The padding is one sequence, not one per padding token
+        torch.testing.assert_close(
+            result["position_ids"][:, total_length:], torch.arange(padded_length - total_length).unsqueeze(0)
+        )
+        torch.testing.assert_close(
+            result["labels"][:, total_length:], torch.full((1, padded_length - total_length), -100)
+        )
+        # Sequence boundaries index the padded row, the empty sequences come after it
+        assert torch.equal(
+            result["cu_seq_lens_q"][:4],
+            torch.tensor([0, lengths[0], total_length, padded_length], dtype=torch.int32),
+        )
+        assert result["max_length_q"] == max(lengths)
+        assert result["seq_idx"][0, total_length:].eq(2).all()
+
 
 class TestSFTTrainer(TrlTestCase):
     def test_init_with_training_arguments(self):
@@ -1977,6 +2025,140 @@ class TestSFTTrainer(TrlTestCase):
                 args=training_args,
                 train_dataset=dataset,
             )
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+                id="gemma4-26b-a4b",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+        ],
+    )
+    @require_vision
+    def test_padding_free_vision_rejects_packed_image_mask(self, model_id):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:1]")
+        training_args = SFTConfig(output_dir=self.tmp_dir, padding_free=True, max_length=None, report_to="none")
+
+        with pytest.raises(ValueError, match="padding_free=False"):
+            SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
+
+    @require_vision
+    def test_padding_free_vision_rejects_llava_flash_attention(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:1]")
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            padding_free=True,
+            max_length=None,
+            model_init_kwargs={"attn_implementation": attn_implementation},
+            bf16=True,  # FlashAttention only supports bf16 and fp16
+            report_to="none",
+        )
+
+        with pytest.raises(ValueError, match="LLaVA"):
+            SFTTrainer(
+                model="trl-internal-testing/tiny-LlavaForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
+        ],
+    )
+    @require_vision
+    def test_padding_free_vision_matches_examples_alone(self, model_id):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, max_length=None)
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        collator.padding_free = True
+        batch = collator([copy.deepcopy(dataset[0]), copy.deepcopy(dataset[1])])
+        lengths = [single["input_ids"].shape[1] for single in singles]
+        model = (
+            AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.float32, attn_implementation="sdpa")
+            .to(torch_device)
+            .eval()
+        )
+
+        def move(batch):
+            return {
+                k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in batch.items() if k != "labels"
+            }
+
+        with torch.no_grad():
+            packed_logits = model(**move(batch), use_cache=False).logits
+            alone_logits = [model(**move(single), use_cache=False).logits for single in singles]
+
+        offset = 0
+        for alone, length in zip(alone_logits, lengths, strict=True):
+            torch.testing.assert_close(
+                packed_logits[:, offset : offset + length], alone[:, :length], atol=1e-5, rtol=0
+            )
+            offset += length
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
+        ],
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_padding_free_vision_matches_examples_alone_flash_attention(self, model_id):
+        # LLaVA is rejected with FlashAttention, so it has no FlashAttention parity test below
+        attn_implementation = (
+            "kernels-community/aiter-flash-attn@v2" if torch.version.hip else "kernels-community/flash-attn2"
+        )
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, max_length=None)
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        collator.padding_free = True
+        batch = collator([copy.deepcopy(dataset[0]), copy.deepcopy(dataset[1])])
+        lengths = [single["input_ids"].shape[1] for single in singles]
+        model = (
+            AutoModelForImageTextToText.from_pretrained(
+                model_id, dtype=torch.bfloat16, attn_implementation=attn_implementation
+            )
+            .to(torch_device)
+            .eval()
+        )
+
+        def move(batch):
+            return {
+                k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in batch.items() if k != "labels"
+            }
+
+        with torch.no_grad():
+            packed_logits = model(**move(batch), use_cache=False).logits
+            alone_logits = [model(**move(single), use_cache=False).logits for single in singles]
+
+        offset = 0
+        for alone, length in zip(alone_logits, lengths, strict=True):
+            torch.testing.assert_close(
+                packed_logits[:, offset : offset + length], alone[:, :length], atol=0.02, rtol=0
+            )
+            offset += length
 
     def test_train_with_iterable_dataset(self):
         dataset = load_dataset(

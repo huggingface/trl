@@ -416,6 +416,17 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
         # For padding-free, we should NOT create attention_mask as it causes FlashAttention to ignore position_ids and
         # compute wrong cu_seq_lens from the all-1s mask
         output["position_ids"] = torch.cat([torch.arange(length) for length in seq_lengths]).unsqueeze(0)
+        total_length = output["position_ids"].numel()
+        padding_values = {"input_ids": self.processor.tokenizer.pad_token_id, "labels": -100}
+        for key in {"input_ids", "labels", "position_ids", "token_type_ids", "mm_token_type_ids"} & set(output):
+            output[key] = pad(
+                [output[key][0]],
+                padding_value=padding_values.get(key, 0),
+                padding_side="right",
+                pad_to_multiple_of=self.pad_to_multiple_of,
+            )
+        # The padding is one sequence, not one per padding token
+        output["position_ids"][:, total_length:] = torch.arange(output["position_ids"].numel() - total_length)
         output["labels"][output["position_ids"] == 0] = -100
         # Sequence boundaries for the varlen kernels (FlashAttention, linear attention), indexing the flattened
         # rows. Computed here, on CPU, since the model would otherwise derive them from `position_ids` with
@@ -910,6 +921,40 @@ class SFTTrainer(_BaseTrainer):
                 "Padding-free training is not yet supported for vision datasets with models that use multimodal RoPE "
                 "(such as the Qwen-VL family): these models derive their 3D position IDs from the batch and drop the "
                 "position IDs that separate the packed examples. Please set `padding_free=False` in the `SFTConfig`."
+            )
+        # The attention mask over image tokens of these models is indexed by the packed position_ids, which are remapped
+        # to the per-example positions, so it selects the wrong image blocks
+        if (
+            self._is_vision_dataset
+            and args.padding_free
+            and (
+                model.config.model_type == "gemma3"
+                or (
+                    model.config.model_type == "gemma4"
+                    and model.config.get_text_config().use_bidirectional_attention == "vision"
+                )
+            )
+        ):
+            raise ValueError(
+                "Padding-free training is not yet supported for vision datasets with "
+                f"{model.__class__.__name__}: the attention mask over image tokens is computed wrong for packed "
+                "sequences. Please set `padding_free=False` in the `SFTConfig`."
+            )
+        # FlashAttention forwards the packed sequence boundaries to the vision tower of LLaVA, where they corrupt the
+        # image features
+        if (
+            self._is_vision_dataset
+            and args.padding_free
+            and model.config.model_type == "llava"
+            and (
+                "flash" in model.config.get_text_config()._attn_implementation
+                or "flash" in model.config.vision_config._attn_implementation
+            )
+        ):
+            raise ValueError(
+                "Padding-free training is not yet supported for vision datasets with LLaVA and FlashAttention: the "
+                "packed sequence boundaries reach the vision tower and corrupt the image features. Please set "
+                "`padding_free=False` in the `SFTConfig`, or use `attn_implementation='sdpa'`."
             )
         if (
             self._is_vision_dataset
