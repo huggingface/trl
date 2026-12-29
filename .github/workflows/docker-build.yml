@@ -14,6 +14,7 @@ on:
 concurrency:
   group: docker-image-builds
   cancel-in-progress: false
+  queue: max
 
 env:
   CI_SLACK_CHANNEL: ${{ secrets.CI_PUSH_MAIN_CHANNEL }}
