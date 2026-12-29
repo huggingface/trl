@@ -450,6 +450,17 @@ class TestDistributed(TrlTestCase):
             },
         )
 
+    @pytest.mark.parametrize("config", ["zero3", "fsdp2"])
+    @require_peft
+    def test_ia3_lm_head_unbalanced_chunks(self, config):
+        result = subprocess.run(
+            ["torchrun", "--nproc_per_node", "2", "tests/distributed/ia3_fallback.py", config],
+            env=os.environ.copy(),
+            cwd=ROOT,
+            timeout=300,
+        )
+        assert result.returncode == 0
+
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
     @require_peft
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):
