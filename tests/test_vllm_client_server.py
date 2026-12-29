@@ -46,6 +46,7 @@ from trl.generation.vllm_generation import VLLMGeneration, extract_logprobs
 from trl.import_utils import is_requests_available, is_vllm_available
 
 from .testing_utils import (
+    MODEL_REVISIONS,
     TrlTestCase,
     kill_process,
     require_3_accelerators,
@@ -1129,7 +1130,8 @@ class TestVLLMClientServerPEFT(TrlTestCase):
 )
 @pytest.mark.xdist_group("vllm_server")
 class TestVLLMClientServerPersistentBuffers(TrlTestCase):
-    model_id = "google/gemma-4-E2B-it"  # its decoder layers hold `layer_scalar` in a persistent buffer
+    # Its decoder layers hold `layer_scalar` in a persistent buffer
+    model_id = "trl-internal-testing/tiny-Gemma4ForConditionalGeneration"
 
     @classmethod
     def setup_class(cls):
@@ -1140,7 +1142,7 @@ class TestVLLMClientServerPersistentBuffers(TrlTestCase):
         env["VLLM_SERVER_DEV_MODE"] = "1"
 
         # Start the server process
-        args = ["--max-model-len", "4096"]
+        args = ["--revision", MODEL_REVISIONS[cls.model_id], "--max-model-len", "4096"]
         cls.server_process = subprocess.Popen(["vllm", "serve", cls.model_id, *VLLM_SERVE_TRL_ARGS, *args], env=env)
 
     def test_sync_weights_sends_persistent_buffers(self):

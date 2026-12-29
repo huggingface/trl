@@ -179,7 +179,7 @@ class ModelConfig:
 
     def __post_init__(self):
         if self.load_in_8bit and self.load_in_4bit:
-            raise ValueError("You can't use 8 bit and 4 bit precision at the same time")
+            raise ValueError("You can't use 8 bit and 4 bit precision at the same time.")
 
         # PEFT reads a string as a regex or "all-linear", so a single module name must stay a list (#7795)
         if isinstance(self.lora_target_modules, str):

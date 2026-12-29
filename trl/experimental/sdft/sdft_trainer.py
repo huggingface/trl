@@ -247,7 +247,7 @@ class SDFTTrainer(_BaseTrainer):
         self.teacher_context_builder = DemonstrationTeacherContextBuilder(self)
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         if not isinstance(train_dataset, Dataset):
             raise TypeError(f"`train_dataset` must be a `Dataset`, got `{type(train_dataset).__name__}`.")
 
@@ -315,7 +315,7 @@ class SDFTTrainer(_BaseTrainer):
         elif isinstance(processing_class, PreTrainedTokenizerBase):
             self._tokenizer = processing_class
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
