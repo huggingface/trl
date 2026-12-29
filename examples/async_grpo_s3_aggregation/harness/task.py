@@ -256,3 +256,7 @@ def parse_answer(text: str) -> list[int] | None:
         if isinstance(v, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in v):
             return v
     return None
+
+
+def valid_answer(answer: list[int] | None, n: int) -> bool:
+    return bool(answer and len(answer) == n and answer == sorted(answer) and all(1 <= x <= 99 for x in answer))

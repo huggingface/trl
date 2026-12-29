@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .utils import device_ctx
+
 
 def sparse_attention(query, key, value, indices, scaling):
     """
@@ -74,11 +76,12 @@ class SparseAttention(torch.autograd.Function):
         out = torch.empty_like(q)
         lse = torch.empty(tokens, query_heads, device=q.device, dtype=torch.float32)
         # Disable FP fusion, as Triton 3.10 does by default (see #8136)
-        sparse_attention_fwd_kernel[(tokens, key_value_heads)](
-            q, k, v, indices, out, lse, indices.shape[1], scaling, query_heads, key_value_heads, G=group,
-            GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 64, 3), PREC=_precision(q),
-            enable_fp_fusion=False,
-        )  # fmt: skip
+        with device_ctx(q.device):
+            sparse_attention_fwd_kernel[(tokens, key_value_heads)](
+                q, k, v, indices, out, lse, indices.shape[1], scaling, query_heads, key_value_heads, G=group,
+                GP=max(16, triton.next_power_of_2(group)), D=head_dim, BK=_key_tile(q, 64, 3), PREC=_precision(q),
+                enable_fp_fusion=False,
+            )  # fmt: skip
         ctx.save_for_backward(q, k, v, indices, out, lse)
         ctx.scaling = scaling
         return out

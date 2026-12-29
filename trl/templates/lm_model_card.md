@@ -32,7 +32,7 @@ Trained with Hugging Face Jobs on `{{ hf_jobs_flavor }}` hardware.{% endif %}
 
 - TRL: {{ trl_version }}
 - Transformers: {{ transformers_version }}
-- Pytorch: {{ pytorch_version }}
+- PyTorch: {{ pytorch_version }}
 - Datasets: {{ datasets_version }}
 - Tokenizers: {{ tokenizers_version }}
 

@@ -26,13 +26,12 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
 
-import numpy as np
 import pyarrow.parquet as pq
 import torch
 import transformers
 from accelerate.logging import get_logger
 from accelerate.utils import align_module_device, gather_object, is_peft_model, set_seed
-from datasets import Dataset, IterableDataset
+from datasets import Dataset, DatasetDict, IterableDataset, IterableDatasetDict
 from packaging.version import Version
 from torch.utils.data import DataLoader, Sampler
 from transformers import (
@@ -58,7 +57,7 @@ from ..chat_template_utils import (
     parse_response,
     supports_tool_calling,
 )
-from ..data_utils import apply_chat_template, is_conversational, prepare_multimodal_messages
+from ..data_utils import is_conversational, prepare_multimodal_messages
 from ..distributed import DistributedBackend
 from ..extras.profiling import profiling_context, profiling_decorator
 from ..generation.vllm_generation import VLLMGeneration
@@ -66,7 +65,7 @@ from ..import_utils import is_jmespath_available, is_vllm_available
 from ..kernels.chunked_divergence import ChunkedDivergenceFunction
 from ..kernels.chunked_logprob import _use_triton
 from ..models import prepare_deepspeed
-from ..models.utils import _ForwardRedirection, unwrap_model_for_generation
+from ..models.utils import _ForwardRedirection, prepare_fsdp_teacher, unwrap_model_for_generation
 from .base_trainer import _BaseTrainer
 from .distillation_config import DistillationConfig
 from .utils import (
@@ -83,9 +82,7 @@ from .utils import (
     redact_secrets,
     repeat_iterable_dataset,
     shuffle_sequence_dict,
-    split_pixel_values_by_grid,
     split_tensor_dict,
-    unsplit_pixel_values_by_grid,
 )
 
 
@@ -132,6 +129,7 @@ def _chunked_divergence_loss(
     student_final_logit_softcapping: float | None = None,
     teacher_final_logit_softcapping: float | None = None,
     temperature: float = 1.0,
+    vocab_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Memory-efficient generalized JSD over student/teacher hidden states and their `lm_head` weights.
@@ -170,6 +168,8 @@ def _chunked_divergence_loss(
             If set, applies `softcap * tanh(logits / softcap)` to the teacher's logits, after the scale.
         temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature applied to both distributions before the divergence, after any scale/softcapping.
+        vocab_size (`int`, *optional*):
+            Number of leading `lm_head` rows to score, for heads padded beyond the vocabulary. All rows if not set.
 
     Returns:
         `tuple[torch.Tensor, torch.Tensor, torch.Tensor]`: scalar loss, sum of per-token student entropy (in nats), and
@@ -197,8 +197,9 @@ def _chunked_divergence_loss(
     n_valid_tensor = valid.sum()
     h_s = student_hidden_states.reshape(-1, student_hidden_states.size(-1))
     h_t = teacher_hidden_states.reshape(-1, teacher_hidden_states.size(-1))
-    # On Triton devices, only the valid positions are projected. Elsewhere (e.g. Neuron), the number of valid positions
-    # would change the tile shapes on every batch and trigger a recompilation, so every position is projected instead.
+    # On Triton devices, only the valid positions are projected. Elsewhere (e.g., Neuron), the number of valid
+    # positions would change the tile shapes on every batch and trigger a recompilation, so every position is projected
+    # instead.
     compact = _use_triton(student_hidden_states.device)
     if compact:
         h_s, h_t = h_s[valid], h_t[valid]
@@ -215,6 +216,7 @@ def _chunked_divergence_loss(
         student_final_logit_softcapping,
         teacher_logit_scale,
         teacher_final_logit_softcapping,
+        vocab_size,
     )
     if not compact:
         per_token_divergence = per_token_divergence.masked_fill(~valid, 0)
@@ -274,7 +276,7 @@ class DistillationTrainer(_BaseTrainer):
             (loaded like `model`, using `args.teacher_model_init_kwargs`), an instantiated
             [`~transformers.PreTrainedModel`], or a mapping from teacher ID to either of those, in which case the
             `teacher_id` column of each row selects its teacher. Every teacher must share the student's vocabulary. May
-            be omitted by subclasses that supply the teacher another way (e.g. a remote server).
+            be omitted by subclasses that supply the teacher another way (e.g., a remote server).
         args ([`DistillationConfig`], *optional*):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
@@ -285,7 +287,7 @@ class DistillationTrainer(_BaseTrainer):
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -330,7 +332,7 @@ class DistillationTrainer(_BaseTrainer):
             With a single callable, every example uses the same environment, with one instance per rollout so their
             interactions stay isolated. With a dictionary, each example must carry an `environment` field selecting its
             environment by name, and only that environment's tools are exposed in its prompt — letting a single run mix
-            tasks (e.g. a coding environment and a game). This feature is experimental and may change or be removed at
+            tasks (e.g., a coding environment and a game). This feature is experimental and may change or be removed at
             any time without prior notice.
     """
 
@@ -358,8 +360,13 @@ class DistillationTrainer(_BaseTrainer):
         model: "str | PreTrainedModel | PeftModel",
         teacher_model: str | PreTrainedModel | dict[str, str | PreTrainedModel] | None = None,
         args: DistillationConfig | None = None,
-        train_dataset: Dataset | None = None,
-        eval_dataset: Dataset | dict[str, Dataset] | None = None,
+        train_dataset: Dataset | IterableDataset | None = None,
+        eval_dataset: Dataset
+        | IterableDataset
+        | DatasetDict
+        | IterableDatasetDict
+        | dict[str, Dataset | IterableDataset]
+        | None = None,
         processing_class: PreTrainedTokenizerBase | ProcessorMixin | None = None,
         callbacks: list[TrainerCallback] | None = None,
         optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (None, None),
@@ -431,7 +438,7 @@ class DistillationTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
         # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
@@ -444,7 +451,7 @@ class DistillationTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -457,9 +464,9 @@ class DistillationTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
-                "`attn_implementation` to 'sdpa', 'eager' or 'flex_attention' instead."
+                "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
 
         if self._tokenizer.pad_token is None:
@@ -470,25 +477,11 @@ class DistillationTrainer(_BaseTrainer):
         model.config.get_text_config().pad_token_id = self._tokenizer.pad_token_id
         model.generation_config.pad_token_id = self._tokenizer.pad_token_id
 
-        # Resolve vision placeholder token IDs once. Used by the forward pass to rebuild mm_token_type_ids
-        # when tool responses inject images into the completion (see _generate forward_kwargs block).
-        self._image_pad_token_id = None
-        self._video_pad_token_id = None
-        if self._is_vlm:
-            for candidate in ("<|image_pad|>", "<|image|>"):
-                tid = self._tokenizer.convert_tokens_to_ids(candidate)
-                if tid != self._tokenizer.unk_token_id:
-                    self._image_pad_token_id = tid
-                    break
-            tid = self._tokenizer.convert_tokens_to_ids("<|video_pad|>")
-            if tid != self._tokenizer.unk_token_id:
-                self._video_pad_token_id = tid
-
         if environment_factory is not None and os.environ.get("TRL_EXPERIMENTAL_SILENCE", "0") != "1":
             warnings.warn(
-                "You are using 'environment_factory', which is an experimental feature. This API may change or be "
+                "You are using `environment_factory`, which is an experimental feature. This API may change or be "
                 "removed at any time without prior notice. Silence this warning by setting environment variable "
-                "TRL_EXPERIMENTAL_SILENCE=1.",
+                "`TRL_EXPERIMENTAL_SILENCE=1`.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -497,13 +490,13 @@ class DistillationTrainer(_BaseTrainer):
         if tools:
             if not Version(transformers.__version__) >= Version("5.0.0"):
                 raise ImportError(
-                    "Using tools with DistillationTrainer requires transformers version 5.0.0 or higher. Please "
+                    "Using tools with `DistillationTrainer` requires transformers version 5.0.0 or higher. Please "
                     "upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if environment_factory:
             if not Version(transformers.__version__) >= Version("5.2.0"):
                 raise ImportError(
-                    "Using `environment_factory` with DistillationTrainer requires transformers version 5.2.0 or "
+                    "Using `environment_factory` with `DistillationTrainer` requires transformers version 5.2.0 or "
                     "higher. Please upgrade transformers with `pip install --upgrade transformers` to use this feature."
                 )
         if tools or environment_factory:
@@ -511,14 +504,14 @@ class DistillationTrainer(_BaseTrainer):
             # The new-style `response_template` parser doesn't use it, so don't require it on newer versions.
             if not _SUPPORTS_RESPONSE_TEMPLATE and not is_jmespath_available():
                 raise ImportError(
-                    "Using tools with DistillationTrainer on transformers below 5.13.0 requires the jmespath library "
-                    "for response parsing. Please install it with `pip install jmespath`, or upgrade transformers to "
-                    "5.13.0 or higher, which doesn't need it."
+                    "Using tools with `DistillationTrainer` on transformers below 5.13.0 requires the jmespath "
+                    "library for response parsing. Please install it with `pip install jmespath`, or upgrade "
+                    "transformers to 5.13.0 or higher, which doesn't need it."
                 )
             if not supports_tool_calling(processing_class):
                 raise ValueError(
                     "The provided chat template does not support tool calling. The template must be able to render a "
-                    "full tool-calling conversation (user -> assistant with tool_calls -> tool)."
+                    "full tool-calling conversation (user -> assistant with `tool_calls` -> tool)."
                 )
 
         # Set up the environments and extract their methods to be used as tools.
@@ -621,7 +614,7 @@ class DistillationTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -672,7 +665,7 @@ class DistillationTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -757,15 +750,13 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_last_hidden_state`, bypassing `PeftModel.forward()` — so PEFT setups that live outside the backbone
         # weights are silently ignored. Fail loudly rather than train on a silently-wrong objective.
         if is_peft_model(model):
-            # When the LM head is targeted by a PEFT adapter (`"lm_head"` in `target_modules`), `lm_head.weight` is the
-            # frozen base weight and the trainable adapter lives in separate submodules the loss never sees, so the head
-            # adapter would receive no gradient.
-            output_embeddings = model.get_output_embeddings()
-            if isinstance(output_embeddings, BaseTunerLayer):
+            if isinstance(model.get_output_embeddings(), BaseTunerLayer):
+                # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so
+                # an adapter on the LM head would be ignored and never trained.
                 raise ValueError(
-                    "Applying a PEFT adapter to `lm_head` is not supported. The distillation loss reads "
-                    "`lm_head.weight` directly, so the adapter on the head is ignored and never trained. Remove "
-                    "`'lm_head'` from your `target_modules`."
+                    "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
+                    "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
+                    "`target_modules`."
                 )
             # Prompt-learning methods (PromptTuning, PrefixTuning, P-Tuning) inject virtual tokens via
             # `PeftModel.forward()`, which the loss bypasses by calling the backbone directly, so virtual tokens are
@@ -783,7 +774,7 @@ class DistillationTrainer(_BaseTrainer):
         self._forward_redirection = _ForwardRedirection()
 
         # Teacher model setup
-        # `teacher_model` may be None: subclasses (e.g. ServerDistillationTrainer) supply the teacher another way. A
+        # `teacher_model` may be None: subclasses (e.g., ServerDistillationTrainer) supply the teacher another way. A
         # single teacher is a one-entry mapping keyed by `None`, so one or several teachers share one code path.
         if teacher_model is None:
             teacher_models, teacher_models_init_kwargs = {}, {}
@@ -800,6 +791,7 @@ class DistillationTrainer(_BaseTrainer):
             teacher_models_init_kwargs = (
                 {None: teacher_model_init_kwargs} if args.teacher_model_init_kwargs is not None else {}
             )
+        loaded = []  # (model id, init kwargs, model): a teacher repeated under several IDs is loaded once
         for teacher_id, teacher in teacher_models.items():
             if isinstance(teacher, str):
                 init_kwargs = dict(teacher_models_init_kwargs.get(teacher_id, {}))
@@ -811,10 +803,14 @@ class DistillationTrainer(_BaseTrainer):
                 if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                     init_kwargs["device_map"] = None
                 init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
-                teacher_models[teacher_id] = create_model_from_path(teacher, **init_kwargs)
+                loaded_teacher = next((m for path, kw, m in loaded if path == teacher and kw == init_kwargs), None)
+                if loaded_teacher is None:
+                    loaded_teacher = create_model_from_path(teacher, **init_kwargs)
+                    loaded.append((teacher, init_kwargs, loaded_teacher))
+                teacher_models[teacher_id] = loaded_teacher
             elif teacher_id in teacher_models_init_kwargs:
                 raise ValueError(
-                    "You passed teacher_model_init_kwargs to the config, but your teacher_model is already "
+                    "You passed `teacher_model_init_kwargs` to the config, but your `teacher_model` is already "
                     "instantiated. Pass the teacher as a model id, or remove its `teacher_model_init_kwargs`."
                 )
 
@@ -829,7 +825,7 @@ class DistillationTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -905,10 +901,6 @@ class DistillationTrainer(_BaseTrainer):
 
         # Prepare teacher models (after super().__init__ so accelerator is ready)
         self._multi_teacher = isinstance(teacher_model, dict)
-        if self._multi_teacher and self._is_vlm:
-            raise ValueError(
-                "Multiple teachers are not supported with vision-language models. Pass a single `teacher_model`."
-            )
         if self._multi_teacher and self._dist.is_fsdp:
             raise ValueError(
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
@@ -916,18 +908,23 @@ class DistillationTrainer(_BaseTrainer):
             )
         self.teacher_models = {}
         for teacher_id, teacher in teacher_models.items():
+            # A teacher shared by several IDs is prepared once
+            shared_ids = [i for i in self.teacher_models if teacher_models[i] is teacher]
+            if shared_ids:
+                self.teacher_models[teacher_id] = self.teacher_models[shared_ids[0]]
+                continue
             # The divergence compares the full next-token distribution of the student against the teacher's, so both
             # must be defined over the same vocabulary.
             student_vocab_size = self.model.config.get_text_config().vocab_size
             teacher_vocab_size = teacher.config.get_text_config().vocab_size
             if student_vocab_size != teacher_vocab_size:
                 raise ValueError(
-                    f"The student model has vocab_size {student_vocab_size} but the teacher model "
-                    f"{'' if teacher_id is None else f'{teacher_id!r} '}has vocab_size {teacher_vocab_size}. "
+                    f"The student model has `vocab_size` {student_vocab_size} but the teacher model "
+                    f"{'' if teacher_id is None else f'{teacher_id!r} '}has `vocab_size` {teacher_vocab_size}. "
                     f"Distillation compares the teacher's full next-token distribution, which requires a shared "
-                    f"vocabulary. Use a teacher with the same vocab_size, or GOLD for cross-tokenizer distillation."
+                    f"vocabulary. Use a teacher with the same `vocab_size`, or GOLD for cross-tokenizer distillation."
                 )
-            # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+            # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
             if (
                 self._is_vlm
                 and "flash" in teacher.config.get_text_config()._attn_implementation
@@ -940,15 +937,23 @@ class DistillationTrainer(_BaseTrainer):
                 )
             ):
                 raise ValueError(
-                    "Flash Attention does not support the bidirectional attention over image tokens of the teacher "
+                    "FlashAttention does not support the bidirectional attention over image tokens of the teacher "
                     f"{teacher.__class__.__name__}, so the teacher would score image tokens with causal attention. "
-                    "Please set `attn_implementation` to 'sdpa', 'eager' or 'flex_attention' in "
+                    "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                     "`teacher_model_init_kwargs` instead."
                 )
             if self.is_deepspeed_enabled:
                 self.teacher_models[teacher_id] = prepare_deepspeed(teacher, self.accelerator)
+            # The head is read outside the redirected forward: FSDP2 can gather its DTensor, while FSDP1
+            # exposes a flat shard there.
+            elif self.is_fsdp_enabled and self.accelerator.is_fsdp2:
+                self.teacher_models[teacher_id] = prepare_fsdp_teacher(
+                    teacher, self.accelerator, device_placement=True
+                )
             else:
-                self.teacher_models[teacher_id] = self.accelerator.prepare_model(teacher, evaluation_mode=True)
+                self.teacher_models[teacher_id] = self.accelerator.prepare_model(
+                    teacher, evaluation_mode=True, device_placement=True
+                )
 
         if args.disable_dropout:
             disable_dropout_in_model(self.model)
@@ -969,6 +974,20 @@ class DistillationTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.shuffle_dataset = args.shuffle_dataset
 
         # Tracks the number of iterations (forward + backward passes), including those within a grad accum cycle
@@ -977,9 +996,17 @@ class DistillationTrainer(_BaseTrainer):
         # `_get_train_sampler` and `_prepare_inputs`.
         self._buffered_inputs = None
 
-        # Ensure each process receives a unique seed so different processes generate different completions when
-        # generating with transformers. We could skip it if we use vLLM, but it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+
+        # Ensure each data-parallel group receives a unique seed so different groups generate different completions
+        # when generating with transformers, while the ranks of a tensor parallel group share one so they sample the same
+        # completions. We could skip it if we use vLLM, but it's safer to set it in all cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         # Generation config
         generation_kwargs = {
@@ -1040,7 +1067,7 @@ class DistillationTrainer(_BaseTrainer):
         if self.use_vllm:
             if not is_vllm_available():
                 raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                    "vLLM is not available and `use_vllm` is set to `True`. Please install vLLM with "
                     "`pip install trl[vllm]` to use it."
                 )
             self.vllm_generation = VLLMGeneration(
@@ -1056,6 +1083,7 @@ class DistillationTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 # Colocate mode configuration
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
@@ -1111,7 +1139,8 @@ class DistillationTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=1,
-                batch_size=generation_batch_size,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=generation_batch_size // self._tp_size,
                 repeat_count=self.args.gradient_accumulation_steps,
             )
         return self._get_dataloader(
@@ -1138,7 +1167,8 @@ class DistillationTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=1,
-            batch_size=generation_batch_size,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=generation_batch_size // self._tp_size,
             repeat_count=self.args.gradient_accumulation_steps,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -1207,7 +1237,7 @@ class DistillationTrainer(_BaseTrainer):
                 self.args.dataloader_num_workers = num_workers
 
     def _tokenize_prompts(self, prompts: list):
-        """Tokenize prompts and extract images/multimodal fields for generation."""
+        """Tokenize prompts and extract their images for generation."""
         if is_conversational({"prompt": prompts[0]}):
             # Normalize string content to content blocks for VLM processors that don't handle plain strings.
             if self._is_vlm:
@@ -1224,13 +1254,12 @@ class DistillationTrainer(_BaseTrainer):
                             if part["type"] == "image":
                                 prompt_images.append(part["image"])
                                 has_images = True
-                images.append(prompt_images if prompt_images else None)
+                images.append(prompt_images)
             images = images if has_images else None
 
             if self.environment_factories is not None:
                 # Tools differ per example across environments, so render each prompt with its own tool schema.
                 prompt_ids = []
-                multimodal_fields = {}
                 for prompt, name in zip(prompts, self._batch_environments, strict=True):
                     tokenized = self.processing_class.apply_chat_template(
                         conversation=[prompt],
@@ -1239,55 +1268,60 @@ class DistillationTrainer(_BaseTrainer):
                         add_generation_prompt=True,
                         tokenize=True,
                         return_dict=True,
+                        return_tensors=None,  # Pixtral defaults to tensors, which the tool loop can't extend (#9106)
                         **self.chat_template_kwargs,
                     )
                     prompt_ids.append(tokenized["input_ids"][0])
-                    # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
-                    for k, v in tokenized.items():
-                        if k not in ("input_ids", "attention_mask"):
-                            multimodal_fields.setdefault(k, []).append(v)
-                # Merge the per-prompt fields so the result matches the single batched `apply_chat_template` call used
-                # when there are no environments: image fields (pixel_values, image_grid_thw, ...) are flattened over
-                # patches/images and concatenated; per-token fields (e.g. token_type_ids) stay batched per prompt.
-                multimodal_fields = {
-                    k: torch.cat(v) if isinstance(v[0], torch.Tensor) else [row for prompt_v in v for row in prompt_v]
-                    for k, v in multimodal_fields.items()
-                }
-                return prompt_ids, images, multimodal_fields
+                return prompt_ids, images
 
-            # Workaround for a bug in transformers 5.3.0 where some processors (e.g. Qwen2.5-VL) crash on
-            # batched unpadded input (transformers#44514).
-            # Fixed in transformers 5.4.0 (transformers#44563).
-            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0")
-            tokenized = self.processing_class.apply_chat_template(
-                conversation=prompts,
-                tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
-                chat_template=self.chat_template,
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=True,
-                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-                **({"padding": True} if needs_padding_workaround else {}),
-                **self.chat_template_kwargs,
+            # Processors crash on batched unpadded input: Qwen-VL in transformers 5.3, Gemma 3 before 5.4 (#8924)
+            needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
+                Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
             )
-            if needs_padding_workaround:
-                # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
-                prompt_ids = [
-                    [tok for tok, m in zip(ids, mask, strict=True) if m]
-                    for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"], strict=True)
-                ]
+            # Before transformers 4.57.0, a batch that mixes prompts with and without images drops the image list of
+            # the prompts without images, so images and prompts no longer match: tokenize prompts one at a time.
+            if Version(transformers.__version__) < Version("4.57.0") and images is not None and not all(images):
+                prompt_groups = [[prompt] for prompt in prompts]
             else:
-                prompt_ids = tokenized["input_ids"]
-            # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
-            multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
+                prompt_groups = [prompts]
+            prompt_ids = []
+            for prompt_group in prompt_groups:
+                tokenized = self.processing_class.apply_chat_template(
+                    conversation=prompt_group,
+                    tools=self.tools or None,  # `or None`: Llama bug: it renders tool boilerplate for tools=[]
+                    chat_template=self.chat_template,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+                    **({"padding": True} if needs_padding_workaround else {}),
+                    # Some processors pad by default (huggingface/transformers#52162)
+                    processor_kwargs={"padding": False},
+                    **self.chat_template_kwargs,
+                )
+                if needs_padding_workaround:
+                    # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
+                    prompt_ids += [
+                        [tok for tok, m in zip(ids, mask, strict=True) if m]
+                        for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"], strict=True)
+                    ]
+                else:
+                    prompt_ids += tokenized["input_ids"]
         else:
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
             images = None
-            multimodal_fields = {}
-        return prompt_ids, images, multimodal_fields
+        return prompt_ids, images
 
-    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, has_tool_images=False):
+    def _generate_single_turn(self, prompt_ids, images):
         device = self.accelerator.device
 
         # Generate completions using either vLLM or regular generation
@@ -1323,37 +1357,9 @@ class DistillationTrainer(_BaseTrainer):
                 pad_to_multiple_of=self.pad_to_multiple_of,
             )
             generate_inputs = {"input_ids": padded_ids, "attention_mask": attention_mask}
-            # For VLMs, include multimodal fields as tensors (pixel_values, image_grid_thw, etc.)
-            for k, v in multimodal_fields.items():
-                if isinstance(v, torch.Tensor):
-                    generate_inputs[k] = v
-                elif isinstance(v, list) and v and isinstance(v[0], list):
-                    # Per-token field (e.g., token_type_ids): left-pad like input_ids
-                    generate_inputs[k] = pad(
-                        [torch.tensor(np.array(x)) for x in v],
-                        padding_value=0,
-                        padding_side="left",
-                        pad_to_multiple_of=self.pad_to_multiple_of,
-                    )
-                else:
-                    generate_inputs[k] = torch.tensor(np.array(v))
-
-            # For VLM tool images: build token type IDs from the padded input IDs.
-            if self._is_vlm and self.tools and has_tool_images:
-                mm_ids = torch.zeros_like(padded_ids)
-                if self._image_pad_token_id is not None:
-                    mm_ids[padded_ids == self._image_pad_token_id] = 1
-                if self._video_pad_token_id is not None:
-                    mm_ids[padded_ids == self._video_pad_token_id] = 2
-
-                # Use the same key the model expects: token_type_ids for models like Gemma,
-                # mm_token_type_ids for models like Qwen.
-                if "image_grid_thw" in generate_inputs:
-                    generate_inputs["mm_token_type_ids"] = mm_ids
-                else:
-                    generate_inputs["token_type_ids"] = mm_ids
-
             generate_inputs = super()._prepare_inputs(generate_inputs)
+            if images is not None:
+                generate_inputs.update(self._get_image_inputs(images, generate_inputs["input_ids"]))
 
             with (
                 profiling_context(self, "transformers.generate"),
@@ -1388,7 +1394,7 @@ class DistillationTrainer(_BaseTrainer):
 
     def _get_tool_suffix_ids(self, tool_messages):
         """Get token IDs for tool result formatting by using a minimal dummy conversation."""
-        # Use the real tool name instead of a dummy: some templates (e.g. GPT-OSS) derive the tool response
+        # Use the real tool name instead of a dummy: some templates (e.g., GPT-OSS) derive the tool response
         # header from the assistant's tool call name.
         dummy_tool_calls = [{"type": "function", "function": {"name": tool_messages[0]["name"], "arguments": {}}}]
         dummy_messages = [
@@ -1431,7 +1437,7 @@ class DistillationTrainer(_BaseTrainer):
                 prefix_ids = prefix_ids.tolist()
                 full_ids = full_ids.tolist()
 
-        # Some chat templates render whitespace after the token that ends the assistant turn (e.g. Qwen3 renders
+        # Some chat templates render whitespace after the token that ends the assistant turn (e.g., Qwen3 renders
         # "<|im_end|>\n"). The model stops generating at that token, so drop the whitespace to start the suffix right
         # after it.
         while not self._tokenizer.decode(prefix_ids[-1:]).strip():
@@ -1440,13 +1446,13 @@ class DistillationTrainer(_BaseTrainer):
         if full_ids[: len(prefix_ids)] != prefix_ids:
             raise ValueError("Unexpected tokenization: the trimmed prefix IDs are not a prefix of the full IDs.")
         suffix_ids = full_ids[len(prefix_ids) :]
-        # Some chat templates (e.g. GLM) open the tool result with the token the model stops on. The completion already
-        # ends with it, so drop it.
+        # Some chat templates (e.g., GLM) open the tool result with the token the model stops on. The completion
+        # already ends with it, so drop it.
         if suffix_ids[0] in self.eos_token_ids:
             suffix_ids = suffix_ids[1:]
         return suffix_ids
 
-    def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, images, multimodal_fields):
+    def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, images):
         # Tool execution loop: execute tools, then regenerate completions with tool results appended to the prompt
         tool_calls = [completion[0].get("tool_calls") for completion in completions]
         idxs_with_tool = [idx for idx, tool_call in enumerate(tool_calls) if tool_call]
@@ -1559,8 +1565,8 @@ class DistillationTrainer(_BaseTrainer):
             elif not idxs_with_tool:
                 break  # all overlong, exit tool loop
 
-            # Filter images and multimodal fields to match the current subset (index into full batch).
-            # Merge tool response images so the model can see visual feedback during generation.
+            # Select the images of the current subset (index into full batch). Merge tool response images so the model
+            # can see visual feedback during generation.
             merged_images = images
             if any(imgs for imgs in tool_images):
                 if merged_images is None:
@@ -1570,53 +1576,9 @@ class DistillationTrainer(_BaseTrainer):
                         (existing or []) + new for existing, new in zip(merged_images, tool_images, strict=True)
                     ]
             loop_images = [merged_images[i] for i in idxs_with_tool] if merged_images else None
-            if self._is_vlm and self.tools and any(imgs for imgs in tool_images):
-                flat_loop_images = [img for img_list in loop_images if img_list for img in img_list]
-                if flat_loop_images:
-                    image_inputs = self.processing_class.image_processor(images=flat_loop_images, return_tensors="pt")
-                    image_inputs = super()._prepare_inputs(image_inputs)
-                    loop_multimodal_fields = dict(image_inputs)
-                else:
-                    loop_multimodal_fields = {}
-            elif multimodal_fields and idxs_with_tool:
-                if "num_images" not in multimodal_fields and images is not None:
-                    multimodal_fields = {
-                        **multimodal_fields,
-                        "num_images": [len(img_list) if img_list else 0 for img_list in images],
-                    }
-                split_fields = split_pixel_values_by_grid(multimodal_fields)
-                loop_multimodal_fields = {}
-                for k, v in split_fields.items():
-                    selected = [v[i] for i in idxs_with_tool]
-                    # Per-token type-id fields may arrive as tensors (e.g. via the padding workaround);
-                    # convert them to lists so they follow the same left-padding path as list-valued
-                    # per-token fields below, keeping them aligned with the left-padded input_ids.
-                    if k in ("token_type_ids", "mm_token_type_ids") and isinstance(selected[0], torch.Tensor):
-                        selected = [s.tolist() for s in selected]
-                    # Per-token fields (e.g. token_type_ids) need zero-padding to match extended prompt length
-                    if isinstance(selected[0], list):
-                        selected = [
-                            s + [0] * (len(pct) - len(s))
-                            for s, pct in zip(selected, prompt_completion_tool_ids, strict=True)
-                        ]
-                    elif isinstance(v, torch.Tensor):
-                        selected = torch.stack(selected)
-                    loop_multimodal_fields[k] = selected
-                loop_multimodal_fields = unsplit_pixel_values_by_grid(loop_multimodal_fields)
-                loop_multimodal_fields.pop("num_images", None)
-                if "pixel_values" in loop_multimodal_fields and loop_multimodal_fields["pixel_values"].numel() == 0:
-                    for key in ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]:
-                        loop_multimodal_fields.pop(key, None)
-            else:
-                loop_multimodal_fields = {}
 
             # Generate new completions after tool execution (using concatenated IDs, no re-tokenization)
-            post_tool_ids = self._generate_single_turn(
-                prompt_completion_tool_ids,
-                loop_images,
-                loop_multimodal_fields,
-                has_tool_images=any(imgs for imgs in tool_images),
-            )
+            post_tool_ids = self._generate_single_turn(prompt_completion_tool_ids, loop_images)
 
             # Truncate so that pct[len(prompt_ids[idx]) :] + post_tool does not exceed max_completion_length.
             # The pre-regen check guarantees len(completion_tool_ids) <= max_completion_length, so any
@@ -1682,11 +1644,10 @@ class DistillationTrainer(_BaseTrainer):
         # Copy the prompts to avoid modifying the original list
         prompts = copy.deepcopy(prompts)
 
-        prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
-        completion_ids = self._generate_single_turn(prompt_ids, images, multimodal_fields)
+        prompt_ids, images = self._tokenize_prompts(prompts)
+        completion_ids = self._generate_single_turn(prompt_ids, images)
 
         # Extract tool calls from the completions and (possibly) execute them
-        tool_images = []
         if self.tools:
             # Decode completions. It's important to use `parse_response` when possible, because it handles tool calls.
             if is_conversational({"prompt": prompts[0]}):
@@ -1716,7 +1677,7 @@ class DistillationTrainer(_BaseTrainer):
                 tool_call_count,
                 tool_failure_count,
                 tool_images,
-            ) = self._tool_call_loop(prompts, prompt_ids, completion_ids, completions, images, multimodal_fields)
+            ) = self._tool_call_loop(prompts, prompt_ids, completion_ids, completions, images)
             # Merge tool response images into the images list for the forward pass
             if any(imgs for imgs in tool_images):
                 if images is None:
@@ -1725,6 +1686,10 @@ class DistillationTrainer(_BaseTrainer):
                     images = [(existing or []) + new for existing, new in zip(images, tool_images, strict=True)]
         else:
             tool_mask = None
+
+        # The rollout is done: put the colocated engine to sleep, to free its memory for training
+        if self.use_vllm:
+            self.vllm_generation.sleep()
 
         # Get completion length per sequence, used for logging
         prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -1774,51 +1739,53 @@ class DistillationTrainer(_BaseTrainer):
             )
             self._metrics[mode]["tools/failure_frequency"].append(failure_frequency)
 
-        return prompt_ids, completion_ids, tool_mask, images, tool_images
+        return prompt_ids, completion_ids, tool_mask, images
+
+    def _get_image_inputs(self, images, input_ids):
+        """
+        Process the images of a batch into the image inputs of the model.
+
+        Args:
+            images (`list[list[PIL.Image.Image] | None]`):
+                Images of each row of `input_ids`, in the order of their image tokens in the row. A row without images
+                holds `None` or `[]`.
+            input_ids (`torch.Tensor`):
+                Token IDs of shape `(batch_size, sequence_length)`, holding the image tokens of every image.
+
+        Returns:
+            `dict[str, torch.Tensor]`: Image inputs of the model (e.g., `pixel_values` and `image_grid_thw`), with its
+            per-token fields (e.g., `token_type_ids`) aligned with `input_ids`. Empty when no row holds an image.
+        """
+        images = [image_list for image_list in images if image_list]
+        if not images:
+            return {}  # the vision tower rejects empty image inputs
+        # The processor lays out the image inputs of its model. Its text holds one placeholder per image, since
+        # `input_ids` already holds the image tokens
+        texts = [
+            self.processing_class.apply_chat_template(
+                [{"role": "user", "content": [{"type": "image"}] * len(image_list)}],
+                tokenize=False,
+                **self.chat_template_kwargs,
+            )
+            for image_list in images
+        ]
+        image_inputs = self.processing_class(text=texts, images=images, padding=True, return_tensors="pt")
+        image_inputs = super()._prepare_inputs(image_inputs)
+        placeholder_ids = image_inputs.pop("input_ids")
+        image_inputs.pop("attention_mask")
+        # Per-token fields (e.g., Gemma 3's token_type_ids) mark the image tokens: mark the same tokens in `input_ids`
+        for key in ("token_type_ids", "mm_token_type_ids"):
+            if key in image_inputs:
+                image_token_ids = placeholder_ids[image_inputs[key] == 1]
+                image_inputs[key] = torch.isin(input_ids, image_token_ids).long()
+        return dict(image_inputs)
 
     @profiling_decorator
-    def _get_last_hidden_state(
-        self,
-        unwrapped_model,
-        input_ids,
-        attention_mask,
-        logits_to_keep,
-        pixel_values=None,
-        image_grid_thw=None,
-        pixel_attention_mask=None,
-        spatial_shapes=None,
-        image_sizes=None,
-        token_type_ids=None,
-        mm_token_type_ids=None,
-        image_position_ids=None,
-    ):
+    def _get_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, image_inputs):
         if is_peft_model(unwrapped_model):
             unwrapped_model = unwrapped_model.base_model.model
 
-        model_inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
-
-        # For Qwen models:
-        if image_grid_thw is not None and pixel_values is not None:
-            model_inputs["image_grid_thw"] = image_grid_thw
-        # For Gemma, SmolVLM2, LLaVa-Next etc.:
-        if pixel_values is not None:
-            model_inputs["pixel_values"] = pixel_values
-        # For SmolVLM2
-        if pixel_attention_mask is not None:
-            model_inputs["pixel_attention_mask"] = pixel_attention_mask
-        # For LFM2-VL
-        if spatial_shapes is not None:
-            model_inputs["spatial_shapes"] = spatial_shapes
-        # For LLaVa-Next
-        if image_sizes is not None:
-            model_inputs["image_sizes"] = image_sizes
-        if token_type_ids is not None:
-            model_inputs["token_type_ids"] = token_type_ids
-        if mm_token_type_ids is not None:
-            model_inputs["mm_token_type_ids"] = mm_token_type_ids
-        if image_position_ids is not None:
-            model_inputs["image_position_ids"] = image_position_ids
-
+        model_inputs = {"input_ids": input_ids, "attention_mask": attention_mask, **image_inputs}
         model_inputs["use_cache"] = False  # only used in generation; set False to suppress warnings
 
         # `base_model` gives the backbone model (skipping `lm_head`) — text decoder for LMs, multimodal wrapper for
@@ -1936,7 +1903,7 @@ class DistillationTrainer(_BaseTrainer):
                 for prompt, image_list in zip(prompts, images, strict=True)
             ]
 
-        prompt_ids_list, completion_ids_list, tool_mask_list, images, tool_images = self._generate(prompts)
+        prompt_ids_list, completion_ids_list, tool_mask_list, images = self._generate(prompts)
 
         # Distillation has no reward: `get_reward` is logged under the environment's class name, never used in the loss
         for env_type in self._env_reward_types:
@@ -1982,133 +1949,6 @@ class DistillationTrainer(_BaseTrainer):
         loss_mask = completion_mask if tool_mask is None else completion_mask * tool_mask
         num_items_in_batch = self.accelerator.gather(loss_mask.sum()).sum()
 
-        num_images = [len(img_list) if img_list else 0 for img_list in images] if images is not None else None
-
-        # Get forward_kwargs for models with multimodal inputs.
-        # When tool images are present (from _tool_call_loop), use image_processor directly and build
-        # mm_token_type_ids from prompt_completion_ids. Otherwise, use the full processor pipeline
-        # which returns model-specific keys (image_sizes, pixel_attention_mask, etc.).
-        if self.tools and any(imgs for imgs in tool_images) and self._is_vlm:
-            flat_images = [img for img_list in images if img_list for img in img_list]
-            image_inputs = self.processing_class.image_processor(images=flat_images, return_tensors="pt")
-            image_inputs = super()._prepare_inputs(image_inputs)
-            forward_kwargs = dict(image_inputs)
-        elif images is not None:
-            if self.environment_factories is not None:
-                per_prompt_tools = [self._env_tools[name] for name in self._batch_environments]
-            else:
-                per_prompt_tools = [self.tools] * len(prompts)
-            prompts_text = [
-                apply_chat_template(
-                    {"prompt": prompt}, self.processing_class, tools=tools or None, **self.chat_template_kwargs
-                )["prompt"]
-                for prompt, tools in zip(prompts, per_prompt_tools, strict=True)
-            ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
-            prompt_inputs = super()._prepare_inputs(prompt_inputs)
-            forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
-        else:
-            forward_kwargs = {}
-
-        # Recover LFM2-VL tile counts; the full processor drops row/column metadata.
-        num_tiles = None
-        if images is not None and "spatial_shapes" in forward_kwargs:
-            image_info = self.processing_class.image_processor(
-                images=images, return_tensors="pt", return_row_col_info=True
-            )
-            tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
-            if self.processing_class.image_processor.use_thumbnail:
-                tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
-            num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
-        # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
-        elif (
-            images is not None
-            and "image_grid_thw" not in forward_kwargs
-            and forward_kwargs["pixel_values"].ndim == 4
-            and forward_kwargs["pixel_values"].size(0) != sum(num_images)
-        ):
-            num_patches = self.processing_class.image_processor(
-                images=images, crop_to_patches=True, return_tensors="pt"
-            )["num_patches"]
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-
-        # If token_type_ids are used, extend them with zeros for the completion part
-        if "token_type_ids" in forward_kwargs:
-            token_type_ids = forward_kwargs["token_type_ids"]
-            if self.pad_to_multiple_of is not None:
-                # Needed only with pad_to_multiple_of: otherwise prompt_ids and token_type_ids must have equal len
-                padding_size = prompt_ids.size(1) - token_type_ids.size(1)
-                if padding_size > 0:
-                    token_type_ids = torch.cat(
-                        [token_type_ids.new_zeros((token_type_ids.size(0), padding_size)), token_type_ids], dim=1
-                    )
-            forward_kwargs["token_type_ids"] = torch.cat(
-                [token_type_ids, token_type_ids.new_zeros(completion_ids.shape)], dim=1
-            )
-        # If mm_token_type_ids are used, extend them with zeros for the completion part
-        if "mm_token_type_ids" in forward_kwargs:
-            mm_token_type_ids = forward_kwargs["mm_token_type_ids"]
-            if self.pad_to_multiple_of is not None:
-                # Needed only with pad_to_multiple_of: otherwise prompt_ids and mm_token_type_ids must have equal len
-                padding_size = prompt_ids.size(1) - mm_token_type_ids.size(1)
-                if padding_size > 0:
-                    mm_token_type_ids = torch.cat(
-                        [mm_token_type_ids.new_zeros((mm_token_type_ids.size(0), padding_size)), mm_token_type_ids],
-                        dim=1,
-                    )
-            forward_kwargs["mm_token_type_ids"] = torch.cat(
-                [mm_token_type_ids, mm_token_type_ids.new_zeros(completion_ids.shape)], dim=1
-            )
-
-        # For VLM tool images: build token type IDs from the full prompt_completion_ids.
-        # This must happen AFTER the token_type_ids/mm_token_type_ids extension blocks above,
-        # because our version already covers the full sequence (images are in the completion,
-        # not just the prompt).
-        if self.tools and any(imgs for imgs in tool_images) and self._is_vlm:
-            prompt_completion_ids = torch.cat([prompt_ids, completion_ids], dim=1)  # (B, P+C)
-            mm_ids = torch.zeros_like(prompt_completion_ids)
-            if self._image_pad_token_id is not None:
-                mm_ids[prompt_completion_ids == self._image_pad_token_id] = 1
-            if self._video_pad_token_id is not None:
-                mm_ids[prompt_completion_ids == self._video_pad_token_id] = 2
-
-            # Use the same key the model expects: token_type_ids for models like Gemma,
-            # mm_token_type_ids for models like Qwen.
-            image_grid_thw = forward_kwargs.get("image_grid_thw")
-            if image_grid_thw is not None:
-                forward_kwargs["mm_token_type_ids"] = mm_ids
-            else:
-                forward_kwargs["token_type_ids"] = mm_ids
-
-            # Truncation safety (Qwen-style models with image_grid_thw only): if
-            # max_completion_length truncated some image tokens, the number of image pad tokens
-            # in input_ids won't match pixel_values features. Check per-sample and drop ALL
-            # images for any sample with a mismatch (safe fallback).
-            if image_grid_thw is not None and num_images is not None:
-                merge_length = getattr(self.processing_class.image_processor, "merge_size", 2) ** 2
-                img_offset = 0
-                has_mismatch = False
-                for b in range(mm_ids.shape[0]):
-                    sample_tokens = (mm_ids[b] == 1).sum().item()
-                    sample_features = 0
-                    for i in range(num_images[b]):
-                        grid_idx = img_offset + i
-                        if grid_idx < image_grid_thw.shape[0]:
-                            sample_features += image_grid_thw[grid_idx].prod().item() // merge_length
-                    if sample_tokens != sample_features:
-                        has_mismatch = True
-                        break
-                    img_offset += num_images[b]
-
-                if has_mismatch:
-                    # Drop all images: safer than partial trim which is error-prone
-                    forward_kwargs.pop("pixel_values", None)
-                    forward_kwargs.pop("image_grid_thw", None)
-                    mm_ids.zero_()
-                    forward_kwargs["mm_token_type_ids"] = mm_ids
-                    num_images = None
-
         # Log prompt and completion texts
         if self.log_completions:
             prompts_text = self.processing_class.batch_decode(prompt_ids, skip_special_tokens=True)
@@ -2123,26 +1963,8 @@ class DistillationTrainer(_BaseTrainer):
             "completion_mask": completion_mask,
             "num_items_in_batch": num_items_in_batch,
         }
-        if "pixel_values" in forward_kwargs:
-            output["pixel_values"] = forward_kwargs["pixel_values"]
-        if "image_grid_thw" in forward_kwargs:
-            output["image_grid_thw"] = forward_kwargs["image_grid_thw"]
-        if "pixel_attention_mask" in forward_kwargs:
-            output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
-        if "spatial_shapes" in forward_kwargs:
-            output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
-        if "image_sizes" in forward_kwargs:
-            output["image_sizes"] = forward_kwargs["image_sizes"]
-        if "token_type_ids" in forward_kwargs:
-            output["token_type_ids"] = forward_kwargs["token_type_ids"]
-        if "mm_token_type_ids" in forward_kwargs:
-            output["mm_token_type_ids"] = forward_kwargs["mm_token_type_ids"]
-        if "image_position_ids" in forward_kwargs:
-            output["image_position_ids"] = forward_kwargs["image_position_ids"]
         if images is not None:
-            output["num_images"] = num_images
-            if num_tiles is not None:
-                output["num_tiles"] = num_tiles
+            output["images"] = images
         if tool_mask is not None:
             output["tool_mask"] = tool_mask
         if self._multi_teacher:
@@ -2170,7 +1992,6 @@ class DistillationTrainer(_BaseTrainer):
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 # self._buffered_inputs=None can occur when resuming from a checkpoint
                 generation_batch = self._generate_and_score_completions(generation_batch)
-                generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
                 # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
                 # holds similar lengths, so the trim below drops most of its padding, and each optimizer step still
@@ -2181,8 +2002,7 @@ class DistillationTrainer(_BaseTrainer):
                 )
                 keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
                 generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
-                generation_batches = split_tensor_dict(generation_batch, self.args.gradient_accumulation_steps)
-                self._buffered_inputs = [unsplit_pixel_values_by_grid(batch) for batch in generation_batches]
+                self._buffered_inputs = split_tensor_dict(generation_batch, self.args.gradient_accumulation_steps)
                 # The generation batch is padded to its longest completion: drop each batch's trailing completion
                 # columns that are padding in all its rows, so that a batch is sized by its own longest completion
                 for batch in self._buffered_inputs:
@@ -2195,9 +2015,6 @@ class DistillationTrainer(_BaseTrainer):
                         for key in ("completion_ids", "completion_mask", "tool_mask"):
                             if key in batch:
                                 batch[key] = batch[key][:, :length]
-                        for key in ("token_type_ids", "mm_token_type_ids"):  # span the prompt and the completion
-                            if key in batch:
-                                batch[key] = batch[key][:, :-excess]
             inputs = self._buffered_inputs[self._step % self.args.gradient_accumulation_steps]
         else:
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
@@ -2251,21 +2068,12 @@ class DistillationTrainer(_BaseTrainer):
         loss_mask = completion_mask if "tool_mask" not in inputs else completion_mask * inputs["tool_mask"]
         logits_to_keep = inputs["completion_ids"].size(1)  # only the completion tokens are trained on
 
-        # Multimodal (VLM) fields, extracted during generation and split to this micro-batch by `_prepare_inputs`.
-        multimodal_keys = (
-            "pixel_values",
-            "image_grid_thw",
-            "pixel_attention_mask",
-            "spatial_shapes",
-            "image_sizes",
-            "token_type_ids",
-            "mm_token_type_ids",
-            "image_position_ids",
-        )
-        multimodal_inputs = {k: inputs[k] for k in multimodal_keys if k in inputs}
+        # Image inputs of the micro-batch, built from the images of its rows
+        images = inputs.get("images")
+        image_inputs = self._get_image_inputs(images, input_ids) if images is not None else {}
 
         student_hidden_states = self._get_last_hidden_state(
-            unwrapped_student, input_ids, attention_mask, logits_to_keep, **multimodal_inputs
+            unwrapped_student, input_ids, attention_mask, logits_to_keep, image_inputs
         )
 
         student_lm_head = unwrapped_student.get_output_embeddings()
@@ -2274,7 +2082,7 @@ class DistillationTrainer(_BaseTrainer):
         loss_mask = loss_mask.to(student_lm_head.weight.device)
         # On VLMs the logit post-processing lives on `text_config`, so read it through `get_text_config()`.
         student_config = unwrapped_student.config.get_text_config()
-        # `logit_scale` is None on models that don't scale (e.g. MPT); read that as unscaled (1.0). A real 0.0 is kept
+        # `logit_scale` is None on models that don't scale (e.g., MPT); read that as unscaled (1.0). A real 0.0 is kept
         # as-is. Muse Glimmer applies the same pre-softcap multiplier under the name `output_multiplier`.
         student_logit_scale = getattr(student_config, "logit_scale", None)
         if student_logit_scale is None:
@@ -2286,6 +2094,9 @@ class DistillationTrainer(_BaseTrainer):
         if student_logit_scale is None and getattr(student_config, "logits_scaling", None) is not None:
             logits_scaling = student_config.logits_scaling
             student_logit_scale = logits_scaling if student_config.model_type == "hyperclovax" else 1 / logits_scaling
+        # Inkling divides the hidden states by `logits_mup_width_multiplier` before the LM head (#8675)
+        if student_logit_scale is None and getattr(student_config, "logits_mup_width_multiplier", None) is not None:
+            student_logit_scale = 1 / student_config.logits_mup_width_multiplier
         student_logit_scale = 1.0 if student_logit_scale is None else student_logit_scale
 
         # The per-teacher losses are summed, so they share one denominator: the local valid-token count in evaluation
@@ -2301,6 +2112,10 @@ class DistillationTrainer(_BaseTrainer):
             if not rows and not zero3:
                 continue
             scored = rows or [0]
+            teacher_image_inputs = image_inputs
+            if self._multi_teacher and images is not None:
+                # The teacher scores only its rows: build their image inputs
+                teacher_image_inputs = self._get_image_inputs([images[i] for i in scored], input_ids[scored])
 
             # Route the teacher backbone through its own wrapper via `_forward_redirection` too, so FSDP/DeepSpeed
             # materialize its sharded parameters before the forward runs (the backbone call would otherwise see shards).
@@ -2315,7 +2130,7 @@ class DistillationTrainer(_BaseTrainer):
                     input_ids[scored],
                     attention_mask[scored],
                     logits_to_keep,
-                    **multimodal_inputs,
+                    teacher_image_inputs,
                 )
 
             teacher_lm_head = unwrapped_teacher.get_output_embeddings()
@@ -2344,6 +2159,11 @@ class DistillationTrainer(_BaseTrainer):
                     teacher_logit_scale = (
                         logits_scaling if teacher_config.model_type == "hyperclovax" else 1 / logits_scaling
                     )
+                if (
+                    teacher_logit_scale is None
+                    and getattr(teacher_config, "logits_mup_width_multiplier", None) is not None
+                ):
+                    teacher_logit_scale = 1 / teacher_config.logits_mup_width_multiplier
                 teacher_logit_scale = 1.0 if teacher_logit_scale is None else teacher_logit_scale
                 teacher_loss, teacher_entropy_sum, teacher_n_valid = _chunked_divergence_loss(
                     student_hidden_states[scored],
@@ -2360,6 +2180,8 @@ class DistillationTrainer(_BaseTrainer):
                     student_final_logit_softcapping=getattr(student_config, "final_logit_softcapping", None),
                     teacher_final_logit_softcapping=getattr(teacher_config, "final_logit_softcapping", None),
                     temperature=self.temperature,
+                    # Inkling scores only the first `unpadded_vocab_size` rows of its padded LM head (#8675)
+                    vocab_size=getattr(student_config, "unpadded_vocab_size", None),
                 )
             loss = loss + teacher_loss
             entropy_sum = entropy_sum + teacher_entropy_sum
@@ -2397,15 +2219,19 @@ class DistillationTrainer(_BaseTrainer):
         metrics = {}
         for key, val in self._metrics[mode].items():
             # Filter out NaN values before averaging. With logging_steps > 1, a naive sum()/len() would let a single
-            # NaN contaminate valid data from other batches. Only return None when no valid values remain (e.g. JSON
+            # NaN contaminate valid data from other batches. Only return None when no valid values remain (e.g., JSON
             # loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)

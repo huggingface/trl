@@ -75,7 +75,7 @@ class RolloutSample:
     enqueued_at: float | None = None
 
 
-# Env vars the child must drop so accelerate's `PartialState()` initialises in
+# Env vars the child must drop so accelerate's `PartialState()` initializes in
 # single-process mode instead of trying to join the parent's process group.
 _CHILD_ENV_TO_STRIP = (
     "RANK",
@@ -165,6 +165,12 @@ def _child_main(
         watcher.join(timeout=1.0)
         if watcher.is_alive():
             logger.warning("Stop watcher did not exit within 1s.")
+        # The parent stops draining the queues once it stops this process, so a feeder thread still writing blocks at
+        # exit, joining it forever. Mark the queues so the buffered writes are dropped instead. Not after a failure:
+        # the parent is still reading, and a sample cut mid-write would block its next `get()` forever.
+        if not failed_event.is_set():
+            for queue in (samples_queue, metrics_queue):
+                queue.cancel_join_thread()
 
 
 def _parse_teacher_logprobs_at_position(position_logprobs: dict[str, dict] | None) -> tuple[list[int], list[float]]:
@@ -177,7 +183,7 @@ def _parse_teacher_logprobs_at_position(position_logprobs: dict[str, dict] | Non
     [`~trl.generation.vllm_client.VLLMClient.get_sequence_logprobs`] does for the sync trainers) is what guarantees the
     realized token is always present, at any rank. A NaN logprob is dropped rather than coerced to a sentinel, since it
     reflects a genuinely invalid score, not a padding slot; a position vLLM scored no candidate for at all (`None`,
-    e.g. the sequence's very first token) yields empty lists, masked out in `compute_loss`.
+    e.g., the sequence's very first token) yields empty lists, masked out in `compute_loss`.
     """
     if not position_logprobs:
         return [], []
@@ -394,7 +400,9 @@ class _AsyncRolloutLoop:
                         t_gated = None
                 if t_gated is None and self._tokens_per_rollout and free_slots and not stop_event.is_set():
                     t_gated = time.monotonic()
-                    logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                    logger.info(
+                        "generation is max(max_staleness - 1, 1) steps ahead, waiting for the trainer to consume..."
+                    )
 
                 if not rollout_tasks:
                     if stop_event.is_set():
@@ -476,7 +484,7 @@ class _AsyncRolloutLoop:
                 self._counters["rollout/vllm_retry_count"] += 1
                 sleep = min(2 ** min(attempt, 4), 16)
                 logger.warning(
-                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s"
+                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s."
                 )
                 await asyncio.sleep(sleep)
 
@@ -588,7 +596,7 @@ class _AsyncRolloutLoop:
         max_model_len = self.teacher_max_model_lens[teacher_id]
         if max_model_len is not None and sequence_length >= max_model_len:
             raise ValueError(
-                f"Teacher {teacher_id!r} at {teacher_server_url} has max_model_len={max_model_len}, too short to "
+                f"Teacher {teacher_id!r} at {teacher_server_url} has `max_model_len={max_model_len}`, too short to "
                 f"score a {sequence_length}-token sequence (scoring needs one position past it). Serve every teacher "
                 "with a `--max-model-len` larger than the student's."
             )
@@ -769,7 +777,7 @@ class AsyncRolloutWorker:
 
     def start(self) -> None:
         if self._process is not None:
-            logger.warning("AsyncRolloutWorker.start() called but child process is already running; ignoring.")
+            logger.warning("`AsyncRolloutWorker.start()` called but child process is already running; ignoring.")
             return
         # Reset so spawn-import latency (~tens of seconds) doesn't immediately trip check_health.
         self._heartbeat_value.value = time.time()
@@ -777,8 +785,8 @@ class AsyncRolloutWorker:
             pickle.dumps(self._loop_kwargs)
         except (pickle.PicklingError, AttributeError, TypeError) as e:
             raise TypeError(
-                "AsyncRolloutWorker forwards its constructor kwargs to a spawned child process, so they must be "
-                "picklable. Lambdas and closures are not: use a module-level function, functools.partial, or a "
+                "`AsyncRolloutWorker` forwards its constructor kwargs to a spawned child process, so they must be "
+                "picklable. Lambdas and closures are not: use a module-level function, `functools.partial`, or a "
                 "callable class instance instead."
             ) from e
         self._process = self._mp_ctx.Process(
@@ -811,12 +819,12 @@ class AsyncRolloutWorker:
                 exit_code = self._process.exitcode
                 self._process = None
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child exited during init (exitcode={exit_code}). "
+                    f"`AsyncRolloutWorker` child exited during init (exitcode={exit_code}). "
                     "Check the child's stderr for the traceback."
                 )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"AsyncRolloutWorker child did not signal ready within {self._child_ready_timeout}s."
+                    f"`AsyncRolloutWorker` child did not signal ready within {self._child_ready_timeout}s."
                 )
         logger.info("AsyncRolloutWorker child is ready")
 
@@ -838,7 +846,7 @@ class AsyncRolloutWorker:
             return
         logger.info("Stopping AsyncRolloutWorker child process...")
         self._stop_event_mp.set()
-        # If start() raised before Process.start() returned (e.g. pickle failure during spawn),
+        # If start() raised before Process.start() returned (e.g., pickle failure during spawn),
         # _popen is None and .join() would assert, skip cleanly.
         if self._process._popen is not None:
             self._process.join(timeout=15)

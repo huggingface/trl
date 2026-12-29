@@ -139,7 +139,7 @@ class ScriptArguments:
             "hardware support this feature."
         },
     )
-    enforce_eager: bool | None = field(
+    enforce_eager: bool = field(
         default=False,
         metadata={
             "help": "Whether to enforce eager execution. If set to `True`, we will disable CUDA graph and always "

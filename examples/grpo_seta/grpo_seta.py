@@ -60,8 +60,8 @@ def parse_args() -> argparse.Namespace:
         "--target",
         type=str,
         default="Eigent/SETA",
-        help="ORS env target — either a catalog name (e.g. 'Eigent/SETA') or a URL "
-        "(e.g. 'https://you-seta.hf.space').",
+        help="ORS env target — either a catalog name (e.g., 'Eigent/SETA') or a URL "
+        "(e.g., 'https://you-seta.hf.space').",
     )
     parser.add_argument("--split", type=str, default="train")
     parser.add_argument("--num-tasks", type=int, default=64)
@@ -81,7 +81,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--report-to", type=str, default="none")
     parser.add_argument(
-        "--deepspeed", type=str, default=None, help="DeepSpeed config, e.g. examples/deepspeed_configs/zero2.json."
+        "--deepspeed", type=str, default=None, help="DeepSpeed config, e.g., examples/deepspeed_configs/zero2.json."
     )
 
     return parser.parse_args()

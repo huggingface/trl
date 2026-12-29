@@ -15,7 +15,7 @@
     title: Dataset Formats
   - local: paper_index
     title: Paper Index
-  title: Conceptual Guides
+  title: Conceptual guides
 - sections: # Sorted alphabetically
   - local: async_grpo_trainer
     title: Asynchronous GRPO
@@ -101,9 +101,7 @@
 - sections:
   - local: experimental_overview
     title: Experimental Overview
-  - local: a2po_trainer # Sorted alphabetically
-    title: A2PO
-  - local: async_distillation_trainer
+  - local: async_distillation_trainer # Sorted alphabetically
     title: Async Distillation
   - local: bema_for_reference_model
     title: BEMA for Reference Model
@@ -119,8 +117,6 @@
     title: IW-OPD
   - local: merge_model_callback
     title: MergeModelCallback
-  - local: online_dpo_trainer
-    title: Online DPO
   - local: orpo_trainer
     title: ORPO
   - local: sdft_trainer

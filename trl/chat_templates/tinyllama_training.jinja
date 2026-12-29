@@ -1,0 +1,20 @@
+{#- Training variant of the TinyLlama chat template (see tinyllama.jinja for the original).
+    Modifications vs the original:
+    - Added {% generation %} / {% endgeneration %} around the assistant message output to support assistant-only loss
+      masking in SFT training.
+-#}
+{% for message in messages %}
+{% if message['role'] == 'user' %}
+{{ '<|user|>
+' + message['content'] + eos_token }}
+{% elif message['role'] == 'system' %}
+{{ '<|system|>
+' + message['content'] + eos_token }}
+{% elif message['role'] == 'assistant' %}
+{{ '<|assistant|>
+' }}{% generation %}{{ message['content'] + eos_token }}{% endgeneration %}{{ '\n' -}}
+{% endif %}
+{% if loop.last and add_generation_prompt %}
+{{ '<|assistant|>' }}
+{% endif %}
+{% endfor %}

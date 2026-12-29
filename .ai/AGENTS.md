@@ -63,6 +63,10 @@ Concretely:
 - Avoid `hasattr` and `getattr`. Their use is almost always a symptom of overly defensive programming or a disguised version check (e.g., "this attribute was added in version X"). Instead, either drop the conditional entirely or express the version check explicitly with a version comparison. There is nearly always a cleaner alternative.
 - When in doubt, prefer less code. Every new function, parameter, or branch is maintenance burden. The best abstraction is often no abstraction.
 
+### Version checks
+
+Compare against the release that ships the change: `Version(transformers.__version__) >= Version("5.23.0")`, never `Version("5.23.0.dev0")`. A dev build counts as the previous release, since `X.Y.0.dev0` spans a whole development cycle and matches no tag. A change that is only on the upstream main branch ships in the next minor release, because patch releases are cut from release branches.
+
 ### Tests
 
 Tests exercise real objects: a tiny model from `trl-internal-testing`, a real tokenizer, config, and dataset. Do not use `SimpleNamespace`, `MagicMock`, `object.__new__` (building an instance without its `__init__`), or monkeypatched internals as stand-ins: they only have what the test author thought of, so the test keeps passing when the real code changes. Mock only what cannot run in the test environment, like a remote server.

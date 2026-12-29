@@ -31,8 +31,9 @@ class DistributedBackend:
 
     ```python
     >>> dist = DistributedBackend(accelerator)
-    >>> with dist.gather_params(list(model.parameters())):
-    ...     model.merge_adapter()
+    >>> for name, param in model.named_parameters():
+    ...     with dist.gather_params([param]):
+    ...         ...  # read the gathered weight
     >>> with dist.summon_full_params(model, recurse=False):
     ...     outputs = model.generate(inputs)
     ```
@@ -80,7 +81,7 @@ class DistributedBackend:
             module (`torch.nn.Module`):
                 The FSDP-wrapped module.
             **kwargs:
-                Forwarded to ``FSDP.summon_full_params`` (e.g. ``recurse``, ``writeback``).
+                Forwarded to ``FSDP.summon_full_params`` (e.g., ``recurse``, ``writeback``).
         """
         if self.fsdp_version == 1:
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP

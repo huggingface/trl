@@ -5,7 +5,7 @@
 To enable logging, simply set `report_to="trackio"` in your training config:
 
 ```python
-from trl import SFTConfig  # works with any trainer config (e.g. DPOConfig, GRPOConfig, etc.)
+from trl import SFTConfig  # works with any trainer config (e.g., DPOConfig, GRPOConfig, etc.)
 
 training_args = SFTConfig(
     ...,

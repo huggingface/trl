@@ -214,7 +214,7 @@ def main():
     p.add_argument(
         "--exclude-datasets-of",
         default=None,
-        help="skip tasks whose Kaggle dataset backs a task of this split, e.g. the eval split when generating traces",
+        help="skip tasks whose Kaggle dataset backs a task of this split, e.g., the eval split when generating traces",
     )
     p.add_argument("--task-timeout", type=int, default=2400, help="seconds per rollout before it is killed")
     p.add_argument("--push-to", required=True, help="Hub dataset the result JSONs are uploaded to")
@@ -313,7 +313,7 @@ def main():
         if not result.exists():
             lines = [line.strip() for line in output.splitlines() if line.strip()]
             errors = [i for i, line in enumerate(lines) if "FATAL" in line or "Error" in line]
-            # The lines after the last error hold its reason, e.g. the findings of OpenEnv's endpoint check.
+            # The lines after the last error hold its reason, e.g., the findings of OpenEnv's endpoint check.
             shown = lines[errors[-1] : errors[-1] + 3] if errors else lines[-3:]
             print(f"[{name}] no result (exit {proc.returncode}): {' | '.join(shown)}", flush=True)
             return

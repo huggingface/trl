@@ -40,7 +40,7 @@ from trl.experimental.gkd import GKDConfig, GKDTrainer
 NUM_DUMMY_SAMPLES = 100
 
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2-0.5B-Instruct")
-# The model to optimise
+# The model to optimize
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2-0.5B-Instruct")
 # The teacher model to calculate the KL divergence against
 teacher_model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2-1.5B-Instruct")
@@ -60,7 +60,7 @@ eval_dataset = Dataset.from_dict(
     {
         "messages": [
             [
-                {"role": "user", "content": "What colour is the sky?"},
+                {"role": "user", "content": "What color is the sky?"},
                 {"role": "assistant", "content": "The sky is blue"},
             ]
         ]

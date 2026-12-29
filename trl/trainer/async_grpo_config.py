@@ -133,7 +133,7 @@ class AsyncGRPOConfig(_BaseConfig):
         max_staleness (`int`, *optional*, defaults to `4`):
             Maximum number of weight update steps a rollout sample can lag behind the current model version before
             being dropped. Generation is held to it: a new group of rollouts starts only while the tokens queued and in
-            flight fit in what the trainer consumes in `max(max_staleness, 1)` steps.
+            flight fit in what the trainer consumes in `max(max_staleness - 1, 1)` steps.
         weight_sync_steps (`int`, *optional*, defaults to `1`):
             Number of training steps between weight synchronizations to the vLLM server.
         rollout_worker_timeout (`float`, *optional*, defaults to `300.0`):
@@ -232,7 +232,7 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Learning-rate schedule. Defaults to `constant`: when training is bounded by `num_train_epochs`, "
             "message-mode forks make the total step count unknown up front, so `max_steps` is only a safety ceiling "
-            "and a decay horizon can't be calibrated. Set a decaying schedule (e.g. `cosine`) together with an "
+            "and a decay horizon can't be calibrated. Set a decaying schedule (e.g., `cosine`) together with an "
             "explicit `max_steps` if you want LR decay."
         },
     )
@@ -391,7 +391,7 @@ class AsyncGRPOConfig(_BaseConfig):
         metadata={
             "help": "Maximum number of weight update steps a rollout sample can lag behind the current model version "
             "before being dropped. Generation is held to it: a new group of rollouts starts only while the tokens "
-            "queued and in flight fit in what the trainer consumes in `max(max_staleness, 1)` steps."
+            "queued and in flight fit in what the trainer consumes in `max(max_staleness - 1, 1)` steps."
         },
     )
     weight_sync_steps: int = field(
@@ -441,7 +441,7 @@ class AsyncGRPOConfig(_BaseConfig):
         if (self.top_p < 1.0 or (self.min_p or 0.0) > 0.0) and self.top_k == 0:
             raise ValueError(
                 "`top_p < 1.0` or `min_p > 0.0` needs `top_k > 0`: vLLM bounds the candidate set it returns for each "
-                "sampled token with `top_k` (e.g. `top_k=512`)."
+                "sampled token with `top_k` (e.g., `top_k=512`)."
             )
 
         if self.num_generations < 2:
@@ -454,7 +454,7 @@ class AsyncGRPOConfig(_BaseConfig):
             self.parallelism_config.cp_enabled or self.parallelism_config.sp_enabled
         ):
             raise ValueError(
-                "AsyncGRPOTrainer does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
+                "`AsyncGRPOTrainer` does not support sequence-dim parallelism (`parallelism_config.cp_size > 1` "
                 "or `parallelism_config.sp_size > 1`) yet. GRPO builds model inputs after generation "
                 "inside the trainer, so Transformers' context-parallel / Ulysses sequence-parallel input "
                 "sharding cannot be applied to the raw generation batch. Set both `cp_size=1` and `sp_size=1`, "

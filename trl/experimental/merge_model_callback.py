@@ -86,7 +86,7 @@ class MergeConfig:
 
     def __init__(self, method: str = "linear"):
         if not is_mergekit_available():
-            raise ImportError("MergeConfig requires the `mergekit` extra. To install, run `pip install mergekit`.")
+            raise ImportError("`MergeConfig` requires the `mergekit` extra. To install, run `pip install mergekit`.")
         self.method = method
         self.policy_model_path = None
         self.target_model_path = None
@@ -284,7 +284,7 @@ def merge_models(config: "MergeConfiguration", out_path: str):
             The output path for the merged model.
     """
     if not is_mergekit_available():
-        raise ImportError("merge_models requires the `mergekit` extra. To install, run `pip install mergekit`.")
+        raise ImportError("`merge_models` requires the `mergekit` extra. To install, run `pip install mergekit`.")
     run_merge(
         config,
         out_path=out_path,
@@ -331,7 +331,7 @@ class MergeModelCallback(TrainerCallback):
     ):
         if not is_mergekit_available():
             raise ImportError(
-                "MergeModelCallback requires the `mergekit` extra. To install, run `pip install mergekit`."
+                "`MergeModelCallback` requires the `mergekit` extra. To install, run `pip install mergekit`."
             )
         self.merge_config = merge_config or MergeConfig()
         self.merge_at_every_checkpoint = merge_at_every_checkpoint

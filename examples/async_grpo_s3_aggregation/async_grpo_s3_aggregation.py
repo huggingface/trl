@@ -132,7 +132,7 @@ class TeamRolloutLoop(AsyncRolloutLoop):
         ids, lps = ids[:max_tokens], lps[:max_tokens]
         # vLLM stopped by itself when it returned fewer than max_completion_length tokens or ended on an EOS token
         stopped = not cut and (len(ids) < self.config.max_completion_length or ids[-1] in self.eos_token_ids)
-        return ids, lps, "stop" if stopped else "length"
+        return ids, lps, "stop" if stopped else "length", len(turn.output_ids)
 
     async def generate_one(self, prompt, tools, group_id: int = 0) -> Rollout:
         problem = int(prompt[-1]["content"].split("problem:", 1)[1])
@@ -164,7 +164,18 @@ class TeamRolloutLoop(AsyncRolloutLoop):
                     )
                 i += k
         completion_ids = [x for tr in turns for x in tr.output_ids]
-        self._push_metrics(team_metrics(ep))
+        compute = ep.compute_metrics()
+        self._push_metrics(
+            {
+                **team_metrics(ep),
+                **{f"team/{key}": float(value) for key, value in compute.items()},
+                **{f"team/{key}": float(value) for key, value in ep.collaboration_metrics().items()},
+                "team/communication_output_tokens_per_hour": (
+                    float(compute["communication_output_tokens"]),
+                    ep.duration_s / 3600,
+                ),
+            }
+        )
         summary = [
             f"problem {problem} seed {ep.problem.seed} target {ep.problem.target} success {ep.success} "
             f"reward {ep.reward:.3f}"
@@ -199,6 +210,11 @@ class TeamTrainer(AsyncGRPOTrainer):
     `team_agents`."""
 
     loop_cls = TeamRolloutLoop
+
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        if self.model.training:
+            logs["compute/rl_train_flops"] = self.state.total_flos
+        super().log(logs, start_time)
 
     def get_batch_samples(self, epoch_iterator, num_batches, device):
         batch_samples, num_items_in_batch = super().get_batch_samples(epoch_iterator, num_batches, device)
