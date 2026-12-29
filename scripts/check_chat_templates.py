@@ -187,6 +187,7 @@ REPOS = [
     "zai-org/GLM-5.2",
     "zai-org/GLM-5.3",
     "zai-org/GLM-5.3-Flash",
+    "zai-org/GLM-5.4",
 ]
 
 

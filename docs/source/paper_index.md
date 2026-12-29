@@ -1721,6 +1721,21 @@ training_args = GKDConfig(
 
 Structures post-training as three stages: general SFT, independent per-domain RL training of one expert per domain (e.g., verifiable-answer RL for math, sandboxed agent RL for software engineering), and a final MOPD stage that fuses the frozen domain experts into a single unified student. In that final stage, the student generates a trajectory per prompt, each trajectory is dispatched to its corresponding domain teacher (never averaged or ensembled across teachers), and the student is updated by minimizing the per-token reverse KL against that one teacher's distribution along the trajectory. Used in TRL via [`experimental.async_distillation.AsyncDistillationTrainer`] (more than one entry in `teacher_server_urls`) and [`DistillationTrainer`] (a mapping of teachers as `teacher_model`, see [Multiple teachers](distillation_trainer#multiple-teachers)), which implement this third, fusion stage, with each row's `teacher_id` column selecting which (already-trained) teacher scores it. Use `beta=1.0` to match the paper's reverse-KL objective.
 
+### Which Tokens, in What Order, and How Fast? A Theoretical Analysis of On-Policy Distillation Objectives
+
+**📜 Paper**: https://huggingface.co/papers/2611.23397
+
+Analyzes how the choice of on-policy distillation objective decides which tokens are prioritized, in what order and how fast. Forward KL has a well-behaved landscape, while reverse KL and other f-divergences can suffer from vanishing gradients even when the student and teacher are far apart, so the best divergence depends on the student, the teacher and the task. Used in TRL via [`experimental.async_distillation.AsyncDistillationTrainer`], whose `beta` can be set per teacher to pick a divergence for each domain:
+
+```python
+from trl.experimental.async_distillation import AsyncDistillationConfig
+
+training_args = AsyncDistillationConfig(
+    teacher_server_urls={"math": "http://localhost:8001", "code": "http://localhost:8002"},
+    beta={"math": 1.0, "code": 0.0},  # reverse KL for math, forward KL for code
+)
+```
+
 ### On the Position Bias of On-Policy Distillation
 
 **📜 Paper**: https://huggingface.co/papers/2606.22600

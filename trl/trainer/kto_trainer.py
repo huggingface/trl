@@ -631,7 +631,7 @@ class KTOTrainer(_BaseTrainer):
             args = KTOConfig(f"{model_name}-KTO")
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif isinstance(train_dataset, IterableDataset):
             # IterableDataset requires dispatch_batches=False because Accelerate's dispatch mode may try to concatenate
             # batches from multiple processes, leading to mismatch errors.
@@ -705,7 +705,7 @@ class KTOTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
 
@@ -841,8 +841,12 @@ class KTOTrainer(_BaseTrainer):
                     ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
-                    if ".default." in name:
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
                         ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 

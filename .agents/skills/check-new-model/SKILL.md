@@ -184,11 +184,11 @@ Packing doesn't leak across documents, through attention, conv and recurrent lay
 ```python
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
 
-# The kernel TRL picks (no FlashAttention-3 on Blackwell); eager and SDPA attend across documents
+# The kernel TRL picks (FlashAttention-2 on Blackwell, #9153); eager and SDPA attend across documents
 if torch.version.hip:
     attn = "kernels-community/aiter-flash-attn@v2"
 elif torch.cuda.get_device_capability()[0] >= 10:
-    attn = "kernels-community/flash-attn4"
+    attn = "kernels-community/flash-attn2@v4"
 else:
     attn = "kernels-community/flash-attn3"
 (model if model._supports_flash_attn else model.get_decoder()).set_attn_implementation(attn)  # wrappers that refuse it

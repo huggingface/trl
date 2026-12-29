@@ -157,7 +157,7 @@ class OffloadActivations(saved_tensors_hooks):
             self.s1 = self.device_module.Stream()  # comms stream
             self.fwd_stash = {}  # tensor_id => (activation, ev1)
             if max_fwd_stash_size < 1:
-                raise ValueError(f"`max_fwd_stash_size` should be at least 1 but is {max_fwd_stash_size}")
+                raise ValueError(f"`max_fwd_stash_size` should be at least 1 but is {max_fwd_stash_size}.")
             self.max_fwd_stash_size = max_fwd_stash_size
             self.bwd_tensor_stash = {}  # tensor_id => activation
             self.bwd_ev_stash = {}  # tensor_id => ev0
@@ -168,7 +168,7 @@ class OffloadActivations(saved_tensors_hooks):
         def verify_sufficient_virtual_memory():
             curr_pct = get_cpu_ram_pct()
             if curr_pct > self.virtual_memory_safe_pct:
-                logger.warning(f"{curr_pct=}% > {self.virtual_memory_safe_pct=}% of virtual memory used")
+                logger.warning(f"{curr_pct=}% > {self.virtual_memory_safe_pct=}% of virtual memory used.")
 
         def get_cpu_ram_pct() -> float:
             # get the percentage of memory used by the system
@@ -197,7 +197,7 @@ class OffloadActivations(saved_tensors_hooks):
             # activations are passed in during forward pass - from here we take over and return a unique id
             if self.is_first_forward_call:
                 if len(self.tracker) != 0:
-                    raise ValueError("Backward pass should have cleared tracker of all tensors")
+                    raise ValueError("Backward pass should have cleared tracker of all tensors.")
 
                 # set training phase trackers
                 self.is_first_forward_call = False
@@ -341,7 +341,7 @@ class OffloadActivations(saved_tensors_hooks):
                 self.is_first_backward_call = False
 
             if unpack_tensor_id not in self.tracker:
-                raise ValueError(f"Untracked tensor with id {unpack_tensor_id}")
+                raise ValueError(f"Untracked tensor with id {unpack_tensor_id}.")
 
             (
                 maybe_accelerator_tensor,
@@ -396,7 +396,7 @@ class OffloadActivations(saved_tensors_hooks):
                 self.is_first_backward_call = False
 
             if unpack_tensor_id not in self.tracker:
-                raise ValueError(f"untracked tensor with id {unpack_tensor_id}")
+                raise ValueError(f"untracked tensor with id {unpack_tensor_id}.")
 
             (
                 maybe_accelerator_tensor,

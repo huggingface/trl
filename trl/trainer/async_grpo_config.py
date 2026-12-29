@@ -134,7 +134,7 @@ class AsyncGRPOConfig(_BaseConfig):
             Maximum number of weight update steps a rollout sample can lag behind the current model version before
             being dropped, checked when the trainer takes it from the queue. A sample the planner carries over to the
             next optimizer step is trained one step later. Generation is held to it: a new group of rollouts starts
-            only while the tokens queued and in flight fit in what the trainer consumes in `max(max_staleness, 1)`
+            only while the tokens queued and in flight fit in what the trainer consumes in `max(max_staleness - 1, 1)`
             steps.
         weight_sync_steps (`int`, *optional*, defaults to `1`):
             Number of training steps between weight synchronizations to the vLLM server.
@@ -395,7 +395,7 @@ class AsyncGRPOConfig(_BaseConfig):
             "before being dropped, checked when the trainer takes it from the queue. A sample the planner carries over "
             "to the next optimizer step is trained one step later. Generation is held to it: a new group of rollouts "
             "starts only while the tokens queued and in flight fit in what the trainer consumes in "
-            "`max(max_staleness, 1)` steps."
+            "`max(max_staleness - 1, 1)` steps."
         },
     )
     weight_sync_steps: int = field(
