@@ -104,7 +104,7 @@ vision_config = GlmLoopVisionConfig(
     projection_intermediate_size=32,
     image_size=448,
 )
-config = GlmLoopConfig(text_config=text_config, vision_config=vision_config)
+config = GlmLoopConfig(text_config=text_config, vision_config=vision_config, eos_token_id=[154820, 154827, 154829])
 model = GlmLoopForConditionalGeneration(config).to(dtype=torch.bfloat16)
 init_weights_tiny_model(model)
 
