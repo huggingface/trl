@@ -18,6 +18,7 @@ import contextvars
 import copy
 import functools
 import heapq
+import importlib.metadata
 import inspect
 import itertools
 import json
@@ -395,15 +396,28 @@ TREE_ATTENTION = "tree_fa3"
 
 
 @cache
-def _flash_attn():
+def _flash_attn(fa4: bool = False):
     from kernels import get_kernel
 
     if torch.version.hip:
         return get_kernel("kernels-community/aiter-flash-attn", version=2)
+    if fa4:
+        return get_kernel("kernels-community/flash-attn4", version=1)
     # FlashAttention-3 has no Blackwell kernels, and FlashAttention-4 crashes or hangs on some setups (#9153)
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
         return get_kernel("kernels-community/flash-attn2", version=4)
     return get_kernel("kernels-community/flash-attn3", version=1)
+
+
+@cache
+def _blackwell_fa4_available() -> bool:
+    # FlashAttention-4 raises with older nvidia-cutlass-dsl versions and hangs with 4.6.0 and 4.6.1 (#9153)
+    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10):
+        return False
+    try:
+        return Version(importlib.metadata.version("nvidia-cutlass-dsl")) >= Version("4.6.2")
+    except importlib.metadata.PackageNotFoundError:
+        return False
 
 
 def tree_attention(
@@ -472,7 +486,12 @@ def tree_attention(
         query, key, value = (x.to(dtype) for x in (query, key, value))
         return sparse_attention(query, key, value, indices, scaling), None
     query, key, value = (x.transpose(1, 2)[0].to(dtype) for x in (query, key, value))
-    out = _flash_attn().flash_attn_varlen_func(
+    # FlashAttention-4 is faster than FlashAttention-2 on B200 and B300, but only reliable on these shapes (#9153)
+    head_dim = query.shape[-1]
+    fa4 = _blackwell_fa4_available() and (
+        head_dim in (64, 128) or (head_dim == 256 and not sliding_window and not softcap)
+    )
+    out = _flash_attn(fa4).flash_attn_varlen_func(
         query,
         key.index_select(0, tree_kv_index),
         value.index_select(0, tree_kv_index),
@@ -1054,6 +1073,12 @@ def _child_main(
         watcher.join(timeout=1.0)
         if watcher.is_alive():
             logger.warning("Stop watcher did not exit within 1s.")
+        # The parent stops draining the queues once it stops this process, so a feeder thread still writing blocks at
+        # exit, joining it forever. Mark the queues so the buffered writes are dropped instead. Not after a failure:
+        # the parent is still reading, and a sample cut mid-write would block its next `get()` forever.
+        if not failed_event.is_set():
+            for queue in (samples_queue, metrics_queue):
+                queue.cancel_join_thread()
 
 
 class AsyncRolloutLoop:
@@ -1590,7 +1615,10 @@ class AsyncRolloutLoop:
                     and not stop_event.is_set()
                 ):
                     t_gated = time.monotonic()
-                    logger.info("generation is max_staleness steps ahead, waiting for the trainer to consume...")
+                    logger.info(
+                        f"generation is {max(self.config.max_staleness - 1, 1)} steps ahead, waiting for the trainer to "
+                        "consume..."
+                    )
                 now = time.monotonic()
                 for limit in ("staleness", "kv_cap", "max_concurrent"):
                     self._rates[f"rollout/blocked_by_{limit}_frac"][0] += waited * (limit == blocked_by)
@@ -2692,7 +2720,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             #   `sample/time_in_queue_s`     how long THIS sample sat in it — its own idle time, and the seconds
             #                                half of its off-policyness
             #   `perf/rollout_wait_s`        how long the TRAINER sat blocked because the queue was empty
-            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness` steps with no
+            # An empty queue with the trainer waiting is generation-bound; a queue holding `max_staleness - 1` steps with no
             # wait is trainer-bound (and then `rollout/backpressure_s` is what generation lost to it).
             self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
             if sample.enqueued_at is not None:
@@ -3938,7 +3966,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 self.args.token_budget = self.vllm_client.get_max_model_len()
                 logger.info(f"token_budget unset; defaulting to vLLM max_model_len={self.args.token_budget}")
             self._rollout_dataset.lookahead_tokens = (
-                max(self.args.max_staleness, 1)
+                max(self.args.max_staleness - 1, 1)
                 * self.args.gradient_accumulation_steps
                 * num_processes
                 * self.args.token_budget
@@ -4195,7 +4223,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             self._rollout_dataset.wait_s = 0.0
             if self._rollout_dataset.step_tokens:
                 self._rollout_dataset.lookahead_tokens = (
-                    max(self.args.max_staleness, 1) * self._rollout_dataset.step_tokens
+                    max(self.args.max_staleness - 1, 1) * self._rollout_dataset.step_tokens
                 )
                 self._rollout_dataset.token_allowance.value = (
                     self._rollout_dataset.consumed_tokens + self._rollout_dataset.lookahead_tokens
@@ -4399,6 +4427,11 @@ class AsyncGRPOTrainer(_BaseTrainer):
             # adapter it requests from `model_version`, so bumping first would name one that is not loaded yet.
             self.vllm_client.load_lora_adapter(f"{self._lora_name}-v{version}", adapter_dir)
             self.vllm_client.resume()
+            # Move new requests to the new adapter before retiring any: at `max_staleness=0` the version that falls
+            # out of the window is the one the rollout worker names until it is told about the new one.
+            self.model_version = version
+            if self.rollout_worker:
+                self.rollout_worker.update_model_version(self.model_version)
             stale_version = version - (self.args.max_staleness + 1)
             if stale_version > 0:
                 self.vllm_client.unload_lora_adapter(f"{self._lora_name}-v{stale_version}")
@@ -4407,9 +4440,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if stale_version > 1:
                 stale_dir = f"{self._lora_name}-v{stale_version - 1}"
                 shutil.rmtree(os.path.join(self._lora_dir, stale_dir), ignore_errors=True)
-            self.model_version = version
-            if self.rollout_worker:
-                self.rollout_worker.update_model_version(self.model_version)
         return t_pause, t_barrier, t_transfer
 
     def _save(self, output_dir=None, state_dict=None):
