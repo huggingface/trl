@@ -41,12 +41,13 @@ if __name__ == "__main__":  # the rollout worker is a spawned process that re-im
 Generation runs on a vLLM server, on different GPUs than the trainer. Start it on GPU 0:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
-    --api-server-count 8 \
     --max-model-len 4096
 ```
+
+This command needs vLLM 0.35 or later. See [Configuring the vLLM server](#configuring-the-vllm-server) for earlier versions.
 
 With `temperature != 1.0` or top-k/top-p filtering active, the server must use `--logprobs-mode processed_logprobs`. Raw log-probabilities describe the policy before temperature scaling or filtering, so they give incorrect importance ratios and, with score centering, incorrect centering weights. The trainer checks this before collecting rollouts and raises an error if the server uses another mode.
 
@@ -260,18 +261,16 @@ Units:
 The trainer generates with a vLLM server, which it reaches at `vllm_server_base_url` (`http://localhost:8000` by default):
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+VLLM_SERVER_DEV_MODE=1 VLLM_USE_RUST_FRONTEND=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
-    --api-server-count 8 \
     --max-model-len 4096
 ```
 
 - `VLLM_SERVER_DEV_MODE=1` and `--weight-transfer-config` expose the endpoints the trainer sends its weights through.
 - `--logprobs-mode processed_logprobs` makes the server return the log-probabilities of the distribution it sampled from, after temperature and top-k/top-p, which is what the importance ratio compares against.
-- `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1` keeps an API server answering new requests while it processes generation outputs, so the pause that starts each weight sync doesn't wait behind them (see the warnings below).
-- `--api-server-count 8` keeps the top log-probabilities that score centering requests cheap to serve (see the warnings below).
-- `--max-model-len` is the maximum total sequence length (prompt and completion) you expect. A lower value reduces GPU memory usage on the server, freeing more memory for the KV cache and increasing throughput. A good starting point is the prompt length plus `max_completion_length` from your config. With tools, every turn adds up to `max_completion_length` tokens plus the tool results, so set it to the longest conversation you expect. If a turn's prompt plus `max_completion_length` is longer than `--max-model-len`, the server rejects the request and the run stops with the server's error. With `top_k` or `top_p`, the server instead stops that turn when it reaches `--max-model-len`, and only rejects a prompt that is already that long. It is also the default `token_budget`.
+- `VLLM_USE_RUST_FRONTEND=1` (vLLM 0.35 or later) serves the requests with vLLM's Rust frontend, which is faster than the default Python one at returning the top log-probabilities that score centering requests (see the warning below).
+- `--max-model-len` is the maximum total sequence length (prompt and completion) you expect. A lower value reduces GPU memory usage on the server, freeing more memory for the KV cache and increasing throughput. A good starting point is the prompt length plus `max_completion_length` from your config. With tools, every turn adds up to `max_completion_length` tokens plus the tool results, so set it to the longest conversation you expect. If a turn's prompt plus `max_completion_length` is longer than `--max-model-len`, the server stops that turn when it reaches `--max-model-len`. If the prompt alone is already that long, the server rejects the request and the run stops with the server's error. It is also the default `token_budget`.
 
 Some models hold large weights that training never changes, such as the 41 GB n-gram table of Qwen4. Start the server with `--sleep-preserve-parameter-names '<pattern>'` (vLLM 0.32 or later) and it keeps its own copy of the weights whose name matches, which the trainer then leaves out of every weight sync. vLLM matches the pattern against its weight names and the trainer against the checkpoint's, so pick one that matches both, such as `'*.ple_embedding.*'` for Qwen4. On Qwen4-35B-A3B, this takes a weight sync from 22.6 s to 1.75 s.
 
@@ -279,10 +278,19 @@ Some models hold large weights that training never changes, such as the 41 GB n-
 > Make sure that the server is using different GPUs than the trainer, otherwise you may run into NCCL errors. You can specify the GPUs to use with the `CUDA_VISIBLE_DEVICES` environment variable.
 
 > [!WARNING]
-> Serializing the top log-probabilities is CPU work in vLLM's API server, and with its default single API server `num_sampler_logprobs=8` halves generation throughput. Start the server with `--api-server-count 8` on vLLM 0.32 or later: measured on one H100 with 1.5B to 7B models, the top-8 log-probabilities then cost under 3% of generation throughput. On vLLM 0.31 the same flag still leaves a 20 to 40% loss, fixed upstream by [vllm-project/vllm#58181](https://github.com/vllm-project/vllm/pull/58181).
+> Without `VLLM_USE_RUST_FRONTEND=1`, vLLM serves requests from a single Python process. When it receives more log-probabilities than it can process, generation slows down, and the pause that starts each weight sync (`perf/weight_sync_pause_s`) waits while the server keeps generating with the old weights. Measured with vLLM 0.35 on one B300 with a 1.5B model, `num_sampler_logprobs=8` and 1,024 requests at once, the server generated 40.1k tokens per second with the Rust frontend and 11.6k with the default Python one. The longest pause took 74 ms with Rust and 50 s with Python.
 
-> [!WARNING]
-> An API server that receives more log-probability output than it can process stops answering new requests for seconds: vLLM lets other requests in only between chunks of `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE` outputs, 128 by default. The trainer then waits on the pause that starts each weight sync (`perf/weight_sync_pause_s`) while the server keeps generating with the old weights. Measured with vLLM 0.34 on a 1.5B model generating 57k tokens per second with 8 API servers and `num_sampler_logprobs=8`: 7 of 61 pauses took over 5 s and the longest took 24.5 s. With `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1` every pause took under 0.2 s. [vllm-project/vllm#69166](https://github.com/vllm-project/vllm/pull/69166) removes the need for it upstream. One API server saturates at around 7,000 generated tokens per second, so raise `--api-server-count` as well when the server generates more than that per API server.
+On vLLM 0.34 or earlier, or if the Rust frontend doesn't support your setup, use the Python frontend with these settings. The Rust frontend needs a tokenizer in the `tokenizer.json`, `tekken.json` or tiktoken format.
+
+```bash
+VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+    --weight-transfer-config '{"backend": "nccl"}' \
+    --logprobs-mode processed_logprobs \
+    --api-server-count 8 \
+    --max-model-len 4096
+```
+
+`VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1` keeps the pauses short and `--api-server-count 8` spreads the log-probability work over 8 processes. On vLLM 0.35, this came within 3% of the Rust frontend's throughput in the benchmark above, but used 14.7 GB of CPU memory instead of 1.7 GB. Raise `--api-server-count` when one server runs several engines: with `--data-parallel-size 4` and the same 1,024 requests, 8 API servers reached 55k tokens per second and 32 reached 166k. On vLLM 0.31 or earlier, the top log-probabilities still cost 20 to 40% of the throughput with these settings, fixed upstream by [vllm-project/vllm#58181](https://github.com/vllm-project/vllm/pull/58181). These versions also reject a request whose prompt plus `max_completion_length` is longer than `--max-model-len`, unless you set `top_k` or `top_p`.
 
 ### Concurrency
 
@@ -410,10 +418,9 @@ The batch metrics compose: one step holds `gradient_accumulation_steps × num_pr
 Top-k and top-p renormalize the sampling distribution over a restricted candidate set rather than the whole vocabulary. The server's log-probabilities reflect that (`--logprobs-mode processed_logprobs`), so the trainer has to normalize over the same set, otherwise every importance ratio is biased: a token's probability under the whole vocabulary is lower than under the candidate set it was drawn from ([DeepSeek-V3.2](https://huggingface.co/papers/2512.02556), section 3.1). With `top_p < 1` or `top_k > 0`, the worker asks the server for the candidate set of each sampled token and the trainer renormalizes its log-probabilities over it. This needs two more server flags, and `top_k` has to be set, since vLLM bounds the size of the candidate set with it:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+VLLM_SERVER_DEV_MODE=1 VLLM_USE_RUST_FRONTEND=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
-    --api-server-count 8 \
     --max-model-len 4096 \
     --return-sampling-mask \
     --enable-scale-out  # vLLM 0.30.0 and later, drop on earlier versions
@@ -456,7 +463,7 @@ if __name__ == "__main__":
 Every weight sync has to get the updated policy to the server. By default the trainer merges the adapter into the base model and sends the full merged weights, which is around 15 GB for a 7B model on every sync. Start the vLLM server with `--enable-lora` and it sends only the adapter instead, about 160 MB at `r=32`:
 
 ```bash
-VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve <model_name> --gpu-memory-utilization 0.9 \
+VLLM_SERVER_DEV_MODE=1 VLLM_USE_RUST_FRONTEND=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=<output_dir> vllm serve <model_name> --gpu-memory-utilization 0.9 \
     --weight-transfer-config '{"backend": "nccl"}' \
     --logprobs-mode processed_logprobs \
     --max-model-len 4096 \
@@ -465,9 +472,9 @@ VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 VLLM_ALLOW_RUNTIME_LORA_
     --max-loras 6
 ```
 
-`VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` exposes the endpoint the trainer posts each new adapter to. Keep `--weight-transfer-config` even with `--enable-lora`: the trainer only chooses a sync mode when it starts, by which point the server is already up, and merged sync is the fallback.
+`VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` exposes the endpoint the trainer posts each new adapter to. `VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES` is the directory the Rust frontend may load adapters from, and it refuses every adapter without it: set it to the absolute path of your `output_dir`, or of a directory above it. Keep `--weight-transfer-config` even with `--enable-lora`: the trainer only chooses a sync mode when it starts, by which point the server is already up, and merged sync is the fallback.
 
-vLLM doesn't start when `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` is combined with more than one API server, so leave `--api-server-count 8` out of this command. With a single API server, the top log-probabilities requested by score centering halve generation throughput (see [Configuring the vLLM server](#configuring-the-vllm-server)). To avoid that, train with `score_centering=False` or use merged sync, which works with `--api-server-count 8`.
+With the Python frontend, vLLM doesn't start when `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` is combined with more than one API server, so leave `--api-server-count 8` out. The top log-probabilities requested by score centering then halve generation throughput. To avoid that, train with `score_centering=False` or use merged sync, which works with `--api-server-count 8`.
 
 `--max-lora-rank` must be one of `1, 8, 16, 32, 64, 128, 256, 320, 512`. It sets the highest rank the server can serve rather than the rank it will serve, so an `r=4` adapter works fine under `8`. `--max-loras` must be at least `max_staleness + 2`: the trainer keeps `max_staleness + 1` adapter versions registered so a rollout that started under an older policy can finish under it instead of switching policies mid-generation, and each sync loads the next version before it unloads the oldest. The trainer checks both values when it starts and tells you what to restart the server with.
 
