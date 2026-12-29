@@ -629,11 +629,14 @@ def extract_prompt(example: dict[str, Sequence]) -> dict[str, Sequence]:
     """
     for idx in range(min(len(example["chosen"]), len(example["rejected"]))):
         if example["chosen"][idx] != example["rejected"][idx]:
-            if example["chosen"][idx - 1] == " ":  # remove space before the prompt
+            if idx > 0 and example["chosen"][idx - 1] == " ":  # the space belongs to the completion, not the prompt
                 idx -= 1
             break
-    return {
-        "prompt": example["chosen"][:idx],
+        else:
+            # One sequence is a prefix of the other (or they are identical): the whole shorter sequence is the prompt
+            idx = min(len(example["chosen"]), len(example["rejected"]))
+        return {
+            "prompt": example["chosen"][:idx],
         "chosen": example["chosen"][idx:],
         "rejected": example["rejected"][idx:],
     }
