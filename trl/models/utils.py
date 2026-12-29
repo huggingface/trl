@@ -322,6 +322,11 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
             if Version(accelerate.__version__) >= Version("1.13.0"):
                 # Frozen, otherwise accelerate upcasts the parameters to fp32 as it does for a trained model
                 model.requires_grad_(False)
+                # `fsdp2_prepare_model` ties from the config, even if the checkpoint has its own `lm_head` (#9299)
+                if model.get_output_embeddings() is not None:
+                    model.config.tie_word_embeddings = (
+                        model.get_output_embeddings().weight is model.get_input_embeddings().weight
+                    )
                 model = fsdp2_prepare_model(accelerator, model)
             else:
                 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
