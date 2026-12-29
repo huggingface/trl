@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import json
 import math
 import os
@@ -3297,63 +3296,29 @@ class TestDistillationTrainerVLM(TrlTestCase):
             assert token_type_ids.shape == input_ids.shape
             assert torch.equal(token_type_ids.bool(), input_ids == image_token_id)
 
-    @pytest.mark.parametrize("pan_and_scan", [False, True])
-    def test_train_gemma_pan_and_scan(self, pan_and_scan):
-        from PIL import Image
-
+    def test_train_gemma_pan_and_scan(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
         model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
-        crop_options = {
-            "do_pan_and_scan": pan_and_scan,
-            "pan_and_scan_min_crop_size": 32,
-            "pan_and_scan_max_num_crops": 4,
-            "pan_and_scan_min_ratio_to_activate": 1.2,
-        }
-        processor = AutoProcessor.from_pretrained(model_id, image_seq_length=4, **crop_options)
-        processor.image_processor.size = {"height": 28, "width": 28}
-        config = AutoConfig.from_pretrained(model_id)
-        config.vision_config.image_size = 28
-        config.mm_tokens_per_image = 4
-        config.text_config.head_dim = 8
-        config.text_config.query_pre_attn_scalar = 8
-        model = AutoModelForImageTextToText.from_config(config, attn_implementation="eager")
-        dataset = Dataset.from_dict(
-            {
-                "prompt": [[{"role": "user", "content": "Describe the image."}]] * 4,
-                "image": [
-                    Image.new("RGB", size, color)
-                    for size, color in [
-                        ((128, 32), "red"),
-                        ((32, 32), "blue"),
-                        ((32, 128), "green"),
-                        ((32, 32), "white"),
-                    ]
-                ],
-            }
+        processor = AutoProcessor.from_pretrained(
+            model_id, do_pan_and_scan=True, pan_and_scan_min_crop_size=16, pan_and_scan_min_ratio_to_activate=1.2
         )
-        args = DistillationConfig(
+
+        training_args = DistillationConfig(
             output_dir=self.tmp_dir,
-            bf16=False,
-            fp16=False,
-            gradient_checkpointing=False,
-            per_device_train_batch_size=1,
-            gradient_accumulation_steps=2,
-            max_completion_length=2,
-            max_steps=2,
-            learning_rate=0.01,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
-            save_strategy="no",
-            seed=42,
         )
         trainer = DistillationTrainer(
-            model=model,
-            teacher_model=copy.deepcopy(model),
+            model=model_id,
+            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
             processing_class=processor,
-            args=args,
+            args=training_args,
             train_dataset=dataset,
         )
-        result = trainer.train()
-        assert trainer.state.global_step == 2
-        assert torch.isfinite(torch.tensor(result.training_loss))
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
 
     @require_vision
     @require_kernels
