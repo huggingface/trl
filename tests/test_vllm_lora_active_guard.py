@@ -6,6 +6,8 @@
 import importlib
 
 import pytest
+import transformers
+from packaging.version import Version
 from transformers import AutoModelForCausalLM
 
 from .testing_utils import require_peft
@@ -15,7 +17,13 @@ from .testing_utils import require_peft
     "module_name",
     [
         "trl.generation.vllm_generation",
-        "trl.trainer.async_grpo_trainer",
+        pytest.param(
+            "trl.trainer.async_grpo_trainer",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.2.0"),
+                reason="AsyncGRPOTrainer requires transformers>=5.2.0",
+            ),
+        ),
         "trl.experimental.async_distillation.async_distillation_trainer",
     ],
     ids=["generation", "async-grpo", "async-distillation"],
