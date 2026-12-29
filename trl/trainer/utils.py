@@ -43,7 +43,8 @@ from accelerate.utils import align_module_device
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
-from torch.distributed.tensor import DTensor
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor, Partial
 from torch.func import functional_call
 from torch.utils.checkpoint import get_device_states, set_device_states
 from torch.utils.data import Sampler
@@ -1994,6 +1995,9 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         lm_head = ctx.lm_head
         param_names = ctx.param_names
         raw_params = ctx.raw_params
+        # FSDP pre-forward replaces parameters on its first unshard; do it before functional_call swaps in leaves.
+        if not ctx.is_functional_lora and isinstance(lm_head, FSDPModule):
+            lm_head.unshard()
         needs_hidden_grad = ctx.needs_input_grad[0]
         needs_param_grads = ctx.needs_input_grad[14:]
         num_tokens = hidden.shape[0]
@@ -2161,6 +2165,29 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         )
 
 
+class _GatherAdapterParam(torch.autograd.Function):
+    """Gather an FSDP parameter while preserving unused gradients and averaging rank-local gradients.
+
+    `full_tensor()` assumes replicated gradients by default. Its unused-gradient path can also materialize a plain
+    tensor for a DTensor redistribution, so handle both cases explicitly.
+    """
+
+    @staticmethod
+    def forward(ctx, param):
+        ctx.set_materialize_grads(False)
+        ctx.mesh = param.device_mesh
+        ctx.placements = param.placements
+        return param.full_tensor()
+
+    @staticmethod
+    def backward(ctx, grad):
+        if grad is None:
+            return None
+        return DTensor.from_local(grad / ctx.mesh.size(), ctx.mesh, [Partial()] * ctx.mesh.ndim).redistribute(
+            placements=ctx.placements
+        )
+
+
 def _chunked_adapter_logprobs(
     hidden: torch.Tensor,
     lm_head: torch.nn.Module,
@@ -2179,9 +2206,8 @@ def _chunked_adapter_logprobs(
     named_params = list(lm_head.named_parameters())
     param_names = tuple(name for name, _ in named_params)
     raw_params = tuple(p for _, p in named_params)
-    # Gather FSDP2 DTensors once before entering the autograd Function so `full_tensor()`'s differentiable collective
-    # runs once per forward and its backward reduces gradients back to the DTensor shards once per backward.
-    param_tensors = tuple(p.full_tensor() if isinstance(p, DTensor) else p for p in raw_params)
+    # Gather FSDP2 DTensors once. The backward averages rank-local contributions and leaves unused adapters as None.
+    param_tensors = tuple(_GatherAdapterParam.apply(p) if isinstance(p, DTensor) else p for p in raw_params)
     # Gather ZeRO-3 parameters *outside* `.apply(...)` (matching `_ChunkedLogProbFunction`) so PyTorch autograd
     # records full parameter shapes in `input_metadata` instead of partitioned `shape=[0]`, and register them as
     # external parameters on `fwd_module` so ZeRO-3 keeps them gathered through backward `AccumulateGrad`.
