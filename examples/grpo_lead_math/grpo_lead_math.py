@@ -62,7 +62,8 @@ python examples/grpo_lead_math/grpo_lead_math.py \
     --scale_rewards group \
     --alpha 0.05
 
-For multi-GPU training, replace `python` with `accelerate launch --config_file examples/accelerate_configs/multi_gpu.yaml`.
+For multi-GPU training, replace `python` with `torchrun --nproc_per_node 8` and add `--deepspeed`
+`examples/deepspeed_configs/zero3.json`.
 """
 
 import math
