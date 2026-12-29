@@ -3754,6 +3754,47 @@ class TestGRPOTrainer(TrlTestCase):
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @pytest.mark.parametrize("num_generations", [6, 12])
+    def test_train_sum_then_normalize_constant_rewards(self, num_generations):
+        """A reward that is constant within its group must not leak a residue into the advantages.
+
+        The groups' constants (0.3 and 0.9) have different float32 `nanmean` residues, and `sum_then_normalize` turns
+        them into advantages of order 0.6 to 0.8, which look like real signal and pass the zero-variance filter.
+        """
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        # Each group gets a constant reward, alternating between two values from one group to the next.
+        constants = {0: 0.3, 1: 0.9}
+
+        def constant_reward(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        def constant_reward_2(completions, **kwargs):
+            return [constants[(index // num_generations) % 2] for index in range(len(completions))]
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=num_generations,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
+            multi_objective_aggregation="sum_then_normalize",
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=[constant_reward, constant_reward_2],
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        trainer.train()
+
+        log = trainer.state.log_history[-1]
+        # Every reward is constant within its group, so every advantage is 0 and the step is filtered as zero-variance
+        assert log["frac_reward_zero_std"] == 1.0
+
+    @pytest.mark.parametrize("num_generations", [6, 12])
     def test_train_normalize_then_sum_constant_rewards(self, num_generations):
         """A reward that is constant within its group must not leak a residue into the advantages.
 
@@ -3774,12 +3815,12 @@ class TestGRPOTrainer(TrlTestCase):
 
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            num_generations=num_generations,
-            max_completion_length=8,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=num_generations,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
             generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
             multi_objective_aggregation="normalize_then_sum",
-            max_steps=1,
+            max_steps=1,  # running the training loop once is enough
             report_to="none",
         )
         trainer = GRPOTrainer(
@@ -7534,3 +7575,32 @@ class TestGRPOTrainerVLM(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert script.turns_after_tool == 2  # both rollouts continue after their tool call
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory_image_sizes(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # 2 prompts per batch
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None

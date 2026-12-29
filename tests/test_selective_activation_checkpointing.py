@@ -83,7 +83,7 @@ class TestSelectiveActivationCheckpointing(TrlTestCase):
         torch.manual_seed(42)
         input_ids = torch.randint(0, model.config.vocab_size, (2, 32), device=torch_device)
         with _SDPACounter() as counter:
-            model(input_ids=input_ids, labels=input_ids).loss.backward()
+            model(input_ids=input_ids, labels=input_ids, use_cache=False).loss.backward()
         return model, counter.count
 
     def test_matches_full_checkpointing(self):
