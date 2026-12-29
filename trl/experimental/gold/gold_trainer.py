@@ -104,7 +104,7 @@ def print_prompt_completions_sample_uld(
     prompts: list[str],
     completions: list[str],
     step: int,
-    num_samples: int = None,
+    num_samples: int | None = None,
 ) -> None:
     """
     Print out a sample of model completions to the console.
@@ -1269,7 +1269,7 @@ class GOLDTrainer(SFTTrainer):
         ) = None,
         compute_metrics: Callable[[EvalPrediction], dict] | None = None,
         callbacks: list[TrainerCallback] | None = None,
-        optimizers: tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR] = (
+        optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (
             None,
             None,
         ),

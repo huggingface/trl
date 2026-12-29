@@ -74,7 +74,9 @@ if is_wandb_available():
     import wandb
 
 
-def _print_completions_sample(prompts: list[str], completions: list[str], step: int, num_samples: int = None) -> None:
+def _print_completions_sample(
+    prompts: list[str], completions: list[str], step: int, num_samples: int | None = None
+) -> None:
     """Print a sample of prompt-completion pairs using rich."""
     if not is_rich_available():
         return
@@ -405,7 +407,7 @@ class IWOPDTrainer(_BaseTrainer):
         | None = None,
         compute_metrics: Callable[[EvalPrediction], dict] | None = None,
         callbacks: list[TrainerCallback] | None = None,
-        optimizers: tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR] = (None, None),
+        optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (None, None),
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         peft_config: "PeftConfig | None" = None,
     ):
