@@ -434,6 +434,18 @@ class TestGeneralizedJSDLoss(TrlTestCase):
         assert round(abs(loss.item() - 0), 6) == 0
 
 
+def test_generalized_jsd_loss_with_bfloat16_student_and_teacher():
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(1, 2, 151936, generator=generator).to(torch.bfloat16).requires_grad_()
+    teacher = (student.detach().float() + 0.05 * torch.randn(1, 2, 151936, generator=generator)).to(torch.bfloat16)
+    loss = IWOPDTrainer.generalized_jsd_loss(student, teacher, beta=0.5)
+    expected = IWOPDTrainer.generalized_jsd_loss(student.float(), teacher.float(), beta=0.5)
+    assert loss.item() >= 0
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-8)
+    loss.backward()
+    assert student.grad is not None and torch.isfinite(student.grad).all()
+
+
 class TestIWOPDTrainer(TrlTestCase):
     def setup_method(self):
         self.model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
@@ -566,6 +578,66 @@ class TestIWOPDTrainer(TrlTestCase):
             assert set(trainer.eval_dataset.keys()) == {"data1", "data2"}
         else:
             assert trainer.eval_dataset is eval_dataset
+
+    @pytest.mark.parametrize("objective", ["iw_opd", "jsd"])
+    def test_loss_with_bfloat16_student_logits(self, objective):
+        trainer = self._make_local_trainer(
+            distillation_objective=objective,
+            lmbda=1.0 if objective == "iw_opd" else 0.0,
+            beta=0.5,
+            loss_top_k=1,
+            model_init_kwargs={"dtype": "bfloat16", "device_map": None},
+        )
+        batch = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits.float()
+            assert student_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(batch)
+            student_logits = student_logits[:, prompt_length - 1 : -1, :].float()
+            teacher_logits = teacher_logits[:, prompt_length - 1 : -1, :]
+            labels = batch["labels"][:, prompt_length:]
+            completion_tokens = batch["input_ids"][:, prompt_length:]
+            if objective == "iw_opd":
+                teacher_log_probs = F.log_softmax(teacher_logits / trainer.temperature, dim=-1)
+                teacher_actual_logprobs = teacher_log_probs.gather(-1, completion_tokens.unsqueeze(-1)).squeeze(-1)
+                expected = trainer._compute_iw_opd_loss(
+                    student_logits, completion_tokens, labels, teacher_actual_logprobs
+                )
+            else:
+                expected = trainer._compute_local_sparse_top_1_divergence_loss(
+                    student_logits, teacher_logits, completion_tokens, labels
+                )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
+
+    def test_loss_with_bfloat16_teacher_logits(self):
+        trainer = self._make_local_trainer(
+            beta=0.5, loss_top_k=0, teacher_model_init_kwargs={"dtype": "bfloat16", "device_map": None}
+        )
+        batch = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
+            ).logits
+            assert teacher_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(batch)
+            expected = trainer.generalized_jsd_loss(
+                student_logits=student_logits[:, prompt_length - 1 : -1, :],
+                teacher_logits=teacher_logits[:, prompt_length - 1 : -1, :].float(),
+                labels=batch["labels"][:, prompt_length:],
+                beta=trainer.beta,
+                temperature=trainer.temperature,
+                top_k=trainer.loss_top_k,
+                add_tail=trainer.loss_add_tail,
+            )
+            actual = trainer.compute_loss(trainer.model, batch)
+        torch.testing.assert_close(actual, expected)
 
     @pytest.mark.parametrize("loss_top_k", [0, 1])
     def test_loss_normalizes_by_num_items_in_batch(self, loss_top_k):
@@ -750,6 +822,39 @@ class TestIWOPDTrainer(TrlTestCase):
         assert train_result.metrics["train_loss"] is not None
         assert math.isfinite(train_result.metrics["train_loss"])
         assert any("iw_opd/mean_weight" in record for record in trainer.state.log_history)
+
+    def test_server_loss_with_bfloat16_student_logits(self, monkeypatch):
+        import trl.generation.vllm_client as vllm_client_module
+
+        teacher_client = RecordingTeacherClient()
+        monkeypatch.setattr(vllm_client_module, "VLLMClient", lambda *args, **kwargs: teacher_client)
+        trainer = self._make_server_trainer(beta=0.0, model_init_kwargs={"dtype": "bfloat16", "device_map": None})
+        inputs = self._move_batch_to_device(self._make_batch(trainer), trainer.accelerator.device)
+        sequences, prompt_lengths, _ = build_teacher_request_inputs(
+            inputs["input_ids"],
+            inputs["attention_mask"],
+            prompt_attention_mask=inputs["prompt_attention_mask"],
+            labels=inputs["labels"],
+        )
+        teacher_client.result = _canned_teacher_logprobs(
+            sequences=sequences, prompt_lengths=prompt_lengths, top_logprobs=1
+        )
+        trainer.model.eval()
+        with torch.no_grad():
+            student_logits = trainer.model(
+                input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"]
+            ).logits
+            assert student_logits.dtype == torch.bfloat16
+            prompt_length = trainer._compute_prompt_length(inputs)
+            teacher_result = trainer._get_teacher_token_logprobs_from_server(inputs, prompt_length)
+            comp_len = teacher_result["actual_logprobs"].shape[1]
+            student_logits = student_logits[:, prompt_length - 1 : -1, :].float()
+            student_log_probs = F.log_softmax(student_logits / trainer.temperature, dim=-1)
+            expected = trainer._compute_server_forward_kl_loss(
+                teacher_result, student_log_probs[:, :comp_len, :], inputs["labels"][:, prompt_length:][:, :comp_len]
+            )
+            actual = trainer.compute_loss(trainer.model, inputs)
+        torch.testing.assert_close(actual, expected)
 
     def test_iw_opd_server_path_uses_actual_logprobs(self, monkeypatch):
         import trl.generation.vllm_client as vllm_client_module

@@ -26,6 +26,18 @@ MOPD is not part of the [2306.13649](https://huggingface.co/papers/2306.13649) p
 > [!WARNING]
 > Every teacher must share the student's tokenizer. Completions travel to the teachers as raw token ids, and the candidate ids a teacher reports back index the student's own vocabulary directly in `compute_loss`. Teachers from the same model family as the student (as in the MOPD example, where a SmolLM3 student is fused from SmolLM3 experts trained from the same checkpoint) satisfy this; a teacher with a different vocabulary trains the student against the wrong tokens, silently unless its vocabulary is larger than the student's.
 
+### Choose a divergence per teacher
+
+A scalar `beta` applies to every teacher. To mix objectives in a packed batch, pass a dictionary with exactly the keys in `teacher_server_urls`: the row's `teacher_id` then selects both the scoring server and the divergence. For example, `beta={"math": 1.0, "code": 0.0}` uses reverse KL for math and forward KL for code, since which divergence works best depends on the student, the teacher and the task ([Which Tokens, in What Order, and How Fast?](https://huggingface.co/papers/2611.23397)).
+
+| `beta`                  | Divergence                                                  | Candidates                                              |
+| ----------------------- | ----------------------------------------------------------- | ------------------------------------------------------- |
+| `0.0` (default)         | Forward KL, teacher to student                              | All reported candidates                                 |
+| Between `0.0` and `1.0` | Generalized Jensen–Shannon divergence, symmetric at `0.5`   | Teacher's top token and the sampled token, deduplicated |
+| `1.0`                   | Reverse KL, student to teacher                              | Sampled token only                                      |
+
+The losses of all teachers are summed before dividing by the step's completion token count, so `beta` only selects the objective: to change how much a domain weighs, adjust the dataset mix. `teacher/<id>/jsd` reports each teacher's own divergence, so teachers with different `beta`s are on different scales.
+
 **Checkpoint and resume**: `ignore_data_skip` defaults to `True`; the base Trainer's skip-and-replay loop does not apply to a live rollout queue. Instead, the index of the first prompt not yet trained on is saved to `rollout_state.json` alongside each checkpoint and restored on resume, so the worker fast-forwards to that prompt without replaying samples. It is the *trained* position, not the generator's: the worker runs ahead of training by the rollout queue depth, and those buffered samples are lost when the run ends, so resuming from the generator's position would skip prompts that were generated but never trained on. Rollouts finish out of order, so some prompts after that index may already be trained: their positions are saved too, and the worker skips them on resume instead of generating them again. Streaming datasets (`IterableDataset`) cannot be repositioned; their worker restarts from prompt 0 on resume. Under FSDP with `bf16=True` (the default) or `fp16=True`, `model.safetensors` is written in that dtype even though the master weights are fp32, so a pushed checkpoint is the size of the served model, not twice it; the fp32 master weights and optimizer state still go to the resume files (`pytorch_model_fsdp.bin`, `optimizer.bin`), which are what a resume reads, so resuming is unaffected. Without FSDP the checkpoint is also the resume file, so it keeps the master dtype.
 
 ## How it differs from [`DistillationTrainer`]
@@ -210,12 +222,12 @@ The worker pushes scored samples into a queue and the trainer pulls from it. Fou
 | `rollout/queue_size`        | how many samples are waiting right now                                                                  |
 | `sample/time_in_queue_s`    | how long **a single sample** sat there before being trained on — the seconds half of its off-policyness |
 | `perf/rollout_wait_s`       | how long training sat blocked because the queue was **empty**                                            |
-| `rollout/backpressure_s`    | how long generation (the worker) waited because it was `max_staleness` steps ahead of training           |
+| `rollout/backpressure_s`    | how long generation (the worker) waited because it was `max(max_staleness - 1, 1)` steps ahead of training |
 
 The last two metrics (`perf/rollout_wait_s` and `rollout/backpressure_s`) are mirror images. Reading them together with the queue size tells you which side is the bottleneck:
 
 - queue near empty, `perf/rollout_wait_s` high → **generation-bound**. The trainer is starving; look at `rollout/generated_tokens_per_s`, `rollout/concurrency` and `rollout/score_s`.
-- queue holding about `max_staleness` steps of tokens, `rollout/backpressure_s` high → **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
+- queue holding about `max(max_staleness - 1, 1)` steps of tokens, `rollout/backpressure_s` high → **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
 - both high → the `max_staleness` limit itself is too tight: the rollouts in flight fill it before their samples reach the queue, so the trainer waits while generation is held back. Raise `max_staleness`.
 - both near zero → balanced !
 
@@ -242,7 +254,7 @@ A **rollout** is one prompt taken all the way through: generated by the student,
 | `rollout/generated_tokens_per_s`  | generation throughput over the last interval (windowed), so a stall shows up                                                                                                                                                                 |
 | `rollout/concurrency`      | rollouts in flight, i.e., generating or being scored                                                                                                                                                                                          |
 | `rollout/vllm_retry_count` | retried vLLM requests, to either the student's server or a teacher's. A degraded server otherwise looks like unexplained slowness. It sits here rather than in `completions/` because it counts requests to a server, not generated text     |
-| `rollout/backpressure_s`   | how long generation waited because it was `max_staleness` steps ahead. See [the rollout queue](#the-rollout-queue)                                                                                                                           |
+| `rollout/backpressure_s`   | how long generation waited because it was `max(max_staleness - 1, 1)` steps ahead. See [the rollout queue](#the-rollout-queue)                                                                                                               |
 | `rollout/queue_size`       | scored samples waiting in the rollout queue, measured where the trainer pulls them. See [the rollout queue](#the-rollout-queue)                                                                                                              |
 
 ### Samples arriving from the queue

@@ -295,7 +295,7 @@ class DataCollatorForChatML:
 
     tokenizer: PreTrainedTokenizerBase
     ignore_index: int = -100
-    max_length: int = None
+    max_length: int | None = None
     prompt_key: str = "prompt"
     messages_key: str = "messages"
 
