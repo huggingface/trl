@@ -14,10 +14,10 @@
 
 # /// script
 # dependencies = [
-#     "trl[vllm]",
-#     "openenv>=0.15.0",
-#     "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/data_analysis_env",
-#     "openenv-coding_env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/coding_env",
+#     "trl[vllm]>=1.21.0",
+#     "openenv>=1.2.0",
+#     "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/data_analysis_env",
+#     "openenv-coding_env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/coding_env",
 # ]
 # ///
 
@@ -63,8 +63,8 @@ LAST_TURN_REMINDER = "You have one turn left. Reply with your final answer now."
 TASKS_ROOT = "/tmp/data-analysis-tasks"  # where the server downloads the task files, as the prompts say
 SERVER_RUNTIME = "/opt/data-analysis-env"
 SERVER_REQUIREMENTS = [
-    "openenv>=0.15.0",
-    "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/data_analysis_env",
+    "openenv>=1.2.0",
+    "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/data_analysis_env",
 ]
 SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE)
 
@@ -355,8 +355,8 @@ def run_code_episode(client: OpenAI, model: str, problem: dict, coding_url: str,
 def evaluate(model: str, tokenizer: str, domains: dict, args: argparse.Namespace) -> dict[str, list[float]]:
     """The mean reward of each task over its runs, per domain. `domains` maps a domain to its tasks, its number of
     runs per task and the function that runs one task."""
-    # `--language-model-only`: a multimodal checkpoint trained with its tokenizer as processing class has no image
-    # processor config
+    # `--language-model-only`: the tasks are text only, and a checkpoint trained with its tokenizer as processing class
+    # (the published MOPD students, trained with TRL 1.20) has no image processor config
     cmd = ["vllm", "serve", model, "--port", "8000", "--tokenizer", tokenizer, "--max-model-len", "32768"]
     cmd += ["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder", "--language-model-only"]
     env = {**os.environ, "VLLM_USE_FLASHINFER_SAMPLER": "0", "VLLM_USE_DEEP_GEMM": "0"}

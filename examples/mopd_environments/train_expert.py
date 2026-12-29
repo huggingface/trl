@@ -14,11 +14,11 @@
 
 # /// script
 # dependencies = [
-#     "trl[vllm]",
+#     "trl[vllm]>=1.21.0",
 #     "trackio",
-#     "openenv>=0.15.0",
-#     "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/data_analysis_env",
-#     "openenv-coding_env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/coding_env",
+#     "openenv>=1.2.0",
+#     "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/data_analysis_env",
+#     "openenv-coding_env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/coding_env",
 #     "flash-linear-attention>=0.6.0",
 # ]
 # ///
@@ -84,8 +84,8 @@ LAST_TURN_REMINDER = "You have one turn left. Reply with your final answer now."
 TASKS_ROOT = "/tmp/data-analysis-tasks"  # where the server downloads the task files, as the prompts say
 SERVER_RUNTIME = "/opt/data-analysis-env"
 SERVER_REQUIREMENTS = [
-    "openenv>=0.15.0",
-    "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/data_analysis_env",
+    "openenv>=1.2.0",
+    "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/data_analysis_env",
 ]
 SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE)
 MAX_CODE_OUTPUT = 1000  # characters of each coding tool result the model sees

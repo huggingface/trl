@@ -14,11 +14,11 @@
 
 # /// script
 # dependencies = [
-#     "trl[vllm]",
+#     "trl[vllm]>=1.21.0",
 #     "trackio",
-#     "openenv>=0.15.0",
-#     "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/data_analysis_env",
-#     "openenv-coding_env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/coding_env",
+#     "openenv>=1.2.0",
+#     "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/data_analysis_env",
+#     "openenv-coding_env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/coding_env",
 #     "flash-linear-attention>=0.6.0",
 # ]
 # ///
@@ -64,7 +64,6 @@ from data_analysis_env.server.tasks import (
 )
 from datasets import Dataset, concatenate_datasets, load_dataset
 from huggingface_hub import HfApi
-from transformers import AutoTokenizer
 
 from trl import DistillationConfig, DistillationTrainer
 
@@ -84,8 +83,8 @@ LAST_TURN_REMINDER = "You have one turn left. Reply with your final answer now."
 TASKS_ROOT = "/tmp/data-analysis-tasks"  # where the server downloads the task files, as the prompts say
 SERVER_RUNTIME = "/opt/data-analysis-env"
 SERVER_REQUIREMENTS = [
-    "openenv>=0.15.0",
-    "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v0.15.0#subdirectory=envs/data_analysis_env",
+    "openenv>=1.2.0",
+    "openenv-data-analysis-env @ git+https://github.com/openenv/OpenEnv.git@v1.2.0#subdirectory=envs/data_analysis_env",
 ]
 SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE)
 MAX_CODE_OUTPUT = 1000  # characters of each coding tool result the model sees
@@ -433,9 +432,6 @@ def main() -> None:
     trainer = DistillationTrainer(
         model=args.model,
         teacher_model={"data": args.teacher_data, "code": args.teacher_code},
-        # Qwen3.5's default processor is multimodal, and TRL 1.20 doesn't support several teachers with
-        # vision-language models. The tasks are text only, so pass the tokenizer.
-        processing_class=AutoTokenizer.from_pretrained(args.model),
         train_dataset=dataset,
         args=DistillationConfig(
             output_dir=output_dir,
