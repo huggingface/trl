@@ -1,8 +1,10 @@
 name: Build TRL Docker image
 
+# The image installs TRL from PyPI, so it is built once the package is published
 on:
-  release:
-    types: [published]
+  workflow_run:
+    workflows: ["Publish to PyPI"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       version:
@@ -24,15 +26,18 @@ jobs:
       contents: read
       id-token: write  # lets the job request an OIDC token for the trusted publisher
     name: "Build and push TRL Docker image"
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on:
       group: aws-general-8-plus
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}  # the release commit; empty on a manual run
 
       - name: Get TRL version
         env:
-          TAG: ${{ inputs.version || github.event.release.tag_name }}
+          TAG: ${{ inputs.version || github.event.workflow_run.head_branch }}
         run: echo "VERSION=${TAG#v}" >> $GITHUB_ENV
 
       - name: Set up Docker Buildx

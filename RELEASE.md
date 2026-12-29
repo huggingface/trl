@@ -69,7 +69,7 @@ git tag -a v{major}.{minor}.0 -m 'Adds tag v{major}.{minor}.0 for PyPI'
 git push origin v{major}.{minor}.0
 ```
 
-Pushing the tag triggers the publish workflow, which uploads the package to PyPI. It refuses to upload unless `VERSION` in the tagged commit is exactly `{major}.{minor}.0`, so tag the release commit: do this before the dev bump of step 10.
+Pushing the tag triggers the publish workflow, which uploads the package to PyPI. It refuses to upload unless `VERSION` in the tagged commit is exactly `{major}.{minor}.0`, so tag the release commit: do this before the dev bump of step 10. Once the package is published, the Docker image is built automatically.
 
 ### 8. Create a branch `v{major}.{minor}-release` for future patch releases
 
@@ -183,7 +183,7 @@ git tag -a v{major}.{minor}.{patch} -m 'Adds tag v{major}.{minor}.{patch} for Py
 git push origin v{major}.{minor}.{patch}
 ```
 
-Pushing the tag triggers the publish workflow, which uploads the package to PyPI. It refuses to upload unless `VERSION` in the tagged commit is exactly `{major}.{minor}.{patch}`.
+Pushing the tag triggers the publish workflow, which uploads the package to PyPI. It refuses to upload unless `VERSION` in the tagged commit is exactly `{major}.{minor}.{patch}`. Once the package is published, the Docker image is built automatically.
 
 ### 6. Create a GitHub Release
 
