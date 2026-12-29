@@ -43,9 +43,7 @@ from accelerate.utils import align_module_device
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
-from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Partial
-from torch.func import functional_call
 from torch.utils.checkpoint import get_device_states, set_device_states
 from torch.utils.data import Sampler
 from transformers import (
@@ -1723,19 +1721,8 @@ def _project_adapter_chunk(
     lm_head: torch.nn.Module,
     call_params: dict[str, torch.Tensor],
     chunk_hidden: torch.Tensor,
-    is_functional_lora: bool,
 ) -> torch.Tensor:
     autocast_enabled = torch.is_autocast_enabled(chunk_hidden.device.type)
-    if not is_functional_lora:
-        if not autocast_enabled:
-            base_w = call_params.get("base_layer.weight")
-            if base_w is not None and base_w.is_floating_point() and base_w.dtype != chunk_hidden.dtype:
-                call_params = {
-                    k: (v.to(chunk_hidden.dtype) if v.is_floating_point() and v.dtype != chunk_hidden.dtype else v)
-                    for k, v in call_params.items()
-                }
-        return functional_call(lm_head, call_params, (chunk_hidden,))
-
     base_weight = call_params["base_layer.weight"]
     base_bias = call_params.get("base_layer.bias")
     if getattr(lm_head, "fan_in_fan_out", False):
@@ -1811,9 +1798,8 @@ def _adapter_chunk_outputs(
     outputs: tuple[str, ...],
     vocab_size: int | None,
     compute_non_diff: bool,
-    is_functional_lora: bool,
 ) -> tuple[torch.Tensor | None, ...]:
-    logits = _project_adapter_chunk(lm_head, call_params, chunk_hidden, is_functional_lora)
+    logits = _project_adapter_chunk(lm_head, call_params, chunk_hidden)
     if vocab_size is not None:
         logits = logits[:, :vocab_size]
     z = logits.float() * logit_scale
@@ -1898,13 +1884,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         autocast_enabled = torch.is_autocast_enabled(device_type)
         autocast_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else None
         num_tokens = hidden.shape[0]
-        is_functional_lora = _can_project_lora_functionally(lm_head, param_names)
-        num_chunks = (num_tokens + chunk_size - 1) // chunk_size
-        max_chunks = num_chunks
-        if not is_functional_lora and torch.distributed.is_available() and torch.distributed.is_initialized():
-            chunks_t = torch.tensor(num_chunks, device=device, dtype=torch.int64)
-            torch.distributed.all_reduce(chunks_t, op=torch.distributed.ReduceOp.MAX)
-            max_chunks = int(chunks_t.item())
         save_rng = (
             any(ctx.needs_input_grad)
             and lm_head.training
@@ -1955,7 +1934,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                             outputs,
                             vocab_size,
                             compute_non_diff=True,
-                            is_functional_lora=is_functional_lora,
                         )
                     )
                 if len(chunks) == 1:
@@ -1964,10 +1942,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                     log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs = (
                         None if chunks[0][i] is None else torch.cat([c[i] for c in chunks], dim=0) for i in range(6)
                     )
-            # For non-LoRA fallback tuners that invoke submodule hooks via `functional_call`, pad shorter ranks with
-            # zero-token calls so every rank fires the same number of submodule hooks.
-            for _ in range(max_chunks - num_chunks):
-                _project_adapter_chunk(lm_head, call_params, hidden[:0], is_functional_lora=False)
 
         ctx.save_for_backward(hidden, targets, support_ids, score_ids, *param_tensors)
         ctx.lm_head = lm_head
@@ -1984,8 +1958,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         ctx.autocast_enabled = autocast_enabled
         ctx.autocast_dtype = autocast_dtype
         ctx.rng_states = rng_states
-        ctx.is_functional_lora = is_functional_lora
-        ctx.max_chunks = max_chunks
         ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
         return log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
 
@@ -1995,9 +1967,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         lm_head = ctx.lm_head
         param_names = ctx.param_names
         raw_params = ctx.raw_params
-        # FSDP pre-forward replaces parameters on its first unshard; do it before functional_call swaps in leaves.
-        if not ctx.is_functional_lora and isinstance(lm_head, FSDPModule):
-            lm_head.unshard()
         needs_hidden_grad = ctx.needs_input_grad[0]
         needs_param_grads = ctx.needs_input_grad[14:]
         num_tokens = hidden.shape[0]
@@ -2014,7 +1983,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                 torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden_grad else None
             )
             grad_params: list[torch.Tensor | None] = [None] * len(param_tensors)
-            bwd_calls = 0
             if has_any_grad and (needs_hidden_grad or any(needs_param_grads)):
                 active_param_indices = [i for i, need in enumerate(needs_param_grads) if need]
                 base_call_params = {}
@@ -2038,10 +2006,7 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                                     if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point()
                                     else p_leaf
                                 )
-                            zero_logits = _project_adapter_chunk(
-                                lm_head, call_params, hidden[:0].detach(), ctx.is_functional_lora
-                            )
-                            bwd_calls += 1
+                            zero_logits = _project_adapter_chunk(lm_head, call_params, hidden[:0].detach())
                             if zero_logits.requires_grad:
                                 grads = torch.autograd.grad(zero_logits.sum(), diff_params, allow_unused=True)
                                 for i, g in zip(active_param_indices, grads, strict=True):
@@ -2089,9 +2054,7 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                                     backward_outputs,
                                     ctx.vocab_size,
                                     compute_non_diff=False,
-                                    is_functional_lora=ctx.is_functional_lora,
                                 )
-                                bwd_calls += 1
 
                             terms = []
                             if grad_log_probs is not None:
@@ -2115,31 +2078,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                                             grad_params[i] = g.float()
                                         else:
                                             grad_params[i].add_(g.float())
-
-            if not ctx.is_functional_lora and bwd_calls < ctx.max_chunks:
-                pad_active_indices = [i for i, need in enumerate(needs_param_grads) if need]
-                pad_base_params = {
-                    name: (p.detach().float() if ctx.cast_lm_head_to_fp32 and p.is_floating_point() else p.detach())
-                    for name, p, need in zip(param_names, param_tensors, needs_param_grads, strict=True)
-                    if not need
-                }
-                # Run padded zero-token chunks with `enable_grad` + `autograd.grad` so shorter ranks execute the exact
-                # same forward-and-backward submodule hook schedule as longer ranks without mutating `grad_params`.
-                for _ in range(ctx.max_chunks - bwd_calls):
-                    with torch.enable_grad(), autocast_ctx:
-                        dummy_hidden = hidden[:0].detach().requires_grad_(needs_hidden_grad)
-                        diff_params = [param_tensors[i].detach().requires_grad_(True) for i in pad_active_indices]
-                        call_params = dict(pad_base_params)
-                        for i, p_leaf in zip(pad_active_indices, diff_params, strict=True):
-                            call_params[param_names[i]] = (
-                                p_leaf.float() if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point() else p_leaf
-                            )
-                        dummy_logits = _project_adapter_chunk(
-                            lm_head, call_params, dummy_hidden, is_functional_lora=False
-                        )
-                        if dummy_logits.requires_grad:
-                            diff_inputs = ([dummy_hidden] if needs_hidden_grad else []) + diff_params
-                            torch.autograd.grad(dummy_logits.sum(), diff_inputs, allow_unused=True)
 
             out_grad_hidden = grad_hidden.to(hidden.dtype) if grad_hidden is not None else None
             out_grad_params = tuple(
@@ -2288,7 +2226,8 @@ def add_fused_lm_head(
     positions whose next-token label is not `-100`, and returns a [`FusedCausalLMOutput`]. Pre-shifted `shift_labels`,
     as passed under context or sequence parallelism, are scored without shifting. Without it, the forward is the
     original one, so generation is unchanged. Works on the base model, whether added before or after wrapping it with
-    PEFT.
+    PEFT. Active adapters on the LM head must be LoRA, rsLoRA, or DoRA on a linear layer; other tuners are not
+    supported by the fused projection.
 
     `support_ids`, a `(batch, seq_len, K)` tensor of token ids padded with `-1`, is the support each token was sampled
     from: the tokens left after top-k/top-p truncation. Given, the log-probabilities are normalized over that set
@@ -2403,8 +2342,15 @@ def add_fused_lm_head(
                 and isinstance(lm_head, BaseTunerLayer)
                 and not lm_head.disable_adapters
                 and not lm_head.merged
-                and bool(lm_head.active_adapters)
+                and bool(set(lm_head.active_adapters) & lm_head._get_available_adapters())
             )
+            if use_adapter_path and not _can_project_lora_functionally(
+                lm_head, tuple(name for name, _ in lm_head.named_parameters())
+            ):
+                raise ValueError(
+                    "`fused_lm_head=True` supports only LoRA, rsLoRA, or DoRA on a linear `lm_head`. "
+                    "Remove or disable the unsupported `lm_head` adapter, or use a supported LoRA configuration."
+                )
             # On Triton devices, only the valid positions are scored. Elsewhere (e.g., Neuron), the number of valid positions
             # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
             compact = _use_triton(hidden_states.device)
