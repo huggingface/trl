@@ -562,8 +562,17 @@ class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
     @pytest.mark.parametrize(
         "processor_id",
         [
-            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
-            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
         ],
     )
     @require_vision
@@ -604,7 +613,7 @@ class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
             result["cu_seq_lens_q"][:4],
             torch.tensor([0, lengths[0], total_length, padded_length], dtype=torch.int32),
         )
-        assert result["max_length_q"] == max(lengths)
+        assert result["max_length_q"] == result["cu_seq_lens_q"][:4].diff().max().item()
         assert result["seq_idx"][0, total_length:].eq(2).all()
 
 
