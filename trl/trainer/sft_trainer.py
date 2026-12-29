@@ -923,7 +923,7 @@ class SFTTrainer(_BaseTrainer):
                 "position IDs that separate the packed examples. Please set `padding_free=False` in the `SFTConfig`."
             )
         # The attention mask over image tokens of these models is indexed by the packed position_ids, which are remapped
-        # to the per-example positions, so it selects the wrong image blocks
+        # to the per-example positions, so it selects the wrong image blocks (transformers#52491)
         if (
             self._is_vision_dataset
             and args.padding_free
@@ -941,7 +941,7 @@ class SFTTrainer(_BaseTrainer):
                 "sequences. Please set `padding_free=False` in the `SFTConfig`."
             )
         # FlashAttention forwards the packed sequence boundaries to the vision tower of LLaVA, where they corrupt the
-        # image features
+        # image features (transformers#52490)
         if (
             self._is_vision_dataset
             and args.padding_free
