@@ -3796,6 +3796,36 @@ class TestRLOOTrainerVLM(TrlTestCase):
             completion = json.loads(row[table["columns"].index("completion")])
             assert completion[0]["role"] == "assistant"
 
+    @require_wandb
+    def test_train_vlm_log_completions_wandb_text_only_rows(self, monkeypatch):
+        # Regression test for #9301: logging a batch that mixes image and text-only rows must not crash
+        monkeypatch.setenv("WANDB_MODE", "offline")
+        monkeypatch.setenv("WANDB_DIR", self.tmp_dir)
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1]).map(
+            lambda example, idx: {"image": example["image"] if idx == 0 else None}, with_indices=True
+        )
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=4,  # the 2 prompts in one batch, so that it mixes image and text-only rows
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            logging_steps=1,
+            report_to="wandb",
+            log_completions=True,
+        )
+        trainer = RLOOTrainer(
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
     def test_train_vlm_log_multimodal_false(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
 
