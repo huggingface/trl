@@ -86,7 +86,7 @@ test = [
     "pytest",
 ]
 vllm = [
-    "vllm>=0.23.0,<0.36.0",
+    "vllm>=0.23.0,<0.37.0",
     "aiohttp>=3.13.3",
     "requests",
 ]
