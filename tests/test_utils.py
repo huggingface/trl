@@ -3820,14 +3820,21 @@ class TestAddFusedLMHeadPeft:
         fused = model(input_ids=input_ids, labels=labels, fused_lm_head=True).loss
         torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
 
-    def test_inactive_ia3_lm_head_does_not_block_fused_forward(self):
+    @pytest.mark.parametrize("tuner", ["lora", "ia3"])
+    def test_inactive_lm_head_adapter_does_not_block_fused_forward(self, tuner):
         from peft import IA3Config
 
         base = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
         )
-        model = get_peft_model(base, IA3Config(target_modules=["q_proj"], feedforward_modules=[]))
-        model.add_adapter("head", IA3Config(target_modules=["lm_head"], feedforward_modules=[]))
+        if tuner == "lora":
+            attention_config = LoraConfig(target_modules=["q_proj"])
+            head_config = LoraConfig(target_modules=["lm_head"])
+        else:
+            attention_config = IA3Config(target_modules=["q_proj"], feedforward_modules=[])
+            head_config = IA3Config(target_modules=["lm_head"], feedforward_modules=[])
+        model = get_peft_model(base, attention_config)
+        model.add_adapter("head", head_config)
         model.set_adapter("default")
         add_fused_lm_head(model.get_base_model())
         input_ids = torch.randint(0, base.config.vocab_size, (1, 8), device=torch_device)

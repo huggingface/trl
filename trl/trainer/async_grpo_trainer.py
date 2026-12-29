@@ -99,6 +99,7 @@ from ..kernels.tree_indexed_attention import TreePaths
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
+    _peft_layer_has_adapter,
     add_fused_lm_head,
     compute_flops_per_token,
     compute_mfu,
@@ -3050,7 +3051,7 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     # A merged adapter also changes the base weights that vLLM would otherwise load from the original checkpoint.
     if any(
         isinstance(layer, BaseTunerLayer)
-        and (model.active_adapters[0] in layer._get_available_adapters() or layer.merged)
+        and (_peft_layer_has_adapter(layer, model.active_adapters[0]) or layer.merged)
         for layer in (model.get_output_embeddings(), model.get_input_embeddings())
     ):
         raise ValueError(

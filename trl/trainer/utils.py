@@ -1695,6 +1695,11 @@ _CHUNKED_LOGPROB_CHUNK_SIZE = 32768
 _ADAPTER_LOGPROB_CHUNK_SIZE = 512
 
 
+def _peft_layer_has_adapter(layer: "BaseTunerLayer", adapter_name: str) -> bool:
+    """Check the layer's adapter containers, which may not include every active model adapter."""
+    return any(adapter_name in getattr(layer, name) for name in layer.adapter_layer_names)
+
+
 def _can_project_lora_functionally(lm_head: torch.nn.Module, param_names: tuple[str, ...]) -> bool:
     """
     Whether `lm_head` can be projected purely functionally with `F.linear` / `F.dropout`, avoiding submodule `__call__`
@@ -2342,7 +2347,7 @@ def add_fused_lm_head(
                 and isinstance(lm_head, BaseTunerLayer)
                 and not lm_head.disable_adapters
                 and not lm_head.merged
-                and bool(set(lm_head.active_adapters) & lm_head._get_available_adapters())
+                and any(_peft_layer_has_adapter(lm_head, name) for name in lm_head.active_adapters)
             )
             if use_adapter_path and not _can_project_lora_functionally(
                 lm_head, tuple(name for name, _ in lm_head.named_parameters())

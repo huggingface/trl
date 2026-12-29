@@ -49,7 +49,7 @@ from transformers.utils import (
 from ..distributed import DistributedBackend
 from ..extras.profiling import ProfilingContext
 from ..import_utils import is_vllm_available
-from ..trainer.utils import ensure_master_addr_port
+from ..trainer.utils import _peft_layer_has_adapter, ensure_master_addr_port
 from .vllm_client import VLLMClient
 
 
@@ -276,7 +276,7 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     # A merged adapter also changes the base weights that vLLM would otherwise load from the original checkpoint.
     if any(
         isinstance(layer, BaseTunerLayer)
-        and (model.active_adapters[0] in layer._get_available_adapters() or layer.merged)
+        and (_peft_layer_has_adapter(layer, model.active_adapters[0]) or layer.merged)
         for layer in (model.get_output_embeddings(), model.get_input_embeddings())
     ):
         raise ValueError(

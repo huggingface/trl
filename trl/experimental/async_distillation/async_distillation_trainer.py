@@ -56,6 +56,7 @@ from ...data_utils import is_conversational
 from ...models.utils import _ForwardRedirection
 from ...trainer.base_trainer import _BaseTrainer
 from ...trainer.utils import (
+    _peft_layer_has_adapter,
     compute_flops_per_token,
     compute_mfu,
     create_model_from_path,
@@ -968,7 +969,7 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     # A merged adapter also changes the base weights that vLLM would otherwise load from the original checkpoint.
     if any(
         isinstance(layer, BaseTunerLayer)
-        and (model.active_adapters[0] in layer._get_available_adapters() or layer.merged)
+        and (_peft_layer_has_adapter(layer, model.active_adapters[0]) or layer.merged)
         for layer in (model.get_output_embeddings(), model.get_input_embeddings())
     ):
         raise ValueError(
