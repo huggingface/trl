@@ -3789,6 +3789,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
         # The conversations are logged as JSON, with the images stripped
         with open(os.path.join(wandb.run.dir, wandb.run.summary.completions["path"]), encoding="utf-8") as f:
             table = json.load(f)
+        wandb.finish()
         assert len(table["data"]) == 2
         for row in table["data"]:
             prompt = json.loads(row[table["columns"].index("prompt")])
