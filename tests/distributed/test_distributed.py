@@ -430,6 +430,37 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "ACCELERATE_USE_DEEPSPEED": "true", "ACCELERATE_DEEPSPEED_CONFIG_FILE": str(config_file)},
         )
 
+    @require_peft
+    def test_vllm_sync_weights_peft_zero3(self, lazy_shared_datadir):
+        deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
+        # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank, and the sync would
+        # never have to gather them
+        deepspeed_config["zero_optimization"]["stage3_param_persistence_threshold"] = 0
+        config_file = Path(self.tmp_dir) / "zero3.json"
+        config_file.write_text(json.dumps(deepspeed_config))
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_vllm_generation.py",
+                "-k",
+                "test_sync_weights_peft_zero3_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {
+                **os.environ,
+                "ACCELERATE_USE_DEEPSPEED": "true",
+                "ACCELERATE_DEEPSPEED_CONFIG_FILE": str(config_file),
+                "TRL_TEST_VLLM_GENERATION_ZERO3": "1",
+            },
+        )
+
     @pytest.mark.parametrize(
         "config",
         [

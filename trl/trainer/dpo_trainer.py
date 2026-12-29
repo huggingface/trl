@@ -166,7 +166,7 @@ class DataCollatorForPreference(DataCollatorMixin):
                 sl = slice(-self.max_length, None)
             else:
                 raise ValueError(
-                    f"Unsupported truncation mode: {self.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
+                    f"Unsupported truncation mode: {self.truncation_mode}, expected `'keep_start'` or `'keep_end'`."
                 )
             prompt_chosen_ids = [ids[sl] for ids in prompt_chosen_ids]
             prompt_rejected_ids = [ids[sl] for ids in prompt_rejected_ids]
@@ -577,7 +577,7 @@ class DPOTrainer(_BaseTrainer):
             args = DPOConfig(f"{model_name}-DPO")
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif isinstance(train_dataset, IterableDataset):
             # IterableDataset requires dispatch_batches=False because Accelerate's dispatch mode may try to concatenate
             # batches from multiple processes, leading to mismatch errors.
@@ -653,7 +653,7 @@ class DPOTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
@@ -790,8 +790,12 @@ class DPOTrainer(_BaseTrainer):
                     ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
-                    if ".default." in name:
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
                         ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 
@@ -1533,7 +1537,7 @@ class DPOTrainer(_BaseTrainer):
                 chosen_scores = (torch.exp(t_chosen_float) - 1.0).to(dtype) * coef
                 rejected_scores = (torch.exp(t_rejected_float) - 1.0).to(dtype) * coef
         else:
-            raise ValueError(f"Unknown `f_divergence_type`: {self.f_divergence_type}")
+            raise ValueError(f"Unknown `f_divergence_type`: {self.f_divergence_type}.")
 
         delta_score = chosen_scores - rejected_scores
 
@@ -1679,7 +1683,7 @@ class DPOTrainer(_BaseTrainer):
                 raise ValueError(
                     f"Unknown loss type: {loss_type}. Should be one of `['sigmoid', 'hinge', 'ipo', 'exo_pair', "
                     "'nca_pair', 'robust', 'bco_pair', 'sppo_hard', 'aot', 'aot_unpaired', 'apo_zero', 'apo_down', "
-                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']`"
+                    "'discopop', 'sft', 'sigmoid_norm', 'udpo']`."
                 )
 
             if self.use_weighting:
