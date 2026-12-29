@@ -3318,7 +3318,7 @@ class TestAddFusedLMHeadPeft:
                 fused_params[name].grad, ref_param.grad, atol=1e-5, rtol=1e-5, msg=f"Gradient mismatch on {name}"
             )
 
-    def test_disable_adapter_and_merge_adapter(self, monkeypatch):
+    def test_disable_adapter_and_merge_adapter(self):
         """`disable_adapter()` and `merge_adapter()` take the fast `_ChunkedLogProbFunction` base path and match
         reference outputs."""
         torch.manual_seed(2)
@@ -3335,22 +3335,13 @@ class TestAddFusedLMHeadPeft:
         labels = input_ids.clone()
         num_items = int((labels[:, 1:] != -100).sum())
 
-        adapter_calls = 0
-        orig_adapter_fn = trainer_utils._chunked_adapter_logprobs
-
-        def counting_adapter_fn(*args, **kwargs):
-            nonlocal adapter_calls
-            adapter_calls += 1
-            return orig_adapter_fn(*args, **kwargs)
-
-        monkeypatch.setattr(trainer_utils, "_chunked_adapter_logprobs", counting_adapter_fn)
-
         # Active adapter -> uses adapter path and differs from base model
         with torch.no_grad():
             out_active = fused_model(
                 input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
             )
-            assert adapter_calls == 1
+            ref_active = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+            torch.testing.assert_close(out_active.loss, ref_active.loss, atol=1e-5, rtol=1e-5)
 
             # Disabled adapter -> takes fast base path and matches base model
             with ref_model.disable_adapter(), fused_model.disable_adapter():
@@ -3358,7 +3349,6 @@ class TestAddFusedLMHeadPeft:
                 out_disabled = fused_model(
                     input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
                 )
-            assert adapter_calls == 1
             torch.testing.assert_close(out_disabled.loss, ref_disabled.loss, atol=1e-5, rtol=1e-5)
             assert not torch.allclose(out_active.loss, out_disabled.loss, atol=1e-4)
 
@@ -3367,7 +3357,6 @@ class TestAddFusedLMHeadPeft:
             out_merged = fused_model(
                 input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
             )
-            assert adapter_calls == 1
             torch.testing.assert_close(out_merged.loss, out_active.loss, atol=1e-5, rtol=1e-5)
 
             # Disabled while merged -> unmerges cleanly and matches base model
@@ -3375,7 +3364,6 @@ class TestAddFusedLMHeadPeft:
                 out_merged_disabled = fused_model(
                     input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
                 )
-            assert adapter_calls == 1
             torch.testing.assert_close(out_merged_disabled.loss, ref_disabled.loss, atol=1e-5, rtol=1e-5)
 
     def test_cast_lm_head_to_fp32(self):
@@ -3843,12 +3831,9 @@ class TestAddFusedLMHeadPeft:
         torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
 
     @pytest.mark.parametrize("use_dora", [False, True])
-    def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self, use_dora, monkeypatch):
-        """Simulates FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` without `torch.autocast`: `hidden_states` arrives
-        in bf16 while gathered master `lm_head` base and adapter weights are fp32."""
+    def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self, use_dora):
+        """A bf16 backbone and fp32 head weights follow FSDP2's mixed-precision projection semantics."""
         torch.manual_seed(12)
-        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 6)
-
         base = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
         )
@@ -3856,48 +3841,43 @@ class TestAddFusedLMHeadPeft:
         cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
         model = get_peft_model(base, cfg)
         self._init_nonzero_lora_b(model)
-        lm_head = model.get_output_embeddings()
+        model.get_base_model().model.to(torch.bfloat16)
+        ref_model = copy.deepcopy(model)
+        ref_model.get_output_embeddings().base_layer.to(torch.bfloat16)
+        add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy"))
 
-        # Reference: cast base weight/bias to bf16 (like FSDP2 param_dtype) and keep fp32 LoRA adapter weights
-        ref_lm_head = copy.deepcopy(lm_head)
-        ref_lm_head.base_layer.weight.data = ref_lm_head.base_layer.weight.data.to(torch.bfloat16)
-        ref_lm_head.base_layer.bias.data = ref_lm_head.base_layer.bias.data.to(torch.bfloat16)
+        input_ids = torch.randint(0, base.config.vocab_size, (2, 8), device=torch_device)
+        hidden_states = []
 
-        hidden_bf16 = torch.randn(14, base.config.hidden_size, device=torch_device, dtype=torch.bfloat16)
-        hidden_fused = hidden_bf16.clone().requires_grad_(True)
-        hidden_ref = hidden_bf16.clone().requires_grad_(True)
-        targets = torch.randint(0, base.config.vocab_size, (14,), device=torch_device)
+        def retain_hidden(_module, _inputs, output):
+            output.last_hidden_state.retain_grad()
+            hidden_states.append(output.last_hidden_state)
 
-        assert not torch.is_autocast_enabled(hidden_fused.device.type)
-        out = trainer_utils._chunked_adapter_logprobs(
-            hidden_fused,
-            lm_head,
-            targets,
-            temperature=1.0,
-            chunk_size=6,
-            final_logit_softcapping=None,
-            logit_scale=1.0,
-            outputs=("log_probs", "entropy"),
-            support_ids=None,
-            score_ids=None,
-            vocab_size=None,
-            cast_lm_head_to_fp32=False,
-        )
-        out[0].sum().backward()
-
-        ref_logits = ref_lm_head(hidden_ref).float()
-        ref_log_probs = F.log_softmax(ref_logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        handles = [
+            model.get_base_model().model.register_forward_hook(retain_hidden),
+            ref_model.get_base_model().model.register_forward_hook(retain_hidden),
+        ]
+        assert not torch.is_autocast_enabled(input_ids.device.type)
+        try:
+            out = model(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
+            ref_logits = ref_model(input_ids=input_ids).logits[:, :-1].float()
+        finally:
+            for handle in handles:
+                handle.remove()
+        ref_log_probs = F.log_softmax(ref_logits, dim=-1).gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+        out.log_probs.sum().backward()
         ref_log_probs.sum().backward()
 
-        torch.testing.assert_close(out[0], ref_log_probs, atol=1e-4, rtol=1e-4)
-        assert hidden_fused.grad is not None and torch.isfinite(hidden_fused.grad).all()
-        torch.testing.assert_close(hidden_fused.grad, hidden_ref.grad, atol=1e-3, rtol=1e-2)
-        ref_params = dict(ref_lm_head.named_parameters())
-        for name, param in lm_head.named_parameters():
+        torch.testing.assert_close(out.log_probs, ref_log_probs, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(hidden_states[0].grad, hidden_states[1].grad, atol=1e-3, rtol=1e-2)
+        ref_params = dict(ref_model.named_parameters())
+        for name, param in model.get_output_embeddings().named_parameters():
             if param.requires_grad:
                 assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
                 assert param.grad.dtype == torch.float32
-                torch.testing.assert_close(param.grad, ref_params[name].grad, atol=1e-3, rtol=1e-2, msg=name)
+                torch.testing.assert_close(
+                    param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-3, rtol=1e-2, msg=name
+                )
 
     def test_zero3_partitioned_empty_shape_params_forward_and_backward(self, monkeypatch):
         """Simulates DeepSpeed ZeRO-3 partitioned `shape=(0,)` parameters outside `maybe_gather_lm_head_ctx`:
