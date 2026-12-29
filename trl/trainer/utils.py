@@ -1712,8 +1712,8 @@ def _can_project_lora_functionally(lm_head: torch.nn.Module, param_names: tuple[
         return False
     if "base_layer.weight" not in param_names:
         return False
-    lora_variant = getattr(lm_head, "lora_variant", {})
-    use_dora = getattr(lm_head, "use_dora", {})
+    lora_variant = lm_head.lora_variant
+    use_dora = lm_head.use_dora
     for adapter in lm_head.active_adapters:
         if adapter not in lm_head.lora_A:
             continue
@@ -1730,7 +1730,7 @@ def _project_adapter_chunk(
     autocast_enabled = torch.is_autocast_enabled(chunk_hidden.device.type)
     base_weight = call_params["base_layer.weight"]
     base_bias = call_params.get("base_layer.bias")
-    if getattr(lm_head, "fan_in_fan_out", False):
+    if lm_head.fan_in_fan_out:
         base_weight = base_weight.T
     # Under FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` (no `torch.autocast`), `chunk_hidden` is bf16 while
     # `full_tensor()` returns fp32 master weights; cast base weights to `chunk_hidden.dtype` like `_ChunkedLogProbFunction`.
@@ -1742,7 +1742,7 @@ def _project_adapter_chunk(
     result = F.linear(chunk_hidden, base_weight, base_bias)
     result_dtype = result.dtype
 
-    use_dora = getattr(lm_head, "use_dora", {})
+    use_dora = lm_head.use_dora
     x = chunk_hidden
     for adapter in lm_head.active_adapters:
         if adapter not in lm_head.lora_A:
