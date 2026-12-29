@@ -22,9 +22,9 @@ from ...trainer.distillation_trainer import DistillationTrainer
 from .server_distillation_config import ServerDistillationConfig
 
 
-# Self-contained copy of the base trainer's `_jsd_divergence` (together with the `_compute_prompt_length` /
-# `_reduce_divergence_loss` methods below). The server path builds its token-level divergence on these helpers
-# rather than on the base trainer's chunked loss.
+# Self-contained `_jsd_divergence` (together with the `_compute_prompt_length` / `_reduce_divergence_loss` methods
+# below). The server path builds its token-level divergence on these helpers rather than on the base trainer's
+# chunked loss.
 def _jsd_divergence(student_log_probs, teacher_log_probs, beta, support_mask=None):
     """Compute JSD (or forward/reverse KL) from log-probability tensors.
 
