@@ -15,7 +15,6 @@ env:
   CI_SLACK_CHANNEL: ${{ secrets.CI_PUSH_MAIN_CHANNEL }}
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   TRL_EXPERIMENTAL_SILENCE: 1
-  CUDA_HOME: /usr/local/cuda  # FlashInfer JIT otherwise builds with the venv's nvcc 13.5 against CUDA 13.0 headers (#8851)
 
 permissions: {}
 
@@ -52,7 +51,7 @@ jobs:
           apt-get update && apt-get install -y make git curl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Create Python virtual environment
         run: |
@@ -77,7 +76,7 @@ jobs:
           print(versions[0] if sys.argv[1] == "floor" else versions[-1])
           EOF
           )
-          extras="test,vllm,vlm,peft"
+          extras="test,vllm,vlm,peft,quantization"
           # The async distillation trainer loads FlashAttention from the Hub; its tests only run at the latest end
           if [ "$VLLM_END" != "floor" ]; then
             extras="$extras,kernels"
@@ -108,7 +107,7 @@ jobs:
           VLLM_END: ${{ matrix.vllm }}
         run: |
           source .venv/bin/activate
-          files="tests/test_grpo_trainer.py tests/test_rloo_trainer.py tests/test_distillation_trainer.py tests/experimental/test_online_dpo_trainer.py"
+          files="tests/test_vllm_generation.py tests/test_grpo_trainer.py tests/test_rloo_trainer.py tests/test_distillation_trainer.py"
           # The async trainers need transformers>=5.2.0, which the vLLM floor does not allow
           if [ "$VLLM_END" != "floor" ]; then
             files="$files tests/test_async_grpo_trainer.py tests/experimental/test_async_distillation_trainer.py"

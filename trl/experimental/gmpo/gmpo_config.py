@@ -23,7 +23,7 @@ class GMPOConfig(GRPOConfig):
     Configuration class for the [`experimental.gmpo.GMPOTrainer`].
 
     [`experimental.gmpo.GMPOConfig`] inherits every parameter from [`GRPOConfig`]; it only changes the meaning and
-    default of the clipping range. In GMPO, clipping is applied to the per-token *log*-importance ratios (i.e. in log
+    default of the clipping range. In GMPO, clipping is applied to the per-token *log*-importance ratios (i.e., in log
     space) before the geometric mean is taken, so `epsilon` and `epsilon_high` are expressed in log space: the
     effective ratio clipping range is `(exp(-epsilon), exp(epsilon_high))`. The [GMPO
     paper](https://huggingface.co/papers/2507.20673) recommends a markedly wider range than GRPO/DAPO, `(exp(-0.4),

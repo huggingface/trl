@@ -293,7 +293,7 @@ def main() -> None:
             self._step_count = 0
 
         def _ensure_large_max_size(self):
-            """Raise WebSocket max message size for large observations (e.g. accessibility trees).
+            """Raise WebSocket max message size for large observations (e.g., accessibility trees).
 
             openenv-core<=0.2.1 does not pass max_size to ws_connect, so the websockets library
             defaults to 1MB. We force a connection and patch it to 100MB before any messages are sent.
