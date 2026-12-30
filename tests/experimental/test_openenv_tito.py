@@ -652,10 +652,9 @@ def test_harness_worker_logs_rollout_metrics_without_trained_tokens(make_loop, s
             while True:
                 if runner.done():
                     await runner
-                while not loop._metrics_queue.empty():
-                    payload = loop._metrics_queue.get_nowait()
-                    if "rollout/duration_s" in payload:
-                        return payload
+                payload = loop._metric_window.snapshot()
+                if "rollout/duration_s" in payload:
+                    return payload
                 await asyncio.sleep(0.01)
 
         try:
@@ -667,7 +666,8 @@ def test_harness_worker_logs_rollout_metrics_without_trained_tokens(make_loop, s
     payload = loop._loop.run_until_complete(run())
     assert payload["completions/max_length"] == 2
     assert payload["rollout/turns_max"] == 1
-    assert payload["rollout/samples_per_rollout"] == (0, 1)
+    samples, rollouts = payload["rollout/samples_per_rollout"]
+    assert samples == 0 and rollouts >= 1
 
 
 def test_harbor_producer_defaults_and_partial_masks_round_trip():
