@@ -65,10 +65,37 @@ The call has to come before the model is constructed rather than before `init_we
 
 Note that the seed fixes the RNG stream, not the library that produces it. `check_transformers_version` pins transformers exactly, but `nn.init` belongs to torch, which is pinned nowhere, so a torch upgrade can still change the weights.
 
+## Building the config
+
+A text-only model uses its config class, with the tiny sizes and every value of the reference that differs from the class default:
+
+```python
+config = Qwen3Config(
+    vocab_size=151936,
+    hidden_size=8,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    num_hidden_layers=2,
+    intermediate_size=32,
+    max_position_embeddings=40960,
+    rope_theta=1000000,
+    bos_token_id=151643,
+    eos_token_id=151645,
+)
+```
+
+A model with sub-configs (vision, audio) may load the reference instead, passing the sub-configs as dicts:
+
+```python
+config = AutoConfig.from_pretrained(MODEL_ID, text_config=text_config, vision_config=vision_config)
+```
+
+Each dict is merged into the reference's sub-config, and the fields it doesn't set keep the reference's values, including the ones derived from the sizes (`head_dim`, per-layer lists such as `layer_types`). So the dicts set the size fields and every field derived from them. Don't change the config after loading it (`setattr`, `.update()`): that skips the checks the class runs when it's built. Also note that `print_config_diff` can't show a stale derived field, since it has the reference's value.
+
 ## Adding a new tiny model
 
 1. Pick the right subfolder based on the model class suffix (`ForCausalLM`, `ForSequenceClassification`, `ForConditionalGeneration`).
-2. Copy an existing script with the closest shape and adapt it — reference model id, config class, model class, special kwargs.
+2. Copy an existing script with the closest shape and adapt it — reference model id, config class, model class, special kwargs. Build the config as described in [Building the config](#building-the-config).
 3. If the model requires a release newer than the TRL floor, pass it explicitly: `check_transformers_version("X.Y.Z")`. Otherwise leave the call argument-less to default to the floor.
 4. Keep the `set_seed()` call that the copied script already has, directly after the version check.
 5. Run it. Inspect the `[smoke_test]` and `[config_diff]` output before letting it push.
