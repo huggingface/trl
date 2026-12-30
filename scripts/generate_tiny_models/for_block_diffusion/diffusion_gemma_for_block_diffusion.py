@@ -52,6 +52,7 @@ text_config = {
     "num_experts": 4,
     "top_k_experts": 2,
     "moe_intermediate_size": 16,
+    "layer_types": ["sliding_attention", "full_attention"],
 }
 vision_config = {
     "num_hidden_layers": 2,
@@ -68,13 +69,12 @@ processor.image_seq_length = IMAGE_TOKENS
 processor.image_processor.image_seq_length = IMAGE_TOKENS
 processor.image_processor.max_soft_tokens = IMAGE_TOKENS
 
-config = AutoConfig.from_pretrained(MODEL_ID)
-for k, v in text_config.items():
-    setattr(config.text_config, k, v)
-for k, v in vision_config.items():
-    setattr(config.vision_config, k, v)
-config.text_config.layer_types = ["sliding_attention", "full_attention"]
-config.canvas_length = 32  # keep block-diffusion forwards/denoising loops small in tests
+config = AutoConfig.from_pretrained(
+    MODEL_ID,
+    text_config=text_config,
+    vision_config=vision_config,
+    canvas_length=32,  # keep block-diffusion forwards/denoising loops small in tests
+)
 
 model = DiffusionGemmaForBlockDiffusion(config).to(dtype=torch.bfloat16)
 # Text-only smoke test: the canvas is sampled internally when `decoder_input_ids` is unset
