@@ -5313,16 +5313,16 @@ class TestTreePacking(TrlTestCase):
         assert batcher.metrics["sample/dropped_stale_count"] == [1.0]
 
     def test_a_sample_that_would_take_its_row_past_its_share_waits_for_the_next_step(self):
-        # Three 6s on two ranks: the third would double one rank's time, so it waits for the next step
-        stream = self._unshared([6, 6, 6, 8] + [2] * 14)
+        # Each rank holds a 7: the 5 fits the budget of 12 next to one, but would take that rank well past the average
+        stream = self._unshared([7, 7, 7, 5, 6, 7] + [2] * 30)
         batcher = TokenBudgetBatcher(
-            iter(stream), 2, 12, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+            iter(stream), 4, 12, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
         )
 
         first, second = itertools.islice(_micro_batches(batcher), 2)
 
-        assert [[len(s["input_ids"]) for s in group] for group in first] == [[8], [6]]
-        assert any(sample is stream[2] for group in second for sample in group)
+        assert [[len(s["input_ids"]) for s in group] for group in first] == [[7], [7], [7], [7]]
+        assert any(sample is stream[3] for group in second for sample in group)
 
     def test_a_group_stays_on_one_row_within_its_share(self):
         batcher = TokenBudgetBatcher(

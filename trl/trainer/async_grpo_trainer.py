@@ -2770,10 +2770,10 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
     The split balances the rows' estimated time ([`TreeRow`]'s `load`) so no rank straggles at the per-micro-batch
     all-reduce. Samples are placed longest first, each into the row it leaves the least loaded, so the short ones even
     out what the long ones leave, and none takes a row past its share of the step's load, a row's share being the
-    average row load the step reaches placed uncapped, counted with each row's own copy of every shared prefix. A
-    sample joins a row already holding its `group_id`, where its prompt is, as long as that row stays within its share.
-    The rows are emitted most loaded first, so each micro-batch holds rows of similar load: a micro-batch takes as long
-    as its most loaded row.
+    average load of the rows the fill built, counted with each row's own copy of every shared prefix and with the
+    sample that closed the step. A sample joins a row already holding its `group_id`, where its prompt is, as long as
+    that row stays within its share. The rows are emitted most loaded first, so each micro-batch holds rows of similar
+    load: a micro-batch takes as long as its most loaded row.
 
     It does not bound peak memory: attention gathers one K/V path per distinct sample, whose summed length can far
     exceed the row's tokens when many samples share a long prefix.
@@ -2843,7 +2843,7 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             # The step is full: the sample fits no row, and every row holds a sample, since an empty row fits any
             # sample within the budget
             if not self._gate_add(gate, sample):
-                rows, carried = self._split(carried, fresh + [sample], num_rows)
+                rows, carried = self._split(gate, carried, fresh + [sample])
                 rows.sort(key=lambda row: row.load, reverse=True)
                 for i in range(0, num_rows, self.num_processes):
                     yield rows[i : i + self.num_processes]
@@ -2882,9 +2882,9 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
         return True
 
     def _split(
-        self, carried: list[dict[str, Any]], fresh: list[dict[str, Any]], num_rows: int
+        self, gate: list[TreeRow], carried: list[dict[str, Any]], fresh: list[dict[str, Any]]
     ) -> tuple[list[TreeRow], list[dict[str, Any]]]:
-        """Split the step's samples across `num_rows` rows; return the rows and the samples left for the next step.
+        """Split the step's samples across as many rows as `gate`; return the rows and the samples for the next step.
 
         The samples carried from the previous step go first, so none waits twice, then the others longest first, each
         into the row it leaves the least loaded among those it fits, unless that takes the row past its share of the
@@ -2893,17 +2893,12 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
         for the empty rows: an empty row is the least loaded, so every row gets a sample.
         """
         samples = carried + sorted(fresh, key=lambda sample: len(sample["input_ids"]), reverse=True)
-        # A row holds its own copy of every shared prefix, so the share is the average row load of the uncapped
-        # placement, and at least the heaviest sample on its own; one token of slack, so a row is not held back for less
-        uncapped, _ = self._place(samples, num_rows, share=math.inf)
-        share = max(sum(row.load for row in uncapped) / num_rows, max(TreeRow().cost(s) for s in samples)) + TOKEN_COST
-        return self._place(samples, num_rows, share)
-
-    def _place(
-        self, samples: list[dict[str, Any]], num_rows: int, share: float
-    ) -> tuple[list[TreeRow], list[dict[str, Any]]]:
-        """Place `samples` into `num_rows` rows, capping each row's load at `share` once every row holds a sample."""
-        rows, leftovers = [TreeRow() for _ in range(num_rows)], []
+        # A row holds its own copy of every shared prefix, so the share is the average load of the gate's rows, counting
+        # the sample that fit none of them (the last of `fresh`), and at least the heaviest sample on its own; one token
+        # of slack, so a row is not held back for less
+        step_load = sum(row.load for row in gate) + TreeRow().cost(fresh[-1])
+        share = max(step_load / len(gate), max(TreeRow().cost(s) for s in samples)) + TOKEN_COST
+        rows, leftovers = [TreeRow() for _ in gate], []
         for i, sample in enumerate(samples):
             fitting = [row for row in rows if row.fits(sample, self.token_budget)]
             empty = sum(not row.samples for row in rows)
