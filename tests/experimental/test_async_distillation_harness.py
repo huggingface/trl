@@ -16,6 +16,7 @@ import json
 import multiprocessing as mp
 import queue
 import threading
+import time
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -43,6 +44,7 @@ from . import test_openenv_tito
 
 VLLM_MODEL = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
 TEACHER_TOP_K = 4
+TEACHER_TOKEN = 100
 make_vllm_server = test_async_grpo_trainer.make_vllm_server  # the fixture, found by pytest in this module
 
 
@@ -99,6 +101,48 @@ class SessionFactory:
         return Session(self.entries)
 
 
+class TimedOutSession(Session):
+    """An agent that ran out of its time budget after the captured turns."""
+
+    def wait_for_completion(self):
+        raise TimeoutError("agent budget")
+
+
+class FailedSession(Session):
+    """An agent that exited non-zero, leaving a capture that is not trainable."""
+
+    def wait_for_completion(self):
+        return 1
+
+
+class SequenceFactory:
+    """Hands out `sessions` in order, then sessions that replay `EXTENDING_TURNS`."""
+
+    def __init__(self, sessions, sampling=None):
+        self.sessions = iter(sessions)
+
+    def create(self, prompt, **kwargs):
+        return next(self.sessions, None) or Session(EXTENDING_TURNS)
+
+
+class SlowFailingFactory:
+    """The harness server takes a while to answer, then fails. Records how many sessions were being created at once."""
+
+    def __init__(self, sampling=None):
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    def create(self, prompt, **kwargs):
+        with self.lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        time.sleep(0.1)
+        with self.lock:
+            self.in_flight -= 1
+        raise ConnectionError("harness server unreachable")
+
+
 class SandboxSession(Session):
     """An agent that runs until its sandbox is closed, then fails like a remote sandbox closed under it."""
 
@@ -124,7 +168,7 @@ class SandboxSessionFactory:
 
 
 class TeacherHandler(BaseHTTPRequestHandler):
-    """A vLLM teacher that scores every position with the same single candidate, token 7."""
+    """A vLLM teacher that scores each position with a single candidate, token `TEACHER_TOKEN + position`."""
 
     def do_GET(self):
         self.reply({"data": [{"id": "teacher", "max_model_len": 1000}]})
@@ -132,8 +176,8 @@ class TeacherHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(payload)
-        position = {"7": {"logprob": -0.5, "rank": 1}}
-        self.reply({"choices": [{"prompt_logprobs": [position] * len(payload["prompt"])}]})
+        positions = [{str(TEACHER_TOKEN + i): {"logprob": -0.5, "rank": 1}} for i in range(len(payload["prompt"]))]
+        self.reply({"choices": [{"prompt_logprobs": positions}]})
 
     def reply(self, payload):
         data = json.dumps(payload).encode()
@@ -165,7 +209,7 @@ ROW = {"prompt": [{"role": "user", "content": "task"}], "environment": "data", "
 def make_loop(teacher_server):
     PartialState()
 
-    def make(harness_session_factory, teacher_ids=("data",), rows=(ROW,), **kwargs):
+    def make(harness_session_factory, teacher_ids=("data",), rows=(ROW,), max_concurrent_rollouts=2, **kwargs):
         tokenizer = AutoTokenizer.from_pretrained(VLLM_MODEL)
         return openenv_harness._HarnessRolloutLoop(
             harness_session_factory=harness_session_factory,
@@ -180,7 +224,7 @@ def make_loop(teacher_server):
             failed_event=threading.Event(),
             exception_info_queue=queue.Queue(),
             metrics_queue=queue.Queue(),
-            max_concurrent_rollouts=2,
+            max_concurrent_rollouts=max_concurrent_rollouts,
             teacher_server_urls=dict.fromkeys(teacher_ids, teacher_server.url),
             teacher_top_k=TEACHER_TOP_K,
             vllm_server_timeout=30,
@@ -217,7 +261,8 @@ def test_extending_turns_become_one_sample_scored_once(make_loop, teacher_server
     assert all(payload["prompt"] == [1, 2, 3, 4, 5, 6, 7] for payload in teacher_server.requests)
     assert teacher_server.requests[0]["model"] == "teacher"
     assert (sample.teacher_topk_ids[:2] == -1).all()
-    assert (sample.teacher_topk_ids[2:, 0] == 7).all()
+    # Each position keeps the candidates the teacher gave for that position
+    assert sample.teacher_topk_ids[2:, 0].tolist() == [TEACHER_TOKEN + i for i in range(2, 7)]
 
 
 def test_rewritten_history_gives_one_sample_per_sequence(make_loop):
@@ -242,7 +287,7 @@ def test_each_environment_uses_its_own_factory(make_loop):
 
 def test_agent_owned_loop_gets_the_training_sampling(make_loop):
     loop = make_loop(partial(SessionFactory, EXTENDING_TURNS), temperature=0.8)
-    assert loop._factories[None].sampling == openenv_harness.training_sampling({"temperature": 0.8})
+    assert loop._factory.sampling == openenv_harness.training_sampling({"temperature": 0.8})
 
 
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
@@ -270,9 +315,76 @@ def test_persistent_session_failures_stop_the_worker(make_loop):
     assert loop.rollout_buffer.empty()
 
 
+def test_failures_from_the_start_run_concurrently(make_loop):
+    factory = SlowFailingFactory()
+    loop = make_loop(
+        lambda sampling: factory,
+        max_concurrent_rollouts=4,
+        max_session_failures_per_slot=2,
+        max_session_backoff_s=0.05,
+    )
+    with pytest.raises(RuntimeError, match="harness sessions in a row were unscorable"):
+        loop.run()
+    # A failed session yields no tokens, which must not hold the other slots back as if no rollout had finished
+    assert factory.max_in_flight > 1
+    assert loop._tokens_per_rollout == 0
+
+
+def test_timed_out_session_trains_its_captured_turns(make_loop):
+    loop = make_loop(partial(SequenceFactory, [TimedOutSession(EXTENDING_TURNS)]))
+    sample = run(loop, 1)[0]
+    assert sample.input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7]
+    assert sample.completion_mask.tolist() == [0, 0, 1, 0, 0, 1, 1]
+    payloads = []
+    while not loop._metrics_queue.empty():
+        payloads.append(loop._metrics_queue.get_nowait())
+    timed_out = [payload["rollout/timed_out_frac"] for payload in payloads if "rollout/timed_out_frac" in payload]
+    assert sum(num for num, _ in timed_out) == 1
+
+
+def test_failed_agent_with_untrainable_capture_is_dropped(make_loop, caplog):
+    untrainable = [{**EXTENDING_TURNS[0], "loss_mask": [1, 1, 1, 1]}]
+    sessions = [Session(EXTENDING_TURNS), FailedSession(untrainable)]
+    loop = make_loop(partial(SequenceFactory, sessions), max_session_backoff_s=0)
+    with caplog.at_level("WARNING"):
+        samples = run(loop, 2)
+    # The capture would stop the worker after a successful agent, after a failed one it is dropped
+    assert not loop._failed_event.is_set()
+    assert "capture of failed rollout (exit code 1) rejected" in caplog.text
+    assert [sample.input_ids.tolist() for sample in samples] == [[1, 2, 3, 4, 5, 6, 7]] * 2
+    # The dropped rollout does not lower the tokens per rollout
+    assert loop._tokens_per_rollout == 7
+
+
+@pytest.mark.parametrize(
+    "factories, row, match",
+    [
+        pytest.param(None, {**ROW, "teacher_id": "math"}, "teacher_id='math'", id="unknown-teacher"),
+        pytest.param(None, {"prompt": ROW["prompt"]}, "teacher_id=None", id="missing-teacher"),
+        pytest.param(("data", "code"), {**ROW, "environment": "math"}, "environment='math'", id="unknown-environment"),
+        pytest.param(
+            ("data", "code"),
+            {"prompt": ROW["prompt"], "teacher_id": "data"},
+            "environment=None",
+            id="missing-environment",
+        ),
+    ],
+)
+def test_misconfigured_row_fails_before_its_session(make_loop, factories, row, match):
+    factory = SessionFactory(EXTENDING_TURNS)
+    if factories is None:
+        harness_session_factory = lambda sampling: factory  # noqa: E731
+    else:
+        harness_session_factory = {name: (lambda sampling: factory) for name in factories}
+    loop = make_loop(harness_session_factory, teacher_ids=("data", "code"), rows=[row])
+    with pytest.raises(ValueError, match=match):
+        loop.run()
+    assert factory.prompts == []
+
+
 def test_sessions_closed_on_stop_are_dropped_without_a_warning(make_loop, caplog):
     loop = make_loop(SandboxSessionFactory)
-    factory = loop._factories[None]
+    factory = loop._factory
     stop_event = mp.Event()
     _spawn_stop_watcher(loop, stop_event)
     worker = threading.Thread(target=loop.run)
@@ -332,4 +444,6 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(
         # The teacher scored every position from the first trained token on, and nothing before it
         start = trained.argmax()
         assert (sample.teacher_topk_ids[:start] == -1).all()
-        assert (sample.teacher_topk_ids[start:, 0] == 7).all()
+        assert sample.teacher_topk_ids[start:, 0].tolist() == [
+            TEACHER_TOKEN + i for i in range(start, len(sample.input_ids))
+        ]

@@ -200,11 +200,11 @@ class _AsyncRolloutLoop:
     """Asyncio generate-and-score loop. Lives entirely inside the spawned child process.
 
     Structurally this is [`~trainer.async_grpo_trainer.AsyncRolloutLoop`] with the group-relative-advantage machinery
-    removed (distillation has no group baseline: each prompt yields exactly one on-policy sample) and the reward
-    scoring step replaced by a teacher-scoring HTTP call. Because there is no grouping, generation and scoring happen
-    in a single task per sample (`_generate_and_score_one`) rather than two loops connected by an internal queue,
-    concurrency across in-flight samples still comes from running up to `max_concurrent_rollouts` such tasks at once,
-    exactly as in the GRPO worker.
+    removed (distillation has no group baseline: each prompt is one rollout, which yields one on-policy sample here and
+    can yield several or none in a subclass) and the reward scoring step replaced by a teacher-scoring HTTP call.
+    Because there is no grouping, generation and scoring happen in a single task per rollout (`_generate_and_score`)
+    rather than two loops connected by an internal queue, concurrency across in-flight rollouts still comes from
+    running up to `max_concurrent_rollouts` such tasks at once, exactly as in the GRPO worker.
 
     Every server it talks to is a plain `vllm serve`, reached through the same OpenAI-compatible `/v1/completions`
     endpoint, in two different modes: the student's server samples a real completion (`_generate_one_turn`), and one or
@@ -301,6 +301,7 @@ class _AsyncRolloutLoop:
 
         self._total_completion_tokens = 0
         self._total_samples_scored = 0
+        self._total_rollouts = 0
         self.session: aiohttp.ClientSession | None = None
 
         self._loop = asyncio.new_event_loop()
@@ -355,8 +356,8 @@ class _AsyncRolloutLoop:
 
         Doubles as the readiness wait for the teachers: the retry budget is the same generous one the generation and
         scoring calls use, so a teacher still loading its weights when the worker starts is waited out rather than
-        failing the run. Also records each teacher's `max_model_len`, which `_generate_and_score_one` checks every
-        sequence against before scoring it.
+        failing the run. Also records each teacher's `max_model_len`, which every sequence is checked against before it
+        is scored.
         """
         for teacher_id, url in self.teacher_server_urls.items():
             models = await self._retry(
@@ -374,9 +375,10 @@ class _AsyncRolloutLoop:
         """Whether a new rollout fits in the token allowance the trainer sets.
 
         Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a rollout
-        has been scored there is no mean, so rollouts start one at a time.
+        has finished there is no mean, so rollouts start one at a time. A rollout that yields no sample (a failed agent
+        session) does not count toward the mean, so failures neither shrink it nor hold back the other rollouts.
         """
-        if self._rollouts_unqueued and not self._tokens_per_rollout:
+        if self._rollouts_unqueued and not self._total_rollouts:
             return False
         expected_tokens = self._produced_tokens + self._rollouts_unqueued * self._tokens_per_rollout
         return expected_tokens < self._token_allowance.value
@@ -420,6 +422,7 @@ class _AsyncRolloutLoop:
                     free_slots.add(slot)
                     if task.exception() is not None:
                         raise task.exception()
+                    self._total_rollouts += 1
                     tokens = 0
                     for sample in task.result():
                         self._total_completion_tokens += sum(sample.completion_mask)
@@ -457,9 +460,10 @@ class _AsyncRolloutLoop:
                     self._pushed_at = now
                     self._produced_tokens += tokens
                     self._rollouts_unqueued -= 1
-                    self._tokens_per_rollout = (
-                        tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
-                    )
+                    if tokens:
+                        self._tokens_per_rollout = (
+                            tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
+                        )
         finally:
             for task in rollout_tasks:
                 task.cancel()
@@ -508,9 +512,10 @@ class _AsyncRolloutLoop:
     ) -> None:
         """One rollout: what the student generated, and the teacher call that scored it.
 
-        A rollout yields exactly one training sample here — one turn, no group baseline, no re-tokenization forking —
-        so unlike [`~trainer.async_grpo_trainer.AsyncRolloutLoop._push_rollout_metrics`] there is no
-        `rollout/samples_per_rollout`, `rollout/turns_*`, drift or tool metrics to report.
+        A rollout of this loop yields exactly one training sample (one turn, no group baseline, no re-tokenization
+        forking), so unlike [`~trainer.async_grpo_trainer.AsyncRolloutLoop._push_rollout_metrics`] there is no
+        `rollout/samples_per_rollout`, `rollout/turns_*`, drift or tool metrics to report here. A subclass whose
+        rollout spans several turns logs those itself.
         """
         completion_tokens = len(completion_ids)
         self._rates["completions/mean_length"][0] += completion_tokens
@@ -556,7 +561,7 @@ class _AsyncRolloutLoop:
             except StopIteration:
                 self._dataset_iter = iter(self.dataset)
                 row = next(self._dataset_iter)
-            # One sample per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
+            # One rollout per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
             if prompt_id not in self._trained_prompts:
                 yield prompt_id, row
             prompt_id += 1

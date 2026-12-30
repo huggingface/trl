@@ -85,10 +85,11 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
         sampling_kwargs = {key: value for key, value in sampling_kwargs.items() if value is not None}
         sampling = training_sampling(sampling_kwargs)
         # With a dictionary, each row's `environment` field selects its factory
+        self._factories = None
         if isinstance(harness_session_factory, dict):
             self._factories = {name: factory(sampling=sampling) for name, factory in harness_session_factory.items()}
         else:
-            self._factories = {None: harness_session_factory(sampling=sampling)}
+            self._factory = harness_session_factory(sampling=sampling)
 
         self._session_pool = ThreadPoolExecutor(
             max_workers=max(1, self.max_concurrent_rollouts),
@@ -102,9 +103,20 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
     async def _generate_and_score(self, prompt_id: int, row: dict[str, Any]) -> list[RolloutSample]:
         model_version = self.model_version
         t_dispatch = time.monotonic()
+        # Resolved before the session starts, so a misconfigured row fails before it pays for an agent episode
+        teacher_id, teacher_server_url = self._resolve_teacher_server_url(row)
+        if self._factories is None:
+            factory = self._factory
+        elif row.get("environment") in self._factories:
+            factory = self._factories[row["environment"]]
+        else:
+            raise ValueError(
+                f"Example has `environment={row.get('environment')!r}`, which is not among the factories passed to "
+                f"`harness_session_factory`. Expected one of: {list(self._factories)}."
+            )
         # OpenEnv sessions are synchronous; metrics stay on the event loop.
         loop = asyncio.get_running_loop()
-        result, metrics = await loop.run_in_executor(self._session_pool, self._run_session, row, prompt_id)
+        result, metrics = await loop.run_in_executor(self._session_pool, self._run_session, factory, row, prompt_id)
         if result is not self._EMPTY_ROLLOUT:
             self._consecutive_session_failures = 0
         elif not self._stop_event.is_set():
@@ -126,8 +138,7 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
         if result is self._EMPTY_ROLLOUT:
             return []
 
-        teacher_id, teacher_server_url = self._resolve_teacher_server_url(row)
-        sequences, _ = _chain_to_sequences(result)
+        sequences, drifts = await asyncio.to_thread(_chain_to_sequences, result)
         samples = []
         score_s = 0.0
         for sequence in sequences:
@@ -171,10 +182,16 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
                 )
             )
 
-        self._rates["rollout/turns_mean"][0] += len(result.turns)
-        self._rates["rollout/turns_mean"][1] += 1
-        self._rates["rollout/samples_per_rollout"][0] += len(samples)
+        turns = len(result.turns)
+        self._rates["rollout/samples_per_rollout"][0] += len(sequences)
         self._rates["rollout/samples_per_rollout"][1] += 1
+        self._rates["rollout/turns_mean"][0] += turns
+        self._rates["rollout/turns_mean"][1] += 1
+        if turns > 1:
+            self._rates["rollout/fork_frac"][0] += len(drifts)
+            self._rates["rollout/fork_frac"][1] += turns - 1
+            self._rates["rollout/drift_tokens_mean"][0] += sum(drifts)
+            self._rates["rollout/drift_tokens_mean"][1] += turns - 1
         self._rates["rollout/timed_out_frac"][0] += metrics["timed_out"]
         self._rates["rollout/timed_out_frac"][1] += 1
         correctness = metrics["correctness"]
@@ -185,6 +202,9 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
             if len(self.teacher_server_urls) > 1:
                 self._rates[f"teacher/{teacher_id}/correctness_mean"][0] += correctness
                 self._rates[f"teacher/{teacher_id}/correctness_mean"][1] += 1
+        self._push_metrics(
+            {"rollout/turns_max": float(turns), "rollout/drift_tokens_max": float(max(drifts, default=0))}
+        )
         self._push_rollout_metrics(
             completion_ids=result.completion_ids,
             teacher_id=teacher_id,
@@ -217,14 +237,13 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
             finally:
                 await asyncio.to_thread(self._session_pool.shutdown, wait=True)
 
-    def _run_session(self, row: dict[str, Any], prompt_id: int):
+    def _run_session(self, factory: ResourceSessionFactory, row: dict[str, Any], prompt_id: int):
         """Return a rollout and its metrics from a pool thread.
 
         Session failures and rejected captures of failed agents are unscorable. Other invalid training captures stop
         the worker.
         """
         rollout_id = uuid.uuid4().hex
-        factory = self._factories[None] if None in self._factories else self._factories[row["environment"]]
         if self.lora_name is not None:
             # The agent sends the factory's model name on every call, and in vLLM's API an adapter is a model name:
             # point each new session at the policy version published now.
@@ -269,9 +288,8 @@ class _HarnessRolloutLoop(_AsyncRolloutLoop):
         except CaptureContractError:
             raise
         except Exception:
-            if self._stop_event.is_set():  # in-flight sessions are closed on stop, so their failure is expected
-                return self._EMPTY_ROLLOUT, None
-            logger.warning("harness rollout failed; scoring as unscorable", exc_info=True)
+            if not self._stop_event.is_set():  # in-flight sessions are closed on stop, so their failure is expected
+                logger.warning("harness rollout failed; scoring as unscorable", exc_info=True)
             return self._EMPTY_ROLLOUT, None
         finally:
             if self._live_sessions.pop(session, False):
@@ -320,7 +338,12 @@ class HarnessAsyncDistillationTrainer(AsyncDistillationTrainer):
     unscorable sessions in a row, across all rollout slots, training stops with an error.
 
     The agent samples the full vocabulary (`top_p=1.0`, `top_k=0`, no `min_p`) with `repetition_penalty=1.0`, the only
-    policy OpenEnv captures for training.
+    policy OpenEnv captures for training. Other `top_p`, `top_k` or `min_p` values raise an error, and
+    `repetition_penalty` is set to 1.0 whatever the config says. `max_completion_length` and `chat_template_kwargs` are
+    not used: the agent decides how long it generates and renders its own prompts. Set `max_steps`: the step count
+    derived from `num_train_epochs` assumes several samples per micro-batch, while an agent episode can fill most of a
+    `token_budget` row, so that run stops well short of an epoch. `max_steps` also sets the length of the learning rate
+    decay.
 
     Args:
         model (`str` or [`~transformers.PreTrainedModel`]):
@@ -348,7 +371,7 @@ class HarnessAsyncDistillationTrainer(AsyncDistillationTrainer):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
     """
 
-    loop_cls = _HarnessRolloutLoop
+    _loop_cls = _HarnessRolloutLoop
 
     def __init__(
         self,
