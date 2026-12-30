@@ -1,6 +1,6 @@
 # vLLM Integration
 
-This document will guide you through the process of using vLLM with TRL for faster generation in online methods like GRPO and Online DPO. We first summarize a tl;dr on how to use vLLM with TRL, and then we will go into the details of how it works under the hood.
+This document will guide you through the process of using vLLM with TRL for faster generation in online methods like GRPO and RLOO. We first summarize a tl;dr on how to use vLLM with TRL, and then we will go into the details of how it works under the hood.
 
 > [!WARNING]
 > TRL currently only supports vLLM versions from `0.23.0` to `0.35.x`. Please ensure you have a version in this range installed to avoid compatibility issues.
@@ -10,7 +10,6 @@ This document will guide you through the process of using vLLM with TRL for fast
 >
 > - [`GRPOTrainer`]
 > - [`RLOOTrainer`]
-> - [`experimental.online_dpo.OnlineDPOTrainer`]
 
 ## 🚀 How can I use vLLM with TRL to speed up training?
 
@@ -53,26 +52,6 @@ dataset = load_dataset("trl-lib/DeepMath-103K", split="train")
 trainer = GRPOTrainer(
     model="Qwen/Qwen2.5-7B",
     args=GRPOConfig(use_vllm=True, vllm_mode="server"),
-    reward_funcs=accuracy_reward,
-    train_dataset=dataset,
-)
-
-trainer.train()
-```
-
-</hfoption>
-<hfoption id="OnlineDPO">
-
-```python
-from datasets import load_dataset
-from trl.experimental.online_dpo import OnlineDPOConfig, OnlineDPOTrainer
-from trl.rewards import accuracy_reward
-
-dataset = load_dataset("trl-lib/DeepMath-103K", split="train")
-
-trainer = OnlineDPOTrainer(
-    model="Qwen/Qwen2.5-7B",
-    args=OnlineDPOConfig(use_vllm=True, vllm_mode="server"),
     reward_funcs=accuracy_reward,
     train_dataset=dataset,
 )
@@ -184,18 +163,6 @@ training_args = GRPOConfig(
 ```
 
 </hfoption>
-<hfoption id="OnlineDPO">
-
-```python
-from trl.experimental.online_dpo import OnlineDPOConfig
-
-training_args = OnlineDPOConfig(
-    ...,
-    use_vllm=True,  # vllm_mode="colocate" by default
-)
-```
-
-</hfoption>
 <hfoption id="RLOO">
 
 ```python
@@ -224,19 +191,6 @@ Example configuration:
 from trl import GRPOConfig
 
 training_args = GRPOConfig(
-    ...,
-    use_vllm=True,
-    vllm_mode="server",
-)
-```
-
-</hfoption>
-<hfoption id="OnlineDPO">
-
-```python
-from trl.experimental.online_dpo import OnlineDPOConfig
-
-training_args = OnlineDPOConfig(
     ...,
     use_vllm=True,
     vllm_mode="server",

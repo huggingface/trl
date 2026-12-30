@@ -504,7 +504,7 @@ class VLLMGeneration:
         top_k (`int`, *optional*, defaults to `0`):
             Top-k sampling parameter. It controls the number of top tokens to consider. Defaults to `0` to consider all
             tokens.
-        min_p (`float`, *optional*, defaults to `0.0`):
+        min_p (`float` or `None`, *optional*, defaults to `0.0`):
             Min-p sampling parameter. It represents the minimum probability for a token to be considered, relative to
             the probability of the most likely token. Default `0.0` means min-p is disabled.
         max_completion_length (`int`, *optional*, defaults to `16`):
@@ -553,7 +553,7 @@ class VLLMGeneration:
         temperature: float = 1.0,
         top_p: float = 1.0,
         top_k: int = 0,
-        min_p: float = 0.0,
+        min_p: float | None = 0.0,
         max_completion_length: int = 16,
         logprobs: int | None = 0,
         generation_kwargs: dict | None = None,
@@ -849,11 +849,23 @@ class VLLMGeneration:
             yield from self._iter_fsdp2_params(model, lora_layers)
 
     def _iter_named_params(self):
-        """Iterate over the model parameters, materialized one at a time under the name vLLM expects.
+        """Iterate over the model parameters, materialized one at a time under the name and layout vLLM expects.
 
         Handles FSDP, DeepSpeed and PEFT. Gathering a parameter is a collective operation, so every process must
         iterate, even the ones that don't push the weights anywhere.
         """
+        # vLLM takes the checkpoint names and layout, which transformers converts on load from 5.0 (#8877, #9129)
+        if Version(transformers.__version__) >= Version("5.0.0"):
+            from transformers.core_model_loading import revert_weight_conversion
+
+            base_model = self.model.get_base_model() if is_peft_model(self.model) else self.model
+            for name, param in self._iter_model_params():
+                yield from revert_weight_conversion(base_model, {name: param}).items()
+        else:
+            yield from self._iter_model_params()
+
+    def _iter_model_params(self):
+        """Iterate over the model parameters, materialized one at a time under their transformers name."""
         model = self.model
 
         if is_peft_model(model):
@@ -863,28 +875,29 @@ class VLLMGeneration:
                 for module in model.modules()
                 if isinstance(module, LoraLayer)
             }
-            # With DeepSpeed ZeRO Stage 3, the full model is gathered at once, so that the adapters of each LoRA layer
-            # are gathered along with the weight they adapt.
-            with self._dist.gather_params(list(model.parameters())):
-                # Read the vLLM weights while parameters are gathered
-                if self._dist.is_fsdp:  # note if using FSDP, gather_params is a no-op
-                    # For PEFT with FSDP we need to use the memory efficient post-order traversal
-                    yield from self._iter_fsdp_params(model, lora_layers)
-                else:
-                    for name, param in model.named_parameters():
-                        # When using PEFT, we need to recover the original parameter name
-                        name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-                        # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
-                        if model.prefix in name:
-                            continue
-                        # When module to save, remove its prefix and discard the original module
-                        # and the other adapters' copies (e.g., a "ref" adapter)
-                        if "original_module" in name or (
-                            "modules_to_save." in name and "modules_to_save.default." not in name
-                        ):
-                            continue
-                        name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+            if self._dist.is_fsdp:  # note if using FSDP, gather_params is a no-op
+                # For PEFT with FSDP we need to use the memory efficient post-order traversal
+                yield from self._iter_fsdp_params(model, lora_layers)
+            else:
+                for name, param in model.named_parameters():
+                    # When using PEFT, we need to recover the original parameter name
+                    name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+                    # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+                    if model.prefix in name:
+                        continue
+                    # When module to save, remove its prefix and discard the original module
+                    # and the other adapters' copies (e.g., a "ref" adapter)
+                    if "original_module" in name or (
+                        "modules_to_save." in name and "modules_to_save.default." not in name
+                    ):
+                        continue
+                    name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
 
+                    # Under DeepSpeed ZeRO Stage 3, the weight and the adapters merged into it are gathered together
+                    gather_params = [param]
+                    if param in lora_layers:
+                        gather_params += [p for p in lora_layers[param].parameters() if p is not param]
+                    with self._dist.gather_params(gather_params):
                         weight = param.data
                         # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
                         if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
@@ -895,7 +908,6 @@ class VLLMGeneration:
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
                         yield name, weight
-                # Parameters will automatically be repartitioned when exiting the context
         else:
             # For non-PEFT models, simply gather (if needed) and read each parameter individually.
             if self._dist.is_fsdp:
@@ -906,6 +918,28 @@ class VLLMGeneration:
                     with self._dist.gather_params([param]):
                         weight = param.data
                         yield name, weight.full_tensor() if isinstance(weight, DTensor) else weight
+
+        # Persistent buffers are checkpoint weights too, and vLLM 0.35 rejects an update that skips them (#8786)
+        persistent_buffers = (
+            (f"{module_name}.{name}" if module_name else name, buffer)
+            for module_name, module in model.named_modules()
+            for name, buffer in module.named_buffers(recurse=False)
+            if name not in module._non_persistent_buffers_set
+        )
+        for name, buffer in persistent_buffers:
+            # When using PEFT, we need to recover the original parameter name
+            name = name.removeprefix("base_model.model.").replace(".base_layer", "")
+            # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
+            if is_peft_model(model) and model.prefix in name:
+                continue
+            # When module to save, remove its prefix and discard the original module
+            # and the other adapters' copies (e.g. a "ref" adapter)
+            if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
+                continue
+            name = self._fix_param_name_to_vllm(
+                name, extra_prefixes=["_fsdp_wrapped_module.", "modules_to_save.default."]
+            )
+            yield name, buffer
 
     def _init_weight_transfer_engine(self):
         """Create vLLM's trainer-side weight transfer engine. Every process must call it."""

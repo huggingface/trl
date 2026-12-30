@@ -117,8 +117,6 @@
     title: IW-OPD
   - local: merge_model_callback
     title: MergeModelCallback
-  - local: online_dpo_trainer
-    title: Online DPO
   - local: orpo_trainer
     title: ORPO
   - local: sdft_trainer

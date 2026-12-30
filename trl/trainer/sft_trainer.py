@@ -786,7 +786,7 @@ class SFTTrainer(_BaseTrainer):
             args = SFTConfig(**dict_args)
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif isinstance(train_dataset, IterableDataset):
             # IterableDataset requires dispatch_batches=False because Accelerate's dispatch mode may try to concatenate
             # batches from multiple processes, leading to mismatch errors.
@@ -851,7 +851,7 @@ class SFTTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if args.eos_token is not None:
             if args.eos_token not in self._tokenizer.get_vocab():
@@ -1092,8 +1092,8 @@ class SFTTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "With transformers v5 and peft>=0.19.0,<0.22.0, LoRA `target_modules` skip the dense and shared "
-                    "expert layers of MoE models, so only the routed experts are trained. This is fixed on peft main, "
-                    "not yet released. See https://github.com/huggingface/trl/issues/7767."
+                    "expert layers of MoE models, so only the routed experts are trained. This is fixed in peft 0.22.0. "
+                    "See https://github.com/huggingface/trl/issues/7767."
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
@@ -1694,7 +1694,8 @@ class SFTTrainer(_BaseTrainer):
                     sl = slice(-args.max_length, None)
                 else:
                     raise ValueError(
-                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
+                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or "
+                        "`'keep_end'`."
                     )
                 if isinstance(dataset, Dataset):  # `IterableDataset.map` does not support `desc`
                     map_kwargs["desc"] = f"Truncating {dataset_name} dataset"

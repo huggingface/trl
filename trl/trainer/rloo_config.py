@@ -295,7 +295,7 @@ class RLOOConfig(_BaseConfig):
     # Parameters that control the data preprocessing
     # The default value remove_unused_columns is overwritten from the parent class, because in RLOO we usually rely on
     # additional columns to compute the reward
-    remove_unused_columns: bool | None = field(
+    remove_unused_columns: bool = field(
         default=False,
         metadata={
             "help": "Whether to only keep the column 'prompt' in the dataset. If you use a custom reward function "
@@ -329,7 +329,7 @@ class RLOOConfig(_BaseConfig):
             "is not compatible with vLLM generation."
         },
     )
-    shuffle_dataset: bool | None = field(
+    shuffle_dataset: bool = field(
         default=True,
         metadata={"help": "Whether to shuffle the training dataset."},
     )
@@ -692,7 +692,7 @@ class RLOOConfig(_BaseConfig):
             self.generation_batch_size = self.per_device_train_batch_size * num_processes * self.steps_per_generation
         else:
             raise ValueError(
-                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time"
+                "`generation_batch_size` and `steps_per_generation` can not be both configured at the same time."
             )
 
         if self.do_eval and self.eval_strategy != "no":

@@ -92,8 +92,8 @@ class DatasetMixtureConfig:
         streaming (`bool`, *optional*, defaults to `False`):
             Whether to stream the datasets. If `True`, the datasets will be loaded in streaming mode.
         test_split_size (`float`, *optional*):
-            Size of the test split. Refer to the `test_size` parameter in the [`~datasets.train_test_split`] function
-            for more details. If `None`, the dataset will not be split into train and test sets.
+            Size of the test split. Refer to the `test_size` parameter in the [`~datasets.Dataset.train_test_split`]
+            function for more details. If `None`, the dataset will not be split into train and test sets.
 
     Usage:
         When using the CLI, you can add the following section to your YAML config file:
@@ -129,8 +129,9 @@ class DatasetMixtureConfig:
     test_split_size: float | None = field(
         default=None,
         metadata={
-            "help": "Size of the test split. Refer to the `test_size` parameter in the `datasets.train_test_split` "
-            "function for more details. If None, the dataset will not be split into train and test sets."
+            "help": "Size of the test split. Refer to the `test_size` parameter in the "
+            "`datasets.Dataset.train_test_split` function for more details. If None, the dataset will not be split "
+            "into train and test sets."
         },
     )
 
@@ -487,4 +488,4 @@ def get_dataset(mixture_config: DatasetMixtureConfig) -> "DatasetDict":
         else:
             return datasets.DatasetDict({"train": combined_dataset})
     else:
-        raise ValueError("No datasets were loaded from the mixture configuration")
+        raise ValueError("No datasets were loaded from the mixture configuration.")
