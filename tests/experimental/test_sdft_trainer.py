@@ -23,6 +23,7 @@ from transformers import AutoModelForCausalLM, TrainerCallback
 from transformers.utils import is_peft_available
 
 from trl.experimental.sdft import SDFTConfig, SDFTTrainer
+from trl.experimental.sdft.loss_utils import compute_full_logit_self_distillation_loss
 
 from ..testing_utils import TrlTestCase, require_peft
 
@@ -693,3 +694,269 @@ class TestSDFTTrainer(TrlTestCase):
         assert pad_token_id is not None
         assert trainer.model.config.pad_token_id == pad_token_id
         assert trainer.model.generation_config.pad_token_id == pad_token_id
+
+    @staticmethod
+    def _expected_full_logit_loss(trainer, batch, expected_loss_mask):
+        logits_to_keep = batch["completion_ids"].size(1)
+        student_input_ids = torch.cat([batch["prompt_ids"], batch["completion_ids"]], dim=1)
+        student_attention_mask = torch.cat([batch["prompt_mask"], batch["completion_mask"]], dim=1)
+        with torch.no_grad():
+            student_logits = trainer.model(
+                input_ids=student_input_ids, attention_mask=student_attention_mask, use_cache=False
+            ).logits[:, -(logits_to_keep + 1) : -1, :]
+            teacher_logits = trainer.teacher_model(
+                input_ids=batch["teacher_input_ids"], attention_mask=batch["teacher_attention_mask"], use_cache=False
+            ).logits[:, -(logits_to_keep + 1) : -1, :]
+            per_token_loss = compute_full_logit_self_distillation_loss(
+                student_logits / trainer.temperature,
+                teacher_logits / trainer.temperature,
+                distillation_alpha=trainer.args.distillation_alpha,
+            )
+            return ((per_token_loss * expected_loss_mask).sum(-1) / expected_loss_mask.sum(-1).clamp(min=1.0)).mean()
+
+    def test_skip_loss_until_token_id_local_path(self):
+        # Delimiter masking drops positions < first occurrence while keeping absent-delimiter rows unchanged,
+        # ignoring delimiter tokens inside right-padding, and keeping pre-delimiter tokens in causal attention.
+        dataset = Dataset.from_dict({"prompt": ["Solve 2+2."], "privileged_context": ["Example answer: 4."]})
+        delimiter_id = 99
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,
+            max_completion_length=5,
+            num_generations=1,
+            distillation_mode="full_logits",
+            distillation_alpha=0.5,
+            distillation_is_clip=None,
+            skip_loss_until_token_id=delimiter_id,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.model.eval()
+        trainer.teacher_model.eval()
+
+        device = next(trainer.model.parameters()).device
+        completion_ids = torch.tensor(
+            [
+                [10, 11, delimiter_id, 12, 13],  # delimiter at index 2
+                [10, 11, 12, 13, 14],  # delimiter absent
+                [10, delimiter_id, 12, delimiter_id, 14],  # multiple delimiters (first at index 1)
+                [10, 11, 12, delimiter_id, delimiter_id],  # delimiter only in right-padding
+                [delimiter_id, 11, 12, 13, 14],  # delimiter at index 0
+                [10, 11, delimiter_id, 13, 14],  # delimiter at last valid token
+            ],
+            device=device,
+        )
+        completion_mask = torch.tensor(
+            [
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 0],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 0, 0],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 0, 0],
+            ],
+            device=device,
+        )
+        batch = {
+            "prompt_ids": torch.tensor([[1, 2]] * 6, device=device),
+            "prompt_mask": torch.tensor([[1, 1]] * 6, device=device),
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask.clone(),
+            "teacher_input_ids": torch.cat([torch.tensor([[3, 4, 5]] * 6, device=device), completion_ids], dim=1),
+            "teacher_attention_mask": torch.cat(
+                [torch.tensor([[1, 1, 1]] * 6, device=device), completion_mask], dim=1
+            ),
+        }
+
+        loss = trainer.compute_loss(trainer.model, batch)
+
+        expected_loss_mask = torch.tensor(
+            [
+                [0, 0, 1, 1, 1],
+                [1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1],
+                [1, 1, 1, 0, 0],
+                [1, 1, 1, 1, 1],
+                [0, 0, 1, 0, 0],
+            ],
+            device=device,
+        )
+        expected_loss = self._expected_full_logit_loss(trainer, batch, expected_loss_mask)
+        unmasked_loss = self._expected_full_logit_loss(trainer, batch, completion_mask)
+
+        assert torch.isfinite(loss)
+        torch.testing.assert_close(loss, expected_loss)
+        assert not torch.allclose(loss, unmasked_loss)
+        # completion_mask passed for attention must remain unmutated so pre-delimiter tokens stay in causal attention.
+        assert torch.equal(batch["completion_mask"], completion_mask)
+        loss.backward()
+        assert all(torch.isfinite(p.grad).all() for p in trainer.model.parameters() if p.grad is not None)
+
+    def test_skip_loss_until_token_id_combined_with_num_loss_tokens_to_skip(self):
+        # Combined with `num_loss_tokens_to_skip`, the effective skip is `max(num_loss_tokens_to_skip, delimiter_pos)`.
+        dataset = Dataset.from_dict({"prompt": ["Solve 2+2."], "privileged_context": ["Example answer: 4."]})
+        delimiter_id = 99
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,
+            max_completion_length=5,
+            num_generations=1,
+            distillation_mode="full_logits",
+            distillation_alpha=0.5,
+            distillation_is_clip=None,
+            num_loss_tokens_to_skip=2,
+            skip_loss_until_token_id=delimiter_id,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.model.eval()
+        trainer.teacher_model.eval()
+
+        device = next(trainer.model.parameters()).device
+        completion_ids = torch.tensor(
+            [
+                [10, delimiter_id, 12, 13, 14],  # delimiter_pos=1 < 2 -> effective skip 2
+                [10, 11, 12, delimiter_id, 14],  # delimiter_pos=3 > 2 -> effective skip 3
+                [10, 11, 12, 13, 14],  # absent -> effective skip 2
+            ],
+            device=device,
+        )
+        completion_mask = torch.tensor(
+            [
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 0],
+            ],
+            device=device,
+        )
+        batch = {
+            "prompt_ids": torch.tensor([[1, 2]] * 3, device=device),
+            "prompt_mask": torch.tensor([[1, 1]] * 3, device=device),
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask.clone(),
+            "teacher_input_ids": torch.cat([torch.tensor([[3, 4, 5]] * 3, device=device), completion_ids], dim=1),
+            "teacher_attention_mask": torch.cat(
+                [torch.tensor([[1, 1, 1]] * 3, device=device), completion_mask], dim=1
+            ),
+        }
+
+        loss = trainer.compute_loss(trainer.model, batch)
+
+        expected_loss_mask = torch.tensor(
+            [
+                [0, 0, 1, 1, 1],
+                [0, 0, 0, 1, 1],
+                [0, 0, 1, 1, 0],
+            ],
+            device=device,
+        )
+        fixed_skip_only_mask = torch.tensor(
+            [
+                [0, 0, 1, 1, 1],
+                [0, 0, 1, 1, 1],
+                [0, 0, 1, 1, 0],
+            ],
+            device=device,
+        )
+        delimiter_only_mask = torch.tensor(
+            [
+                [0, 1, 1, 1, 1],
+                [0, 0, 0, 1, 1],
+                [1, 1, 1, 1, 0],
+            ],
+            device=device,
+        )
+        expected_loss = self._expected_full_logit_loss(trainer, batch, expected_loss_mask)
+        fixed_skip_only_loss = self._expected_full_logit_loss(trainer, batch, fixed_skip_only_mask)
+        delimiter_only_loss = self._expected_full_logit_loss(trainer, batch, delimiter_only_mask)
+
+        torch.testing.assert_close(loss, expected_loss)
+        assert not torch.allclose(loss, fixed_skip_only_loss)
+        assert not torch.allclose(loss, delimiter_only_loss)
+
+    def test_skip_loss_until_token_id_server_path(self):
+        # On the teacher-server path, positions masked by `skip_loss_until_token_id` are excluded from `required` and
+        # from the distillation loss, while post-delimiter tokens and absent-delimiter rows are still scored.
+        dataset = Dataset.from_dict({"prompt": ["Solve 2+2."], "privileged_context": ["Example answer: 4."]})
+        delimiter_id = 99
+        training_args = SDFTConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,
+            max_completion_length=4,
+            num_generations=1,
+            distillation_mode="topk_logits",
+            distillation_topk=2,
+            distillation_alpha=0.5,
+            distillation_is_clip=None,
+            skip_loss_until_token_id=delimiter_id,
+            report_to="none",
+        )
+        trainer = SDFTTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.use_teacher_server = True
+
+        device = next(trainer.model.parameters()).device
+        batch = {
+            "prompt_ids": torch.tensor([[10, 11], [12, 13]], device=device),
+            "prompt_mask": torch.tensor([[1, 1], [1, 1]], device=device),
+            "completion_ids": torch.tensor(
+                [
+                    [14, 15, delimiter_id, 16],  # delimiter at index 2; positions 0, 1 masked out
+                    [17, 18, 19, 20],  # delimiter absent; positions 0, 1, 2 kept, position 3 padded
+                ],
+                device=device,
+            ),
+            "completion_mask": torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]], device=device),
+            "teacher_input_ids": torch.tensor(
+                [[20, 21, 22, 14, 15, delimiter_id, 16], [23, 24, 25, 17, 18, 19, 20]], device=device
+            ),
+            "teacher_attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 0]], device=device),
+        }
+
+        # Pre-delimiter positions (row 0, indices 0 and 1) carry different values across the two runs, including -inf
+        # in the second run; both must produce identical finite losses and gradients.
+        trainer.teacher_client = RecordingTeacherClient(
+            {
+                "actual_logprobs": [[[-0.5], [-0.5], [-1.1], [-0.4]], [[-0.8], [-0.6], [-0.3]]],
+                "logprobs": [
+                    [[-0.5, -1.2], [-0.5, -1.2], [-1.1, -1.5], [-0.4, -0.9]],
+                    [[-0.8, -1.4], [-0.6, -1.3], [-0.3, -1.0]],
+                ],
+                "logprob_token_ids": [
+                    [[14, 15], [15, 16], [delimiter_id, 16], [16, 17]],
+                    [[17, 18], [18, 19], [19, 20]],
+                ],
+            }
+        )
+        loss_with_finite_prefix = trainer.compute_loss(trainer.model, batch)
+
+        trainer.teacher_client = RecordingTeacherClient(
+            {
+                "actual_logprobs": [[[float("-inf")], [float("-inf")], [-1.1], [-0.4]], [[-0.8], [-0.6], [-0.3]]],
+                "logprobs": [
+                    [[float("-inf"), float("-inf")], [float("-inf"), float("-inf")], [-1.1, -1.5], [-0.4, -0.9]],
+                    [[-0.8, -1.4], [-0.6, -1.3], [-0.3, -1.0]],
+                ],
+                "logprob_token_ids": [
+                    [[14, 15], [15, 16], [delimiter_id, 16], [16, 17]],
+                    [[17, 18], [18, 19], [19, 20]],
+                ],
+            }
+        )
+        loss_with_inf_prefix = trainer.compute_loss(trainer.model, batch)
+
+        assert torch.isfinite(loss_with_inf_prefix)
+        torch.testing.assert_close(loss_with_finite_prefix, loss_with_inf_prefix, rtol=0, atol=0)
+        loss_with_inf_prefix.backward()
+        assert all(torch.isfinite(p.grad).all() for p in trainer.model.parameters() if p.grad is not None)
