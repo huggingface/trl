@@ -58,6 +58,8 @@ text_config = {
     "kv_lora_rank": 16,
     "qk_rope_head_dim": 8,
     "qk_nope_head_dim": 8,
+    # `qk_rope_head_dim + qk_nope_head_dim`: the reference's value overrides the derived one otherwise
+    "qk_head_dim": 16,
     "v_head_dim": 8,
     "n_routed_experts": 8,
     "num_experts_per_tok": 2,
