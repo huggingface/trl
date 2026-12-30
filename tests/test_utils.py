@@ -3088,8 +3088,6 @@ class TestAddFusedLMHeadPeft:
         "variant",
         [
             "rslora",
-            "dora",
-            "dora_dropout_train",
             "lora_bias",
             "lora_dropout_eval",
             "lora_dropout_train",
@@ -3097,7 +3095,7 @@ class TestAddFusedLMHeadPeft:
         ],
     )
     def test_peft_variants(self, variant, monkeypatch):
-        """Adapter path supports rsLoRA, DoRA, `lora_bias`, `lora_dropout`, and multiple active adapters."""
+        """Adapter path supports rsLoRA, `lora_bias`, `lora_dropout`, and multiple active adapters."""
         torch.manual_seed(1)
         monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 8)
 
@@ -3106,10 +3104,6 @@ class TestAddFusedLMHeadPeft:
         )
         if variant == "rslora":
             cfg = LoraConfig(r=4, lora_alpha=8, use_rslora=True, target_modules=["q_proj", "lm_head"])
-        elif variant == "dora":
-            cfg = LoraConfig(r=4, lora_alpha=8, use_dora=True, target_modules=["q_proj", "lm_head"])
-        elif variant == "dora_dropout_train":
-            cfg = LoraConfig(r=4, lora_alpha=8, use_dora=True, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
         elif variant == "lora_bias":
             cfg = LoraConfig(r=4, lora_alpha=8, lora_bias=True, target_modules=["q_proj", "lm_head"])
         elif variant in ("lora_dropout_eval", "lora_dropout_train"):
@@ -3137,7 +3131,7 @@ class TestAddFusedLMHeadPeft:
         out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         out.loss.backward()
 
-        if variant in ("lora_dropout_train", "dora_dropout_train"):
+        if variant == "lora_dropout_train":
             # Dropout RNG consumption differs between chunked and unchunked calls, so check finiteness & non-zero grads
             assert torch.isfinite(out.loss)
             for name, param in fused_model.named_parameters():
@@ -3577,9 +3571,8 @@ class TestAddFusedLMHeadPeft:
                 assert param.requires_grad
                 assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
 
-    @pytest.mark.parametrize("use_dora", [False, True])
-    def test_lora_functional_path_invokes_zero_submodule_hooks(self, use_dora, monkeypatch):
-        """Pure-functional LoRA / DoRA projection must never invoke forward hooks on `lm_head` or its submodules
+    def test_lora_functional_path_invokes_zero_submodule_hooks(self, monkeypatch):
+        """Pure-functional LoRA projection must never invoke forward hooks on `lm_head` or its submodules
         during forward or backward, preventing ZeRO-3 / FSDP2 per-chunk hook deadlocks across unbalanced ranks."""
         torch.manual_seed(10)
         monkeypatch.setattr(trainer_utils, "_use_triton", lambda _device: True)
@@ -3588,7 +3581,7 @@ class TestAddFusedLMHeadPeft:
         base = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
         )
-        cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
+        cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
         model = get_peft_model(base, cfg)
         self._init_nonzero_lora_b(model)
         add_fused_lm_head(model.get_base_model(), outputs=("log_probs", "entropy"))
@@ -3601,8 +3594,6 @@ class TestAddFusedLMHeadPeft:
             hook_calls += 1
 
         modules = [lm_head, lm_head.base_layer, lm_head.lora_A["default"], lm_head.lora_B["default"]]
-        if use_dora:
-            modules.append(lm_head.lora_magnitude_vector["default"])
         handles = []
         for mod in modules:
             handles.append(mod.register_forward_pre_hook(count_hook))
@@ -3620,21 +3611,29 @@ class TestAddFusedLMHeadPeft:
             for handle in handles:
                 handle.remove()
 
-    def test_unsupported_ia3_lm_head(self):
+    @pytest.mark.parametrize("tuner", ["ia3", "dora"])
+    def test_unsupported_lm_head_adapter(self, tuner):
         from peft import IA3Config
 
         base = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
         )
-        model = get_peft_model(base, IA3Config(target_modules=["q_proj", "lm_head"], feedforward_modules=[]))
-        torch.nn.init.normal_(model.get_output_embeddings().ia3_l["default"], mean=1.0, std=0.1)
+        if tuner == "ia3":
+            config = IA3Config(target_modules=["q_proj", "lm_head"], feedforward_modules=[])
+        else:
+            config = LoraConfig(r=4, use_dora=True, target_modules=["q_proj", "lm_head"])
+        model = get_peft_model(base, config)
+        if tuner == "ia3":
+            torch.nn.init.normal_(model.get_output_embeddings().ia3_l["default"], mean=1.0, std=0.1)
+        else:
+            self._init_nonzero_lora_b(model)
         add_fused_lm_head(model.get_base_model())
         input_ids = torch.randint(0, base.config.vocab_size, (1, 8), device=torch_device)
         labels = input_ids.clone()
 
-        # The ordinary PEFT forward remains available, but the fused path must not silently drop IA3's head delta.
+        # Ordinary PEFT forward remains available; fused projection rejects unsupported active head adapters.
         assert torch.isfinite(model(input_ids=input_ids, labels=labels).loss)
-        with pytest.raises(ValueError, match="only LoRA, rsLoRA, or DoRA"):
+        with pytest.raises(ValueError, match="only LoRA and rsLoRA"):
             model(input_ids=input_ids, labels=labels, fused_lm_head=True)
 
         with model.disable_adapter():
@@ -3647,16 +3646,21 @@ class TestAddFusedLMHeadPeft:
         fused = model(input_ids=input_ids, labels=labels, fused_lm_head=True).loss
         torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
 
-    @pytest.mark.parametrize("tuner", ["lora", "ia3"])
+        with model.disable_adapter():
+            ref = model(input_ids=input_ids, labels=labels).loss
+            fused = model(input_ids=input_ids, labels=labels, fused_lm_head=True).loss
+            torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize("tuner", ["lora", "ia3", "dora"])
     def test_inactive_lm_head_adapter_does_not_block_fused_forward(self, tuner):
         from peft import IA3Config
 
         base = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
         )
-        if tuner == "lora":
+        if tuner in ("lora", "dora"):
             attention_config = LoraConfig(target_modules=["q_proj"])
-            head_config = LoraConfig(target_modules=["lm_head"])
+            head_config = LoraConfig(target_modules=["lm_head"], use_dora=tuner == "dora")
         else:
             attention_config = IA3Config(target_modules=["q_proj"], feedforward_modules=[])
             head_config = IA3Config(target_modules=["lm_head"], feedforward_modules=[])
@@ -3669,15 +3673,14 @@ class TestAddFusedLMHeadPeft:
         fused = model(input_ids=input_ids, labels=input_ids, fused_lm_head=True).loss
         torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
 
-    @pytest.mark.parametrize("use_dora", [False, True])
-    def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self, use_dora):
+    def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self):
         """A bf16 backbone and fp32 head weights follow FSDP2's mixed-precision projection semantics."""
         torch.manual_seed(12)
         base = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
         )
         base.lm_head.bias = torch.nn.Parameter(torch.randn(base.config.vocab_size, device=torch_device) * 0.05)
-        cfg = LoraConfig(r=4, lora_alpha=8, use_dora=use_dora, target_modules=["q_proj", "lm_head"])
+        cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
         model = get_peft_model(base, cfg)
         self._init_nonzero_lora_b(model)
         model.get_base_model().model.to(torch.bfloat16)

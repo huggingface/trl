@@ -1593,12 +1593,10 @@ def _can_project_lora_functionally(lm_head: torch.nn.Module, param_names: tuple[
         return False
     if "base_layer.weight" not in param_names:
         return False
-    lora_variant = lm_head.lora_variant
-    use_dora = lm_head.use_dora
     for adapter in lm_head.active_adapters:
         if adapter not in lm_head.lora_A:
             continue
-        if adapter in lora_variant and not use_dora.get(adapter, False):
+        if lm_head.use_dora.get(adapter, False) or adapter in lm_head.lora_variant:
             return False
     return True
 
@@ -1623,7 +1621,6 @@ def _project_adapter_chunk(
     result = F.linear(chunk_hidden, base_weight, base_bias)
     result_dtype = result.dtype
 
-    use_dora = lm_head.use_dora
     x = chunk_hidden
     for adapter in lm_head.active_adapters:
         if adapter not in lm_head.lora_A:
@@ -1645,28 +1642,13 @@ def _project_adapter_chunk(
             if lora_b_bias is not None and lora_b_bias.dtype != x.dtype:
                 lora_b_bias = lora_b_bias.to(x.dtype)
 
-        if use_dora.get(adapter, False):
-            if isinstance(dropout, torch.nn.Dropout) and dropout.p > 0 and lm_head.training:
-                x_dora = F.dropout(x, p=dropout.p, training=True)
-                base_result = F.linear(x_dora, base_weight.to(x_dora.dtype))
-            else:
-                x_dora = x
-                base_result = result - base_bias if base_bias is not None else result
-            lora_weight = (lora_b_weight @ lora_a_weight).to(x_dora.dtype)
-            weight_norm = torch.linalg.norm(base_weight.to(x_dora.dtype) + scaling * lora_weight.detach(), dim=1)
-            weight_norm = weight_norm.to(x_dora.dtype).detach()
-            magnitude = call_params[f"lora_magnitude_vector.{adapter}.weight"]
-            mag_norm_scale = (magnitude / weight_norm).view(1, -1)
-            lora_result = F.linear(F.linear(x_dora, lora_a_weight, lora_a_bias), lora_b_weight, lora_b_bias)
-            result = result + (mag_norm_scale - 1) * base_result + mag_norm_scale * lora_result * scaling
-        else:
-            x_drop = (
-                F.dropout(x, p=dropout.p, training=True)
-                if isinstance(dropout, torch.nn.Dropout) and dropout.p > 0 and lm_head.training
-                else x
-            )
-            lora_result = F.linear(F.linear(x_drop, lora_a_weight, lora_a_bias), lora_b_weight, lora_b_bias)
-            result = result + lora_result * scaling
+        x_drop = (
+            F.dropout(x, p=dropout.p, training=True)
+            if isinstance(dropout, torch.nn.Dropout) and dropout.p > 0 and lm_head.training
+            else x
+        )
+        lora_result = F.linear(F.linear(x_drop, lora_a_weight, lora_a_bias), lora_b_weight, lora_b_bias)
+        result = result + lora_result * scaling
 
     return result.to(result_dtype)
 
@@ -2112,7 +2094,7 @@ def add_fused_lm_head(
     positions whose next-token label is not `-100`, and returns a [`FusedCausalLMOutput`]. Pre-shifted `shift_labels`,
     as passed under context or sequence parallelism, are scored without shifting. Without it, the forward is the
     original one, so generation is unchanged. Works on the base model, whether added before or after wrapping it with
-    PEFT. Active adapters on the LM head must be LoRA, rsLoRA, or DoRA on a linear layer; other tuners are not
+    PEFT. Active adapters on the LM head must be LoRA or rsLoRA on a linear layer; DoRA and other tuners are not
     supported by the fused projection.
 
     `support_ids`, a `(batch, seq_len, K)` tensor of token ids padded with `-1`, is the support each token was sampled
@@ -2234,7 +2216,7 @@ def add_fused_lm_head(
                 lm_head, tuple(name for name, _ in lm_head.named_parameters())
             ):
                 raise ValueError(
-                    "`fused_lm_head=True` supports only LoRA, rsLoRA, or DoRA on a linear `lm_head`. "
+                    "`fused_lm_head=True` supports only LoRA and rsLoRA on a linear `lm_head`. "
                     "Remove or disable the unsupported `lm_head` adapter, or use a supported LoRA configuration."
                 )
             # On Triton devices, only the valid positions are scored. Elsewhere (e.g., Neuron), the number of valid positions

@@ -579,7 +579,7 @@ torchrun --nproc_per_node 8 examples/rloo_visual_math/rloo_visual_math.py \
 
 ### Configuration tips
 
-When using the fused LM-head projection, active adapters on a linear `lm_head` must be LoRA, rsLoRA, or DoRA. Other tuners such as IA3 must target other layers.
+When using the fused LM-head projection, active adapters on a linear `lm_head` must be LoRA or rsLoRA. DoRA and other tuners such as IA3 must target other layers.
 
 - Use LoRA on vision-language projection layers
 - Enable 4-bit quantization to reduce memory usage

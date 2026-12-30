@@ -194,7 +194,7 @@ Note that all keyword arguments of [`~transformers.AutoModelForCausalLM.from_pre
 
 We support tight integration with 🤗 PEFT library, allowing any user to conveniently train adapters and share them on the Hub, rather than training the entire model.
 
-When using the fused LM-head projection, active adapters on a linear `lm_head` must be LoRA, rsLoRA, or DoRA. Other tuners such as IA3 must target other layers.
+When using the fused LM-head projection, active adapters on a linear `lm_head` must be LoRA or rsLoRA. DoRA and other tuners such as IA3 must target other layers.
 
 ```python
 from datasets import load_dataset
