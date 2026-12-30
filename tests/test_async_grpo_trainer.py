@@ -1592,7 +1592,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            max_steps=1,
+            token_budget=64,  # a few groups per step, so the steps fill quickly
+            max_steps=5,  # the worker can miss the metrics request of the first logs
             vllm_server_base_url=server.url,
             report_to="none",
         )
@@ -1609,7 +1610,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         hooks = recorded(record_path)["hook"]
         assert hooks[0] == "setup" and hooks[-1] == "close"
         assert "generate_one" in hooks[1:-1]
-        assert 2.0 <= trainer.state.log_history[0]["reward"] <= 3.0
+        logged = next(log for log in trainer.state.log_history if "reward" in log)
+        assert 2.0 <= logged["reward"] <= 3.0
 
     @require_peft
     def test_peft_init_is_seeded(self, make_vllm_server):
@@ -1928,7 +1930,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            max_steps=1,
+            token_budget=64,  # a few groups per step, so the steps fill quickly
+            max_steps=5,  # the worker can miss the metrics request of the first logs
             vllm_server_base_url=server.url,
             report_to="none",
         )
@@ -2522,7 +2525,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_concurrent_rollouts=3,  # one group at a time, so that each group gets the scripted first turns
-            max_steps=1,
+            max_steps=5,  # the worker can miss the metrics request of the first logs
             vllm_server_base_url=server.url,
             report_to="none",
         )
