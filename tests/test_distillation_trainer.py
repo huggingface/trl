@@ -706,7 +706,8 @@ class TestDistillationTrainer(TrlTestCase):
     def test_fsdp_teacher_body(self):
         # Regression test for how FSDP2 shards the teacher (#9140)
         model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
-        teacher_id = _TEACHER_MODEL_IDS[model_id]
+        # This teacher has the same architecture as the student, so its checkpoint uses the module names of the model.
+        teacher_id = "trl-internal-testing/tiny-Qwen3ForCausalLM-teacher"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         args = DistillationConfig(
             output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
@@ -3734,6 +3735,10 @@ class TestDistillationTrainerVLM(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("4.57.0"),
+        reason="One teacher is a Qwen3-VL model, introduced in transformers-4.57.0",
+    )
     def test_train_vlm_multi_image(self):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
         dataset = dataset.select([2, 7])  # a two-image example and a text-only one

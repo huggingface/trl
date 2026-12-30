@@ -167,6 +167,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration": "c94ec1814fcc56a99924bf44690f924fdcb6d934",
     "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration": "a2ae4f40e2b25c3b89a204dc3ed798b4ebc20318",
     "trl-internal-testing/tiny-Qwen3ForCausalLM": "92ee0a3c801d3ffbec16626c3b9f5fe60e778253",
+    "trl-internal-testing/tiny-Qwen3ForCausalLM-teacher": "14819c413e8990412ed804095631d640499f94e7",
     "trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507": "a7138d16d33439cd402a801d072bd5ee63a9d8cb",
     "trl-internal-testing/tiny-Qwen3ForSequenceClassification": "c892ea6c5849514ac3115d6e0df369279994e759",
     "trl-internal-testing/tiny-Qwen3MoeForCausalLM": "c3314bf03b67c8e547516e9c5fda87c08a88d480",
