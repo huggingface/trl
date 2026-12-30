@@ -29,6 +29,18 @@ The scripts install TRL from its main branch, since `HarnessAsyncDistillationTra
 
 ## Local setup
 
+Use Python 3.12 and this TRL checkout. The `openenv` wheel does not package `harbor_env.harness`, so check out OpenEnv
+at the installed version and put its `envs` folder on `PYTHONPATH`:
+
+```sh
+git clone --depth 1 --branch v1.2.0 https://github.com/openenv/OpenEnv.git OpenEnv
+pip install -e ".[vllm,kernels]" trackio datasets "openenv==1.2.0"
+export PYTHONPATH="$PWD/OpenEnv/envs${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Keep the checkout on the same tag as the installed package. The Harbor server goes in its own environment (see
+[Notes](#notes)).
+
 Start the Harbor server, the student's and the teacher's vLLM servers, then the trainer, with the commands in
 [async_distillation_harbor.py](async_distillation_harbor.py). Every teacher must share the student's tokenizer, and
 serve with a `--max-model-len` larger than the student's longest episode. The agent samples the full vocabulary
@@ -61,21 +73,28 @@ hf jobs uv run --flavor h200 --timeout 2h --secrets HF_TOKEN \
 [launcher.py](launcher.py) starts the server, the student's and the teacher's vLLM, and the trainer on one two-GPU
 job, for one domain. It is the [`async_grpo_harbor` launcher](../async_grpo_harbor/launcher.py) with a teacher server
 next to the student on GPU 0: pass the teacher with `--teacher` and split GPU 0 between them with
-`--gpu-memory-utilization` (default 0.42 each). Pass `HF_TOKEN` as a job secret. With `--sandbox hf-sandbox` it is
-also the sandbox credential, with `--sandbox e2b` (the launcher's default) add `--secrets E2B_API_KEY`. To preserve
+`--gpu-memory-utilization` (default 0.42 each). Its defaults are the recipe's dataset, harness and sandbox
+(`--split FineEnvs/SmolDataEnvs-harbor-train --harness opencode --sandbox hf-sandbox`). Pass `HF_TOKEN` as a job
+secret, which is also the credential of HF Sandboxes. With `--sandbox e2b`, add `--secrets E2B_API_KEY`. To preserve
 checkpoints and logs, add `-v hf://buckets/your-username/your-bucket:/training-outputs` to the Jobs options and
 `--data-root /training-outputs` to the launcher arguments.
 
 A private teacher is mounted read-only into the job with `-v hf://your-username/<teacher>:/teacher:ro` and passed as
 `--teacher /teacher`, so its vLLM server loads it from disk. A private student is mounted the same way.
 
+The runs below trained on the 1,772 training tasks in [clean_train_indices.txt](clean_train_indices.txt), the ones
+whose verifier accepts the task's reference answer. The list is too long for a flag, so it goes in the `TASK_INDICES`
+environment variable, which the training script reads as `--task-indices` (locally, pass
+`--task-indices @examples/async_distillation_harbor/clean_train_indices.txt`):
+
 ```sh
 hf jobs uv run --flavor h200x2 --image huggingface/trl --secrets HF_TOKEN --timeout 3h \
     -v hf://buckets/your-username/your-bucket:/training-outputs \
     -v hf://your-username/Qwen3.5-9B-SmolDataEnvs-SFT-500:/teacher:ro \
+    -e TASK_INDICES="$(curl -sL https://raw.githubusercontent.com/huggingface/trl/main/examples/async_distillation_harbor/clean_train_indices.txt)" \
     https://raw.githubusercontent.com/huggingface/trl/main/examples/async_distillation_harbor/launcher.py \
     --model sergiopaniego/Qwen3.5-2B-SmolDataEnvs-SFT-500 --teacher /teacher --data-root /training-outputs \
-    --sandbox hf-sandbox --split FineEnvs/SmolDataEnvs-harbor-train --harness opencode --reward-key correctness --max-concurrent-rollouts 48 \
+    --reward-key correctness --max-concurrent-rollouts 48 \
     --gradient-accumulation-steps 8 --beta 1.0 --max-steps 30
 ```
 
@@ -85,17 +104,22 @@ results below. `--seed` sets the task order and the training seed.
 
 ### Results
 
-Training runs of 30 steps on SmolDataEnvs, each checkpoint evaluated 3 times on the 250-task test split. The adapted
-teacher was run twice, with `--seed 0` and `--seed 1`, and once for 100 steps with `--max-steps 100 --seed 2`.
-Differences are in accuracy points, paired against the starting student, with 95% bootstrap confidence intervals. The runs used the 1,772 training tasks whose verifier accepts the task's reference answer, with small fixes to the tasks' test scripts, and `--reward-key correctness`.
+Training runs of 30 steps on SmolDataEnvs, each checkpoint evaluated 3 times on the 250 tasks of the
+[test split](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-test) and on the 144 tasks of the
+[eval split](https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-eval). The adapted teacher was run twice,
+with `--seed 0` and `--seed 1`, and once for 100 steps with `--max-steps 100 --seed 2`. Differences are in accuracy
+points, paired against the starting student. The test column has 95% bootstrap confidence intervals, the eval column
+has none. The runs used the training tasks in [clean_train_indices.txt](clean_train_indices.txt) and
+`--reward-key correctness`. Their test scripts had small fixes that are not in the dataset's public revision, so a run
+on it may give slightly different numbers.
 
 | Teacher | Test accuracy | Test vs start | Eval vs start | Median test turns |
 |---|---|---|---|---|
 | None (SFT-500 start) | 0.351 | | | 11 |
-| Qwen3.5-9B, base | 0.320 | -3.1 [-6.3, +0.1] | +4.4 (n.s.) | 34 |
-| Qwen3.5-9B, SFT on the student's traces (run 1) | 0.447 | **+9.6 [+6.4, +13.1]** | **+13.4** | 13 |
-| Qwen3.5-9B, SFT on the student's traces (run 2) | 0.465 | **+11.5 [+8.3, +14.9]** | **+11.3** | 12 |
-| Qwen3.5-9B, SFT on the student's traces, 100 steps (`--seed 2`) | 0.503 | **+15.2 [+11.5, +19.1]** | **+26.2** | 10 |
+| Qwen3.5-9B, base | 0.320 | -3.1 [-6.3, +0.1] | +4.4 | 34 |
+| Qwen3.5-9B, SFT on the student's traces (run 1) | 0.447 | +9.6 [+6.4, +13.1] | +13.4 | 13 |
+| Qwen3.5-9B, SFT on the student's traces (run 2) | 0.465 | +11.5 [+8.3, +14.9] | +11.3 | 12 |
+| Qwen3.5-9B, SFT on the student's traces, 100 steps (`--seed 2`) | 0.503 | +15.2 [+11.5, +19.1] | +26.2 | 10 |
 
 The eval column of the 100-step run is one evaluation. For reference, the adapted teacher itself, run as the agent,
 scores 0.716 on the test split (0.694 on eval) with a median of 6 turns.
@@ -107,18 +131,37 @@ keeps its short episodes while getting better answers. This matches the
 [MOPD paper](https://huggingface.co/papers/2606.30406) (§4.4.2), where a teacher of a different origin than the
 student also degrades it.
 
+To evaluate a checkpoint, run the rollout script of [`sft_agent_traces`](../sft_agent_traces#5-evaluate) with
+`--serve`, which serves the model with vLLM on the Job's GPU:
+
+```sh
+hf jobs uv run --flavor a10g-large --timeout 3h --secrets HF_TOKEN \
+    https://raw.githubusercontent.com/huggingface/trl/main/examples/sft_agent_traces/rollouts.py \
+    --model <your-checkpoint> --serve --reward-key correctness,reward \
+    --dataset FineEnvs/SmolDataEnvs-harbor-test --num-tasks 250 --workers 8 \
+    --push-to your-username/smoldataenvs-rollouts --private --run-name test-distilled
+```
+
+Use `--dataset FineEnvs/SmolDataEnvs-harbor-eval --num-tasks 144` for the eval split.
+
 ## Secrets
 
-The agent runs model-written commands in its sandbox, so the sandbox never receives the job's token:
+The agent runs model-written commands in its sandbox. The launcher gives each process only the secrets it uses:
 
-- The launcher passes `HF_TOKEN` and `E2B_API_KEY` to the Harbor server and the trainer only. Both vLLM servers start
-  without them.
-- The Harbor server uses `HF_TOKEN` to create the HF Sandboxes and does not forward it into them (Harbor's
-  `forward_hf_token` option stays at its default, `False`).
-- OpenEnv refuses to run a task whose `task.toml` or environment files would pass the server's environment variables
-  into the sandbox, such as `${HF_TOKEN}`, when the agent samples from your own vLLM.
-- In the training runs with the adapted teacher, a check inside the HF Sandbox, at the first agent run and at the
-  first verifier run, found no `HF_TOKEN` variable and no `hf_` token value.
+- The Harbor server gets `HF_TOKEN` and `E2B_API_KEY`. It creates HF Sandboxes with `HF_TOKEN`, or E2B sandboxes
+  with `E2B_API_KEY`.
+- The trainer gets `HF_TOKEN` and `E2B_API_KEY`, and uses `HF_TOKEN` to push checkpoints.
+- The warm-up rollout, which runs one task before training on backends other than HF Sandboxes, gets only that
+  backend's credential (`E2B_API_KEY` for `--sandbox e2b`).
+- Both vLLM servers start without secrets, so a private teacher or student is mounted read-only into the job.
+
+With HF Sandboxes, Harbor does not forward `HF_TOKEN` into the sandbox: its `forward_hf_token` option stays at its
+default, `False`. The trainer runs every session with `llm_url` set to the student's vLLM, and in that case the
+OpenEnv server refuses a task whose `task.toml` or environment files would pass the server's environment variables
+or files into the sandbox, such as `${HF_TOKEN}`.
+
+In the training runs with the adapted teacher, a check inside the HF Sandbox, at the first agent run and at the first
+verifier run, found no `HF_TOKEN` variable and no `hf_` token value.
 
 ## Notes
 

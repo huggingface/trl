@@ -43,13 +43,17 @@ Requirements:
   - A running OpenEnv Harbor server, which owns the dataset and the sandbox templates:
         MAX_CONCURRENT_ENVS=17 openenv harbor serve --dataset <hf-dataset> --port 8200 --capture-port 8300 --expose gradio
   - The student's vLLM server (below) reachable at `--vllm-url`, and the teacher's at `--teacher-url`.
+  - `harbor_env`, which the `openenv` wheel does not package. Check out OpenEnv at the installed version and put its
+    `envs` folder on `PYTHONPATH`:
+        git clone --depth 1 --branch v1.2.0 https://github.com/openenv/OpenEnv.git OpenEnv
+        export PYTHONPATH="$PWD/OpenEnv/envs${PYTHONPATH:+:$PYTHONPATH}"
 
 Run (2 GPUs: both vLLM servers on one, the trainer on the other):
 
 ```sh
 # Terminal 1: the student, with token capture and weight updates.
 CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.42 \
-    --host 0.0.0.0 --port 8000 \
+    --host 0.0.0.0 --port 8000 --max-model-len 131072 \
     --enable-auto-tool-choice --tool-call-parser qwen3_xml \
     --reasoning-parser qwen3 \
     --default-chat-template-kwargs '{"enable_thinking": false}' \
@@ -59,9 +63,9 @@ CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 vllm serve Qwen/Qwen3.5-2B --gpu-m
 
 # Terminal 2: the teacher, static. It needs room for one token past the student's longest sequence.
 CUDA_VISIBLE_DEVICES=0 vllm serve <teacher> --tokenizer Qwen/Qwen3.5-2B --gpu-memory-utilization 0.42 \
-    --host 0.0.0.0 --port 8001 \
+    --host 0.0.0.0 --port 8001 --max-model-len 132096 \
     --logprobs-mode processed_logprobs \
-    --limit-mm-per-prompt '{"image": 0, "video": 0}'
+    --language-model-only
 
 # Terminal 3: train.
 CUDA_VISIBLE_DEVICES=1 python examples/async_distillation_harbor/async_distillation_harbor.py \
@@ -117,7 +121,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sandbox", default="hf-sandbox")
     p.add_argument("--reward-key", default="", help="the verifier's reward key, logged only")
     p.add_argument("--n-tasks", type=int, default=None)
-    p.add_argument("--task-indices", default="", help="comma-separated indices, or @path to a file of them")
+    p.add_argument(
+        "--task-indices",
+        default=os.environ.get("TASK_INDICES", ""),
+        help="comma-separated indices, or @path to a file of them (or the TASK_INDICES env var, for long lists)",
+    )
     p.add_argument("--max-concurrent-rollouts", type=int, default=16)
     # Sandbox setup has its own timeouts, this one bounds the agent run.
     p.add_argument("--agent-timeout", type=float, default=600.0)

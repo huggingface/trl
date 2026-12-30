@@ -41,7 +41,8 @@ The Harbor server runs from its own venv, since Harbor and vLLM need incompatibl
 
 Requirements:
   - A Hugging Face account with a positive credit balance. Jobs is pay-as-you-go.
-  - `HF_TOKEN` and a sandbox credential (`E2B_API_KEY` for the default backend) as job secrets.
+  - `HF_TOKEN` as a job secret. It is also the credential of the default sandbox backend, HF Sandboxes. With
+    `--sandbox e2b`, add `E2B_API_KEY`.
 
 Run:
 
@@ -49,7 +50,7 @@ Run:
 hf jobs uv run \
     --flavor h200x2 \
     --image huggingface/trl \
-    --secrets HF_TOKEN --secrets E2B_API_KEY \
+    --secrets HF_TOKEN \
     --timeout 7200s \
     https://raw.githubusercontent.com/huggingface/trl/main/examples/async_distillation_harbor/launcher.py \
     --teacher Qwen/Qwen3.5-9B
@@ -59,7 +60,7 @@ Add a bucket so checkpoints and the model cache outlive the container, which is 
 
 ```sh
 hf jobs uv run --flavor h200x2 --image huggingface/trl \
-    --secrets HF_TOKEN --secrets E2B_API_KEY --timeout 7200s \
+    --secrets HF_TOKEN --timeout 7200s \
     -v hf://buckets/your-username/your-bucket:/training-outputs \
     https://raw.githubusercontent.com/huggingface/trl/main/examples/async_distillation_harbor/launcher.py \
     --teacher Qwen/Qwen3.5-9B --data-root /training-outputs --max-steps 20
@@ -95,6 +96,8 @@ SERVER_REQUIREMENTS = ["openenv==1.2.0", "harbor[e2b,hf-sandbox]>=0.32.0"]
 SERVER_ENV = pathlib.Path("harbor-server-env").resolve()
 # Only the Harbor server and the trainer get the job's secrets. The vLLM servers load public or mounted weights.
 SECRETS = ("HF_TOKEN", "E2B_API_KEY")
+# The warm-up rollout runs the agent in a sandbox, so it only gets the credential its backend creates sandboxes with.
+SANDBOX_SECRETS = {"e2b": ("E2B_API_KEY",), "hf-sandbox": ("HF_TOKEN",)}
 
 _children: list[subprocess.Popen] = []
 _stopping = threading.Event()
@@ -106,10 +109,11 @@ def _spawn(
     """Start a child in a process group so cleanup also stops its workers."""
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-    child_env = {**os.environ, **(env or {})}
+    child_env = dict(os.environ)
     if not secrets:
         for key in SECRETS:
             child_env.pop(key, None)
+    child_env.update(env or {})
     proc = subprocess.Popen(
         cmd,
         stdout=open(log_path, "w", encoding="utf-8") if log_path is not None else None,
@@ -283,7 +287,8 @@ def warm_sandbox_template(args: argparse.Namespace, vllm_url: str, logs: pathlib
     log = logs / "warm-template.log"
     print("[launcher] warming the sandbox template (one serial rollout) ...", flush=True)
     started = time.monotonic()
-    rc = _spawn(cmd, log).wait()
+    sandbox_env = {key: os.environ[key] for key in SANDBOX_SECRETS.get(args.sandbox, ()) if key in os.environ}
+    rc = _spawn(cmd, log, env=sandbox_env, secrets=False).wait()
     took = time.monotonic() - started
     if rc != 0:
         # A verifier failure does not imply that the image build failed.
@@ -296,10 +301,10 @@ def warm_sandbox_template(args: argparse.Namespace, vllm_url: str, logs: pathlib
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="Qwen/Qwen3.5-2B")
-    p.add_argument("--split", default="AdithyaSK/data_agent_rl_environment_train")
-    p.add_argument("--harness", default="mini-swe-agent")
-    p.add_argument("--sandbox", default="e2b")
-    p.add_argument("--max-concurrent-rollouts", type=int, default=8)
+    p.add_argument("--split", default="FineEnvs/SmolDataEnvs-harbor-train")
+    p.add_argument("--harness", default="opencode")
+    p.add_argument("--sandbox", default="hf-sandbox")
+    p.add_argument("--max-concurrent-rollouts", type=int, default=16)
     p.add_argument("--server-port", type=int, default=8200)
     p.add_argument("--capture-port", type=int, default=8300)
     p.add_argument("--vllm-port", type=int, default=8000)
