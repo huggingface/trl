@@ -438,6 +438,40 @@ def test_persistent_session_failures_stop_the_worker(make_loop):
     assert all(isinstance(item, int) for item in loop.rollout_buffer.queue)
 
 
+class SlowFailingFactory:
+    """Sessions that fail to start after a delay, like an unreachable sandbox, counting how many fail at once."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    def create(self, prompt, **kwargs):
+        with self.lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        time.sleep(0.1)
+        with self.lock:
+            self.in_flight -= 1
+        raise ConnectionError("harness server unreachable")
+
+
+def test_failures_from_the_start_run_concurrently(make_loop):
+    factory = SlowFailingFactory()
+    loop = make_loop(
+        factory,
+        num_generations=2,
+        max_session_failures_per_slot=2,
+        max_session_backoff_s=0.05,
+    )
+    with pytest.raises(RuntimeError, match="harness sessions in a row were unscorable"):
+        loop._run()
+    # A group of failed sessions yields no tokens, which must not hold the other slots back as if no group had been
+    # scored
+    assert factory.max_in_flight > 2
+    assert loop._tokens_per_rollout == 0
+
+
 def test_timeout_preserves_verifier_reward_and_tokens(make_loop):
     session = Session(captured_entry())
     session.wait_for_completion = MagicMock(side_effect=TimeoutError("agent budget"))
