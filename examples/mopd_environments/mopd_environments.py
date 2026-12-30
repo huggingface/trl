@@ -34,9 +34,9 @@ The script starts both environment servers itself, so it must run as root on Lin
 Jobs):
 
 ```sh
-hf jobs uv run --flavor h200 --timeout 3h \
+hf jobs uv run --flavor h200 --timeout 3h --secrets HF_TOKEN \
     examples/mopd_environments/mopd_environments.py \
-    --teacher-data <data expert> --teacher-code <coding expert>
+    --teacher-data <data expert> --teacher-code <coding expert> --push-to-hub
 ```
 """
 

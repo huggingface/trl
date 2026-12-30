@@ -76,7 +76,8 @@ It takes about 11 hours on one A100.
 
 ```sh
 hf jobs uv run --flavor a100-large --timeout 8h examples/mopd_environments/evaluate.py \
-    --models data-expert=<data expert> code-expert=<coding expert> mixed-grpo=<mixed model> mopd=<student>
+    --models data-expert=<data expert> code-expert=<coding expert> mixed-grpo=<mixed model> mopd=<student> \
+    mopd-9b=<student with Qwen3.5-9B as teacher>
 ```
 
 The data-analysis set is the 61 tasks of SmolDataEnvs `eval_verified` (checked answers, no data file shared with `train`), and the MBPP set is the 257 problems of its `sanitized` test split. Neither is used for training.
