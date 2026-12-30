@@ -56,6 +56,7 @@ from trl.experimental.async_distillation.async_rollout_worker import (
     AsyncRolloutWorker,
     RolloutSample,
     _AsyncRolloutLoop,
+    _MetricWindow,
     _parse_teacher_logprobs_at_position,
     _spawn_stop_watcher,
 )
@@ -102,7 +103,6 @@ class _StubRolloutWorker:
         self.rollout_buffer = queue.Queue()
         self.token_allowance = mp.Value("q", 0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
         self._samples_per_weight_sync = samples_per_weight_sync
         self._model_version = 0
         self._vocab_size = len(processing_class)
@@ -151,6 +151,9 @@ class _StubRolloutWorker:
 
     def stop(self):
         pass
+
+    def get_metrics(self, timeout):
+        return {}
 
     def check_health(self, stale_after_s):
         pass
@@ -497,7 +500,6 @@ def _rollout_loop(**kwargs):
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
-        "metrics_queue": mp.Queue(),
         **kwargs,
     }
     return _AsyncRolloutLoop(**kwargs)
@@ -588,10 +590,54 @@ TWO_TEACHERS = {"math": "http://math:8002", "code": "http://code:8003"}
 
 
 class TestWorkerMetrics:
-    """The worker's payload has the same shape as the trainer's sink, so draining it in `log()` is an append."""
+    def _loop(self, teacher_server_urls=ONE_TEACHER):
+        return _rollout_loop(teacher_server_urls=teacher_server_urls)
 
-    def _loop(self, teacher_server_urls=ONE_TEACHER, maxsize=0):
-        return _rollout_loop(teacher_server_urls=teacher_server_urls, metrics_queue=mp.Queue(maxsize=maxsize))
+    def test_worker_reports_each_rollout_once(self, fake_vllm_server):
+        PartialState()
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+
+        async def run():
+            async with fake_vllm_server as server:
+                url = str(server.make_url("")).rstrip("/")
+                worker = AsyncRolloutWorker(
+                    model_name="test",
+                    dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "hi"}]]}),
+                    processing_class=tokenizer,
+                    eos_token_ids=[tokenizer.eos_token_id],
+                    vllm_server_url=url,
+                    teacher_server_urls={"default": url},
+                )
+                worker.token_allowance.value = 1
+                try:
+                    worker.start()
+                    await asyncio.to_thread(worker.rollout_buffer.get, timeout=30)
+                    # A reply that misses the first call is returned by the next one
+                    metrics = worker.get_metrics(timeout=0) or worker.get_metrics(timeout=5)
+                    assert metrics["completions/mean_length"] == (2, 1)
+                    assert "completions/mean_length" not in worker.get_metrics(timeout=5)
+                finally:
+                    worker.stop()
+
+        asyncio.run(run())
+
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(2):
+            window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.update({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (4.0, 2),
+            "rollout/vllm_retry_count": 2,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = self._loop()
@@ -600,19 +646,14 @@ class TestWorkerMetrics:
         loop._rates["rollout/score_s"][1] += 2
         loop._push_metrics({"rollout/concurrency": 4.0})
 
-        assert loop._metrics_queue.get(timeout=5) == {
-            "rollout/concurrency": 4.0,
+        assert loop._metric_window.snapshot() == {
+            "rollout/concurrency": (4.0, 1),
             "rollout/vllm_retry_count": 2.0,
             "rollout/score_s": (3.0, 2.0),
         }
         # Counters and rates carry deltas, so what one push reported must not ride along on the next.
         loop._push_metrics({})
-        assert loop._metrics_queue.get(timeout=5) == {}
-
-    def test_push_never_blocks_when_the_trainer_stops_draining(self):
-        loop = self._loop(maxsize=1)
-        for _ in range(50):
-            loop._push_metrics({"rollout/concurrency": 1.0})  # drops rather than stalling generation
+        assert loop._metric_window.snapshot() == {}
 
     @pytest.mark.parametrize(
         ("teacher_server_urls", "ends_on_eos", "clipped", "per_teacher"),
@@ -627,9 +668,9 @@ class TestWorkerMetrics:
         loop = self._loop(teacher_server_urls)
         completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
         loop._push_rollout_metrics(completion_ids=completion_ids, teacher_id="math", score_s=0.25, duration_s=1.5)
-        payload = loop._metrics_queue.get(timeout=5)
+        payload = loop._metric_window.snapshot()
 
-        assert payload["rollout/duration_s"] == 1.5
+        assert payload["rollout/duration_s"] == (1.5, 1)
         assert payload["completions/mean_length"] == (3.0, 1.0)
         assert payload["completions/max_length"] == 3.0
         assert payload["completions/clipped_ratio"] == (clipped, 1.0)
@@ -741,7 +782,15 @@ class TestBetaRange:
     `DistillationTrainer`/`GKDConfig`'s own bounds; values outside that range are never meaningful.
     """
 
-    @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0])
+    @pytest.mark.parametrize("beta", [0.5, {"math": 1.0, "code": 0.0}])
+    def test_beta_from_cli(self, beta):
+        parser = transformers.HfArgumentParser(AsyncDistillationConfig)
+        (args,) = parser.parse_args_into_dataclasses(
+            ["--teacher_server_urls", json.dumps(TWO_TEACHERS), "--beta", json.dumps(beta)]
+        )
+        assert args.beta == beta
+
+    @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0, {"default": 1.1}])
     def test_out_of_range_beta_raises(self, beta):
         with pytest.raises(ValueError, match=r"`beta` must be in \[0.0, 1.0\]"):
             AsyncDistillationConfig(output_dir="/tmp/unused", report_to="none", beta=beta)
@@ -1448,7 +1497,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-            attn_implementation = "kernels-community/flash-attn4"
+            attn_implementation = "kernels-community/flash-attn2@v4"
         else:
             attn_implementation = "kernels-community/flash-attn3"
         trainer = AsyncDistillationTrainer(
@@ -1656,13 +1705,17 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_packed_loss_and_grads_match_each_sample_alone(self, model_id):
         # Mirrors `TestTreePackingParity`: a packed row must give the same distillation loss and gradients as
-        # forwarding each of its samples on its own (exercising train() fused kernels and backward too).
+        # forwarding each of its samples on its own (exercising train() fused kernels and backward too). The samples
+        # come from two teachers with a per-teacher `beta`, which each sample alone gets as a shared one.
+        betas = {"0": 1.0, "1": 0.0}
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model=model_id,
             args=AsyncDistillationConfig(
                 output_dir=self.tmp_dir,
                 dtype="bfloat16",
+                teacher_server_urls={"0": "http://localhost:8001", "1": "http://localhost:8002"},
+                beta=betas,
                 teacher_top_k=TEACHER_TOP_K,
                 router_aux_loss_coef=0.0,
                 report_to="none",
@@ -1676,33 +1729,33 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             elif not param.any():
                 torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
 
-        sample_1 = _rollout_sample(8, prompt_id=0)
-        sample_2 = _rollout_sample(10, prompt_id=1)
+        sample_1 = _rollout_sample(8, teacher_id="0", prompt_id=0)
+        sample_2 = _rollout_sample(10, teacher_id="1", prompt_id=1)
         sample_2["input_ids"] = np.arange(10, 20, dtype=np.int64)
         samples = [sample_1, sample_2]
 
-        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1, teacher_id_to_idx={"0": 0, "1": 1})
         packed = collator([[samples]])
         alone = [collator([[[sample]]]) for sample in samples]
         for batch in alone:
             batch["global_n_tokens"] = packed["global_n_tokens"]
 
-        def run(batches):
+        def run(batches, betas):
             model.zero_grad()
-            loss = sum(
-                trainer.compute_loss(
+            loss = 0
+            for batch, beta in zip(batches, betas, strict=True):
+                trainer.args.beta = beta
+                loss = loss + trainer.compute_loss(
                     model,
                     {key: value.to(torch_device) for key, value in batch.items()},
                     num_items_in_batch=packed["global_n_tokens"][0].to(torch_device),
                 )
-                for batch in batches
-            )
             loss.backward()
             grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
             return loss.detach().float(), grads
 
-        packed_loss, packed_grads = run([packed])
-        alone_loss, alone_grads = run(alone)
+        packed_loss, packed_grads = run([packed], [betas])
+        alone_loss, alone_grads = run(alone, betas.values())
 
         torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
         assert packed_grads.keys() == alone_grads.keys()
@@ -2065,7 +2118,11 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
 
     @pytest.mark.parametrize(
         ("max_staleness", "max_loras", "servable_after_five"),
-        [(1, 3, ["trl-policy-v4", "trl-policy-v5"]), (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)])],
+        [
+            (0, 2, ["trl-policy-v5"]),
+            (1, 3, ["trl-policy-v4", "trl-policy-v5"]),
+            (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)]),
+        ],
     )
     def test_adapter_sync_keeps_max_staleness_plus_one_versions_servable(
         self, fake_vllm, max_staleness, max_loras, servable_after_five
@@ -2214,6 +2271,22 @@ def _tensors_handed_to_producer(info, stream):
     with patcher:
         client.send_weights(iter(stream))
     return sent
+
+
+@require_vllm  # WeightTransferClient's constructor requires vLLM
+def test_init_weight_transfer_with_quantized_engine():
+    class _Server:  # stands in for a vLLM server serving an FP8 checkpoint
+        server_url = "http://127.0.0.1:9"
+
+        def wait_for_server_ready(self):
+            return None
+
+        def get_server_info(self):
+            return {"model_config": {"quantization": "fp8"}}
+
+    client = WeightTransferClient(_Server(), {"names": [], "dtype_names": [], "shapes": []})
+    with pytest.raises(RuntimeError, match="quantized engine"):
+        client.init_weight_transfer()
 
 
 @require_vllm  # WeightTransferClient's constructor requires vLLM

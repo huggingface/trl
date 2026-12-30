@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 class CallbackHandlerWithRefModel(CallbackHandler):
     """
-    A [`~transformers.CallbackHandler`] that supports passing a reference model to callbacks.
+    A [`~transformers.trainer_callback.CallbackHandler`] that supports passing a reference model to callbacks.
     """
 
     def __init__(self, callbacks, model, ref_model, processing_class, optimizer, lr_scheduler):

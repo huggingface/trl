@@ -108,6 +108,22 @@ GOLD requires a [conversational](dataset_formats#conversational) [language model
 
 `GOLDTrainer` keeps the raw messages so the ChatML collator can construct prompts and completions with the correct boundaries.
 
+## Logged metrics
+
+While training and evaluating, we record the following metrics:
+
+- `on_policy_loss`: The average loss over the batches of student-generated completions. Logged only during training, when `lmbda` is nonzero.
+- `off_policy_loss`: The average loss over the batches of dataset completions. Logged only during training, when `lmbda` is below `1.0`.
+- `matched_loss`: The generalized JSD loss over the vocabulary tokens shared by the student and the teacher, before weighting, for the last example of each batch. Logged only during training, when `use_uld_loss=True` and `uld_use_hybrid_loss=True`.
+- `unmatched_loss`: The sorted-probability ULD loss over the other vocabulary tokens, before weighting, for the last example of each batch. Logged under the same conditions as `matched_loss`.
+- `xtoken/kl_loss`: The X-Token distillation loss, before it is combined with the cross-entropy loss.
+- `xtoken/ce_loss`: The cross-entropy loss of the student on the completion tokens, before it is combined with the distillation loss.
+- `xtoken/num_valid_pairs`: The average number of aligned student-teacher token groups per example.
+- `xtoken/accuracy`: The proportion of completion tokens for which the student's top-1 prediction matches the label.
+- `xtoken/proj_accuracy`: The proportion of aligned token groups for which the top-1 token of the student distribution, projected to the teacher vocabulary, matches the teacher's. Logged only when `xtoken_loss_type="p_kl"`.
+
+The `xtoken/*` metrics are logged only when `xtoken_loss_type` is not `"none"`.
+
 ## Privileged context
 
 Privileged-context distillation gives the teacher extra information that is unavailable to the student at inference

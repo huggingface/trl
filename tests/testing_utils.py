@@ -75,7 +75,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-GPTNeoXForSequenceClassification": "24554e9fc0c179af69687fbb447a75598f2ee448",
     "trl-internal-testing/tiny-Gemma2ForCausalLM": "5b25f835b5ed059c0c282e79f7227f4a929ab235",
     "trl-internal-testing/tiny-Gemma3ForConditionalGeneration": "82a229b52bdddb50c4d1d79d723e48579a9b79f7",
-    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "0dc1746b7f9f623b748e735ed5a4302eb4baf346",
+    "trl-internal-testing/tiny-Gemma4ForConditionalGeneration": "fadc3c94676f47c4164629c6bafa4d40268e8d05",
     "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B": "dc158b424cdfd51c8ac42fef90e81cf47cd47b7d",
     "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration": "e6819c4484603f2eaa6922e16c051f2b4fceea25",
     "trl-internal-testing/tiny-GemmaForCausalLM": "08058fb469384b006af92d452849b0371f593a9a",
@@ -87,8 +87,8 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM": "20f5f5324121827dbddfb64e22b1f0b3a424cfa5",
     "trl-internal-testing/tiny-Idefics2ForConditionalGeneration": "bbe4bfa56adba8cb4ddb138b2a67b6f0a63c7578",
     "trl-internal-testing/tiny-Idefics3ForConditionalGeneration": "ae70d0c8b17b38347e1f7d15d064efc077048781",
-    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "03440e4f995792e355ee918423da6e1714fa12e5",
-    "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "5e761216759d5d040c09f458d5f077b9aaa5ac78",
+    "trl-internal-testing/tiny-Inkling2ForConditionalGeneration": "1a2b1ab00acccee552f1831b88300f3064cc9e30",
+    "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration": "472c147e39d4b568f879ca4b7d88de09561d635b",
     "trl-internal-testing/tiny-InklingForConditionalGeneration": "0e2558582d4c6c8538d178db0c2df065ac5a9ac5",
     "trl-internal-testing/tiny-InternVLForConditionalGeneration": "99c02d42d51fd4f83e12f19850a126627d473109",
     "trl-internal-testing/tiny-LagunaForCausalLM": "5dfdec6ad858de57297e5b94aa0b4a4b225fb155",
@@ -111,9 +111,9 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-MistralForCausalLM-0.2": "49f9e51102f6800add4544c2a6b62f3ed895dd5b",
     "trl-internal-testing/tiny-MistralForCausalLM-0.3": "c13a38062672b0798abee01297a2f0e99a93c63d",
     "trl-internal-testing/tiny-MistralForCausalLM-Nemo": "90e0a3dc588c918776bc855aeea06fc6539c2269",
-    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "9a878a791b40e08c176aeaaa7c4ee2d9cc19d77b",
+    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "9efab36397d8b57ee108bc0be71d8f1638bb4efc",
     "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration": "958ddba2004e280612427cb79c8f06b8b427b705",
-    "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "c9e83e8784d89e7e7f66f78e15adf10e3a93fdbb",
+    "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "863d9b11f02412e980fcbd197665fe95e9ac52da",
     "trl-internal-testing/tiny-NemotronHForCausalLM-3.5-lightning": "0fd0a2356bc9530b41fb96f4981b52c6a2ac95fd",
     "trl-internal-testing/tiny-NemotronHForCausalLM-nano": "fd6746d3f4f5c3950d43c6c4adc909d5fd5dd483",
     "trl-internal-testing/tiny-NemotronHForCausalLM-super": "3099eedcee3794932297381fb276d8639aa2cf26",
@@ -227,7 +227,7 @@ class TrlTestCase:
         self.tmp_dir = str(tmp_path)
 
 
-def ignore_warnings(message: str = None, category: type[Warning] = Warning) -> Callable:
+def ignore_warnings(message: str | None = None, category: type[Warning] = Warning) -> Callable:
     """
     Decorator to ignore warnings with a specific message and/or category.
 

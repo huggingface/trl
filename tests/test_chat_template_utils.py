@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 import transformers
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import EntryNotFoundError
 from packaging.version import Version
 from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoProcessor, AutoTokenizer
 
@@ -73,6 +74,7 @@ from trl.chat_template_utils import (
     lfm2_chat_template,
     lfm2_v2_chat_template,
     lfm2_v3_chat_template,
+    lfm3_v2_chat_template,
     llama3_1_v2_chat_template,
     mistral_large_4_v2_chat_template,
     mistral_medium_3_5_chat_template,
@@ -2422,11 +2424,28 @@ _GEMMA4_EMPTY_THOUGHT = (
                 ),
             ],
         ),
+        pytest.param(
+            "trl-internal-testing/tiny-Lfm3ForCausalLM",
+            id="lfm3",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
+        pytest.param(
+            ("trl-internal-testing/tiny-Lfm3ForCausalLM", lfm3_v2_chat_template),
+            id="lfm3-v2",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="LFM3 was introduced in transformers-5.23.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
         pytest.param(("trl-internal-testing/tiny-LlamaForCausalLM-3.1", llama3_1_v2_chat_template), id="llama3.1-v2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
         pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+        pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
         pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava", marks=require_vision),
         pytest.param(
             "trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next", marks=require_vision
@@ -2915,6 +2934,11 @@ class TestGetTrainingChatTemplate:
 
     def test_behavior_unchanged_with_response_format(self, tokenizer_name):
         tokenizer = self._load(tokenizer_name)
+        chat_template = tokenizer.chat_template
+        if isinstance(chat_template, dict):
+            chat_template = chat_template["default"]
+        if "response_format" not in chat_template:
+            pytest.skip("This chat template doesn't use response_format.")
         messages = [
             {"role": "user", "content": "What color is the sky?"},
             {"role": "assistant", "content": '{"color": "blue"}'},
@@ -4320,9 +4344,11 @@ class TestChatTemplatesCoverage:
         tested = set(re.findall(r"\b(\w+)_chat_template\b", source))
         shipped = set()
         for model_id in set(re.findall(r'"(trl-internal-testing/[\w.-]+)"', source)):
-            path = Path(snapshot_download(model_id, revision=MODEL_REVISIONS[model_id], allow_patterns="*.jinja"))
-            if (path / "chat_template.jinja").exists():
-                shipped.add((path / "chat_template.jinja").read_text(encoding="utf-8").removesuffix("\n"))
+            try:
+                path = hf_hub_download(model_id, "chat_template.jinja", revision=MODEL_REVISIONS[model_id])
+            except EntryNotFoundError:
+                continue
+            shipped.add(Path(path).read_text(encoding="utf-8").removesuffix("\n"))
         untested = sorted(
             path.name
             for path in _CHAT_TEMPLATES_DIR.glob("*.jinja")

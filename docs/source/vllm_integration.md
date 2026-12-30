@@ -1,6 +1,6 @@
 # vLLM Integration
 
-This document will guide you through the process of using vLLM with TRL for faster generation in online methods like GRPO and Online DPO. We first summarize a tl;dr on how to use vLLM with TRL, and then we will go into the details of how it works under the hood.
+This document will guide you through the process of using vLLM with TRL for faster generation in online methods like GRPO and RLOO. We first summarize a tl;dr on how to use vLLM with TRL, and then we will go into the details of how it works under the hood.
 
 > [!WARNING]
 > TRL currently only supports vLLM versions from `0.23.0` to `0.35.x`. Please ensure you have a version in this range installed to avoid compatibility issues.
@@ -10,7 +10,6 @@ This document will guide you through the process of using vLLM with TRL for fast
 >
 > - [`GRPOTrainer`]
 > - [`RLOOTrainer`]
-> - [`experimental.online_dpo.OnlineDPOTrainer`]
 
 ## 🚀 How can I use vLLM with TRL to speed up training?
 
@@ -53,26 +52,6 @@ dataset = load_dataset("trl-lib/DeepMath-103K", split="train")
 trainer = GRPOTrainer(
     model="Qwen/Qwen2.5-7B",
     args=GRPOConfig(use_vllm=True, vllm_mode="server"),
-    reward_funcs=accuracy_reward,
-    train_dataset=dataset,
-)
-
-trainer.train()
-```
-
-</hfoption>
-<hfoption id="OnlineDPO">
-
-```python
-from datasets import load_dataset
-from trl.experimental.online_dpo import OnlineDPOConfig, OnlineDPOTrainer
-from trl.rewards import accuracy_reward
-
-dataset = load_dataset("trl-lib/DeepMath-103K", split="train")
-
-trainer = OnlineDPOTrainer(
-    model="Qwen/Qwen2.5-7B",
-    args=OnlineDPOConfig(use_vllm=True, vllm_mode="server"),
     reward_funcs=accuracy_reward,
     train_dataset=dataset,
 )
@@ -184,18 +163,6 @@ training_args = GRPOConfig(
 ```
 
 </hfoption>
-<hfoption id="OnlineDPO">
-
-```python
-from trl.experimental.online_dpo import OnlineDPOConfig
-
-training_args = OnlineDPOConfig(
-    ...,
-    use_vllm=True,  # vllm_mode="colocate" by default
-)
-```
-
-</hfoption>
 <hfoption id="RLOO">
 
 ```python
@@ -231,19 +198,6 @@ training_args = GRPOConfig(
 ```
 
 </hfoption>
-<hfoption id="OnlineDPO">
-
-```python
-from trl.experimental.online_dpo import OnlineDPOConfig
-
-training_args = OnlineDPOConfig(
-    ...,
-    use_vllm=True,
-    vllm_mode="server",
-)
-```
-
-</hfoption>
 <hfoption id="RLOO">
 
 ```python
@@ -264,3 +218,24 @@ training_args = RLOOConfig(
 
 > [!WARNING]
 > To reduce GPU memory usage when running vLLM, consider [enabling vLLM sleep mode](reducing_memory_usage#vllm-sleep-mode).
+
+### Syncing only the LoRA adapter in server mode
+
+When you train a LoRA adapter in server mode, the trainer merges it into the base model and sends the full merged weights at every sync. Start the vLLM server with `--enable-lora` and it loads only the adapter instead, which keeps the merged copy of the weights off the trainer's GPUs:
+
+```sh
+VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve Qwen/Qwen2.5-7B \
+    --weight-transfer-config '{"backend": "nccl"}' \
+    --logprobs-mode processed_logprobs \
+    --max-logprobs -1 \
+    --enable-lora \
+    --max-lora-rank 16 \
+    --max-loras 2
+```
+
+`--max-lora-rank` must be one of `1, 8, 16, 32, 64, 128, 256, 320, 512`, and at least the adapter's rank. `--max-loras` must be at least `2`, since each sync loads the new adapter before it unloads the previous one. The trainer checks both when it starts. vLLM loads adapters from disk, so the trainer writes each one under `<output_dir>/.vllm_lora/`, which the server must be able to read.
+
+The trainer syncs the merged weights instead, with a warning, when the server runs without `--enable-lora` or with `--data-parallel-size` above 1, or when vLLM can't serve the adapter as is (for example with `modules_to_save` or DoRA).
+
+> [!TIP]
+> Adapter sync saves trainer memory, not time: vLLM generates more slowly when it serves a LoRA adapter, and the merged sync is already fast.
