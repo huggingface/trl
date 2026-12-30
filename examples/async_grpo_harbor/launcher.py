@@ -165,7 +165,7 @@ def _http_json_has(url: str, key: str, timeout: float = 15.0) -> bool:
         return False
 
 
-def wait_for_public_proxy(log: pathlib.Path, capture_port: int, deadline_s: float = 420.0) -> str:
+def wait_for_public_proxy(log: pathlib.Path, capture_port: int, deadline_s: float = 1200.0) -> str:
     """Return the public URL after its health endpoint reaches the capture proxy."""
     started = time.monotonic()
     url: str | None = None
