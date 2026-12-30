@@ -22,9 +22,9 @@ from ...trainer.distillation_trainer import DistillationTrainer
 from .server_distillation_config import ServerDistillationConfig
 
 
-# Self-contained copy of the base trainer's `_jsd_divergence` (together with the `_compute_prompt_length` /
-# `_reduce_divergence_loss` methods below). The base deletes these while migrating to the chunked loss, but this
-# quarantined server path still depends on them; it is re-pointed at the stable base wholesale later (issue #6449).
+# Self-contained `_jsd_divergence` (together with the `_compute_prompt_length` / `_reduce_divergence_loss` methods
+# below). The server path builds its token-level divergence on these helpers rather than on the base trainer's
+# chunked loss.
 def _jsd_divergence(student_log_probs, teacher_log_probs, beta, support_mask=None):
     """Compute JSD (or forward/reverse KL) from log-probability tensors.
 
@@ -269,7 +269,7 @@ class ServerDistillationTrainer(DistillationTrainer):
             return jsd_sum / num_items_in_batch
         if reduction == "batchmean":
             # clamp_min(1) avoids 0/0 -> nan when a sample has no unmasked positions
-            # (e.g. completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
+            # (e.g., completion fully truncated). jsd[mask] is empty -> jsd.sum() == 0,
             # so 0/1 == 0 with a valid grad path.
             denom = mask.sum().clamp_min(1) if completion_mask is not None else max(jsd.size(0), 1)
             return jsd.sum() / denom
@@ -283,8 +283,7 @@ class ServerDistillationTrainer(DistillationTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         # Reconstruct the old `input_ids` / `attention_mask` / `labels` layout this server path is built on from GRPO's
-        # keys, so it rides on the base's (evolving) generation. The teacher-server loss is migrated onto the stable
-        # base wholesale later (issue #6449, item 58). The first four lines mirror `DistillationTrainer.compute_loss`.
+        # keys, so it rides on the base's (evolving) generation.
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
         completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
@@ -483,7 +482,7 @@ class ServerDistillationTrainer(DistillationTrainer):
         actual_teacher_lps = torch.where(pad_mask_2d, 0.0, actual_teacher_lps)
 
         # Server path only supports "sampled" mode — config validation enforces this, but we guard
-        # explicitly so future relaxations of the config check don't silently change behaviour.
+        # explicitly so future relaxations of the config check don't silently change behavior.
         reverse_token_ids = self._get_reverse_kl_top_1_tokens(student_log_probs, completion_tokens)
         # The server path normalizes locally (batchmean), not by num_items_in_batch: teacher logprobs may not cover
         # every student completion token (the loss is summed over the trimmed teacher window), so the global token

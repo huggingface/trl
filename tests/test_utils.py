@@ -24,6 +24,7 @@ import torch.nn.functional as F
 import transformers
 from datasets import IterableDataset
 from packaging.version import Version
+from safetensors.torch import load_file, save_file
 from torch.utils.flop_counter import FlopCounterMode
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, Qwen2Config
 from transformers.testing_utils import torch_device
@@ -55,9 +56,7 @@ from trl.trainer.utils import (
     selective_log_softmax,
     selective_log_softmax_and_entropy,
     shuffle_sequence_dict,
-    split_pixel_values_by_grid,
     split_tensor_dict,
-    unsplit_pixel_values_by_grid,
     use_adapter,
 )
 
@@ -353,6 +352,28 @@ class TestCreateModelFromPath(TrlTestCase):
     def test_dequantizes_mxfp4_checkpoint(self):
         model = create_model_from_path("trl-internal-testing/tiny-GptOssForCausalLM")
         assert model.model.layers[0].mlp.experts.gate_up_proj.dtype == torch.float32
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.12.0"),
+        reason="MXFP8 checkpoints are supported since transformers-5.12.0",
+    )
+    def test_dequantizes_mxfp8_checkpoint(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model.save_pretrained(self.tmp_dir)
+        # MXFP8 stores FP8 values, and the exponent + 127 of a power-of-two scale for every 32 values of a row
+        state_dict = load_file(f"{self.tmp_dir}/model.safetensors")
+        name = "model.layers.0.mlp.down_proj.weight"
+        rows, columns = state_dict[name].shape
+        state_dict[name] = torch.ones(rows, columns, dtype=torch.float8_e4m3fn)
+        state_dict[f"{name}_scale_inv"] = torch.full((rows, columns // 32), 128, dtype=torch.uint8)
+        save_file(state_dict, f"{self.tmp_dir}/model.safetensors", metadata={"format": "pt"})
+        model.config.quantization_config = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+        model.config.save_pretrained(self.tmp_dir)
+
+        model = create_model_from_path(self.tmp_dir)
+        weight = model.model.layers[0].mlp.down_proj.weight
+        assert weight.dtype == torch.float32
+        assert (weight == 2.0).all()
 
 
 class TestModelAcceptsImages(TrlTestCase):
@@ -1057,6 +1078,47 @@ class TestRepeatRandomSampler(TrlTestCase):
         assert sampled[12:16] == sampled[16:20] == sampled[20:24]
         assert sampled[24:28] == sampled[28:32] == sampled[32:36]
 
+    def test_set_epoch_makes_the_order_depend_only_on_seed_and_epoch(self):
+        # The Trainer calls `set_epoch` before every epoch. A run resuming into epoch 3 builds a fresh sampler and is
+        # told the epoch directly, so it must produce the same order as a run that got there by iterating.
+        dataset = list(range(8))
+        kwargs = dict(mini_repeat_count=1, batch_size=2, repeat_count=1, seed=42)
+
+        resuming = RepeatSampler(dataset, **kwargs)
+        resuming.set_epoch(2)
+        resumed_order = list(resuming)
+
+        uninterrupted = RepeatSampler(dataset, **kwargs)
+        for epoch in range(3):
+            uninterrupted.set_epoch(epoch)
+            order = list(uninterrupted)
+        assert order == resumed_order
+
+    def test_set_epoch_keeps_the_order_a_run_without_resume_has(self):
+        # `set_epoch(0)` is a no-op for the first epoch, so an uninterrupted run samples exactly what it sampled before.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(0)
+        assert list(sampler) == list(RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42))
+
+    def test_set_epoch_never_rewinds(self):
+        # Accelerate's skip wrapper starts its own counter at 0 and calls set_epoch(0) on a sampler already told the
+        # epoch it resumes into; that late call must not send it back to the first epoch.
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        sampler.set_epoch(2)
+        sampler.set_epoch(0)  # a late call from the skip wrapper
+        reference = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, seed=42)
+        reference.set_epoch(2)
+        assert list(sampler) == list(reference)
+
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_set_epoch_without_seed_is_a_no_op(self, shuffle):
+        dataset = list(range(8))
+        sampler = RepeatSampler(dataset, mini_repeat_count=1, batch_size=2, shuffle=shuffle)
+        sampler.set_epoch(3)
+        assert sorted(set(sampler)) == list(range(8))
+
 
 class TestRepeatIterableDataset(TrlTestCase):
     @staticmethod
@@ -1203,7 +1265,7 @@ class TestPrintPromptCompletionsSample(TrlTestCase):
 
     @patch("sys.stdout", new_callable=StringIO)
     def test_no_advantages(self, mock_stdout):
-        # When `advantages` is None, the Advantage column is omitted (e.g. distillation, which has no advantages).
+        # When `advantages` is None, the Advantage column is omitted (e.g., distillation, which has no advantages).
         prompts = ["The sky is", "The sun is"]
         completions = [" blue.", " in the sky."]
         rewards = {"Correctness": [0.123, 0.456]}
@@ -1635,188 +1697,6 @@ class TestSplitTensorDict(TrlTestCase):
             assert torch.equal(result[i]["y"], torch.tensor(1))
 
 
-class TestSplitPixelValuesByGrid(TrlTestCase):
-    def test_split_correctly_0(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
-            "num_images": [1, 1],
-            "pixel_values": torch.arange(8 * 3).reshape(8, 3),  # Shape: [8, 3]
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:4])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][4:])
-        assert isinstance(result["image_grid_thw"], list)
-        assert len(result["image_grid_thw"]) == 2
-        assert torch.equal(result["image_grid_thw"][0], torch.tensor([[1, 2, 2]]))
-        assert torch.equal(result["image_grid_thw"][1], torch.tensor([[1, 2, 2]]))
-
-    def test_split_correctly_1(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 4]]),
-            "num_images": [1, 1],
-            "pixel_values": torch.arange(12 * 3).reshape(12, 3),  # Shape: [12, 3]
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:4])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][4:12])
-        assert isinstance(result["image_grid_thw"], list)
-        assert len(result["image_grid_thw"]) == 2
-        assert torch.equal(result["image_grid_thw"][0], torch.tensor([[1, 2, 2]]))
-        assert torch.equal(result["image_grid_thw"][1], torch.tensor([[1, 2, 4]]))
-
-    def test_missing_keys(self):
-        batch = {"pixel_values": torch.tensor([1.0])}
-        result = split_pixel_values_by_grid(batch)
-        assert result == batch
-
-    def test_mismatched_length(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 1, 2], [1, 2, 1]]),  # Total = 8
-            "num_images": [1, 1],
-            "pixel_values": torch.randn(3, 5),  # Only 3 rows
-        }
-        with pytest.raises(ValueError):
-            split_pixel_values_by_grid(batch)
-
-    def test_multi_images(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 1, 2], [1, 2, 2], [1, 2, 1]]),  # Total = 8
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(8 * 3).reshape(8, 3),  # Shape: [8, 3]
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:2])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][2:])
-        assert isinstance(result["image_grid_thw"], list)
-        assert len(result["image_grid_thw"]) == 2
-        assert torch.equal(result["image_grid_thw"][0], torch.tensor([[1, 1, 2]]))
-        assert torch.equal(result["image_grid_thw"][1], torch.tensor([[1, 2, 2], [1, 2, 1]]))
-
-    def test_split_by_image_position_ids(self):
-        # Gemma-style: no image_grid_thw, split by num_images using image_position_ids
-        batch = {
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(3 * 4).reshape(3, 4),
-            "image_position_ids": torch.tensor([[0, 1], [2, 3], [4, 5]]),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:1])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][1:])
-        assert isinstance(result["image_position_ids"], list)
-        assert len(result["image_position_ids"]) == 2
-        assert torch.equal(result["image_position_ids"][0], batch["image_position_ids"][:1])
-        assert torch.equal(result["image_position_ids"][1], batch["image_position_ids"][1:])
-
-    def test_split_by_spatial_shapes(self):
-        batch = {
-            "num_images": [2, 1],
-            "num_tiles": [3, 2],
-            "pixel_values": torch.arange(5 * 4).reshape(5, 4),
-            "pixel_attention_mask": torch.arange(5 * 6).reshape(5, 6),
-            "spatial_shapes": torch.arange(5 * 2).reshape(5, 2),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:3])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][3:])
-        assert isinstance(result["pixel_attention_mask"], list)
-        assert torch.equal(result["pixel_attention_mask"][0], batch["pixel_attention_mask"][:3])
-        assert torch.equal(result["pixel_attention_mask"][1], batch["pixel_attention_mask"][3:])
-        assert isinstance(result["spatial_shapes"], list)
-        assert torch.equal(result["spatial_shapes"][0], batch["spatial_shapes"][:3])
-        assert torch.equal(result["spatial_shapes"][1], batch["spatial_shapes"][3:])
-
-    def test_split_without_grid_metadata(self):
-        # LLaVA-style: no grid metadata at all, pixel_values and image_sizes are indexed by image
-        batch = {
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(3 * 4).reshape(3, 4),
-            "image_sizes": torch.tensor([[8, 8], [4, 4], [2, 2]]),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:1])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][1:])
-        assert isinstance(result["image_sizes"], list)
-        assert len(result["image_sizes"]) == 2
-        assert torch.equal(result["image_sizes"][0], batch["image_sizes"][:1])
-        assert torch.equal(result["image_sizes"][1], batch["image_sizes"][1:])
-
-    def test_no_split_when_padded_by_sample(self):
-        # Idefics-style: pixel_values is padded to (num_samples, max_num_images, ...), already sample-indexed
-        batch = {
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(2 * 2 * 4).reshape(2, 2, 4),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert result == batch
-
-
-class TestUnsplitPixelValuesByGrid(TrlTestCase):
-    def test_unsplit_correctly(self):
-        pixel_values = [torch.randn(4, 5), torch.randn(2, 5)]
-        pixel_values_merged = torch.cat(pixel_values, dim=0)
-        image_grid_thw = [torch.tensor([[1, 2, 2]]), torch.tensor([[1, 2, 1]])]
-        image_grid_thw_merged = torch.cat(image_grid_thw, dim=0)
-        batch = {"pixel_values": pixel_values, "image_grid_thw": image_grid_thw, "other_key": torch.tensor([1])}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], torch.Tensor)
-        torch.testing.assert_close(result["pixel_values"], pixel_values_merged)
-        assert isinstance(result["image_grid_thw"], torch.Tensor)
-        assert torch.equal(result["image_grid_thw"], image_grid_thw_merged)
-        assert "other_key" in result
-
-    def test_unsplit_image_position_ids(self):
-        image_position_ids = [torch.tensor([[0, 1]]), torch.tensor([[2, 3], [4, 5]])]
-        image_position_ids_merged = torch.cat(image_position_ids, dim=0)
-        pixel_values = [torch.randn(1, 4), torch.randn(2, 4)]
-        batch = {"pixel_values": pixel_values, "image_position_ids": image_position_ids}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["image_position_ids"], torch.Tensor)
-        assert torch.equal(result["image_position_ids"], image_position_ids_merged)
-
-    def test_unsplit_spatial_shapes(self):
-        pixel_values = [torch.randn(3, 4), torch.randn(2, 4)]
-        pixel_attention_mask = [torch.randn(3, 6), torch.randn(2, 6)]
-        spatial_shapes = [torch.tensor([[1, 2], [3, 4], [5, 6]]), torch.tensor([[7, 8], [9, 10]])]
-        batch = {
-            "pixel_values": pixel_values,
-            "pixel_attention_mask": pixel_attention_mask,
-            "spatial_shapes": spatial_shapes,
-        }
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], torch.Tensor)
-        torch.testing.assert_close(result["pixel_values"], torch.cat(pixel_values, dim=0))
-        assert isinstance(result["pixel_attention_mask"], torch.Tensor)
-        torch.testing.assert_close(result["pixel_attention_mask"], torch.cat(pixel_attention_mask, dim=0))
-        assert isinstance(result["spatial_shapes"], torch.Tensor)
-        assert torch.equal(result["spatial_shapes"], torch.cat(spatial_shapes, dim=0))
-
-    def test_unsplit_image_sizes(self):
-        pixel_values = [torch.randn(1, 4), torch.randn(2, 4)]
-        image_sizes = [torch.tensor([[8, 8]]), torch.tensor([[4, 4], [2, 2]])]
-        batch = {"pixel_values": pixel_values, "image_sizes": image_sizes}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["image_sizes"], torch.Tensor)
-        assert torch.equal(result["image_sizes"], torch.cat(image_sizes, dim=0))
-
-    def test_no_op_if_not_list(self):
-        original = torch.randn(5, 3)
-        batch = {"pixel_values": original}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert torch.equal(result["pixel_values"], original)
-
-
 _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param(
         "trl-internal-testing/tiny-BeamForCausalLM",
@@ -1880,6 +1760,7 @@ _FUSED_LM_HEAD_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -1948,10 +1829,10 @@ _FUSED_LM_HEAD_MODEL_IDS = [
 
 @require_torch_accelerator
 class TestAddFusedLMHead:
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_masked_labels(self, device):
-        """Positions labelled `-100` are zero and the others match an unmasked run."""
+        """Positions labeled `-100` are zero and the others match an unmasked run."""
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
         add_fused_lm_head(model, outputs=("log_probs", "entropy"))
         input_ids = torch.randint(0, model.config.vocab_size, (4, 16), device=device)
@@ -1966,7 +1847,7 @@ class TestAddFusedLMHead:
         assert (out["log_probs"][~mask] == 0).all()
         assert (out["entropy"][~mask] == 0).all()
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_support_ids_masked_labels(self, device):
         """With `support_ids`, valid positions are normalized over their support, and masked ones stay zero."""
@@ -2019,7 +1900,7 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out_shifted["entropy"][:, :-1], out["entropy"])
         assert (out_shifted["log_probs"][:, -1] == 0).all()
 
-    # CPU tensors stand in for an accelerator without Triton (e.g. Trainium): TRL does not target CPU training
+    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
     @pytest.mark.parametrize("device", [torch_device, "cpu"])
     def test_all_masked_labels_backward(self, device):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM", device_map=device)
@@ -2234,7 +2115,7 @@ class TestAddFusedLMHead:
         torch.testing.assert_close(out["aux_loss"], expected)
 
     def test_aux_loss_without_experts(self):
-        """Hybrid checkpoints without experts (e.g. granite-4.0-h-350m) return no router logits: the aux loss is 0."""
+        """Hybrid checkpoints without experts (e.g., granite-4.0-h-350m) return no router logits: the aux loss is 0."""
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM", dtype=torch.float32, device_map=torch_device
         )
@@ -2467,6 +2348,7 @@ _FUSED_LM_HEAD_LOSS_MODEL_IDS = [
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
     pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
+    pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
     pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", id="mistral0.3"),
@@ -2561,6 +2443,25 @@ _FUSED_LM_HEAD_VLM_MODEL_IDS = [
     ),
     pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
     pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+    pytest.param(
+        "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+        id="glm5.3-flash",
+        marks=[
+            # A skip, not an xfail: these marks apply to both the forward and backward tests, which transformers fixed
+            # in different releases (forward in 5.21, backward in 5.23)
+            pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="GLM-5.3-Flash's fused LM head tests need transformers-5.23.0 (huggingface/transformers#49548, "
+                "huggingface/transformers#50031, huggingface/transformers#50413)",
+            ),
+            pytest.mark.xfail(
+                Version(transformers.__version__) < Version("5.28.0"),
+                raises=AssertionError,
+                reason="transformers loads GLM-5.3-Flash's conv1d in bfloat16 even with dtype=torch.float32 (#8873)",
+                strict=False,  # only the backward fails, and not on every run
+            ),
+        ],
+    ),
     pytest.param(
         "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
         id="inkling2",
@@ -2799,7 +2700,9 @@ class TestAddFusedLMHeadLoss:
         torch.testing.assert_close(out.aux_loss, ref_out.aux_loss, atol=1e-5, rtol=1e-5)
 
     @pytest.mark.parametrize("model_id", _FUSED_LM_HEAD_LOSS_MODEL_IDS)
-    def test_backward_matches_reference(self, model_id):
+    def test_backward_matches_reference(self, model_id, monkeypatch):
+        # The fla Hub kernel computes in TF32, too imprecise for the tolerance below (#9067)
+        monkeypatch.setenv("USE_HUB_KERNELS", "NO")
         ref_model, chunked_model, input_ids, labels, num_items = self._setup(model_id)
 
         ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
@@ -2819,7 +2722,7 @@ class TestAddFusedLMHeadLoss:
             ref_grad = ref_param.grad
             assert (chunked_grad is None) == (ref_grad is None), f"grad presence mismatch on model.{name}"
             if ref_grad is not None:
-                # Hub Mamba kernels amplify the rounding difference of the fused loss (#8726)
+                # Linear attention layers amplify the rounding difference of the fused loss (#8726)
                 atol = 1e-3 * ref_grad.abs().max().item()
                 torch.testing.assert_close(
                     chunked_grad, ref_grad, atol=atol, rtol=1e-5, msg=f"gradient mismatch on model.{name}"
@@ -2870,6 +2773,22 @@ class TestAddFusedLMHeadLoss:
                     Version(transformers.__version__) < Version("5.16.0"),
                     reason="Qwen4-Exp models were introduced in transformers-5.16.0",
                 ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("5.18.0"),
+                        reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                    ),
+                    pytest.mark.xfail(
+                        Version(transformers.__version__) < Version("5.21.0"),
+                        reason="transformers < 5.21 runs some dequantized FP8 layers of GLM-5.3-Flash on bfloat16 weights "
+                        "(huggingface/transformers#49548)",
+                        strict=True,
+                    ),
+                ],
             ),
             pytest.param(
                 "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
@@ -2977,8 +2896,6 @@ class TestAddFusedLMHeadLoss:
             out = offloaded_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         torch.testing.assert_close(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
 
-    @require_peft
-    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
     @pytest.mark.parametrize(
         "peft_config_factory",
         [
@@ -2999,6 +2916,8 @@ class TestAddFusedLMHeadLoss:
             ),
         ],
     )
+    @require_peft
+    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
     def test_forward_matches_reference_with_peft(self, peft_config_factory):
         """Patching the inner causal LM (`peft_model.get_base_model()`) must produce a forward whose loss matches
         the unpatched PEFT reference for both LoRA-style (adapters live in the module tree) and prompt-learning
@@ -3182,10 +3101,6 @@ class TestComputeFlopsPerToken(TrlTestCase):
         attn_per_position = 2 * 2 * cfg.num_attention_heads * cfg.head_dim
         assert f_hi - f_lo == 3 * attn_per_position * seq_len * num_full_attention_layers
 
-    @pytest.mark.skipif(
-        Version(transformers.__version__) < Version("5.0.0"),
-        reason="`experts_implementation` was introduced in transformers 5.0.0",
-    )
     @pytest.mark.parametrize(
         "model_id",
         [
@@ -3211,6 +3126,7 @@ class TestComputeFlopsPerToken(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
@@ -3230,6 +3146,10 @@ class TestComputeFlopsPerToken(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", id="smollm3"),
             pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
         ],
+    )
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"),
+        reason="`experts_implementation` was introduced in transformers 5.0.0",
     )
     def test_matches_forward_flops(self, model_id):
         # The estimate is 3 × the FLOPs of the forward pass. Eager attention runs the full `seq_len × seq_len` scores

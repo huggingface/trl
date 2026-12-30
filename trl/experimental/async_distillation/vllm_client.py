@@ -36,7 +36,7 @@ class VLLMClient:
 
     Args:
         server_url (`str`):
-            Base URL of the vLLM server, e.g. `"http://localhost:8000"`.
+            Base URL of the vLLM server, e.g., `"http://localhost:8000"`.
         timeout (`float`, *optional*, defaults to `1800.0`):
             Seconds allowed for every call: waiting for the server in [`wait_for_server_ready`] and each request after.
     """
@@ -135,7 +135,7 @@ class VLLMClient:
             raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
     def init_weight_transfer_engine(self, init_info: dict) -> None:
-        """Initialise the server side of the NCCL weight-transfer group."""
+        """Initialize the server side of the NCCL weight-transfer group."""
         response = requests.post(
             f"{self.server_url}/init_weight_transfer_engine", json={"init_info": init_info}, timeout=self.timeout
         )

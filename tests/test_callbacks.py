@@ -44,9 +44,11 @@ class TestLogCompletionsCallback(TrlTestCase):
         self.generation_config = GenerationConfig(max_length=32)
 
     @require_wandb
-    def test_basic_wandb(self):
+    def test_basic_wandb(self, monkeypatch):
         import wandb
 
+        monkeypatch.setenv("WANDB_MODE", "offline")
+        monkeypatch.setenv("WANDB_DIR", self.tmp_dir)
         training_args = TrainingArguments(
             output_dir=self.tmp_dir,
             eval_strategy="steps",

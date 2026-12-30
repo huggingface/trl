@@ -54,6 +54,10 @@ While training and evaluating, we record the following metrics:
 * `rewards/rejected`: the mean log probabilities of the policy model for the rejected responses scaled by beta
 * `rewards/accuracies`: mean of how often the chosen rewards are > than the corresponding rejected rewards
 * `rewards/margins`: the mean difference between the chosen and corresponding rejected rewards
+* `logps/chosen`: the mean log probabilities of the policy model for the chosen responses, summed over the response tokens (averaged over them with `loss_type="ipo"` or `loss_type="simpo"`)
+* `logps/rejected`: the same for the rejected responses
+* `logits/chosen`: the mean logits of the policy model over the chosen sequences, prompt and padding included
+* `logits/rejected`: the same for the rejected sequences
 * `nll_loss`: the mean negative log likelihood loss of the policy model for the chosen responses
 
 ## CPO variants

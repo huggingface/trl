@@ -15,18 +15,17 @@
 import asyncio
 import atexit
 import copy
+import json
 import math
 import textwrap
 import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
-from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import torch
 import torch.utils.data
@@ -83,11 +82,9 @@ from .utils import (
     repeat_iterable_dataset,
     shuffle_sequence_dict,
     shutdown_event_loop_in_daemon,
-    split_pixel_values_by_grid,
     split_tensor_dict,
     start_event_loop_in_daemon,
     strip_images_from_messages,
-    unsplit_pixel_values_by_grid,
     use_adapter,
 )
 
@@ -191,7 +188,7 @@ class RLOOTrainer(_BaseTrainer):
             - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
               and content).
 
-            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g. a streaming dataset), `max_steps` must be
+            When `train_dataset` is an [`~datasets.IterableDataset`] (e.g., a streaming dataset), `max_steps` must be
             set in the training arguments, since its length cannot be inferred and the total number of training steps
             is required to bound the training loop and configure the learning rate scheduler.
         eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`], [`~datasets.DatasetDict`], [`~datasets.IterableDatasetDict`] or `dict[str, Dataset | IterableDataset]`, *optional*):
@@ -296,7 +293,8 @@ class RLOOTrainer(_BaseTrainer):
             if args.model_init_kwargs is not None:
                 logger.warning(
                     "You passed `model_init_kwargs` to the `RLOOConfig`, but your model is already instantiated. "
-                    "The `model_init_kwargs` will be ignored."
+                    "The `model_init_kwargs` will only be used to load the reference model and the reward models "
+                    "given as strings, if any."
                 )
             if quantization_config is not None:
                 raise ValueError(
@@ -331,7 +329,7 @@ class RLOOTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
         # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
@@ -344,7 +342,7 @@ class RLOOTrainer(_BaseTrainer):
         ):
             args.ddp_find_unused_parameters = True
 
-        # Flash Attention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
+        # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
         if (
             self._is_vlm
             and "flash" in model.config.get_text_config()._attn_implementation
@@ -357,7 +355,7 @@ class RLOOTrainer(_BaseTrainer):
             )
         ):
             raise ValueError(
-                "Flash Attention does not support the bidirectional attention over image tokens of "
+                "FlashAttention does not support the bidirectional attention over image tokens of "
                 f"{model.__class__.__name__}, so image tokens would be trained with causal attention. Please set "
                 "`attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` instead."
             )
@@ -379,7 +377,7 @@ class RLOOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g. `peft.LoraConfig`), "
+                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -423,7 +421,7 @@ class RLOOTrainer(_BaseTrainer):
                 raise ValueError(
                     "With transformers v5, LoRA `target_modules` only reach the routed experts of MoE models from "
                     "`peft>=0.19.0`. Upgrade peft, or also target the expert parameters with `target_parameters` "
-                    "(e.g. `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
+                    "(e.g., `target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']`). See "
                     "https://github.com/huggingface/trl/issues/7765."
                 )
             # With transformers v5, peft 0.19 to 0.21 skip the MoE dense and shared layers (#7767)
@@ -450,19 +448,19 @@ class RLOOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "With transformers v5 and peft>=0.19.0,<0.22.0, LoRA `target_modules` skip the dense and shared "
-                    "expert layers of MoE models, so only the routed experts are trained. This is fixed on peft main, "
-                    "not yet released. See https://github.com/huggingface/trl/issues/7767."
+                    "expert layers of MoE models, so only the routed experts are trained. This is fixed in peft 0.22.0. "
+                    "See https://github.com/huggingface/trl/issues/7767."
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
         # The reference is the model with adapters disabled when that is the initial model, and otherwise a "ref"
         # adapter, a frozen copy of the "default" one, used as the reference model during RLOO training. Disabling falls
-        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g. pretrained), and for an
-        # adapter created here with PiSSA or OLoRA, which move part of the base weights into the adapter. A copy of a
+        # short for an adapter passed already wrapped that is no longer zero-initialized (e.g., pretrained), and for an
+        # adapter created here with an init that changes the base weights (e.g., PiSSA or OLoRA) (#9092). A copy of a
         # zero-initialized adapter computes `base + 0`, so it would cost memory and launch every LoRA kernel for nothing.
         # Before PEFT 0.20.0, only one adapter per model was supported when the LoRA config uses `target_parameters`
         # (see peft#3340, fixed in peft#3350), so in that case we skip the "ref" adapter and compute the reference log
-        # probs with adapters disabled, i.e. with the base model. The fix only allows adapters targeting the same
+        # probs with adapters disabled, i.e., with the base model. The fix only allows adapters targeting the same
         # parameters, which holds here since the "ref" adapter reuses the "default" config.
         if (
             is_peft_model(model)
@@ -471,7 +469,9 @@ class RLOOTrainer(_BaseTrainer):
                 (peft_config is None and not is_adapter_zero_initialized(model))
                 or (
                     isinstance(peft_config, LoraConfig)
-                    and str(peft_config.init_lora_weights).startswith(("pissa", "olora"))
+                    and str(peft_config.init_lora_weights)
+                    .lower()
+                    .startswith(("pissa", "olora", "corda", "astra", "loftq", "lora_ga"))
                 )
             )
         ):
@@ -491,11 +491,16 @@ class RLOOTrainer(_BaseTrainer):
                 ref_config = default_config
                 if isinstance(default_config, LoraConfig):
                     # The weights are copied below, so skip the init: PiSSA and OLoRA would split the base weights again
-                    ref_config = replace(default_config, init_lora_weights=True)
+                    ref_config = copy.copy(default_config)
+                    ref_config.init_lora_weights = True
                 model.add_adapter("ref", ref_config)
                 for name, param in model.named_parameters():
-                    if ".default." in name:
+                    # The adapter name is a component of the parameter name, in the middle (`lora_B.default.weight`) or
+                    # last (`lora_embedding_B.default`)
+                    if "default" in name.split("."):
                         ref_name = name.replace(".default.", ".ref.")
+                        if name.endswith(".default"):
+                            ref_name = ref_name.removesuffix(".default") + ".ref"
                         ref_param = model.get_parameter(ref_name)
                         ref_param.data.copy_(param.data)
 
@@ -584,7 +589,7 @@ class RLOOTrainer(_BaseTrainer):
             if len(args.reward_weights) != len(reward_funcs):
                 raise ValueError(
                     f"Number of reward weights ({len(args.reward_weights)}) must match number of reward "
-                    f"functions ({len(reward_funcs)})"
+                    f"functions ({len(reward_funcs)})."
                 )
             self.reward_weights = torch.tensor(args.reward_weights, dtype=torch.float32)
         else:
@@ -651,6 +656,20 @@ class RLOOTrainer(_BaseTrainer):
         if args.pad_to_multiple_of == "auto":
             args.pad_to_multiple_of = 128 if model.config.get_text_config()._attn_implementation == "sdpa" else None
         self.pad_to_multiple_of = args.pad_to_multiple_of
+        # cuDNN SDPA returns NaN gradients for fully masked rows (left padding) at head_dim 256 on Blackwell
+        # (#8916, pytorch/pytorch#206817)
+        if (
+            model.config.get_text_config()._attn_implementation == "sdpa"
+            and Version(transformers.__version__) >= Version("5.18.0")
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            from transformers.configuration_utils import get_head_shapes
+
+            head_dim = get_head_shapes(model.config.get_text_config())[1]
+            if 256 in (head_dim if isinstance(head_dim, list) else [head_dim]):
+                torch.backends.cuda.enable_cudnn_sdp(False)
         self.use_vllm = args.use_vllm
         self.vllm_mode = args.vllm_mode
         self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
@@ -663,7 +682,7 @@ class RLOOTrainer(_BaseTrainer):
         self.shuffle_dataset = args.shuffle_dataset
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif not isinstance(train_dataset, (Dataset, IterableDataset)):
             raise TypeError(
                 f"`train_dataset` must be a `Dataset` or `IterableDataset`, got `{type(train_dataset).__name__}`."
@@ -680,7 +699,7 @@ class RLOOTrainer(_BaseTrainer):
             if end_of_turn_id is not None and end_of_turn_id not in eos_token_ids:
                 model.generation_config.eos_token_id = [*eos_token_ids, end_of_turn_id]
 
-        # Every eos id the model declares (e.g. an end-of-turn token) ends a completion, not only the tokenizer's
+        # Every eos id the model declares (e.g., an end-of-turn token) ends a completion, not only the tokenizer's
         eos_token_ids = model.generation_config.eos_token_id
         if eos_token_ids is None:
             eos_token_ids = []
@@ -855,10 +874,27 @@ class RLOOTrainer(_BaseTrainer):
         self._pending_extra_logs = defaultdict(list)
         self._pending_metrics = defaultdict(list)
 
-        # Ensure each process receives a unique seed to prevent duplicate completions when generating with
-        # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
-        # it's safer to set it in all cases.
-        set_seed(args.seed, device_specific=True)
+        # Tensor parallel ranks hold one model between them and are given the same batch: only data-parallel groups
+        # consume distinct prompts
+        if self.accelerator.parallelism_config is not None:
+            self._tp_size = self.accelerator.parallelism_config.tp_size
+        else:
+            self._tp_size = 1
+        # Rewards are gathered from every process, where the rows of a tensor parallel group appear once per rank, so
+        # each process must generate whole groups
+        generation_rows = args.per_device_train_batch_size * args.steps_per_generation
+        if self._tp_size > 1 and generation_rows % self.num_generations != 0:
+            raise ValueError(
+                f"With tensor parallelism, `per_device_train_batch_size * steps_per_generation` ({generation_rows}) "
+                f"must be divisible by `num_generations` ({self.num_generations}), so that each process generates "
+                "whole groups."
+            )
+
+        # Ensure each data-parallel group receives a unique seed to prevent duplicate completions when generating with
+        # transformers if num_generations exceeds per_device_train_batch_size, while the ranks of a tensor parallel group
+        # share one so they sample the same completions. We could skip it if we use vLLM, but it's safer to set it in all
+        # cases.
+        set_seed(args.seed + self.accelerator.process_index // self._tp_size)
 
         if self.use_vllm:
             # Initialize vLLM generation backend
@@ -875,6 +911,7 @@ class RLOOTrainer(_BaseTrainer):
                 server_port=args.vllm_server_port,
                 group_port=args.vllm_group_port,
                 server_timeout=args.vllm_server_timeout,
+                lora_sync_output_dir=args.output_dir,
                 # Colocate mode configuration
                 tensor_parallel_size=args.vllm_tensor_parallel_size,
                 gpu_memory_utilization=args.vllm_gpu_memory_utilization,
@@ -997,7 +1034,8 @@ class RLOOTrainer(_BaseTrainer):
             dataset = repeat_iterable_dataset(
                 dataset,
                 mini_repeat_count=self.num_generations,
-                batch_size=self.args.generation_batch_size // self.num_generations,
+                # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+                batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
                 repeat_count=self.num_iterations * self.args.steps_per_generation,
             )
         return self._get_dataloader(
@@ -1040,7 +1078,8 @@ class RLOOTrainer(_BaseTrainer):
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
-            batch_size=self.args.generation_batch_size // self.num_generations,
+            # Tensor parallel ranks share their prompts: only data-parallel groups consume distinct ones
+            batch_size=self.args.generation_batch_size // self.num_generations // self._tp_size,
             repeat_count=self.num_iterations * self.args.steps_per_generation,
             shuffle=self.shuffle_dataset,
             seed=self.args.seed,
@@ -1108,6 +1147,45 @@ class RLOOTrainer(_BaseTrainer):
             if isinstance(eval_dataset, IterableDataset):
                 self.args.dataloader_num_workers = num_workers
 
+    def _get_image_inputs(self, images, input_ids):
+        """
+        Process the images of a batch into the image inputs of the model.
+
+        Args:
+            images (`list[list[PIL.Image.Image] | None]`):
+                Images of each row of `input_ids`, in the order of their image tokens in the row. A row without images
+                holds `None` or `[]`.
+            input_ids (`torch.Tensor`):
+                Token IDs of shape `(batch_size, sequence_length)`, holding the image tokens of every image.
+
+        Returns:
+            `dict[str, torch.Tensor]`: Image inputs of the model (e.g., `pixel_values` and `image_grid_thw`), with its
+            per-token fields (e.g., `token_type_ids`) aligned with `input_ids`. Empty when no row holds an image.
+        """
+        images = [image_list for image_list in images if image_list]
+        if not images:
+            return {}  # the vision tower rejects empty image inputs
+        # The processor lays out the image inputs of its model. Its text holds one placeholder per image, since
+        # `input_ids` already holds the image tokens
+        texts = [
+            self.processing_class.apply_chat_template(
+                [{"role": "user", "content": [{"type": "image"}] * len(image_list)}],
+                tokenize=False,
+                **self.chat_template_kwargs,
+            )
+            for image_list in images
+        ]
+        image_inputs = self.processing_class(text=texts, images=images, padding=True, return_tensors="pt")
+        image_inputs = super()._prepare_inputs(image_inputs)
+        placeholder_ids = image_inputs.pop("input_ids")
+        image_inputs.pop("attention_mask")
+        # Per-token fields (e.g., Gemma 3's token_type_ids) mark the image tokens: mark the same tokens in `input_ids`
+        for key in ("token_type_ids", "mm_token_type_ids"):
+            if key in image_inputs:
+                image_token_ids = placeholder_ids[image_inputs[key] == 1]
+                image_inputs[key] = torch.isin(input_ids, image_token_ids).long()
+        return dict(image_inputs)
+
     @profiling_decorator
     def _get_per_token_logps_and_entropies(
         self,
@@ -1118,17 +1196,7 @@ class RLOOTrainer(_BaseTrainer):
         batch_size=None,
         compute_entropy=False,
         compute_aux_loss=False,
-        pixel_values=None,
-        image_grid_thw=None,
-        num_images=None,
-        pixel_attention_mask=None,
-        spatial_shapes=None,
-        num_tiles=None,
-        target_sizes=None,
-        image_sizes=None,
-        token_type_ids=None,
-        mm_token_type_ids=None,
-        image_position_ids=None,
+        images=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Compute log-probs, (optionally) entropies, and (optionally) the MoE load-balancing aux loss."""
         batch_size = batch_size or input_ids.size(0)  # Chunk inputs into smaller batches to reduce memory peak
@@ -1142,51 +1210,8 @@ class RLOOTrainer(_BaseTrainer):
 
             # Build model inputs
             model_inputs = {"input_ids": input_ids_batch, "attention_mask": attention_mask_batch}
-            if num_images is not None:
-                cum_imgs = torch.tensor([0] + num_images).cumsum(0)
-                img_start, img_end = cum_imgs[start], cum_imgs[end]
-            if image_grid_thw is not None and pixel_values is not None:
-                rows_per_image = image_grid_thw.prod(dim=-1)
-                rows_per_sample = torch.split(rows_per_image, num_images)
-                rows_per_sample = torch.stack([s.sum() for s in rows_per_sample])
-                cum_rows = torch.cat([torch.tensor([0], device=rows_per_sample.device), rows_per_sample.cumsum(0)])
-                row_start, row_end = cum_rows[start].item(), cum_rows[end].item()
-                model_inputs["pixel_values"] = pixel_values[row_start:row_end]
-                model_inputs["image_grid_thw"] = image_grid_thw[img_start:img_end]
-            elif image_position_ids is not None and pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-                model_inputs["image_position_ids"] = image_position_ids[img_start:img_end]
-            elif spatial_shapes is not None and pixel_values is not None:
-                # LFM2-VL tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[tile_start:tile_end]
-                model_inputs["spatial_shapes"] = spatial_shapes[tile_start:tile_end]
-            elif target_sizes is not None and pixel_values is not None:
-                # MiniCPM-V packs the patches of every slice along the last dim, `patch_size` columns per patch (#8900)
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                cum_cols = torch.tensor([0] + target_sizes.prod(-1).tolist()).cumsum(0) * pixel_values.size(2)
-                model_inputs["pixel_values"] = pixel_values[..., cum_cols[tile_start] : cum_cols[tile_end]]
-                model_inputs["target_sizes"] = target_sizes[tile_start:tile_end]
-            elif num_tiles is not None and pixel_values is not None:
-                # InternVL and Inkling tensors are tile-indexed.
-                cum_tiles = torch.tensor([0] + num_tiles).cumsum(0)
-                tile_start, tile_end = cum_tiles[start], cum_tiles[end]
-                model_inputs["pixel_values"] = pixel_values[tile_start:tile_end]
-            elif pixel_values is not None and pixel_values.size(0) == sum(num_images):
-                model_inputs["pixel_values"] = pixel_values[img_start:img_end]
-            elif pixel_values is not None:
-                model_inputs["pixel_values"] = pixel_values[start:end]
-            if pixel_attention_mask is not None and spatial_shapes is None:
-                model_inputs["pixel_attention_mask"] = pixel_attention_mask[start:end]
-            if image_sizes is not None:
-                model_inputs["image_sizes"] = image_sizes[img_start:img_end]
-            if token_type_ids is not None:
-                model_inputs["token_type_ids"] = token_type_ids[start:end]
-            if mm_token_type_ids is not None:
-                model_inputs["mm_token_type_ids"] = mm_token_type_ids[start:end]
+            if images is not None:
+                model_inputs.update(self._get_image_inputs(images[start:end], input_ids_batch))
 
             # MoE models: request router logits so the model returns the load-balancing loss
             if compute_aux_loss:
@@ -1243,7 +1268,6 @@ class RLOOTrainer(_BaseTrainer):
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 # self._buffered_inputs=None can occur when resuming from a checkpoint
                 generation_batch = self._generate_and_score_completions(generation_batch)
-                generation_batch = split_pixel_values_by_grid(generation_batch)
                 generation_batch = shuffle_sequence_dict(generation_batch)
                 # Order the rows of each optimizer step by completion length, ties left shuffled: each batch cut below
                 # holds similar lengths, so the trim below drops most of its padding. Rows only move between batches
@@ -1262,8 +1286,7 @@ class RLOOTrainer(_BaseTrainer):
                 )
                 keys = steps * (generation_batch["completion_mask"].size(1) + 1) + lengths
                 generation_batch = permute_sequence_dict(generation_batch, keys.argsort(stable=True).cpu())
-                generation_batches = split_tensor_dict(generation_batch, self.args.steps_per_generation)
-                self._buffered_inputs = [unsplit_pixel_values_by_grid(batch) for batch in generation_batches]
+                self._buffered_inputs = split_tensor_dict(generation_batch, self.args.steps_per_generation)
                 # The generation batch is padded to its longest completion: drop each batch's trailing completion
                 # columns that are padding in all its rows, so that a batch is sized by its own longest completion
                 for batch in self._buffered_inputs:
@@ -1276,9 +1299,6 @@ class RLOOTrainer(_BaseTrainer):
                         for key in ("completion_ids", "completion_mask"):
                             if key in batch:
                                 batch[key] = batch[key][:, :length]
-                        for key in ("token_type_ids", "mm_token_type_ids"):  # span the prompt and the completion
-                            if key in batch:
-                                batch[key] = batch[key][:, :-excess]
             inputs = self._buffered_inputs[self._step % self.args.steps_per_generation]
         else:
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
@@ -1418,8 +1438,12 @@ class RLOOTrainer(_BaseTrainer):
         return rewards_per_func
 
     def _tokenize_prompts(self, prompts: list):
-        """Tokenize prompts and extract images/multimodal fields for generation."""
+        """Tokenize prompts and extract their images for generation."""
         if is_conversational({"prompt": prompts[0]}):
+            # Normalize string content to content blocks for VLM processors that don't handle plain strings.
+            if self._is_vlm:
+                prompts = [prepare_multimodal_messages(prompt) for prompt in prompts]
+
             # Extract images from messages for VLM support
             images = []
             has_images = False
@@ -1438,33 +1462,48 @@ class RLOOTrainer(_BaseTrainer):
             needs_padding_workaround = Version("5.3.0") <= Version(transformers.__version__) < Version("5.4.0") or (
                 Version(transformers.__version__) < Version("5.3.0") and self.model.config.model_type == "gemma3"
             )
-            tokenized = self.processing_class.apply_chat_template(
-                conversation=prompts,
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=True,
-                return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-                **({"padding": True} if needs_padding_workaround else {}),
-                **self.chat_template_kwargs,
-            )
-            if needs_padding_workaround:
-                # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
-                prompt_ids = [
-                    [tok for tok, m in zip(ids, mask, strict=True) if m]
-                    for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"], strict=True)
-                ]
+            # Before transformers 4.57.0, a batch that mixes prompts with and without images drops the image list of
+            # the prompts without images, so images and prompts no longer match: tokenize prompts one at a time.
+            if Version(transformers.__version__) < Version("4.57.0") and images is not None and not all(images):
+                prompt_groups = [[prompt] for prompt in prompts]
             else:
-                prompt_ids = tokenized["input_ids"]
-            # For VLMs, the processor returns extra multimodal fields (pixel_values, image_grid_thw, etc.)
-            multimodal_fields = {k: v for k, v in tokenized.items() if k not in ("input_ids", "attention_mask")}
+                prompt_groups = [prompts]
+            prompt_ids = []
+            for prompt_group in prompt_groups:
+                tokenized = self.processing_class.apply_chat_template(
+                    conversation=prompt_group,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
+                    **({"padding": True} if needs_padding_workaround else {}),
+                    # Some processors pad by default (huggingface/transformers#52162)
+                    processor_kwargs={"padding": False},
+                    **self.chat_template_kwargs,
+                )
+                if needs_padding_workaround:
+                    # Unpad input_ids: remove padding tokens using attention_mask to get per-sequence lists
+                    prompt_ids += [
+                        [tok for tok, m in zip(ids, mask, strict=True) if m]
+                        for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"], strict=True)
+                    ]
+                else:
+                    prompt_ids += tokenized["input_ids"]
         else:
+            # Chat prompts should come as messages, but some templates lack what training needs (see the chat templates
+            # docs), so prompts are sometimes rendered with the chat template beforehand. They then already start with
+            # the BOS token: don't add it twice, see https://huggingface.co/blog/qgallouedec/gotchas-in-tokenizer-behavior#7-chat-template-and-tokenization-dont-compose-due-to-special-tokens
+            bos_token = self._tokenizer.bos_token
+            add_special_tokens = bos_token is None or not prompts[0].startswith(bos_token)
             # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-            prompt_ids = self.processing_class(text=prompts, return_tensors=None)["input_ids"]
+            # Some processors pad by default (huggingface/transformers#52162)
+            prompt_ids = self.processing_class(
+                text=prompts, return_tensors=None, padding=False, add_special_tokens=add_special_tokens
+            )["input_ids"]
             images = None
-            multimodal_fields = {}
-        return prompt_ids, images, multimodal_fields
+        return prompt_ids, images
 
-    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, num_generations):
+    def _generate_single_turn(self, prompt_ids, images, num_generations):
         device = self.accelerator.device
 
         # Generate completions using either vLLM or regular generation
@@ -1525,21 +1564,9 @@ class RLOOTrainer(_BaseTrainer):
                 pad_to_multiple_of=self.pad_to_multiple_of,
             )
             generate_inputs = {"input_ids": padded_ids, "attention_mask": attention_mask}
-            # For VLMs, include multimodal fields as tensors (pixel_values, image_grid_thw, etc.)
-            for k, v in multimodal_fields.items():
-                if isinstance(v, torch.Tensor):
-                    generate_inputs[k] = v
-                elif isinstance(v, list) and v and isinstance(v[0], list):
-                    # Per-token field (e.g., token_type_ids): left-pad like input_ids
-                    generate_inputs[k] = pad(
-                        [torch.tensor(np.array(x)) for x in v],
-                        padding_value=0,
-                        padding_side="left",
-                        pad_to_multiple_of=self.pad_to_multiple_of,
-                    )
-                else:
-                    generate_inputs[k] = torch.tensor(np.array(v))
             generate_inputs = super()._prepare_inputs(generate_inputs)
+            if images is not None:
+                generate_inputs.update(self._get_image_inputs(images, generate_inputs["input_ids"]))
 
             with (
                 profiling_context(self, "transformers.generate"),
@@ -1579,9 +1606,9 @@ class RLOOTrainer(_BaseTrainer):
         # Copy the prompts to avoid modifying the original list
         prompts = copy.deepcopy(prompts)
 
-        prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
+        prompt_ids, images = self._tokenize_prompts(prompts)
         num_generations = self.num_generations if mode == "train" else self.num_generations_eval
-        completion_ids = self._generate_single_turn(prompt_ids, images, multimodal_fields, num_generations)
+        completion_ids = self._generate_single_turn(prompt_ids, images, num_generations)
 
         # Decode completions. It's important to use `parse_response` when possible, because it handles tool calls.
         if is_conversational({"prompt": prompts[0]}):
@@ -1705,84 +1732,6 @@ class RLOOTrainer(_BaseTrainer):
         logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
         batch_size = self.args.per_device_train_batch_size if mode == "train" else self.args.per_device_eval_batch_size
 
-        num_images = [len(img_list) if img_list else 0 for img_list in images] if images is not None else None
-
-        # Get forward_kwargs for models with multimodal inputs.
-        if images is not None:
-            prompts_text = [
-                apply_chat_template({"prompt": prompt}, self.processing_class, **self.chat_template_kwargs)["prompt"]
-                for prompt in prompts
-            ]
-            prompt_inputs = self.processing_class(images=images, text=prompts_text, padding=True, return_tensors="pt")
-            prompt_inputs = super()._prepare_inputs(prompt_inputs)
-            forward_kwargs = {k: v for k, v in prompt_inputs.items() if k not in ["input_ids", "attention_mask"]}
-        else:
-            forward_kwargs = {}
-
-        # Recover LFM2-VL tile counts; the full processor drops row/column metadata.
-        num_tiles = None
-        if images is not None and "spatial_shapes" in forward_kwargs:
-            image_info = self.processing_class.image_processor(
-                images=images, return_tensors="pt", return_row_col_info=True
-            )
-            tiles_per_image = image_info["image_rows"] * image_info["image_cols"]
-            if self.processing_class.image_processor.use_thumbnail:
-                tiles_per_image = tiles_per_image + (tiles_per_image > 1).to(tiles_per_image.dtype)
-            num_tiles = [group.sum().item() for group in torch.split(tiles_per_image, num_images)]
-        # Same for MiniCPM-V, whose pixel_values packs every slice along the last dim (#8900)
-        elif images is not None and "target_sizes" in forward_kwargs:
-            num_patches = torch.tensor(self.processing_class.image_processor(images=images)["num_patches_per_image"])
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-        # Same for InternVL, whose pixel_values is tile-indexed ([total_tiles, channels, height, width]). Models with
-        # `image_grid_thw` (e.g. Inkling 2) also return more rows than images, but their grid splits them.
-        elif (
-            images is not None
-            and "image_grid_thw" not in forward_kwargs
-            and forward_kwargs["pixel_values"].ndim == 4
-            and forward_kwargs["pixel_values"].size(0) != sum(num_images)
-        ):
-            num_patches = self.processing_class.image_processor(
-                images=images, crop_to_patches=True, return_tensors="pt"
-            )["num_patches"]
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-        # Same for Inkling, whose pixel_values is patch-indexed ([total_patches, 2, height, width, channels]) (#8674)
-        elif (
-            images is not None
-            and forward_kwargs["pixel_values"].ndim == 5
-            and "pixel_attention_mask" not in forward_kwargs
-            and "image_sizes" not in forward_kwargs
-        ):
-            num_patches = self.processing_class.image_processor(images=images, return_tensors="pt")["num_patches"]
-            num_tiles = [group.sum().item() for group in torch.split(num_patches, num_images)]
-
-        # If token_type_ids are used, extend them with zeros for the completion part
-        if "token_type_ids" in forward_kwargs:
-            token_type_ids = forward_kwargs["token_type_ids"]
-            if self.pad_to_multiple_of is not None:
-                # Needed only with pad_to_multiple_of: otherwise prompt_ids and token_type_ids must have equal len
-                padding_size = prompt_ids.size(1) - token_type_ids.size(1)
-                if padding_size > 0:
-                    token_type_ids = torch.cat(
-                        [token_type_ids.new_zeros((token_type_ids.size(0), padding_size)), token_type_ids], dim=1
-                    )
-            forward_kwargs["token_type_ids"] = torch.cat(
-                [token_type_ids, token_type_ids.new_zeros(completion_ids.shape)], dim=1
-            )
-        # If mm_token_type_ids are used, extend them with zeros for the completion part
-        if "mm_token_type_ids" in forward_kwargs:
-            mm_token_type_ids = forward_kwargs["mm_token_type_ids"]
-            if self.pad_to_multiple_of is not None:
-                # Needed only with pad_to_multiple_of: otherwise prompt_ids and mm_token_type_ids must have equal len
-                padding_size = prompt_ids.size(1) - mm_token_type_ids.size(1)
-                if padding_size > 0:
-                    mm_token_type_ids = torch.cat(
-                        [mm_token_type_ids.new_zeros((mm_token_type_ids.size(0), padding_size)), mm_token_type_ids],
-                        dim=1,
-                    )
-            forward_kwargs["mm_token_type_ids"] = torch.cat(
-                [mm_token_type_ids, mm_token_type_ids.new_zeros(completion_ids.shape)], dim=1
-            )
-
         # When gradient checkpointing is enabled with use_reentrant=True (non default), calling the model inside a
         # torch.no_grad() block triggers a harmless PyTorch warning ("None of the inputs have requires_grad=True").
         # Temporarily disable checkpointing to avoid this warning during inference.
@@ -1794,9 +1743,7 @@ class RLOOTrainer(_BaseTrainer):
                 attention_mask,
                 logits_to_keep,
                 batch_size,
-                num_images=num_images,
-                num_tiles=num_tiles,
-                **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
+                images=images,
             )
             old_logps = (old_per_token_logps * completion_mask).sum(1)  # mask out padding and tokens after EOS
 
@@ -1809,9 +1756,7 @@ class RLOOTrainer(_BaseTrainer):
                         attention_mask,
                         logits_to_keep,
                         batch_size=batch_size,
-                        num_images=num_images,
-                        num_tiles=num_tiles,
-                        **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
+                        images=images,
                     )
                 else:
                     # When training a PEFT adapter, how we obtain the reference depends on the setup:
@@ -1825,9 +1770,7 @@ class RLOOTrainer(_BaseTrainer):
                             attention_mask,
                             logits_to_keep,
                             batch_size=batch_size,
-                            num_images=num_images,
-                            num_tiles=num_tiles,
-                            **forward_kwargs,  # may contain pixel_values, image_grid_thw, pixel_attention_mask, spatial_shapes, image_sizes, image_position_ids
+                            images=images,
                         )
             else:
                 ref_per_token_logps = None
@@ -1954,34 +1897,14 @@ class RLOOTrainer(_BaseTrainer):
             "old_logps": old_logps,
             "advantages": advantages,
         }
-        if "pixel_values" in forward_kwargs:
-            output["pixel_values"] = forward_kwargs["pixel_values"]
-        if "image_grid_thw" in forward_kwargs:
-            output["image_grid_thw"] = forward_kwargs["image_grid_thw"]
-        if "pixel_attention_mask" in forward_kwargs:
-            output["pixel_attention_mask"] = forward_kwargs["pixel_attention_mask"]
-        if "spatial_shapes" in forward_kwargs:
-            output["spatial_shapes"] = forward_kwargs["spatial_shapes"]
-        if "target_sizes" in forward_kwargs:
-            output["target_sizes"] = forward_kwargs["target_sizes"]
-        if "image_sizes" in forward_kwargs:
-            output["image_sizes"] = forward_kwargs["image_sizes"]
-        if "token_type_ids" in forward_kwargs:
-            output["token_type_ids"] = forward_kwargs["token_type_ids"]
-        if "mm_token_type_ids" in forward_kwargs:
-            output["mm_token_type_ids"] = forward_kwargs["mm_token_type_ids"]
-        if "image_position_ids" in forward_kwargs:
-            output["image_position_ids"] = forward_kwargs["image_position_ids"]
         if images is not None:
-            output["num_images"] = num_images
-            if num_tiles is not None:
-                output["num_tiles"] = num_tiles
+            output["images"] = images
         return output
 
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The `RLOOTrainer` does not support returning outputs")
+            raise ValueError("The `RLOOTrainer` does not support returning outputs.")
         return self._compute_loss(model, inputs)
 
     def _compute_loss(self, model, inputs):
@@ -2000,17 +1923,7 @@ class RLOOTrainer(_BaseTrainer):
             logits_to_keep,
             compute_entropy=True,
             compute_aux_loss=self.aux_loss_enabled,
-            pixel_values=inputs.get("pixel_values"),
-            image_grid_thw=inputs.get("image_grid_thw"),
-            num_images=inputs.get("num_images"),
-            pixel_attention_mask=inputs.get("pixel_attention_mask"),
-            spatial_shapes=inputs.get("spatial_shapes"),
-            num_tiles=inputs.get("num_tiles"),
-            target_sizes=inputs.get("target_sizes"),
-            image_sizes=inputs.get("image_sizes"),
-            token_type_ids=inputs.get("token_type_ids"),
-            mm_token_type_ids=inputs.get("mm_token_type_ids"),
-            image_position_ids=inputs.get("image_position_ids"),
+            images=inputs.get("images"),
         )
 
         logps = (per_token_logps * completion_mask).sum(1)  # mask out padding and tokens after EOS
@@ -2072,14 +1985,18 @@ class RLOOTrainer(_BaseTrainer):
             # Filter out NaN values before averaging. A reward function that returns None for all samples
             # in a batch produces NaN for that batch's metric. With logging_steps > 1, a naive sum()/len()
             # would let a single NaN contaminate valid data from other batches. Only return None when no
-            # valid values remain (e.g. JSON loggers crash on float NaN).
+            # valid values remain (e.g., JSON loggers crash on float NaN).
             valid = [v for v in val if not math.isnan(v)]
             metrics[key] = sum(valid) / len(valid) if valid else None
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # This method can be called both in training and evaluation. When called from `Trainer.evaluate`, the keys in
+        # `logs` start with its `metric_key_prefix` ("eval", or "eval_<name>" for each dataset of a dict `eval_dataset`):
+        # read it from "<metric_key_prefix>_runtime", the shortest key ending in "_runtime", and add it to `metrics`.
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            prefix = min(
+                (key.removesuffix("_runtime") for key in logs if key.endswith("_runtime")), key=len, default="eval"
+            )
+            metrics = {f"{prefix}_{key}": val for key, val in metrics.items()}
 
         logs.update(metrics)
         super().log(logs, start_time)
@@ -2123,14 +2040,18 @@ class RLOOTrainer(_BaseTrainer):
                     df = pd.concat(
                         [df_base, pd.Series(images, name="image")],
                         axis=1,
-                        copy=False,
                     )
                 else:
                     df = df_base
 
                 if logging_backend.__name__ == "wandb":
-                    # wandb.Table can't type messages whose keys differ, e.g. image and text blocks (#8983)
-                    df = df.assign(prompt=df["prompt"].astype(str), completion=df["completion"].astype(str))
+                    # wandb.Table can't type messages whose keys differ, e.g., image and text blocks (#8983)
+                    df = df.copy()
+                    for column in ["prompt", "completion"]:
+                        df[column] = [
+                            messages if isinstance(messages, str) else json.dumps(messages, ensure_ascii=False)
+                            for messages in df[column]
+                        ]
 
                 if self.log_unique_prompts:
                     # Prompts are conversations (lists of dicts), so compare them by their text

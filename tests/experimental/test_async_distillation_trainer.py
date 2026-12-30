@@ -56,6 +56,7 @@ from trl.experimental.async_distillation.async_rollout_worker import (
     AsyncRolloutWorker,
     RolloutSample,
     _AsyncRolloutLoop,
+    _MetricWindow,
     _parse_teacher_logprobs_at_position,
     _spawn_stop_watcher,
 )
@@ -102,7 +103,6 @@ class _StubRolloutWorker:
         self.rollout_buffer = queue.Queue()
         self.token_allowance = mp.Value("q", 0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
         self._samples_per_weight_sync = samples_per_weight_sync
         self._model_version = 0
         self._vocab_size = len(processing_class)
@@ -151,6 +151,9 @@ class _StubRolloutWorker:
 
     def stop(self):
         pass
+
+    def get_metrics(self, timeout):
+        return {}
 
     def check_health(self, stale_after_s):
         pass
@@ -203,7 +206,7 @@ class FakeVLLMServer:
             Every path this server was asked, in order.
         on_load (`callable`, *optional*):
             Called as `on_load(name, path)` the moment a load is accepted, before the response is returned — the one
-            place a test can observe the trainer's state *at* load time (e.g. that `model_version` has not moved yet).
+            place a test can observe the trainer's state *at* load time (e.g., that `model_version` has not moved yet).
     """
 
     url = "http://fake-vllm"  # a scheme and a host, never bound to anything
@@ -497,7 +500,6 @@ def _rollout_loop(**kwargs):
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
-        "metrics_queue": mp.Queue(),
         **kwargs,
     }
     return _AsyncRolloutLoop(**kwargs)
@@ -588,10 +590,54 @@ TWO_TEACHERS = {"math": "http://math:8002", "code": "http://code:8003"}
 
 
 class TestWorkerMetrics:
-    """The worker's payload has the same shape as the trainer's sink, so draining it in `log()` is an append."""
+    def _loop(self, teacher_server_urls=ONE_TEACHER):
+        return _rollout_loop(teacher_server_urls=teacher_server_urls)
 
-    def _loop(self, teacher_server_urls=ONE_TEACHER, maxsize=0):
-        return _rollout_loop(teacher_server_urls=teacher_server_urls, metrics_queue=mp.Queue(maxsize=maxsize))
+    def test_worker_reports_each_rollout_once(self, fake_vllm_server):
+        PartialState()
+        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+
+        async def run():
+            async with fake_vllm_server as server:
+                url = str(server.make_url("")).rstrip("/")
+                worker = AsyncRolloutWorker(
+                    model_name="test",
+                    dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "hi"}]]}),
+                    processing_class=tokenizer,
+                    eos_token_ids=[tokenizer.eos_token_id],
+                    vllm_server_url=url,
+                    teacher_server_urls={"default": url},
+                )
+                worker.token_allowance.value = 1
+                try:
+                    worker.start()
+                    await asyncio.to_thread(worker.rollout_buffer.get, timeout=30)
+                    # A reply that misses the first call is returned by the next one
+                    metrics = worker.get_metrics(timeout=0) or worker.get_metrics(timeout=5)
+                    assert metrics["completions/mean_length"] == (2, 1)
+                    assert "completions/mean_length" not in worker.get_metrics(timeout=5)
+                finally:
+                    worker.stop()
+
+        asyncio.run(run())
+
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(2):
+            window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.update({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (4.0, 2),
+            "rollout/vllm_retry_count": 2,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = self._loop()
@@ -600,19 +646,14 @@ class TestWorkerMetrics:
         loop._rates["rollout/score_s"][1] += 2
         loop._push_metrics({"rollout/concurrency": 4.0})
 
-        assert loop._metrics_queue.get(timeout=5) == {
-            "rollout/concurrency": 4.0,
+        assert loop._metric_window.snapshot() == {
+            "rollout/concurrency": (4.0, 1),
             "rollout/vllm_retry_count": 2.0,
             "rollout/score_s": (3.0, 2.0),
         }
         # Counters and rates carry deltas, so what one push reported must not ride along on the next.
         loop._push_metrics({})
-        assert loop._metrics_queue.get(timeout=5) == {}
-
-    def test_push_never_blocks_when_the_trainer_stops_draining(self):
-        loop = self._loop(maxsize=1)
-        for _ in range(50):
-            loop._push_metrics({"rollout/concurrency": 1.0})  # drops rather than stalling generation
+        assert loop._metric_window.snapshot() == {}
 
     @pytest.mark.parametrize(
         ("teacher_server_urls", "ends_on_eos", "clipped", "per_teacher"),
@@ -627,9 +668,9 @@ class TestWorkerMetrics:
         loop = self._loop(teacher_server_urls)
         completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
         loop._push_rollout_metrics(completion_ids=completion_ids, teacher_id="math", score_s=0.25, duration_s=1.5)
-        payload = loop._metrics_queue.get(timeout=5)
+        payload = loop._metric_window.snapshot()
 
-        assert payload["rollout/duration_s"] == 1.5
+        assert payload["rollout/duration_s"] == (1.5, 1)
         assert payload["completions/mean_length"] == (3.0, 1.0)
         assert payload["completions/max_length"] == 3.0
         assert payload["completions/clipped_ratio"] == (clipped, 1.0)
@@ -741,7 +782,15 @@ class TestBetaRange:
     `DistillationTrainer`/`GKDConfig`'s own bounds; values outside that range are never meaningful.
     """
 
-    @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0])
+    @pytest.mark.parametrize("beta", [0.5, {"math": 1.0, "code": 0.0}])
+    def test_beta_from_cli(self, beta):
+        parser = transformers.HfArgumentParser(AsyncDistillationConfig)
+        (args,) = parser.parse_args_into_dataclasses(
+            ["--teacher_server_urls", json.dumps(TWO_TEACHERS), "--beta", json.dumps(beta)]
+        )
+        assert args.beta == beta
+
+    @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0, {"default": 1.1}])
     def test_out_of_range_beta_raises(self, beta):
         with pytest.raises(ValueError, match=r"`beta` must be in \[0.0, 1.0\]"):
             AsyncDistillationConfig(output_dir="/tmp/unused", report_to="none", beta=beta)
@@ -784,7 +833,7 @@ class TestNarrowTop1ActualSupport:
         assert mask.tolist() == [[[True, False]]]
 
     def test_actual_token_missing_from_reported_candidates(self):
-        # The realized token never appears among the teacher's reported candidates at all (e.g. a low-probability
+        # The realized token never appears among the teacher's reported candidates at all (e.g., a low-probability
         # token the server didn't report); the actual slot must be masked out, not silently given a wrong logprob.
         teacher_topk_ids = torch.tensor([[[5, 3, -1, -1]]])
         teacher_topk_logprobs = torch.tensor([[[-0.1, -1.0, float("-inf"), float("-inf")]]])
@@ -798,7 +847,7 @@ class TestNarrowTop1ActualSupport:
         assert mask.tolist() == [[[True, False]]]
 
     def test_top1_missing_but_actual_present(self):
-        # No usable teacher signal at all for the top-1 slot (e.g. every candidate was NaN server-side), but the
+        # No usable teacher signal at all for the top-1 slot (e.g., every candidate was NaN server-side), but the
         # actual token still happens to be present among the (otherwise-invalid) reported candidates.
         teacher_topk_ids = torch.tensor([[[-1, 9, -1, -1]]])
         teacher_topk_logprobs = torch.tensor([[[float("-inf"), -2.0, float("-inf"), float("-inf")]]])
@@ -863,7 +912,7 @@ class TestNarrowTop1ActualSupport:
         teacher_full, _ = _add_tail_bucket(teacher_logps, mask)
         jsd = _jsd_divergence(student_full, teacher_full, beta=0.5, support_mask=support_mask)
         assert torch.isfinite(jsd).all()
-        # Individual per-slot terms can be negative (e.g. student_prob(x) * (log student(x) - log teacher(x)) when
+        # Individual per-slot terms can be negative (e.g., student_prob(x) * (log student(x) - log teacher(x)) when
         # student(x) < teacher(x)); only the per-token sum across the support dimension (the actual KL/JSD) is
         # guaranteed non-negative (Gibbs' inequality).
         assert (jsd.sum(dim=-1) >= -1e-5).all()
@@ -890,7 +939,7 @@ class TestNarrowTop1ActualSupport:
         teacher_full, _ = _add_tail_bucket(teacher_logps, mask)
         jsd = _jsd_divergence(student_full, teacher_full, beta=1.0, support_mask=support_mask)
         assert torch.isfinite(jsd).all()
-        # Individual per-slot terms can be negative (e.g. student_prob(x) * (log student(x) - log teacher(x)) when
+        # Individual per-slot terms can be negative (e.g., student_prob(x) * (log student(x) - log teacher(x)) when
         # student(x) < teacher(x)); only the per-token sum across the support dimension (the actual KL/JSD) is
         # guaranteed non-negative (Gibbs' inequality).
         assert (jsd.sum(dim=-1) >= -1e-5).all()
@@ -1029,7 +1078,7 @@ class TestPerTeacherStats:
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncDistillationTrainer(TrlTestCase):
     def test_init_minimal(self):
@@ -1055,7 +1104,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         reason="Gemma4 models were introduced in transformers-5.5.0",
     )
     def test_init_vlm_refusing_flash_attention_over_images(self):
-        # Flash Attention can't represent its image mask, which text-only training never builds (#8763)
+        # FlashAttention can't represent its image mask, which text-only training never builds (#8763)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
@@ -1072,6 +1121,17 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="GlmMoeDsaModel does not support Flash Attention"):
             AsyncDistillationTrainer(
                 model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+                train_dataset=dataset,
+            )
+
+    def test_init_rejects_device_map_in_model_init_kwargs(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="device_map"):
+            AsyncDistillationTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                args=AsyncDistillationConfig(
+                    output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}, report_to="none"
+                ),
                 train_dataset=dataset,
             )
 
@@ -1157,7 +1217,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 id="granite-moe",
                 marks=pytest.mark.skipif(
                     Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GraniteMoe passes a 4D attention mask to Flash Attention kernels from the Hub before "
+                    reason="GraniteMoe passes a 4D attention mask to FlashAttention kernels from the Hub before "
                     "transformers-5.0.0 (see transformers#40132)",
                 ),
             ),
@@ -1166,9 +1226,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="granite-moe-hybrid",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="GraniteMoeHybrid passes a 4D attention mask to Flash Attention kernels from the Hub before "
-                    "transformers-5.0.0 (see transformers#40132)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1180,14 +1239,22 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                     reason="Building Laguna fails at random before transformers-5.16.0 (see transformers#48162)",
                 ),
             ),
-            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", False, id="lfm2"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM",
+                False,
+                id="lfm2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
+                ),
+            ),
             pytest.param(
                 "trl-internal-testing/tiny-Lfm2ForCausalLM-2.5",
                 False,
                 id="lfm2.5",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2.5 tokenizer requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
                 ),
             ),
             pytest.param(
@@ -1195,13 +1262,23 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="lfm2.5-moe",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    reason="LFM2-MoE requires transformers>=5.0.0",
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm3ForCausalLM",
+                False,
+                id="lfm3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="LFM3 was introduced in transformers-5.23.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", False, id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", False, id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", False, id="llama3.2"),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", False, id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", False, id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", False, id="mistral0.2"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.3", False, id="mistral0.3"),
@@ -1210,8 +1287,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3.5-lightning",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1219,8 +1296,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3-nano",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1228,8 +1305,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3-super",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param(
@@ -1237,13 +1314,22 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="nemotron3-ultra",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.7.0"),
-                    reason="Nemotron 3 gradient checkpointing requires transformers>=5.7.0 (see transformers#45625)",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", False, id="phi3"),
             pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", False, id="phi3.5"),
-            pytest.param("trl-internal-testing/tiny-PhimoeForCausalLM", False, id="phimoe"),
+            pytest.param(
+                "trl-internal-testing/tiny-PhimoeForCausalLM",
+                False,
+                id="phimoe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Phimoe can't use FlashAttention kernels from the Hub before transformers-5.0.0 (see "
+                    "transformers#40132)",
+                ),
+            ),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM", False, id="qwen2"),
             pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", False, id="qwen2.5"),
             # an already instantiated model
@@ -1259,8 +1345,8 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 False,
                 id="qwen3-coder-next",
                 marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("4.57.0"),
-                    reason="Qwen3-Next was introduced in transformers-4.57.0",
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
                 ),
             ),
             pytest.param("trl-internal-testing/tiny-SmolLM3ForCausalLM", False, id="smollm3"),
@@ -1411,7 +1497,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         if torch.version.hip:
             attn_implementation = "kernels-community/aiter-flash-attn@v2"
         elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-            attn_implementation = "kernels-community/flash-attn4"
+            attn_implementation = "kernels-community/flash-attn2@v4"
         else:
             attn_implementation = "kernels-community/flash-attn3"
         trainer = AsyncDistillationTrainer(
@@ -1532,6 +1618,152 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         expected = sum(mean * count for mean, count in zip(means, counts, strict=True)) / sum(counts)
         torch.testing.assert_close(step_loss, expected, rtol=1e-4, atol=1e-6)
 
+    @pytest.mark.parametrize(
+        ("model_id", "attn_implementation"),
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", "sdpa", id="qwen2.5"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+                {"text_config": "eager"},
+                id="qwen3-vl",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("4.57.0"),
+                    reason="Qwen3-VL series were introduced in transformers-4.57.0",
+                ),
+            ),
+        ],
+    )
+    def test_non_flash_attn_implementation_raises(self, model_id, attn_implementation):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="FlashAttention implementation"):
+            AsyncDistillationTrainer(
+                model=model_id,
+                args=AsyncDistillationConfig(
+                    output_dir=self.tmp_dir,
+                    model_init_kwargs={"attn_implementation": attn_implementation},
+                    report_to="none",
+                ),
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        ("model_id", "fake_version", "match"),
+        [
+            pytest.param("trl-internal-testing/tiny-Lfm2ForCausalLM", "5.21.0", "transformers>=5.22.0", id="lfm2"),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                "5.14.0",
+                "transformers>=5.15.0",
+                id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.13.0"),
+                    reason="GraniteMoeHybrid has no `linear_attention` layer type before transformers-5.13.0 (see "
+                    "transformers#46738)",
+                ),
+            ),
+        ],
+    )
+    def test_packed_recurrent_layers_require_min_transformers(self, model_id, fake_version, match):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        training_args = AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        with patch("transformers.__version__", fake_version), pytest.raises(ValueError, match=match):
+            AsyncDistillationTrainer(
+                model=model_id,
+                args=training_args,
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", id="qwen2.5"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2ForCausalLM",
+                id="lfm2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Short convolution packing requires transformers>=5.22.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-GraniteMoeHybridForCausalLM",
+                id="granite-moe-hybrid",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+                id="qwen3.5-think",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Linear attention packing requires transformers>=5.15.0",
+                ),
+            ),
+        ],
+    )
+    def test_packed_loss_and_grads_match_each_sample_alone(self, model_id):
+        # Mirrors `TestTreePackingParity`: a packed row must give the same distillation loss and gradients as
+        # forwarding each of its samples on its own (exercising train() fused kernels and backward too). The samples
+        # come from two teachers with a per-teacher `beta`, which each sample alone gets as a shared one.
+        betas = {"0": 1.0, "1": 0.0}
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        trainer = AsyncDistillationTrainer(
+            model=model_id,
+            args=AsyncDistillationConfig(
+                output_dir=self.tmp_dir,
+                dtype="bfloat16",
+                teacher_server_urls={"0": "http://localhost:8001", "1": "http://localhost:8002"},
+                beta=betas,
+                teacher_top_k=TEACHER_TOP_K,
+                router_aux_loss_coef=0.0,
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        model = trainer.model.to(torch_device).train()
+        for name, param in model.named_parameters():
+            if name.endswith(("A_log", "dt_bias")):
+                param.data.fill_(-4.0)
+            elif not param.any():
+                torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
+
+        sample_1 = _rollout_sample(8, teacher_id="0", prompt_id=0)
+        sample_2 = _rollout_sample(10, teacher_id="1", prompt_id=1)
+        sample_2["input_ids"] = np.arange(10, 20, dtype=np.int64)
+        samples = [sample_1, sample_2]
+
+        collator = DataCollatorForRollout(pad_token_id=0, num_processes=1, teacher_id_to_idx={"0": 0, "1": 1})
+        packed = collator([[samples]])
+        alone = [collator([[[sample]]]) for sample in samples]
+        for batch in alone:
+            batch["global_n_tokens"] = packed["global_n_tokens"]
+
+        def run(batches, betas):
+            model.zero_grad()
+            loss = 0
+            for batch, beta in zip(batches, betas, strict=True):
+                trainer.args.beta = beta
+                loss = loss + trainer.compute_loss(
+                    model,
+                    {key: value.to(torch_device) for key, value in batch.items()},
+                    num_items_in_batch=packed["global_n_tokens"][0].to(torch_device),
+                )
+            loss.backward()
+            grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
+            return loss.detach().float(), grads
+
+        packed_loss, packed_grads = run([packed], [betas])
+        alone_loss, alone_grads = run(alone, betas.values())
+
+        torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
+        assert packed_grads.keys() == alone_grads.keys()
+        packed_grads, alone_grads = (
+            torch.cat([g.flatten() for g in grads.values()]) for grads in (packed_grads, alone_grads)
+        )
+        assert (packed_grads - alone_grads).norm() < 2e-2 * alone_grads.norm()
+
 
 def _checkpoint_trainer(output_dir, dataset_start_index=0):
     model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
@@ -1547,7 +1779,7 @@ def _checkpoint_trainer(output_dir, dataset_start_index=0):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestEpochStop(TrlTestCase):
     """`num_train_epochs` stops after N full passes over the PROMPTS, counted as distinct prompt ids.
@@ -1589,7 +1821,7 @@ class TestRolloutStartIndex(TrlTestCase):
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestRolloutStateCheckpoint(TrlTestCase):
     """Prompt-index checkpoint/resume logic, on a real trainer whose rollout worker is stood in (it needs vLLM)."""
@@ -1737,7 +1969,7 @@ SERVER_LORA_CONFIG = {"max_lora_rank": 32, "max_loras": 3}
 
 @pytest.mark.skipif(
     not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
-    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+    reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
 )
 @require_peft
 class TestAsyncDistillationTrainerPeft(TrlTestCase):
@@ -1886,7 +2118,11 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
 
     @pytest.mark.parametrize(
         ("max_staleness", "max_loras", "servable_after_five"),
-        [(1, 3, ["trl-policy-v4", "trl-policy-v5"]), (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)])],
+        [
+            (0, 2, ["trl-policy-v5"]),
+            (1, 3, ["trl-policy-v4", "trl-policy-v5"]),
+            (4, 6, [f"trl-policy-v{v}" for v in range(1, 6)]),
+        ],
     )
     def test_adapter_sync_keeps_max_staleness_plus_one_versions_servable(
         self, fake_vllm, max_staleness, max_loras, servable_after_five
@@ -2038,6 +2274,22 @@ def _tensors_handed_to_producer(info, stream):
 
 
 @require_vllm  # WeightTransferClient's constructor requires vLLM
+def test_init_weight_transfer_with_quantized_engine():
+    class _Server:  # stands in for a vLLM server serving an FP8 checkpoint
+        server_url = "http://127.0.0.1:9"
+
+        def wait_for_server_ready(self):
+            return None
+
+        def get_server_info(self):
+            return {"model_config": {"quantization": "fp8"}}
+
+    client = WeightTransferClient(_Server(), {"names": [], "dtype_names": [], "shapes": []})
+    with pytest.raises(RuntimeError, match="quantized engine"):
+        client.init_weight_transfer()
+
+
+@require_vllm  # WeightTransferClient's constructor requires vLLM
 class TestVLLMManifestWeightStream:
     def test_send_weights_streams_in_the_manifest_dtype(self):
         model = torch.nn.Sequential(
@@ -2070,7 +2322,7 @@ def _start_stop_watcher_and_exit(stop_event):
 
 class TestStopWatcher:
     def test_stop_event_can_be_set_after_the_worker_exited(self):
-        # A worker that dies (e.g. on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
+        # A worker that dies (e.g., on an exception) leaves its stop watcher behind, and the trainer's `stop()` then
         # sets the stop event
         ctx = mp.get_context("spawn")
         stop_event = ctx.Event()

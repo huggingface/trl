@@ -51,7 +51,7 @@ from transformers import AutoConfig, AutoTokenizer
 
 
 def _canonical_token(token: str, *, enabled: bool = True) -> str:
-    """Normalise space/newline prefixes so two tokenizers compare consistently."""
+    """Normalize space/newline prefixes so two tokenizers compare consistently."""
     if not enabled or not token:
         return token
     if token.startswith((" ", "_", "▁")):
@@ -64,7 +64,7 @@ def _canonical_token(token: str, *, enabled: bool = True) -> str:
 
 
 def _sinkhorn_rows(A, n_iters=1):
-    """Normalise rows to sum to 1 (ignores all-zero rows)."""
+    """Normalize rows to sum to 1 (ignores all-zero rows)."""
     for _ in range(n_iters):
         row_sums = A.sum(dim=1, keepdim=True)
         safe = torch.where(row_sums == 0, torch.ones_like(row_sums), row_sums)
@@ -259,7 +259,7 @@ def build_projection_matrix(args):
         weights = torch.tensor([p[1] for p in pairs], dtype=torch.float32)
         row_sum = weights.sum()
         if row_sum > 0:
-            weights = weights / row_sum  # Sinkhorn row-normalise (single iter)
+            weights = weights / row_sum  # Sinkhorn row-normalize (single iter)
         actual_k = min(k, len(weights))
         top_w, top_pos = torch.topk(weights, k=actual_k)
         all_top_idx[s_id, :actual_k] = t_ids[top_pos]
@@ -269,7 +269,7 @@ def build_projection_matrix(args):
 
     if args.enable_scale_trick:
         # Reserve the last column for the scale-trick sentinel weight 0.2,
-        # then re-normalise so the remaining k-1 columns + sentinel sum to 1.
+        # then re-normalize so the remaining k-1 columns + sentinel sum to 1.
         top_indices[:, -1] = -1
         top_likelihoods[:, -1] = 0.2
         top_likelihoods = _sinkhorn_rows(top_likelihoods, n_iters=1)

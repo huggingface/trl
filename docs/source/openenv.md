@@ -530,10 +530,7 @@ dataset = Dataset.from_dict({
 ```bash
 python examples/grpo_multi_env/grpo_multi_env.py \
     --wordle-url https://openenv-wordle.hf.space \
-    --catch-url https://openenv-openspiel-env.hf.space \
-    --vllm-mode colocate \
-    --gradient-accumulation-steps 4 \
-    --num-generations 8
+    --catch-url https://openenv-openspiel-env.hf.space
 ```
 
 > [!TIP]
@@ -675,11 +672,11 @@ TRL does not sample each turn here. The agent runs to completion on its own, and
 2. When the agent stops, the task's own verifier scores the result, and TRL receives the validated `TrainingTrace` from OpenEnv and builds the training rows from its token ids and masks. TRL does not re-tokenize the captured prompts.
 3. GRPO trains on those rows. The reward is propagated to every trained token through the group-relative advantage, and the new weights are synced back into the same vLLM server.
 
-Each rollout runs in its own isolated session, with its own sandbox and its own capture session. The isolation matters for two reasons: the proxy has to capture exactly that rollout's tokens, and one rollout must not interfere with another. The `max_concurrent_rollouts` setting controls how many rollouts run at the same time, and the server's `MAX_CONCURRENT_ENVS` must be at least `max_concurrent_rollouts + 1` (the factory keeps one extra connection for task metadata).
+Each rollout runs in its own isolated session, with its own sandbox and its own capture session. The isolation matters for two reasons: the proxy has to capture exactly that rollout's tokens, and one rollout must not interfere with another. The `max_concurrent_rollouts` setting controls how many rollouts run at the same time, and the server's `MAX_CONCURRENT_ENVS` must be at least `max_concurrent_rollouts + 1` (the factory keeps one extra connection for task metadata). With `session_processes`, each process builds its own factory, so it must be at least `max_concurrent_rollouts + session_processes`.
 
 ### Wiring
 
-`HarnessAsyncGRPOTrainer` takes the model, config and dataset like [`AsyncGRPOTrainer`], with a session factory in place of `reward_funcs`, `tools` and `environment_factory`. Without a `harness_adapter`, the agent owns its loop. The trainer builds the session factory with its own sampling policy, so you pass it a callable such as `partial(HarborSessionFactory, ...)` rather than a built factory. Each session returns an OpenEnv `TrainingTrace` containing exact engine tokens, behavior logprobs and prefilled masks. `rollout_reward_fn` is optional; without it, TRL uses the session's verifier reward.
+`HarnessAsyncGRPOTrainer` takes the model, config and dataset like [`AsyncGRPOTrainer`], with a session factory in place of `reward_funcs`, `tools` and `environment_factory`. Without a `harness_adapter`, the agent owns its loop. The trainer builds the session factory with its own sampling policy, so you pass it a callable such as `partial(HarborSessionFactory, ...)` rather than a built factory. Each session returns an OpenEnv `TrainingTrace` containing exact engine tokens, behavior logprobs and prefilled masks. The trace has no top log-probabilities, so without a `harness_adapter`, set `score_centering=False`. `rollout_reward_fn` is optional; without it, TRL uses the session's verifier reward.
 
 ```python
 from functools import partial
@@ -698,7 +695,9 @@ factory = partial(
     llm_url=vllm_url,
     model=model,
 )
-config = AsyncGRPOConfig(num_generations=8, max_concurrent_rollouts=8, vllm_server_base_url=vllm_url)
+config = AsyncGRPOConfig(
+    num_generations=8, max_concurrent_rollouts=8, score_centering=False, vllm_server_base_url=vllm_url
+)
 trainer = HarnessAsyncGRPOTrainer(
     model=model,
     harness_session_factory=factory,  # called by the trainer with its sampling policy
