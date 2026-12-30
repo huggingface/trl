@@ -18,6 +18,7 @@ import os
 from collections import defaultdict
 from unittest.mock import patch
 
+import accelerate
 import pytest
 import torch
 import torch.nn.functional as F
@@ -25,8 +26,17 @@ import transformers
 from accelerate.utils import set_seed
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_dataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
+from safetensors.torch import load_file
+from torch.distributed.fsdp import FSDPModule, FullyShardedDataParallel
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoProcessor,
+    BitsAndBytesConfig,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -608,6 +618,49 @@ class TestChunkedDivergenceLoss(TrlTestCase):
 
 
 class TestDistillationTrainer(TrlTestCase):
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    @pytest.mark.skipif(Version(accelerate.__version__) < Version("1.13.0"), reason="requires accelerate >= 1.13")
+    def test_fsdp_teacher_body(self):
+        # Regression test for how FSDP2 shards the teacher (#9140)
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        args = DistillationConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
+            max_steps=1,
+            max_completion_length=8,
+            per_device_train_batch_size=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert all(isinstance(layer, FSDPModule) for layer in trainer.teacher_models[None].model.layers)
+        checkpoint = load_file(hf_hub_download(model_id, "model.safetensors"))
+        for name, param in trainer.teacher_models[None].named_parameters():
+            torch.testing.assert_close(
+                param.full_tensor().cpu(), checkpoint[name].to(param.dtype), rtol=0, atol=0, msg=name
+            )
+        result = trainer.train()
+        assert torch.isfinite(torch.tensor(result.training_loss))
+
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp1_teacher_body(self):
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        args = DistillationConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 1},
+            max_steps=1,
+            max_completion_length=8,
+            per_device_train_batch_size=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
+        assert not isinstance(trainer.teacher_models[None], FullyShardedDataParallel)
+        assert next(trainer.teacher_models[None].parameters()).device == trainer.accelerator.device
+        assert torch.isfinite(torch.tensor(trainer.train().training_loss))
+
     def test_init_minimal(self):
         # Instantiate with only model, teacher_model and train_dataset.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -656,17 +709,7 @@ class TestDistillationTrainer(TrlTestCase):
                     reason="Beam was introduced in transformers-5.20.1",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Cohere2ForCausalLM",
-                id="cohere2",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
             pytest.param(
                 "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -687,17 +730,7 @@ class TestDistillationTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",
@@ -745,17 +778,7 @@ class TestDistillationTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
-            pytest.param(
-                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
-                id="minicpm5",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
@@ -1862,6 +1885,19 @@ class TestDistillationTrainer(TrlTestCase):
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_quantization_config_with_instantiated_model_raises(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        with pytest.raises(ValueError, match="your model is already instantiated"):
+            DistillationTrainer(
+                model=model,
+                teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+                args=training_args,
+                train_dataset=dataset,
+                quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            )
+
     @pytest.mark.parametrize(
         ("compute_dtype", "adapter_dtype"),
         [
@@ -2348,6 +2384,18 @@ class TestDistillationTrainer(TrlTestCase):
         for n, param in single.model.named_parameters():
             torch.testing.assert_close(two_ids.model.get_parameter(n), param, rtol=1e-5, atol=1e-6)
         assert eval_losses[1] == pytest.approx(eval_losses[0], rel=1e-5)
+
+    def test_same_teacher_under_two_ids_is_loaded_once(self):
+        # One model ID under two teacher IDs with the same init kwargs is one model in memory
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        teacher = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model={"a": teacher, "b": teacher},
+            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            train_dataset=dataset,
+        )
+        assert trainer.teacher_models["a"] is trainer.teacher_models["b"]
 
     def test_config_mapping(self):
         args = DistillationConfig(
@@ -3050,7 +3098,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
                         reason="Inkling 2 models were introduced in transformers-5.23.0",
                     ),
                     pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0.dev0"),
+                        Version(transformers.__version__) < Version("5.24.0"),
                         reason="transformers < 5.24 loads the dequantized FP8 checkpoint in mixed dtypes "
                         "(huggingface/transformers#50595, huggingface/transformers#50975)",
                         strict=True,
@@ -3340,6 +3388,30 @@ class TestDistillationTrainerVLM(TrlTestCase):
             assert token_type_ids.shape == input_ids.shape
             assert torch.equal(token_type_ids.bool(), input_ids == image_token_id)
 
+    def test_train_gemma_pan_and_scan(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
+        processor = AutoProcessor.from_pretrained(
+            model_id, do_pan_and_scan=True, pan_and_scan_min_crop_size=16, pan_and_scan_min_ratio_to_activate=1.2
+        )
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model=model_id,
+            teacher_model=model_id,  # self-distillation: no tiny+small VLM fixture pair exists
+            processing_class=processor,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
     @require_vision
     @require_kernels
     @pytest.mark.skipif(
@@ -3467,11 +3539,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert entry["teacher/a/jsd"] == pytest.approx(0.0, abs=1e-4)
         assert entry["teacher/b/jsd"] == pytest.approx(0.0, abs=1e-4)
 
-    @pytest.mark.xfail(
-        Version(transformers.__version__) < Version("4.57.0"),
-        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
-        strict=True,
-    )
     def test_train_vlm_multi_image(self):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
         dataset = dataset.select([2, 7])  # a two-image example and a text-only one
@@ -3500,11 +3567,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
         entry = trainer.state.log_history[-2]
         assert entry["teacher/a/token_frac"] + entry["teacher/b/token_frac"] == pytest.approx(1.0)
 
-    @pytest.mark.xfail(
-        Version(transformers.__version__) < Version("4.57.0"),
-        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
-        strict=True,
-    )
     def test_train_vlm_text_only_batch(self):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
         dataset = dataset.select([2, 7])  # a two-image example and a text-only one
@@ -3562,24 +3624,24 @@ class TestDistillationTrainerVLM(TrlTestCase):
         "model_id",
         [
             pytest.param(
-                "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",  # image_grid_thw path
+                "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",  # pixel_values rows vary with image size
                 id="qwen2-vl",
             ),
             pytest.param(
-                "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",  # image_position_ids path
+                "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",  # one pixel_values row per image
                 id="gemma3",
             ),
         ],
     )
     def test_train_vlm_gradient_accumulation(self, model_id):
-        # With gradient accumulation the packed `pixel_values` are split across micro-batches via `num_images`; train a
-        # couple of steps to exercise that path (a missing `num_images` would misalign images and text).
+        # With gradient accumulation, each micro-batch gets the image inputs of its own samples; train a couple of steps
+        # to exercise that path (image inputs from other samples would misalign images and text).
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
 
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            gradient_accumulation_steps=2,  # split the packed pixel_values across micro-batches
+            gradient_accumulation_steps=2,  # several micro-batches, each with the image inputs of its own samples
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             report_to="none",
         )
@@ -3914,7 +3976,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
     )
     @require_response_parsing
     def test_train_with_tools_text_response_multimodal_prompt_tiled(self):
-        # LFM2-VL splits each image into tiles, so the turn after the tool call needs the tile counts (#8935)
+        # LFM2-VL splits each image into tiles: each turn gets the tiles of its own prompts' images (#8935)
         def screenshot_tool() -> str:
             """Simple text-returning tool."""
             return "The image shows a red square."
@@ -3955,3 +4017,67 @@ class TestDistillationTrainerVLM(TrlTestCase):
         assert torch.isfinite(torch.tensor(train_loss))
         assert trainer.state.log_history[-1]["tools/call_frequency"] == pytest.approx(1.0)
         assert trainer.state.log_history[-1]["tools/failure_frequency"] == pytest.approx(0.0)
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=128,
+            max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class.tokenizer,
+            first_turns=['[TOOL_CALLS]increment[ARGS]{"step": 1}</s>'],
+            after_tool="Done!</s>",
+            tool_response_marker="[TOOL_RESULTS]",
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert script.turns_after_tool == 2  # both rollouts continue after their tool call
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.23.0"),
+        reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+    )
+    @require_response_parsing
+    @patch.dict(os.environ, {"TRL_EXPERIMENTAL_SILENCE": "1"})
+    def test_train_vlm_with_environment_factory_image_sizes(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        dataset = dataset.select([0, 1])  # two images of different sizes
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # both images in one batch
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=1,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+            environment_factory=IncrementEnvironment,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None

@@ -677,7 +677,7 @@ class SFTTrainer(_BaseTrainer):
             Note that the labels (second parameter) will be `None` if the dataset does not have them.
         quantization_config ([`~transformers.BitsAndBytesConfig`], *optional*):
             Quantization configuration used when loading the model from a model identifier. Combine with `peft_config`
-            for QLoRA training. Ignored if the model is already instantiated.
+            for QLoRA training. Raises an error if the model is already instantiated.
         peft_config ([`~peft.PeftConfig`], *optional*):
             PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
         formatting_func (`Callable`, *optional*):
@@ -724,7 +724,7 @@ class SFTTrainer(_BaseTrainer):
             args = SFTConfig(**dict_args)
 
         if train_dataset is None:
-            raise ValueError("`train_dataset` is required")
+            raise ValueError("`train_dataset` is required.")
         elif isinstance(train_dataset, IterableDataset):
             # IterableDataset requires dispatch_batches=False because Accelerate's dispatch mode may try to concatenate
             # batches from multiple processes, leading to mismatch errors.
@@ -767,9 +767,10 @@ class SFTTrainer(_BaseTrainer):
                     "The `model_init_kwargs` will be ignored."
                 )
             if quantization_config is not None:
-                logger.warning(
-                    "You passed `quantization_config` to the trainer, but your model is already instantiated. The "
-                    "`quantization_config` will be ignored."
+                raise ValueError(
+                    "You passed `quantization_config` to the trainer, but your model is already instantiated. "
+                    "Quantization can only be applied when the model is loaded from a model identifier (`str`). "
+                    "Either pass the model as a model identifier, or omit `quantization_config`."
                 )
         # Non-quantized models do not have the `is_loaded_in_{8,4}bit` attributes, whereas quantized models do
         _is_quantized_model = getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False)
@@ -789,7 +790,7 @@ class SFTTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         if args.eos_token is not None:
             if args.eos_token not in self._tokenizer.get_vocab():
@@ -989,8 +990,8 @@ class SFTTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "With transformers v5 and peft>=0.19.0,<0.22.0, LoRA `target_modules` skip the dense and shared "
-                    "expert layers of MoE models, so only the routed experts are trained. This is fixed on peft main, "
-                    "not yet released. See https://github.com/huggingface/trl/issues/7767."
+                    "expert layers of MoE models, so only the routed experts are trained. This is fixed in peft 0.22.0. "
+                    "See https://github.com/huggingface/trl/issues/7767."
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
@@ -1590,7 +1591,8 @@ class SFTTrainer(_BaseTrainer):
                     sl = slice(-args.max_length, None)
                 else:
                     raise ValueError(
-                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or `'keep_end'`"
+                        f"Unsupported truncation mode: {args.truncation_mode}, expected `'keep_start'` or "
+                        "`'keep_end'`."
                     )
                 if isinstance(dataset, Dataset):  # `IterableDataset.map` does not support `desc`
                     map_kwargs["desc"] = f"Truncating {dataset_name} dataset"

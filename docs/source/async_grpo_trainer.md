@@ -71,7 +71,7 @@ Some argument combinations are intentionally restricted in the current [`AsyncGR
 - Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
 - Images are not supported, see [Training vision language models](#training-vision-language-models).
 
-Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn4`](https://huggingface.co/kernels-community/flash-attn4) on NVIDIA Blackwell GPUs and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs or on NVIDIA Blackwell GPUs.
+Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn4`](https://huggingface.co/kernels-community/flash-attn4) on NVIDIA B200 and B300 GPUs for head dims 64 and 128, and 256 without a sliding window or softcap, when `nvidia-cutlass-dsl` 4.6.2 or later is installed (vLLM 0.28 or later), [`kernels-community/flash-attn2`](https://huggingface.co/kernels-community/flash-attn2), which is slower, on other NVIDIA Blackwell attention layers and GPUs, and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs.
 
 ## Looking deeper into the Asynchronous GRPO method
 
@@ -79,7 +79,7 @@ In [`GRPOTrainer`], generation and training are sequential: generate a batch, co
 
 ### Generating completions
 
-The rollout worker keeps up to `max_concurrent_rollouts` requests in flight to the vLLM server. For each prompt, it generates a group of  \\( G \\) completions (`num_generations`) and, once the whole group is done, scores it and computes its advantages. The resulting training samples go into a queue, which the training loop pulls from. Generation waits only when it is `max_staleness` steps ahead of training (see [Concurrency](#concurrency)), and a training step only waits when the queue is empty.
+The rollout worker keeps up to `max_concurrent_rollouts` requests in flight to the vLLM server. For each prompt, it generates a group of  \\( G \\) completions (`num_generations`) and, once the whole group is done, scores it and computes its advantages. The resulting training samples go into a queue, which the training loop pulls from. Generation waits only when it is `max(max_staleness - 1, 1)` steps ahead of training (see [Concurrency](#concurrency)), and a training step only waits when the queue is empty.
 
 Every `weight_sync_steps` training steps, the trainer sends its updated weights to the vLLM server over NCCL, so the next completions come from the latest policy. A completion can therefore come from a policy a few steps older than the one being trained: a sample more than `max_staleness` weight updates behind when the trainer pulls it is dropped.
 
@@ -198,8 +198,8 @@ Units:
 - `rollout/score_s`: The time to score a group.
 - `rollout/score_wait_s`: The time a completed group waited before being scored.
 - `rollout/score_block_s`: The time generation was blocked because the scoring queue was full.
-- `rollout/backpressure_s`: The time generation waited to start a rollout because it was `max_staleness` steps ahead of training, averaged over the waits in the logging window. See [Concurrency](#concurrency).
-- `rollout/blocked_by_staleness_frac`, `rollout/blocked_by_kv_cap_frac`, `rollout/blocked_by_max_concurrent_frac`: The fraction of time generation waited on each limit to start more rollouts. The rest of the time it was handling completions, waiting on a full scoring queue or starting rollouts. `staleness` is the `max_staleness` limit, `kv_cap` is the cap that follows the server's load, `max_concurrent` is `max_concurrent_rollouts`. See [Concurrency](#concurrency). If the trainer waits for data while the staleness limit rarely binds, generation capacity is the bottleneck.
+- `rollout/backpressure_s`: The time generation waited to start a rollout because it was `max(max_staleness - 1, 1)` steps ahead of training, averaged over the waits in the logging window. See [Concurrency](#concurrency).
+- `rollout/blocked_by_staleness_frac`, `rollout/blocked_by_kv_cap_frac`, `rollout/blocked_by_max_concurrent_frac`: The fraction of time generation waited on each limit to start more rollouts. The rest of the time it was handling completions, waiting on a full scoring queue or starting rollouts. `staleness` is the `max(max_staleness - 1, 1)` limit, `kv_cap` is the cap that follows the server's load, `max_concurrent` is `max_concurrent_rollouts`. See [Concurrency](#concurrency). If the trainer waits for data while the staleness limit rarely binds, generation capacity is the bottleneck.
 - `rollout/vllm_retry_count`: The number of retried vLLM requests. A degraded server otherwise looks like unexplained slowness.
 - `rollout/vllm_kv_cache_usage_frac`: The vLLM KV cache usage (maximum over engines), averaged over the polls in the logging window.
 - `rollout/vllm_running_requests`: The number of requests the server's engines are decoding (vLLM's `num_requests_running`, summed over engines). The gap to `rollout/concurrency` is what sits in the API server process, building responses.
@@ -288,7 +288,7 @@ Some models hold large weights that training never changes, such as the 41 GB n-
 
 Three limits decide how many rollouts run at once. The first two adapt on their own; the third is yours to set.
 
-**Staleness.** `max_staleness` sets how many training steps generation may run ahead of the trainer. The worker tracks this in tokens, because the number of samples in a step changes as completions get longer or shorter. After each step, the trainer counts the tokens it used, and lets the worker keep up to `max(max_staleness, 1)` times that many tokens queued or in progress. Before the first step, it assumes every row is full. The worker starts a new group of rollouts only while it is under that limit. At the very start it doesn't know yet how many tokens a rollout produces, so it starts one group at a time until the first group finishes. The trainer pulls the oldest policy version first from what is queued, so a slow group that finishes after younger ones doesn't wait behind them and expire. A sample that still ends up more than `max_staleness` steps old is dropped.
+**Staleness.** A sample more than `max_staleness` steps old is dropped, so generation may run at most `max(max_staleness - 1, 1)` training steps ahead of the trainer, which leaves a step of room for samples that take longer to generate. The worker tracks this in tokens, because the number of samples in a step changes as completions get longer or shorter. After each step, the trainer counts the tokens it used, and lets the worker keep up to `max(max_staleness - 1, 1)` times that many tokens queued or in progress. Before the first step, it assumes every row is full. The worker starts a new group of rollouts only while it is under that limit. At the very start it doesn't know yet how many tokens a rollout produces, so it starts one group at a time until the first group finishes. The trainer pulls the oldest policy version first from what is queued, so a slow group that finishes after younger ones doesn't wait behind them and expire. A sample that still ends up more than `max_staleness` steps old is dropped.
 
 **vLLM load.** Sending vLLM too many requests at once makes it slower: the KV cache fills up, and vLLM has to pause and redo some requests. So the worker also keeps a live limit on how many rollouts run at once, logged as `rollout/concurrency_cap`, and checks the server's `/metrics` every 5 seconds to adjust it. The limit starts at the number of requests that fit in the KV cache at full length (`KV cache tokens / max_model_len`), so the server isn't overloaded at the start. While KV-cache usage stays below 60% and no requests are waiting, the limit goes up by 25%, at most once per cap's worth of finished rollouts. When usage goes above 80%, it goes down by 30%: running requests keep going, and new ones wait. If the server has no `/metrics` endpoint, the limit is `max_concurrent_rollouts`.
 
@@ -319,12 +319,12 @@ The worker pushes scored samples into a queue and the trainer pulls from it. Fou
 - `rollout/queue_size`: how many samples are waiting.
 - `sample/time_in_queue_s`: how long a single sample waited before being trained on, the time part of its staleness.
 - `perf/rollout_wait_s`: how long training waited because the queue was empty.
-- `rollout/backpressure_s`: how long generation waited because it was `max_staleness` steps ahead of training.
+- `rollout/backpressure_s`: how long generation waited because it was `max(max_staleness - 1, 1)` steps ahead of training.
 
 The last two are mirror images. Read together with the queue size, they tell you which side is the bottleneck:
 
 - queue near empty, `perf/rollout_wait_s` high: **generation-bound**. The trainer is starving; look at `rollout/generated_tokens_per_s`, `rollout/concurrency` and `rollout/score_queue_size`.
-- queue holding about `max_staleness` steps of tokens, `rollout/backpressure_s` high: **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
+- queue holding about `max(max_staleness - 1, 1)` steps of tokens, `rollout/backpressure_s` high: **trainer-bound**. Generation is held back, and `sample/staleness_mean` sits near its bound.
 - both high: the `max_staleness` limit itself is too tight. The rollouts in flight fill it before their samples reach the queue, so the trainer waits while generation is held back. Raise `max_staleness`.
 - both near zero: balanced.
 
@@ -377,10 +377,9 @@ On two rollouts of one prompt, where `p` is the prompt and `a`, `b` the two comp
                     position_ids  0  1 |  2  3  4 |  2  3  4    runs on 8 instead of 10
                     segment      S0    | S1       | S2
 
-4. Attention        segment   queries    keys and values: the segment's path in the trie
-   (one call)       S0        p1 p2      p1 p2              index 0 1
-                    S1        p3 a1 a2   p1 p2 p3 a1 a2     index 0 1 2 3 4
-                    S2        p3 b1 b2   p1 p2 p3 b1 b2     index 0 1 5 6 7
+4. Attention        chain     queries          keys and values: the chain's path in the trie
+   (one call)       S0 + S1   p1 p2 p3 a1 a2   p1 p2 p3 a1 a2     index 0 1 2 3 4
+                    S2        p3 b1 b2         p1 p2 p3 b1 b2     index 0 1 5 6 7
 
 5. Loss             r0: a1 a2 predicted at index 2 3   each trained token is predicted at the index
                     r1: b1 b2 predicted at index 5 6   of the token before it in its rollout
@@ -390,12 +389,13 @@ A few consequences:
 
 - **Any common prefix is shared**: the rollouts of a prompt, and across prompts a common system prompt or tool schema. A sample goes to the row that already holds its group, where its prompt already is. When that row is full, the sample goes to another row if a process still has an empty one, or if that does not raise the most loaded row, which sets the micro-batch's time; otherwise the micro-batch closes.
 - **Nothing shared is plain packing**: every sample is then its own segment, which is ordinary padding-free packing.
-- **Only K/V is duplicated**: a shared prefix is gathered once per descendant segment, which is about what unpacked training would hold, and small with grouped-query attention.
+- **Only K/V is duplicated**: a shared prefix is gathered once per distinct sample below it, which is exactly what unpacked training would hold, and small with grouped-query attention.
 - **Gated DeltaNet hybrids are supported** (Qwen3.5, Qwen3.6, Qwen3-Next, ...): their convolution reads each token's own predecessors, and their chunked delta rule starts each segment from its parent's final state.
 - **Mamba2 hybrids are supported** (Nemotron-H, Nemotron 3): like gated DeltaNet, their convolution reads each token's own predecessors, and their chunked scan starts each segment from its parent's final state.
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
 - **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
 - **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.27.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path, and their attention runs a Triton kernel over the keys each query selects.
+- **GLM-5 and Mistral Large 4 are supported** (transformers>=5.27.0): their indexer selection follows each sample's path, and their attention runs the same Triton kernel.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 
@@ -742,6 +742,8 @@ class CurriculumTrainer(AsyncGRPOTrainer):
 For a larger example, [`async_grpo_s3_aggregation`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_s3_aggregation) trains a multi-agent team: its `generate_one` runs a whole team episode (several agents sampling through `generate_one_turn` and messaging each other) as one rollout, and its `compute_advantages` and `compute_loss` make every team count equally in the loss.
 
 Rewards are summed over `reward_funcs`, environments that define `get_reward`, and the `reward` a custom `generate_one` sets on its [`~trainer.async_grpo_trainer.Rollout`]: to score with a judge, pass an async reward function, or score inside `generate_one`. `compute_advantages` runs for every group, including one that is then dropped because all its scored rewards are equal; the drop looks at the rewards, not at the advantages. The loop is built in a spawned process, so define the subclass at module level and keep the training code under `if __name__ == "__main__":`. Create clients in `setup`, which runs on the loop's event loop, rather than overriding `__init__`. A prompt that `filter_prompt` rejects is skipped for that epoch and counts toward it, like a dropped group. If it rejects every prompt of an epoch, the loop raises.
+
+Score centering (on by default) needs the sampler's top log-probabilities of every sampled token. A custom `generate_one` that doesn't sample through `generate_one_turn` must set `output_sampler_ids` and `output_sampler_logprobs` on each [`~trainer.async_grpo_trainer.TurnRecord`], or the config must set `score_centering=False`.
 
 ### Resuming from a checkpoint
 

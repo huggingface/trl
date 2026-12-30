@@ -26,9 +26,10 @@ _compiled_create_block_mask = torch.compile(create_block_mask)
 class TreePaths:
     """A tree-packed row's paths, built once per forward when a layer first needs them, and shared by every layer."""
 
-    def __init__(self, cu_q, parents, depths, cu_k):
-        self.cu_q, self.parents, self.depths, self.cu_k = cu_q.long(), parents, depths, cu_k
+    def __init__(self, cu_q, parents, depths, position_ids):
+        self.cu_q, self.parents, self.depths = cu_q.long(), parents, depths
         self.n_tokens = int(self.cu_q[-1])
+        self.depth = position_ids[: self.n_tokens]  # each token's position in its own sample
         self._sources, self._groups, self._block_masks = {}, {}, {}
 
     def sources(self, width):
@@ -66,15 +67,6 @@ class TreePaths:
         """`(len(queries), len(keys))`: whether each key is on each query's path, at or before it."""
         queries, keys = queries.unsqueeze(1), keys.unsqueeze(0)
         return (keys <= queries) & (queries < self.reach[keys])
-
-    @cached_property
-    def depth(self):
-        """Each token's position in its own sample."""
-        tokens = torch.arange(self.n_tokens, device=self.cu_q.device)
-        segment = torch.arange(len(self.parents), device=tokens.device).repeat_interleave(
-            self.cu_q.diff(), output_size=self.n_tokens
-        )
-        return self.cu_k.long().diff()[segment] - (self.cu_q[segment + 1] - tokens)
 
     def groups(self, group_size):
         """
@@ -139,6 +131,21 @@ def tree_select_compression_indices(
         tail = tail.masked_fill(torch.arange(group_size - 1, device=tail.device) >= tail_length.unsqueeze(1), -1)
         indices = torch.cat((indices, tail.unsqueeze(0)), dim=-1)
     return indices
+
+
+def tree_prepare_indexer_keys(op, keys, attention_mask, **tree):
+    """Tree version of transformers' `prepare_indexer_keys` (`op`, unused): a packed row has no padding to remove."""
+    return keys
+
+
+def tree_select_indexer_tokens(op, scores, attention_mask, budget, tree_queries=None, **tree):
+    """
+    Tree version of transformers' `select_indexer_tokens` (`op`, unused): [`tree_select_compression_indices`] with
+    groups of one token.
+    """
+    return tree_select_compression_indices(
+        op, scores, attention_mask, budget, group_size=1, include_tail=False, tree_queries=tree_queries, **tree
+    )
 
 
 _SCORES_PER_CHUNK = 2**26  # 256 MiB of fp32 scores
