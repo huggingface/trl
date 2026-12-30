@@ -140,7 +140,7 @@ class TestBEMACallback(TrlTestCase):
 
     def test_model_saved(self):
         """Test that BEMACallback saves the BEMA model."""
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=2)
         trainer = Trainer(
             model=self.model,
@@ -158,7 +158,7 @@ class TestBEMACallback(TrlTestCase):
 
     def test_update_frequency_0(self):
         """Test that BEMA callback respects the update frequency."""
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=2)
 
         with patch.object(bema_callback, "_update_bema_weights") as mock_update:
@@ -178,7 +178,7 @@ class TestBEMACallback(TrlTestCase):
 
     def test_update_frequency_1(self):
         """Test that BEMA callback respects the update frequency."""
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=3)
 
         with patch.object(bema_callback, "_update_bema_weights") as mock_update:
@@ -198,7 +198,7 @@ class TestBEMACallback(TrlTestCase):
 
     def test_update_frequency_2(self):
         """Test that BEMA callback respects the update frequency."""
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=2, update_after=3)
 
         with patch.object(bema_callback, "_update_bema_weights") as mock_update:
@@ -218,7 +218,7 @@ class TestBEMACallback(TrlTestCase):
 
     def test_bias_power_zero(self):
         """Test that BEMACallback works with bias_power=0.0 (maximum, undecayed bias-correction)."""
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=2, bias_power=0.0)
         trainer = Trainer(
             model=self.model,
@@ -231,7 +231,7 @@ class TestBEMACallback(TrlTestCase):
 
     def test_no_ema(self):
         """Test that BEMACallback works without EMA updates."""
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=2, ema_power=0.0)
         trainer = Trainer(
             model=self.model,
@@ -245,7 +245,7 @@ class TestBEMACallback(TrlTestCase):
     def test_frozen_parameters(self):
         """Test that BEMACallback works when some parameters are frozen."""
         self.model.model.embed_tokens.weight.requires_grad_(False)
-        training_args = TrainingArguments(output_dir=self.tmp_dir)
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
         bema_callback = BEMACallback(update_freq=2)
         trainer = Trainer(
             model=self.model,

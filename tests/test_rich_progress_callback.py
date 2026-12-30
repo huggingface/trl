@@ -39,8 +39,10 @@ class TestRichProgressCallback(TrlTestCase):
         self.dummy_val_dataset = Dataset.from_list([{"x": 1.0, "y": 2.0}] * 101)
 
     def test_rich_progress_callback_logging(self):
+        # A transformers `TrainingArguments` does not get the TRL default, so the opt-out stays on transformers < 5.
         training_args = TrainingArguments(
             output_dir=self.tmp_dir,
+            report_to="none",
             per_device_eval_batch_size=2,
             per_device_train_batch_size=2,
             num_train_epochs=4,
