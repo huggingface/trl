@@ -27,6 +27,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoModelForSequenceClassification,
+    AutoProcessor,
     AutoTokenizer,
     BitsAndBytesConfig,
 )
@@ -113,17 +114,7 @@ class TestRLOOTrainer(TrlTestCase):
                     reason="Beam was introduced in transformers-5.20.1",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-Cohere2ForCausalLM",
-                id="cohere2",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Cohere2ForCausalLM", id="cohere2"),
             pytest.param("trl-internal-testing/tiny-CohereForCausalLM", id="cohere"),
             pytest.param(
                 "trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -144,17 +135,7 @@ class TestRLOOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-FalconMambaForCausalLM", id="falcon-mamba"),
             pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
             pytest.param("trl-internal-testing/tiny-GemmaForCausalLM", id="gemma"),
-            pytest.param(
-                "trl-internal-testing/tiny-Glm4MoeForCausalLM",
-                id="glm4-moe",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", id="glm4-moe"),
             pytest.param(
                 "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
                 id="glm-moe-dsa",
@@ -202,17 +183,7 @@ class TestRLOOTrainer(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3", id="llama3"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.1", id="llama3.1"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-3.2", id="llama3.2"),
-            pytest.param(
-                "trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
-                id="minicpm5",
-                marks=pytest.mark.xfail(
-                    Version(transformers.__version__) < Version("5.0.0"),
-                    raises=ValueError,
-                    reason="Before transformers 5.0, its generic tokenizer class returns `token_type_ids`, which "
-                    "`generate` rejects for this model",
-                    strict=True,
-                ),
-            ),
+            pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5", id="minicpm5"),
             pytest.param("trl-internal-testing/tiny-LlamaForCausalLM-TinyLlama", id="tinyllama"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.1", id="mistral0.1"),
             pytest.param("trl-internal-testing/tiny-MistralForCausalLM-0.2", id="mistral0.2"),
@@ -2218,7 +2189,6 @@ class TestRLOOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    # FlashAttention needs a `head_size` multiple of 8, hence a `small-*` model (`tiny-*` ones have `head_size=2`)
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.8.0"),
         reason="transformers continuous batching requires transformers>=5.8.0",
@@ -2243,7 +2213,7 @@ class TestRLOOTrainer(TrlTestCase):
             transformers_continuous_batching_config={"num_blocks": 16},  # reduce the KV cache size, see #7824
         )
         trainer = RLOOTrainer(
-            model="trl-internal-testing/small-Qwen3ForCausalLM",
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             reward_funcs=str_length_reward,
             args=training_args,
             train_dataset=dataset,
@@ -2977,7 +2947,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
                         reason="Inkling 2 models were introduced in transformers-5.23.0",
                     ),
                     pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0.dev0"),
+                        Version(transformers.__version__) < Version("5.24.0"),
                         reason="transformers < 5.24 loads the dequantized FP8 checkpoint in mixed dtypes "
                         "(huggingface/transformers#50595, huggingface/transformers#50975)",
                         strict=True,
@@ -3185,6 +3155,34 @@ class TestRLOOTrainerVLM(TrlTestCase):
                 torch.testing.assert_close(param, new_param, rtol=0, atol=0, msg=f"Parameter {n} has changed.")
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    def test_train_gemma_pan_and_scan(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
+        processor = AutoProcessor.from_pretrained(
+            model_id, do_pan_and_scan=True, pan_and_scan_min_crop_size=16, pan_and_scan_min_ratio_to_activate=1.2
+        )
+
+        training_args = RLOOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
+            # note: num_generations=2 is only suitable for CI testing; production training should use more generations
+            steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = RLOOTrainer(
+            model=model_id,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            processing_class=processor,
+        )
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
 
     @require_vision
     @require_kernels
@@ -3732,11 +3730,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
             pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
         ],
-    )
-    @pytest.mark.xfail(
-        Version(transformers.__version__) < Version("4.57.0"),
-        reason="Mixing text-only and image+text examples is only supported in transformers >= 4.57.0",
-        strict=True,
     )
     def test_train_vlm_multi_image(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")

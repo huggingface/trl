@@ -24,6 +24,7 @@ import torch.nn.functional as F
 import transformers
 from datasets import IterableDataset
 from packaging.version import Version
+from safetensors.torch import load_file, save_file
 from torch.utils.flop_counter import FlopCounterMode
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, Qwen2Config
 from transformers.testing_utils import torch_device
@@ -55,9 +56,7 @@ from trl.trainer.utils import (
     selective_log_softmax,
     selective_log_softmax_and_entropy,
     shuffle_sequence_dict,
-    split_pixel_values_by_grid,
     split_tensor_dict,
-    unsplit_pixel_values_by_grid,
     use_adapter,
 )
 
@@ -353,6 +352,28 @@ class TestCreateModelFromPath(TrlTestCase):
     def test_dequantizes_mxfp4_checkpoint(self):
         model = create_model_from_path("trl-internal-testing/tiny-GptOssForCausalLM")
         assert model.model.layers[0].mlp.experts.gate_up_proj.dtype == torch.float32
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.12.0"),
+        reason="MXFP8 checkpoints are supported since transformers-5.12.0",
+    )
+    def test_dequantizes_mxfp8_checkpoint(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model.save_pretrained(self.tmp_dir)
+        # MXFP8 stores FP8 values, and the exponent + 127 of a power-of-two scale for every 32 values of a row
+        state_dict = load_file(f"{self.tmp_dir}/model.safetensors")
+        name = "model.layers.0.mlp.down_proj.weight"
+        rows, columns = state_dict[name].shape
+        state_dict[name] = torch.ones(rows, columns, dtype=torch.float8_e4m3fn)
+        state_dict[f"{name}_scale_inv"] = torch.full((rows, columns // 32), 128, dtype=torch.uint8)
+        save_file(state_dict, f"{self.tmp_dir}/model.safetensors", metadata={"format": "pt"})
+        model.config.quantization_config = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+        model.config.save_pretrained(self.tmp_dir)
+
+        model = create_model_from_path(self.tmp_dir)
+        weight = model.model.layers[0].mlp.down_proj.weight
+        assert weight.dtype == torch.float32
+        assert (weight == 2.0).all()
 
 
 class TestModelAcceptsImages(TrlTestCase):
@@ -1674,188 +1695,6 @@ class TestSplitTensorDict(TrlTestCase):
         for i in range(2):
             assert torch.equal(result[i]["x"], expected_x_chunks[i])
             assert torch.equal(result[i]["y"], torch.tensor(1))
-
-
-class TestSplitPixelValuesByGrid(TrlTestCase):
-    def test_split_correctly_0(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
-            "num_images": [1, 1],
-            "pixel_values": torch.arange(8 * 3).reshape(8, 3),  # Shape: [8, 3]
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:4])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][4:])
-        assert isinstance(result["image_grid_thw"], list)
-        assert len(result["image_grid_thw"]) == 2
-        assert torch.equal(result["image_grid_thw"][0], torch.tensor([[1, 2, 2]]))
-        assert torch.equal(result["image_grid_thw"][1], torch.tensor([[1, 2, 2]]))
-
-    def test_split_correctly_1(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 4]]),
-            "num_images": [1, 1],
-            "pixel_values": torch.arange(12 * 3).reshape(12, 3),  # Shape: [12, 3]
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:4])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][4:12])
-        assert isinstance(result["image_grid_thw"], list)
-        assert len(result["image_grid_thw"]) == 2
-        assert torch.equal(result["image_grid_thw"][0], torch.tensor([[1, 2, 2]]))
-        assert torch.equal(result["image_grid_thw"][1], torch.tensor([[1, 2, 4]]))
-
-    def test_missing_keys(self):
-        batch = {"pixel_values": torch.tensor([1.0])}
-        result = split_pixel_values_by_grid(batch)
-        assert result == batch
-
-    def test_mismatched_length(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 1, 2], [1, 2, 1]]),  # Total = 8
-            "num_images": [1, 1],
-            "pixel_values": torch.randn(3, 5),  # Only 3 rows
-        }
-        with pytest.raises(ValueError):
-            split_pixel_values_by_grid(batch)
-
-    def test_multi_images(self):
-        batch = {
-            "image_grid_thw": torch.tensor([[1, 1, 2], [1, 2, 2], [1, 2, 1]]),  # Total = 8
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(8 * 3).reshape(8, 3),  # Shape: [8, 3]
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:2])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][2:])
-        assert isinstance(result["image_grid_thw"], list)
-        assert len(result["image_grid_thw"]) == 2
-        assert torch.equal(result["image_grid_thw"][0], torch.tensor([[1, 1, 2]]))
-        assert torch.equal(result["image_grid_thw"][1], torch.tensor([[1, 2, 2], [1, 2, 1]]))
-
-    def test_split_by_image_position_ids(self):
-        # Gemma-style: no image_grid_thw, split by num_images using image_position_ids
-        batch = {
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(3 * 4).reshape(3, 4),
-            "image_position_ids": torch.tensor([[0, 1], [2, 3], [4, 5]]),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:1])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][1:])
-        assert isinstance(result["image_position_ids"], list)
-        assert len(result["image_position_ids"]) == 2
-        assert torch.equal(result["image_position_ids"][0], batch["image_position_ids"][:1])
-        assert torch.equal(result["image_position_ids"][1], batch["image_position_ids"][1:])
-
-    def test_split_by_spatial_shapes(self):
-        batch = {
-            "num_images": [2, 1],
-            "num_tiles": [3, 2],
-            "pixel_values": torch.arange(5 * 4).reshape(5, 4),
-            "pixel_attention_mask": torch.arange(5 * 6).reshape(5, 6),
-            "spatial_shapes": torch.arange(5 * 2).reshape(5, 2),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:3])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][3:])
-        assert isinstance(result["pixel_attention_mask"], list)
-        assert torch.equal(result["pixel_attention_mask"][0], batch["pixel_attention_mask"][:3])
-        assert torch.equal(result["pixel_attention_mask"][1], batch["pixel_attention_mask"][3:])
-        assert isinstance(result["spatial_shapes"], list)
-        assert torch.equal(result["spatial_shapes"][0], batch["spatial_shapes"][:3])
-        assert torch.equal(result["spatial_shapes"][1], batch["spatial_shapes"][3:])
-
-    def test_split_without_grid_metadata(self):
-        # LLaVA-style: no grid metadata at all, pixel_values and image_sizes are indexed by image
-        batch = {
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(3 * 4).reshape(3, 4),
-            "image_sizes": torch.tensor([[8, 8], [4, 4], [2, 2]]),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], list)
-        assert len(result["pixel_values"]) == 2
-        assert torch.equal(result["pixel_values"][0], batch["pixel_values"][:1])
-        assert torch.equal(result["pixel_values"][1], batch["pixel_values"][1:])
-        assert isinstance(result["image_sizes"], list)
-        assert len(result["image_sizes"]) == 2
-        assert torch.equal(result["image_sizes"][0], batch["image_sizes"][:1])
-        assert torch.equal(result["image_sizes"][1], batch["image_sizes"][1:])
-
-    def test_no_split_when_padded_by_sample(self):
-        # Idefics-style: pixel_values is padded to (num_samples, max_num_images, ...), already sample-indexed
-        batch = {
-            "num_images": [1, 2],
-            "pixel_values": torch.arange(2 * 2 * 4).reshape(2, 2, 4),
-        }
-        result = split_pixel_values_by_grid(batch)
-        assert result == batch
-
-
-class TestUnsplitPixelValuesByGrid(TrlTestCase):
-    def test_unsplit_correctly(self):
-        pixel_values = [torch.randn(4, 5), torch.randn(2, 5)]
-        pixel_values_merged = torch.cat(pixel_values, dim=0)
-        image_grid_thw = [torch.tensor([[1, 2, 2]]), torch.tensor([[1, 2, 1]])]
-        image_grid_thw_merged = torch.cat(image_grid_thw, dim=0)
-        batch = {"pixel_values": pixel_values, "image_grid_thw": image_grid_thw, "other_key": torch.tensor([1])}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], torch.Tensor)
-        torch.testing.assert_close(result["pixel_values"], pixel_values_merged)
-        assert isinstance(result["image_grid_thw"], torch.Tensor)
-        assert torch.equal(result["image_grid_thw"], image_grid_thw_merged)
-        assert "other_key" in result
-
-    def test_unsplit_image_position_ids(self):
-        image_position_ids = [torch.tensor([[0, 1]]), torch.tensor([[2, 3], [4, 5]])]
-        image_position_ids_merged = torch.cat(image_position_ids, dim=0)
-        pixel_values = [torch.randn(1, 4), torch.randn(2, 4)]
-        batch = {"pixel_values": pixel_values, "image_position_ids": image_position_ids}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["image_position_ids"], torch.Tensor)
-        assert torch.equal(result["image_position_ids"], image_position_ids_merged)
-
-    def test_unsplit_spatial_shapes(self):
-        pixel_values = [torch.randn(3, 4), torch.randn(2, 4)]
-        pixel_attention_mask = [torch.randn(3, 6), torch.randn(2, 6)]
-        spatial_shapes = [torch.tensor([[1, 2], [3, 4], [5, 6]]), torch.tensor([[7, 8], [9, 10]])]
-        batch = {
-            "pixel_values": pixel_values,
-            "pixel_attention_mask": pixel_attention_mask,
-            "spatial_shapes": spatial_shapes,
-        }
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["pixel_values"], torch.Tensor)
-        torch.testing.assert_close(result["pixel_values"], torch.cat(pixel_values, dim=0))
-        assert isinstance(result["pixel_attention_mask"], torch.Tensor)
-        torch.testing.assert_close(result["pixel_attention_mask"], torch.cat(pixel_attention_mask, dim=0))
-        assert isinstance(result["spatial_shapes"], torch.Tensor)
-        assert torch.equal(result["spatial_shapes"], torch.cat(spatial_shapes, dim=0))
-
-    def test_unsplit_image_sizes(self):
-        pixel_values = [torch.randn(1, 4), torch.randn(2, 4)]
-        image_sizes = [torch.tensor([[8, 8]]), torch.tensor([[4, 4], [2, 2]])]
-        batch = {"pixel_values": pixel_values, "image_sizes": image_sizes}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert isinstance(result["image_sizes"], torch.Tensor)
-        assert torch.equal(result["image_sizes"], torch.cat(image_sizes, dim=0))
-
-    def test_no_op_if_not_list(self):
-        original = torch.randn(5, 3)
-        batch = {"pixel_values": original}
-        result = unsplit_pixel_values_by_grid(batch)
-        assert torch.equal(result["pixel_values"], original)
 
 
 _FUSED_LM_HEAD_MODEL_IDS = [

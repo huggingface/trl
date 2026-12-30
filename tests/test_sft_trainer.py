@@ -1037,7 +1037,7 @@ class TestSFTTrainer(TrlTestCase):
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
-    # peft main has the #7767 fix, but no release has it yet: strict, so a release with the fix fails loudly
+    # peft 0.22.0 has the #7767 fix, so the xfail covers peft < 0.22.0
     @pytest.mark.xfail(
         Version(transformers.__version__) >= Version("5.0.0")
         and is_peft_available()
@@ -3129,7 +3129,7 @@ class TestSFTTrainer(TrlTestCase):
                         reason="Inkling 2 models were introduced in transformers-5.23.0",
                     ),
                     pytest.mark.xfail(
-                        Version(transformers.__version__) < Version("5.24.0.dev0"),
+                        Version(transformers.__version__) < Version("5.24.0"),
                         reason="transformers < 5.24 loads the dequantized FP8 checkpoint in mixed dtypes "
                         "(huggingface/transformers#50595, huggingface/transformers#50975)",
                         strict=True,
