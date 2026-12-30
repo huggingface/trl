@@ -55,9 +55,7 @@ vision_config = {
     "intermediate_size": 32,
 }
 
-config = AutoConfig.from_pretrained(MODEL_ID)
-config.text_config.update(text_config)
-config.vision_config.update(vision_config)
+config = AutoConfig.from_pretrained(MODEL_ID, text_config=text_config, vision_config=vision_config)
 # Set aside: the model is built in bfloat16, then quantized below
 quantization_config = config.quantization_config
 del config.quantization_config
