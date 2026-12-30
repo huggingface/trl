@@ -9,7 +9,7 @@ Kernels are **optimized code pieces** that help in model development, training, 
 
 ## Installation
 
-To use kernels with TRL, you'd need to install the library in your Python environment:
+Starting with transformers 5.25, `kernels` is installed together with transformers. With earlier versions, install it in your Python environment:
 
 ```bash
 pip install kernels
@@ -48,12 +48,12 @@ trl sft ... --attn_implementation kernels-community/flash-attn2
 
 ## Hub kernels loaded by default
 
-Starting with transformers 5.25, `kernels` is a dependency of transformers and `from_pretrained` applies Hub kernels by default (`use_kernels` defaults to `True`). On CUDA, ROCm and XPU, this replaces more than attention: RMSNorm, RoPE, activations, FLA and `causal_conv1d` run through kernels from the Hub, so TRL trainers use them without any extra argument.
+Starting with transformers 5.25, `kernels` is a dependency of transformers and `from_pretrained` applies Hub kernels by default (`use_kernels` defaults to `True`). On CUDA, ROCm and XPU, this replaces more than attention: RMSNorm (CUDA and ROCm only), RoPE, activations, FLA and `causal_conv1d` run through kernels from the Hub, so TRL trainers use them without any extra argument.
 
-The first load downloads the kernels the model uses (`kernels-community/liger-kernels` for RMSNorm, `kernels-community/rotary` for RoPE, `kernels-community/activation` for activations, ...) and caches them in the Hugging Face cache.
+The first load downloads the kernels the model uses (`kernels-community/liger-kernels` for RMSNorm, `kernels-community/rotary` for RoPE, or `kernels-community/aiter-rope` on ROCm, `kernels-community/activation` for activations, ...) and caches them in the Hugging Face cache.
 
 > [!WARNING]
-> On transformers 5.27.1, loading a model offline (`HF_HUB_OFFLINE=1`) when the model is cached but its kernels are not fails with `ValueError: Version 2 of 'kernels-community/rotary' is not available in the local cache and Hugging Face Hub is in offline mode`. The upstream fix that falls back to the PyTorch implementation ([huggingface/transformers#51883](https://github.com/huggingface/transformers/pull/51883)) is merged but not released yet. To use Hub kernels offline, run the model once while online so its kernels are cached.
+> On transformers 5.25 to 5.27.1, loading a model offline (`HF_HUB_OFFLINE=1`) when the model is cached but its kernels are not fails with `ValueError: Version 2 of 'kernels-community/rotary' is not available in the local cache and Hugging Face Hub is in offline mode`. The upstream fix that falls back to the PyTorch implementation ([huggingface/transformers#51883](https://github.com/huggingface/transformers/pull/51883)) is merged but not released yet. To use Hub kernels offline, load the model once while online on the same type of accelerator so its kernels are cached: loading it on a CPU-only machine, such as a login node, caches no kernels.
 
 To turn the default kernels off, set `USE_HUB_KERNELS=NO` in the environment:
 
