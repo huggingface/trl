@@ -141,7 +141,7 @@ MODEL_REVISIONS = {
     "trl-internal-testing/tiny-MistralForCausalLM-Nemo": "90e0a3dc588c918776bc855aeea06fc6539c2269",
     "trl-internal-testing/tiny-MistralForCausalLM-Nemo-teacher": "9303e93b25d4a5cdd6518aa2df59831b3e7f140d",
     "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration": "9efab36397d8b57ee108bc0be71d8f1638bb4efc",
-    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration-teacher": "03539ce91a9047c42559a08ba250406af17ffbd5",
+    "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration-teacher": "bea60f0dee2aac03af32083216d092aac8d0d840",
     "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration": "958ddba2004e280612427cb79c8f06b8b427b705",
     "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration-teacher": "f3dc5d1d48994ea46291c713bf66b469077f3a7d",
     "trl-internal-testing/tiny-MuseSparkForConditionalGeneration": "863d9b11f02412e980fcbd197665fe95e9ac52da",
