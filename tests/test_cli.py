@@ -56,7 +56,7 @@ class TestCLI(TrlTestCase):
     @pytest.mark.parametrize("checkpoint", [None, "checkpoint-2"])
     def test_resume_argument(self, command, trainer_name, checkpoint):
         script = importlib.import_module(f"trl.scripts.{command}")
-        argv = ["--output_dir", self.tmp_dir, "--dataset_name", "unused", "--report_to", "none"]
+        argv = ["--output_dir", self.tmp_dir, "--dataset_name", "unused"]
         if command == "distillation":
             argv += ["--teacher_model_name_or_path", "unused"]
         if checkpoint is not None:
@@ -81,8 +81,6 @@ class TestCLI(TrlTestCase):
             "trl-internal-testing/zen",
             "--dataset_config",
             "standard_language_modeling",
-            "--report_to",
-            "none",
             "--max_steps",
             "2",
             "--save_steps",
@@ -109,21 +107,21 @@ class TestCLI(TrlTestCase):
     def test_distillation(self):
         from trl.cli import main
 
-        command = f"trl distillation --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --teacher_model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --teacher_model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_prompt_only --max_completion_length 32 --report_to none"
+        command = f"trl distillation --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --teacher_model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --teacher_model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_prompt_only --max_completion_length 32"
         with patch("sys.argv", command.split(" ")):
             main()
 
     def test_dpo(self):
         from trl.cli import main
 
-        command = f"trl dpo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_preference --report_to none"
+        command = f"trl dpo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_preference"
         with patch("sys.argv", command.split(" ")):
             main()
 
     def test_dpo_multiple_loss_types(self):
         from trl.cli import main
 
-        command = f"trl dpo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_preference --report_to none --loss_type sigmoid bco_pair --loss_weights 1.0 0.5"
+        command = f"trl dpo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_preference --loss_type sigmoid bco_pair --loss_weights 1.0 0.5"
         with patch("sys.argv", command.split(" ")):
             main()
 
@@ -142,21 +140,21 @@ class TestCLI(TrlTestCase):
         reward_model_id = "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5"
         # Local snapshot of the pinned reward model: by name, it would load from the Hub `main` (#8532)
         reward_model_path = snapshot_download(reward_model_id, revision=MODEL_REVISIONS[reward_model_id])
-        command = f"trl grpo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --reward_model_name_or_path {reward_model_path} --dataset_name trl-internal-testing/zen --dataset_config standard_prompt_only --num_generations 4 --max_completion_length 32 --report_to none"
+        command = f"trl grpo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --reward_model_name_or_path {reward_model_path} --dataset_name trl-internal-testing/zen --dataset_config standard_prompt_only --num_generations 4 --max_completion_length 32"
         with patch("sys.argv", command.split(" ")):
             main()
 
     def test_kto(self):
         from trl.cli import main
 
-        command = f"trl kto --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_unpaired_preference --report_to none"
+        command = f"trl kto --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_unpaired_preference"
         with patch("sys.argv", command.split(" ")):
             main()
 
     def test_reward(self):
         from trl.cli import main
 
-        command = f"trl reward --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_implicit_prompt_preference --report_to none"
+        command = f"trl reward --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_implicit_prompt_preference"
         with patch("sys.argv", command.split(" ")):
             main()
 
@@ -166,14 +164,14 @@ class TestCLI(TrlTestCase):
         reward_model_id = "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5"
         # Local snapshot of the pinned reward model: by name, it would load from the Hub `main` (#8532)
         reward_model_path = snapshot_download(reward_model_id, revision=MODEL_REVISIONS[reward_model_id])
-        command = f"trl rloo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --reward_model_name_or_path {reward_model_path} --dataset_name trl-internal-testing/zen --dataset_config standard_prompt_only --num_generations 2 --max_completion_length 32 --report_to none"
+        command = f"trl rloo --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --reward_model_name_or_path {reward_model_path} --dataset_name trl-internal-testing/zen --dataset_config standard_prompt_only --num_generations 2 --max_completion_length 32"
         with patch("sys.argv", command.split(" ")):
             main()
 
     def test_sft(self):
         from trl.cli import main
 
-        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling --report_to none"
+        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --model_revision {QWEN2_REVISION} --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling"
         with patch("sys.argv", command.split(" ")):
             main()
 
@@ -181,7 +179,7 @@ class TestCLI(TrlTestCase):
         # Arguments the script does not know, `--nproc_per_node` here, go to torchrun.
         from trl.cli import main
 
-        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling --report_to none --nproc_per_node 2"
+        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling --nproc_per_node 2"
         with patch("torch.distributed.run.run") as mock_run, patch("sys.argv", command.split(" ")):
             main()
 
@@ -189,7 +187,7 @@ class TestCLI(TrlTestCase):
         assert torchrun_args.nproc_per_node == "2"
         assert torchrun_args.training_script.endswith("sft.py")
         assert "--nproc_per_node" not in torchrun_args.training_script_args
-        assert "--report_to" in torchrun_args.training_script_args
+        assert "--output_dir" in torchrun_args.training_script_args
 
     @pytest.mark.parametrize(
         "launch_args, expected_launch_args",
@@ -202,7 +200,7 @@ class TestCLI(TrlTestCase):
         # Arguments only `accelerate launch` knows still go to it, with a deprecation warning, until v2.0.0.
         from trl.cli import main
 
-        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling --report_to none"
+        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling"
         with (
             patch("trl.cli.accelerate_launcher.launch_training_script") as mock_launch,
             patch("sys.argv", command.split(" ") + launch_args),
@@ -213,7 +211,7 @@ class TestCLI(TrlTestCase):
         kwargs = mock_launch.call_args.kwargs
         assert kwargs["script_name"] == "sft.py"
         assert kwargs["launch_args"][: len(expected_launch_args)] == expected_launch_args
-        assert "--report_to" in kwargs["training_script_args"]
+        assert "--output_dir" in kwargs["training_script_args"]
 
     def test_sft_config_file(self):
         from trl.cli import main
@@ -227,7 +225,6 @@ class TestCLI(TrlTestCase):
             "model_revision": QWEN2_REVISION,
             "dataset_name": "trl-internal-testing/zen",
             "dataset_config": "standard_language_modeling",
-            "report_to": "none",
             "output_dir": output_dir,
             "lr_scheduler_type": "cosine_with_restarts",
         }
@@ -289,7 +286,7 @@ class TestCLIModelInitKwargs(TrlTestCase):
     )
     def test_model_init_kwargs(self, command, trainer_name, model_init_kwargs):
         script = importlib.import_module(f"trl.scripts.{command}")
-        argv = ["--output_dir", self.tmp_dir, "--dataset_name", "unused", "--report_to", "none"]
+        argv = ["--output_dir", self.tmp_dir, "--dataset_name", "unused"]
         if command == "distillation":
             argv += ["--teacher_model_name_or_path", "unused"]
         parsed = script.make_parser().parse_args_and_config(argv)
@@ -320,8 +317,6 @@ class TestCLIModelInitKwargs(TrlTestCase):
             "trl-internal-testing/zen",
             "--dataset_config",
             "standard_language_modeling",
-            "--report_to",
-            "none",
             "--max_steps",
             "1",
             "--per_device_train_batch_size",
