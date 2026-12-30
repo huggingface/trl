@@ -75,7 +75,7 @@ hf jobs uv run --flavor h200x2 --image huggingface/trl --secrets HF_TOKEN --time
     -v hf://your-username/Qwen3.5-9B-SmolDataEnvs-SFT-500:/teacher:ro \
     https://raw.githubusercontent.com/huggingface/trl/main/examples/async_distillation_harbor/launcher.py \
     --model sergiopaniego/Qwen3.5-2B-SmolDataEnvs-SFT-500 --teacher /teacher --data-root /training-outputs \
-    --sandbox hf-sandbox --split <Harbor dataset> --harness opencode --max-concurrent-rollouts 48 \
+    --sandbox hf-sandbox --split FineEnvs/SmolDataEnvs-harbor-train --harness opencode --reward-key correctness --max-concurrent-rollouts 48 \
     --gradient-accumulation-steps 8 --beta 1.0 --max-steps 30
 ```
 
@@ -87,7 +87,7 @@ results below. `--seed` sets the task order and the training seed.
 
 Training runs of 30 steps on SmolDataEnvs, each checkpoint evaluated 3 times on the 250-task test split. The adapted
 teacher was run twice, with `--seed 0` and `--seed 1`, and once for 100 steps with `--max-steps 100 --seed 2`.
-Differences are in accuracy points, paired against the starting student, with 95% bootstrap confidence intervals.
+Differences are in accuracy points, paired against the starting student, with 95% bootstrap confidence intervals. The runs used the 1,772 training tasks whose verifier accepts the task's reference answer, with small fixes to the tasks' test scripts, and `--reward-key correctness`.
 
 | Teacher | Test accuracy | Test vs start | Eval vs start | Median test turns |
 |---|---|---|---|---|
@@ -117,7 +117,7 @@ The agent runs model-written commands in its sandbox, so the sandbox never recei
   `forward_hf_token` option stays at its default, `False`).
 - OpenEnv refuses to run a task whose `task.toml` or environment files would pass the server's environment variables
   into the sandbox, such as `${HF_TOKEN}`, when the agent samples from your own vLLM.
-- In every training run behind the results above, a check inside the HF Sandbox, at the first agent run and at the
+- In the training runs with the adapted teacher, a check inside the HF Sandbox, at the first agent run and at the
   first verifier run, found no `HF_TOKEN` variable and no `hf_` token value.
 
 ## Notes
