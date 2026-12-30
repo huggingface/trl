@@ -1943,7 +1943,8 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         server.script = ScriptedTurns(trainer.processing_class, first_turns=["AB<|im_end|>", "A B C"])
         trainer.train()
 
-        logged = trainer.state.log_history[0]
+        # The worker snapshots its metrics when the trainer logs: the first entry can precede the completions it scored
+        logged = next(log for log in trainer.state.log_history if "completions/clipped_ratio" in log)
         assert 0 < logged["completions/clipped_ratio"] < 1
         assert logged["completions/mean_length"] == pytest.approx(2 + logged["completions/clipped_ratio"])
         assert logged["completions/max_length"] == 3.0
