@@ -379,9 +379,8 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         except CaptureContractError:
             raise
         except Exception:
-            if self._stop_event.is_set():  # in-flight sessions are closed on stop, so their failure is expected
-                return self._EMPTY_ROLLOUT, None
-            logger.warning("harness rollout failed; scoring as unscorable", exc_info=True)
+            if not self._stop_event.is_set():  # in-flight sessions are closed on stop, so their failure is expected
+                logger.warning("harness rollout failed; scoring as unscorable", exc_info=True)
             return self._EMPTY_ROLLOUT, None
         finally:
             if self._live_sessions.pop(session, False):
