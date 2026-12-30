@@ -1295,6 +1295,7 @@ class DistillationTrainer(_BaseTrainer):
                     return_dict=True,
                     return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
                     # Some processors pad by default (huggingface/transformers#52162)
+                    # `processor_kwargs` needs transformers 5.4 (#9309)
                     **(
                         {"processor_kwargs": {"padding": False}}
                         if Version(transformers.__version__) >= Version("5.4.0")
