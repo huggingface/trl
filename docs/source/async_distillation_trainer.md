@@ -136,6 +136,8 @@ To mix domains served by different servers, pass a dictionary of factories and g
 > [!NOTE]
 > This path requires `openenv>=0.7.0`, the first release with the `TrainingTrace` capture API, like `HarnessAsyncGRPOTrainer`: `pip install "openenv>=0.7.0"`. The vLLM server must return real token ids for the capture, see the [requirements of the harness path](openenv#requirements).
 
+See [`examples/async_distillation_harbor`](https://github.com/huggingface/trl/tree/main/examples/async_distillation_harbor) for a complete example, with a Hugging Face Jobs launcher and results on a data-analysis task suite.
+
 ## LoRA
 
 Pass a `peft_config` to train a LoRA adapter on the student instead of the full model:
