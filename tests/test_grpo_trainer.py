@@ -3128,6 +3128,87 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_adaptive_entropy_ignores_fully_masked_window(self):
+        # Regression test: an accumulation window can contain zero active completion tokens (for example when
+        # every completion was truncated by `max_completion_length` before reaching EOS). The adaptive entropy
+        # controller must not treat that as a measurement of zero: a fully masked window clears the window
+        # accumulator and keeps both the coefficient and the previous entropy measurement, so the bonus stays
+        # gated off until an actual measurement arrives.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            report_to="none",
+            gradient_accumulation_steps=1,  # one window is one optimizer step
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=2,
+            entropy_coef=0.01,
+            entropy_coef_delta=0.005,
+            entropy_target=15.0,  # above any realistic entropy → every measurement is below the target
+            use_adaptive_entropy=True,
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.model.train()
+        trainer.current_gradient_accumulation_steps = 1
+        assert trainer.accelerator.sync_gradients
+
+        device = next(trainer.model.parameters()).device
+        batch_size, prompt_len, completion_len = 2, 3, 6
+        prompt_ids = torch.randint(1, 1000, (batch_size, prompt_len), device=device)
+        prompt_mask = torch.ones(batch_size, prompt_len, dtype=torch.long, device=device)
+        completion_ids = torch.randint(1, 1000, (batch_size, completion_len), device=device)
+
+        def inputs_with_mask(mask):
+            # `mask` is 1.0 // the number of active completion tokens (0 = padding), broadcast over the
+            # batch: pass a (batch_size, completion_len) tensor. A fully masked window is all zeros.
+            with torch.no_grad():
+                baseline_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+                    trainer.model,
+                    torch.cat([prompt_ids, completion_ids], dim=1),
+                    torch.cat([prompt_mask, mask], dim=1),
+                    completion_len,
+                )
+            return {
+                "prompt_ids": prompt_ids,
+                "prompt_mask": prompt_mask,
+                "completion_ids": completion_ids,
+                "completion_mask": mask,
+                "num_items_in_batch": torch.tensor(float(mask.sum()), device=device),
+                "advantages": torch.tensor([1.0, -1.0], device=device),
+                "old_per_token_logps": baseline_logps + 0.05,
+                "ref_per_token_logps": baseline_logps + 0.05,
+            }
+
+        fully_masked = torch.zeros(batch_size, completion_len, device=device)
+        valid = torch.tensor([[1, 1, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0]], device=device)
+
+        # A fully masked window is not a measurement of zero: the coefficient and the previous entropy stay
+        # untouched (the gate therefore stays off), while the window accumulator is still cleared.
+        cached = trainer._last_world_entropy
+        trainer._compute_loss(trainer.model, inputs_with_mask(fully_masked))
+        assert trainer.entropy_coef == pytest.approx(0.01, abs=1e-6)
+        assert trainer._last_world_entropy == cached
+        assert trainer._entropy_window_stats is None
+
+        # The following window has active tokens: the controller measures it once and updates the coefficient
+        # from the previous (still missing) measurement, so the bonus remains gated off during this window.
+        loss = trainer._compute_loss(trainer.model, inputs_with_mask(valid))
+        assert trainer.entropy_coef == pytest.approx(0.015, abs=1e-6)
+        assert trainer._last_world_entropy <= 15.0
+        assert trainer._entropy_window_stats is None
+        torch.testing.assert_close(loss.detach(), torch.tensor(0.0, device=device), rtol=0.0, atol=1e-6)
+
+        # A fully masked window between two valid ones also preserves the last measurement and the coefficient.
+        coeff_after_valid, cached_after_valid = trainer.entropy_coef, trainer._last_world_entropy
+        trainer._compute_loss(trainer.model, inputs_with_mask(fully_masked))
+        assert trainer.entropy_coef == pytest.approx(coeff_after_valid, abs=1e-6)
+        assert trainer._last_world_entropy == cached_after_valid
+
     def test_entropy_bonus_flows_gradients(self):
         # Regression test: entropies were computed under torch.no_grad(), which made the entropy bonus a
         # no-op for training — it lowered the reported loss but contributed no gradient. When the bonus is

@@ -3279,26 +3279,31 @@ class GRPOTrainer(_BaseTrainer):
                 # Accumulate the entropy sum and active-token count of every micro-batch into a running window
                 # buffer, so the controller measures the exact window-global entropy rather than just the last
                 # micro-batch (which would be a 1 / gradient_accumulation_steps subsample).
-                stats = torch.stack([(entropies * effective_mask).sum(), effective_mask.sum()]).detach()
-                if self._entropy_window_stats is None:
-                    self._entropy_window_stats = stats
-                else:
-                    self._entropy_window_stats = self._entropy_window_stats + stats
+                # If a micro-batch (or the entire accumulation window) has zero active tokens (e.g. all completions
+                # truncated before reaching EOS), skip accumulating stats for it, but still clear the window buffer
+                # at the optimizer step boundary so a fully masked window does not carry stale stats or trigger a false measurement.
+                if effective_mask.sum() > 0.0:
+                    stats = torch.stack([(entropies * effective_mask).sum(), effective_mask.sum()]).detach()
+                    if self._entropy_window_stats is None:
+                        self._entropy_window_stats = stats
+                    else:
+                        self._entropy_window_stats = self._entropy_window_stats + stats
                 # At the optimizer-step boundary, reduce the window totals across ranks (sum and token count
                 # jointly, for a true global mean unbiased when ranks have different completion lengths),
                 # update the coefficient for the next step, then reset the window buffer.
                 if self.accelerator.sync_gradients:
-                    window_stats = self.accelerator.reduce(self._entropy_window_stats, reduction="sum")
-                    world_entropy = (window_stats[0] / window_stats[1].clamp(min=1.0)).item()
-                    if world_entropy <= self.args.entropy_target:
-                        self.entropy_coef = min(
-                            self.entropy_coef + self.args.entropy_coef_delta, self.args.entropy_coef_max
-                        )
-                    else:
-                        self.entropy_coef = max(
-                            self.entropy_coef - self.args.entropy_coef_delta, self.args.entropy_coef_min
-                        )
-                    self._last_world_entropy = world_entropy
+                    if self._entropy_window_stats is not None:
+                        window_stats = self.accelerator.reduce(self._entropy_window_stats, reduction="sum")
+                        world_entropy = (window_stats[0] / window_stats[1].clamp(min=1.0)).item()
+                        if world_entropy <= self.args.entropy_target:
+                            self.entropy_coef = min(
+                                self.entropy_coef + self.args.entropy_coef_delta, self.args.entropy_coef_max
+                            )
+                        else:
+                            self.entropy_coef = max(
+                                self.entropy_coef - self.args.entropy_coef_delta, self.args.entropy_coef_min
+                            )
+                        self._last_world_entropy = world_entropy
                     self._entropy_window_stats = None
 
             # Log entropy_coef on train optimizer-step boundaries (constant for static control; updated just
