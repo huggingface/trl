@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -88,12 +89,13 @@ class AsyncDistillationConfig(_BaseConfig):
             Teacher vLLM server(s), each started with `vllm serve <teacher-model> --logprobs-mode processed_logprobs`.
             Every teacher is static: this trainer never streams weight updates to any of them, so a teacher needs
             neither `VLLM_SERVER_DEV_MODE` nor a weight-transfer backend, only that flag, which makes its scoring exact
-            (see `teacher_temperature` and `teacher_top_k`). Every teacher must share the student's tokenizer:
-            completions are sent as raw token ids, and the ids a teacher reports back are used directly to index the
-            student's own vocabulary in `compute_loss`. A teacher with a different vocabulary trains against the wrong
-            tokens, silently if its vocabulary is no larger than the student's. Scoring is a teacher-forced request
-            against the student's own completion tokens (`max_tokens=1`, `prompt_logprobs=teacher_top_k`,
-            `temperature=teacher_temperature`), the same request
+            (see `teacher_temperature` and `teacher_top_k`). With `distillation_method="token"`, every teacher must
+            share the student's tokenizer: completions are sent as raw token ids, and the ids a teacher reports back
+            are used directly to index the student's own vocabulary in `compute_loss`. A teacher with a different
+            vocabulary trains against the wrong tokens, silently if its vocabulary is no larger than the student's. Use
+            `distillation_method="csd"` and `teacher_tokenizers` for cross-tokenizer teachers. Scoring is a
+            teacher-forced request against the student's own completion tokens (`max_tokens=1`,
+            `prompt_logprobs=teacher_top_k`, `temperature=teacher_temperature`), the same request
             [`~trl.generation.vllm_client.VLLMClient.get_sequence_logprobs`] issues for the synchronous server-teacher
             trainers. Because of that throwaway token, a teacher needs a `--max-model-len` larger than the student's,
             or the longest completions cannot be scored. A single entry scores every sample (plain single-teacher
@@ -104,6 +106,22 @@ class AsyncDistillationConfig(_BaseConfig):
 
         > Parameters that control the distillation loss
 
+        distillation_method (`str`, *optional*, defaults to `"token"`):
+            `"token"` compares shared-tokenizer distributions. `"csd"` uses Common-Support Distillation for teachers
+            with different tokenizers. CSD retains common events and REST at every `beta`, scores observed prefixes for
+            tokenization mismatches, and normalizes by valid chunks across the optimizer step. It optimizes KD on
+            student rollouts without adding CE on the student's own answers.
+        teacher_tokenizers (`dict[str, str]`, *optional*):
+            Tokenizer name or local path for every `teacher_server_urls` key. Required for CSD and loaded in the CPU
+            worker. Each teacher uses its own chat template and token IDs. CSD currently requires fast BPE tokenizers
+            with ByteLevel decoders, as in the NeMo implementation. Tokenizers must match the served model revisions;
+            use local snapshot paths to pin them.
+        teacher_chat_template_kwargs (`dict[str, dict[str, Any]]`, *optional*):
+            CSD chat template arguments by teacher ID. Each entry replaces `chat_template_kwargs` for that teacher.
+            Omitted teachers inherit the student's arguments.
+        csd_mismatch_weight (`float`, *optional*, defaults to `5.0`):
+            Relative weight of a chunk spanning multiple tokens on either side, following NeMo CSD's
+            `csd_mismatch_loss_beta`. Only used with `distillation_method="csd"`.
         beta (`float` or `dict[str, float]`, *optional*, defaults to `0.0`):
             Interpolation coefficient for the generalized Jensen-Shannon Divergence, shared by every teacher or given
             per teacher as a mapping with exactly the keys of `teacher_server_urls`, e.g., `{"math": 1.0, "code": 0.0}`
@@ -117,7 +135,8 @@ class AsyncDistillationConfig(_BaseConfig):
             teacher's own top-1 token and the completion's actual/realized token — since those are the only two token
             identities the wire protocol guarantees a teacher logprob for without transmitting a wider (or full)
             vocabulary; anything wider would only be a probabilistic approximation of covering the student's own likely
-            tokens, not a guarantee.
+            tokens, not a guarantee. CSD uses the selected common events and the remaining probability mass (REST) at
+            every `beta`.
         teacher_temperature (`float`, *optional*, defaults to `1.0`):
             Softmax temperature of the divergence, applied to *both* sides: sent to the teacher so vLLM computes its
             logprobs at this temperature server-side (exact, not a client-side rescaling), and applied to the student's
@@ -127,15 +146,13 @@ class AsyncDistillationConfig(_BaseConfig):
             with `--logprobs-mode processed_logprobs` for this to reach its returned logprobs at all; without it the
             teacher silently reports raw logprobs and this setting only affects the student's side.
         teacher_top_k (`int`, *optional*, defaults to `8`):
-            Number of per-position candidate tokens requested from the teacher via `prompt_logprobs`. Only these
-            candidates (plus the realized token, which vLLM always reports even when it falls outside the top-k, plus a
-            tail bucket capturing the remaining probability mass, see `add_tail_bucket`) are used to approximate the
-            teacher's distribution, the full vocabulary is never transmitted over HTTP. The student side of the
-            divergence is exact (computed locally, not approximated), since the student is the model being trained and
-            its full logits are already available in `compute_loss`. `8` is a light default for smoke testing;
-            production on-policy-distillation setups in adjacent RL frameworks use a sparse teacher support in roughly
-            the same range (miles defaults to `16`, EasyOPD to `64`), so raising this towards `16`–`64` is reasonable
-            once training for real. Anything above `20` requires the teacher's server to have been started with
+            Number of per-position candidate tokens requested from the teacher via `prompt_logprobs`. vLLM also returns
+            the realized token when it falls outside the top-k. In CSD, that token replaces the lowest-ranked candidate
+            before mapping the teacher's support to student events. Both models compute probabilities over their full
+            vocabularies before selecting events. `8` is a light default for smoke testing; production
+            on-policy-distillation setups in adjacent RL frameworks use a sparse teacher support in roughly the same
+            range (miles defaults to `16`, EasyOPD to `64`), so raising this towards `16`–`64` is reasonable once
+            training for real. Anything above `20` requires the teacher's server to have been started with
             `--max-logprobs teacher_top_k`. Avoid `-1`: on vLLM 0.34 and later, it makes the extensible KV cache
             reserve memory for full-vocabulary prompt logprobs.
         add_tail_bucket (`bool`, *optional*, defaults to `True`):
@@ -186,9 +203,30 @@ class AsyncDistillationConfig(_BaseConfig):
     _VALID_DICT_FIELDS = _BaseConfig._VALID_DICT_FIELDS + [
         "model_init_kwargs",
         "teacher_server_urls",
+        "teacher_tokenizers",
+        "teacher_chat_template_kwargs",
         "beta",
         "chat_template_kwargs",
     ]
+
+    distillation_method: str = field(
+        default="token",
+        metadata={
+            "help": "Distillation objective: 'token' for shared tokenizers, or 'csd' for common-support chunks."
+        },
+    )
+    teacher_tokenizers: dict[str, str] | None = field(
+        default=None,
+        metadata={"help": "Tokenizer name or local path for every teacher_server_urls key. Required for CSD."},
+    )
+    teacher_chat_template_kwargs: dict[str, dict[str, Any]] | None = field(
+        default=None,
+        metadata={"help": "Replacement chat template arguments by CSD teacher ID."},
+    )
+    csd_mismatch_weight: float = field(
+        default=5.0,
+        metadata={"help": "CSD loss weight for chunks spanning multiple student or teacher tokens."},
+    )
 
     # Parameters that control the model
     model_init_kwargs: dict[str, Any] | str | None = field(
@@ -319,7 +357,8 @@ class AsyncDistillationConfig(_BaseConfig):
             "the support narrows to two candidates only (the teacher's own top-1 token and the completion's "
             "actual/realized token), mirroring ServerDistillationTrainer's own beta>0 path, since those are the "
             "only two token identities the wire protocol guarantees a teacher logprob for. Pass a mapping keyed like "
-            "`teacher_server_urls` to choose the divergence per teacher."
+            "`teacher_server_urls` to choose the divergence per teacher. CSD uses the same common support at every "
+            "beta."
         },
     )
     teacher_temperature: float = field(
@@ -424,6 +463,29 @@ class AsyncDistillationConfig(_BaseConfig):
             raise ValueError("`teacher_server_urls` must have at least one entry.")
         if isinstance(self.beta, dict) and self.beta.keys() != self.teacher_server_urls.keys():
             raise ValueError("`beta` must have exactly the same keys as `teacher_server_urls`.")
+
+        if self.distillation_method not in ("token", "csd"):
+            raise ValueError("`distillation_method` must be `'token'` or `'csd'`.")
+        if self.distillation_method == "csd":
+            if self.teacher_tokenizers is None or self.teacher_tokenizers.keys() != self.teacher_server_urls.keys():
+                raise ValueError(
+                    "CSD requires `teacher_tokenizers` with exactly the same keys as `teacher_server_urls`."
+                )
+            if (
+                self.teacher_chat_template_kwargs
+                and not self.teacher_chat_template_kwargs.keys() <= self.teacher_server_urls.keys()
+            ):
+                raise ValueError("Unknown teacher ID in `teacher_chat_template_kwargs`.")
+            if not self.add_tail_bucket:
+                raise ValueError("CSD requires `add_tail_bucket=True` for its REST category.")
+            if self.teacher_top_k < 1:
+                raise ValueError("CSD requires `teacher_top_k >= 1`.")
+            if not math.isfinite(self.csd_mismatch_weight) or self.csd_mismatch_weight <= 0:
+                raise ValueError("`csd_mismatch_weight` must be finite and positive.")
+        elif self.teacher_tokenizers is not None or self.teacher_chat_template_kwargs is not None:
+            raise ValueError(
+                "`teacher_tokenizers` and `teacher_chat_template_kwargs` require `distillation_method='csd'`."
+            )
 
         # Accelerator config: required for the async IterableDataset-backed dataloader to work correctly.
         # split_batches=True and dispatch_batches=True ensure that the main process drives the dataloader
