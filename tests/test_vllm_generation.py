@@ -173,6 +173,8 @@ class TestVLLMGenerationZero3(TrlTestCase):
             )
             # A server started without `--enable-lora`, so a PEFT model syncs merged weights
             client.return_value.get_server_info.return_value = {"lora_config": None}
+            # Rank 0 broadcasts the server's context length, so it must not be a mock
+            client.return_value.max_model_len = 32768
             generation = VLLMGeneration(model, accelerator, tokenizer, mode="server")
             generation.sync_weights()
 
