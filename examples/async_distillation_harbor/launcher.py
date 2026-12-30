@@ -94,7 +94,7 @@ OPENENV_REVISION = "v1.2.0"
 # Not `openenv[harbor]`: 1.2.0 caps harbor below 0.26, https://github.com/openenv/OpenEnv/pull/2021 lifts the cap.
 SERVER_REQUIREMENTS = ["openenv==1.2.0", "harbor[e2b,hf-sandbox]>=0.32.0"]
 SERVER_ENV = pathlib.Path("harbor-server-env").resolve()
-# Only the Harbor server and the trainer get the job's secrets. The vLLM servers load public or mounted weights.
+# The Harbor server and the trainer get the job's secrets. The vLLM servers load public or mounted weights and get none.
 SECRETS = ("HF_TOKEN", "E2B_API_KEY")
 # The warm-up rollout runs the agent in a sandbox, so it only gets the credential its backend creates sandboxes with.
 SANDBOX_SECRETS = {"e2b": ("E2B_API_KEY",), "hf-sandbox": ("HF_TOKEN",)}

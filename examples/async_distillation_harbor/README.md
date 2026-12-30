@@ -148,9 +148,9 @@ Use `--dataset FineEnvs/SmolDataEnvs-harbor-eval --num-tasks 144` for the eval s
 
 The agent runs model-written commands in its sandbox. The launcher gives each process only the secrets it uses:
 
-- The Harbor server gets `HF_TOKEN` and `E2B_API_KEY`. It creates HF Sandboxes with `HF_TOKEN`, or E2B sandboxes
+- The Harbor server gets `HF_TOKEN`, and `E2B_API_KEY` if set. It creates HF Sandboxes with `HF_TOKEN`, or E2B sandboxes
   with `E2B_API_KEY`.
-- The trainer gets `HF_TOKEN` and `E2B_API_KEY`, and uses `HF_TOKEN` to push checkpoints.
+- The trainer gets `HF_TOKEN`, and `E2B_API_KEY` if set, and uses `HF_TOKEN` to push checkpoints.
 - The warm-up rollout, which runs one task before training on backends other than HF Sandboxes, gets only that
   backend's credential (`E2B_API_KEY` for `--sandbox e2b`).
 - Both vLLM servers start without secrets, so a private teacher or student is mounted read-only into the job.
