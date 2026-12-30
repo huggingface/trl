@@ -25,9 +25,11 @@ from typing import Any
 
 import datasets
 import torch
+import transformers
 from accelerate.logging import get_logger
 from accelerate.utils import gather_object, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
+from packaging.version import Version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.utils.data import DataLoader, Sampler
@@ -1006,7 +1008,12 @@ class SDPOTrainer(_BaseTrainer):
                 tokenize=True,
                 return_dict=True,
                 return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-                processor_kwargs={"padding": False},  # Some processors pad by default (huggingface/transformers#52162)
+                # Some processors pad by default; `processor_kwargs` needs 5.4 (#9309)
+                **(
+                    {"processor_kwargs": {"padding": False}}
+                    if Version(transformers.__version__) >= Version("5.4.0")
+                    else {"padding": False}
+                ),
                 **self.chat_template_kwargs,
             )
             prompt_ids = tokenized["input_ids"]

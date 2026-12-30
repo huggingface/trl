@@ -1974,9 +1974,12 @@ class GRPOTrainer(_BaseTrainer):
                     tokenize=True,
                     return_dict=True,
                     return_tensors=None,  # Pixtral defaults to tensors, which fails on prompts of different lengths (#8853)
-                    **({"padding": True} if needs_padding_workaround else {}),
-                    # Some processors pad by default (huggingface/transformers#52162)
-                    processor_kwargs={"padding": False},
+                    # Some processors pad by default; `processor_kwargs` needs 5.4 (#9309)
+                    **(
+                        {"processor_kwargs": {"padding": False}}
+                        if Version(transformers.__version__) >= Version("5.4.0")
+                        else {"padding": needs_padding_workaround}
+                    ),
                     **self.chat_template_kwargs,
                 )
                 if needs_padding_workaround:
