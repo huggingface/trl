@@ -100,6 +100,7 @@ The captured turns become training samples the way [`AsyncGRPOTrainer`] builds i
 ```python
 from functools import partial
 
+from datasets import Dataset
 from harbor_env.harness import HarborSessionFactory
 
 from trl.experimental.async_distillation import AsyncDistillationConfig
@@ -114,10 +115,11 @@ factory = partial(
     llm_url=vllm_url,  # the student's vLLM server, which the agent calls through the capture proxy
     model=model,
 )
+dataset = Dataset.from_list(factory().prompt_rows())  # one row per task of the Harbor dataset
 trainer = HarnessAsyncDistillationTrainer(
     model=model,
     harness_session_factory=factory,  # called by the trainer with the student's sampling policy
-    train_dataset=dataset,  # rows from `factory().prompt_rows()`
+    train_dataset=dataset,
     args=AsyncDistillationConfig(
         max_steps=100,
         vllm_server_base_url=vllm_url,

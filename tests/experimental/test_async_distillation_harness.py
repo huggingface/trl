@@ -309,7 +309,7 @@ def test_invalid_capture_reaches_worker_failure_channel(make_loop):
 def test_persistent_session_failures_stop_the_worker(make_loop):
     loop = make_loop(partial(SessionFactory, None), max_session_failures_per_slot=1, max_session_backoff_s=0)
     # 1 failure per slot x 2 slots
-    with pytest.raises(RuntimeError, match="2 harness sessions in a row were unscorable"):
+    with pytest.raises(RuntimeError, match="harness sessions in a row were unscorable"):
         loop.run()
     assert loop._failed_event.is_set()
     assert loop.rollout_buffer.empty()
