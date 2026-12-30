@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import torch
-from transformers import AutoConfig, AutoTokenizer, GenerationConfig, GPTNeoXForSequenceClassification
+from transformers import AutoTokenizer, GenerationConfig, GPTNeoXConfig, GPTNeoXForSequenceClassification
 
 from .._common import (
     check_dtype_pattern,
@@ -34,13 +34,14 @@ MODEL_ID = "EleutherAI/pythia-14m"
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 generation_config = GenerationConfig.from_pretrained(MODEL_ID)
-config = AutoConfig.from_pretrained(
-    MODEL_ID,
-    num_labels=1,
+config = GPTNeoXConfig(
+    vocab_size=50304,
     hidden_size=32,  # head size 32 // 4 = 8, as Flash Attention requires
     num_attention_heads=4,
     num_hidden_layers=2,
     intermediate_size=32,
+    eos_token_id=0,
+    num_labels=1,
 )
 model = GPTNeoXForSequenceClassification(config).to(dtype=torch.bfloat16)
 init_weights_tiny_model(model)
