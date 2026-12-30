@@ -514,8 +514,8 @@ class GRPOTrainer(_BaseTrainer):
             ):
                 logger.warning(
                     "With transformers v5 and peft>=0.19.0,<0.22.0, LoRA `target_modules` skip the dense and shared "
-                    "expert layers of MoE models, so only the routed experts are trained. This is fixed on peft main, "
-                    "not yet released. See https://github.com/huggingface/trl/issues/7767."
+                    "expert layers of MoE models, so only the routed experts are trained. This is fixed in peft 0.22.0. "
+                    "See https://github.com/huggingface/trl/issues/7767."
                 )
             model = get_peft_model(model, peft_config, **get_peft_model_kwargs)
 
@@ -3169,7 +3169,7 @@ class GRPOTrainer(_BaseTrainer):
             per_token_loss = -clamped_ratios * advantages * per_token_logps
         elif self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
             coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
-            # Two-sided clipping
+            # Two-sided clipping (Dual-Clip PPO)
             if self.args.delta is not None:
                 coef_1 = torch.clamp(coef_1, max=self.args.delta)
 

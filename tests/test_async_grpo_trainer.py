@@ -80,6 +80,7 @@ from trl.trainer.async_grpo_trainer import (
     _common_prefix_len,
     _generate_top_logprobs,
     _iter_vllm_named_params,
+    _MetricWindow,
     _reduce_metric,
     _spawn_stop_watcher,
     patch_tree_ops,
@@ -5016,7 +5017,6 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
-        "metrics_queue": mp.Queue(),
         **kwargs,
     }
     return loop_cls(config, **kwargs)
@@ -5106,12 +5106,9 @@ class TestKVCap(TrlTestCase):
                 if group is not None:  # the loop ends on a `None` sentinel for the score loop
                     groups.append(group)
             assert groups and all(len(group.completions) == 2 for group in groups)
-            payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-            preemptions = [
-                p["rollout/vllm_preemption_count"] for p in payloads if "rollout/vllm_preemption_count" in p
-            ]
-            # The first poll only records the server's running total; each later poll reports what was added since
-            assert preemptions[0] == 0 and set(preemptions[1:]) == {1}
+            # One poll sizes the initial cap and the next only records the server's running total; each later poll reports
+            # what was added since
+            assert loop._metric_window.snapshot()["rollout/vllm_preemption_count"] == load["polls"] - 2
         finally:
             loop._loop.close()
 
@@ -6181,7 +6178,23 @@ class TestMetricReduction(TrlTestCase):
 
 
 class TestWorkerMetricPush(TrlTestCase):
-    """The worker's payload has the same shape as the trainer's sink, so draining it is an append."""
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(2):
+            window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.update({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (4.0, 2),
+            "rollout/vllm_retry_count": 2,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = _rollout_loop()
@@ -6190,20 +6203,15 @@ class TestWorkerMetricPush(TrlTestCase):
         loop._rates["tools/latency_s"][1] += 2
         loop._push_metrics({"rollout/score_s": 0.5})
 
-        payload = loop._metrics_queue.get(timeout=5)
+        payload = loop._metric_window.snapshot()
         assert payload == {
-            "rollout/score_s": 0.5,
+            "rollout/score_s": (0.5, 1),
             "tools/search/call_count": 2.0,
             "tools/latency_s": (3.0, 2.0),
         }
         # Counters carry deltas: whatever was pushed must not be pushed again.
         loop._push_metrics({})
-        assert loop._metrics_queue.get(timeout=5) == {}
-
-    def test_push_never_blocks_when_the_trainer_stops_draining(self):
-        loop = _rollout_loop(metrics_queue=mp.Queue(maxsize=1))
-        for _ in range(50):
-            loop._push_metrics({"rollout/score_s": 1.0})  # drops instead of blocking generation
+        assert loop._metric_window.snapshot() == {}
 
 
 def alternating_reward(completions, **kwargs):
@@ -6254,8 +6262,7 @@ class TestTokenAllowance(TrlTestCase):
             await settled(worker, 2 * num_generations)
             stop_event.set()
             await worker
-            payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-            assert sum(p.get("rollout/blocked_by_staleness_frac", (0.0, 0.0))[0] for p in payloads) > 0
+            assert loop._metric_window.snapshot()["rollout/blocked_by_staleness_frac"][0] > 0
 
         try:
             loop._loop.run_until_complete(run())
@@ -6692,6 +6699,7 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
         PartialState()
 
     def _score(self, loop, reward_funcs):
+        items, metrics = [], defaultdict(list)
         for group_id, reward_func in enumerate(reward_funcs):
             seq_a = TrainingSequence(
                 [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
@@ -6709,14 +6717,11 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
             loop._groups_to_score.put_nowait(group)
             loop._groups_to_score.put_nowait(None)
             loop._loop.run_until_complete(loop._score_loop(asyncio.Event()))
-        items, metrics = [], defaultdict(list)
+            for key, value in loop._metric_window.snapshot().items():
+                metrics[key].append(value)
         with contextlib.suppress(queue.Empty):
             while True:
                 items.append(loop.rollout_buffer.get(timeout=1))
-        with contextlib.suppress(queue.Empty):
-            while True:
-                for key, value in loop._metrics_queue.get(timeout=1).items():
-                    metrics[key].append(value)
         return items, metrics
 
     @pytest.mark.parametrize(
