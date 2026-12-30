@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Unlike the sibling scripts, this one does not build a model: it re-publishes an existing tiny model under
-# `<model_id>-teacher`, with the same config, tokenizer or processor, and generation config, and perturbed
-# weights. Deriving the checkpoint from the pinned student keeps it compatible with the student's transformers
-# version. Only the floating-point weights that are not quantization metadata change.
+# This script re-publishes an existing tiny model under `<model_id>-teacher`, with the same config, tokenizer or
+# processor, and generation config, and perturbed weights. Deriving the checkpoint from the pinned student keeps
+# it compatible with the student's transformers version. Only the floating-point weights that are not
+# quantization metadata change.
 
 import argparse
 import os

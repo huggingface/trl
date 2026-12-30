@@ -68,7 +68,7 @@ Note that the seed fixes the RNG stream, not the library that produces it. `chec
 
 ## Teacher checkpoints
 
-`teacher.py` derives a distillation teacher from an existing tiny model instead of building one: it downloads the model at its pinned revision and pushes a copy under `<model_id>-teacher` with the same config, tokenizer or processor, and generation config, and deterministic noise added to its floating-point weights (seed `SEED + 1`, quantization scales untouched). Keeping the files identical to the student preserves compatibility with the student's transformers version.
+`teacher.py` publishes a distillation teacher derived from an existing tiny model: it downloads the model at its pinned revision and pushes a copy under `<model_id>-teacher` with the same config, tokenizer or processor, and generation config, and deterministic noise added to its floating-point weights (seed `SEED + 1`, quantization scales untouched). Keeping the files identical to the student preserves compatibility with the student's transformers version.
 
 ```bash
 python -m scripts.generate_tiny_models.teacher trl-internal-testing/tiny-Gemma3ForConditionalGeneration
