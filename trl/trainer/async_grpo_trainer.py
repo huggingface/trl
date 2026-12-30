@@ -2715,9 +2715,8 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
             self.metrics["rollout/queue_size"].append(float(self.queue.qsize() + len(pending)))
             if sample.enqueued_at is not None:
                 self.metrics["sample/time_in_queue_s"].append(now - sample.enqueued_at)
-            # Freshness
-            self.metrics["sample/staleness_mean"].append(float(staleness))
-            self.metrics["sample/staleness_max"].append(float(staleness))
+            # `sample/staleness_mean` and `sample/staleness_max` are recorded in `training_step` rather than here,
+            # because `DataLoaderDispatcher` prefetches ahead of weight syncs (#9196).
 
             if version % self._trace_log_interval == 0 and version != self._last_traced_version:
                 self._trace_buf.append(sample)
@@ -2740,6 +2739,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "sampler_log_probs": sample.sampler_log_probs,
                 "advantage": sample.advantage,
                 "group_id": sample.group_id,
+                "model_version": sample.model_version,
                 "metrics": sample.metrics,  # per-sample rewards; aggregated by the collator, never sent to the model
             }
 
@@ -2900,6 +2900,12 @@ class DataCollatorForRollout(DataCollatorMixin):
         # The trainer records these groups once this micro-batch is trained: the dataloader collates one ahead.
         group_ids = sorted({example["group_id"] for example in all_examples})
         batch["global_group_ids"] = torch.tensor(group_ids).repeat(self.num_processes, 1)
+        # Same for staleness: compute against the trainer's policy version at training time (#9196).
+        if all("model_version" in example for example in all_examples):
+            model_versions = [example["model_version"] for example in all_examples]
+            batch["sample_model_versions"] = torch.tensor(model_versions, dtype=torch.long).repeat(
+                self.num_processes, 1
+            )
 
         self._log_metrics(rows=rows, all_examples=all_examples, padded=batch["attention_mask"])
         return batch
@@ -4173,6 +4179,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
         output = super().training_step(model, inputs, num_items_in_batch)
         if self.accelerator.is_main_process:
             self._trained_groups.update(inputs["global_group_ids"][0].tolist())
+            # Log staleness against the policy version actually trained on, not the one at prefetch (#9196).
+            if "sample_model_versions" in inputs:
+                current_version = self.model_version
+                stalenesses = [float(current_version - v) for v in inputs["sample_model_versions"][0].tolist()]
+                self._metrics["train"]["sample/staleness_mean"].extend(stalenesses)
+                self._metrics["train"]["sample/staleness_max"].extend(stalenesses)
         self._step_microbatches += 1
         self._current_train_step_time += time.perf_counter() - time_before
         return output
