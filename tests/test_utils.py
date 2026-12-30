@@ -3199,47 +3199,6 @@ class TestAddFusedLMHeadPeft:
                 )
             torch.testing.assert_close(out_merged_disabled.loss, ref_disabled.loss, atol=1e-5, rtol=1e-5)
 
-    def test_cast_lm_head_to_fp32(self):
-        """`cast_lm_head_to_fp32=True` runs the adapter projection in fp32 both under bf16 autocast and on a bf16
-        base `lm_head` without mutating parameter dtypes."""
-        torch.manual_seed(3)
-        # 1. fp32 model under bf16 autocast
-        base_fp32 = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
-        )
-        model_fp32 = get_peft_model(base_fp32, LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
-        self._init_nonzero_lora_b(model_fp32)
-        add_fused_lm_head(model_fp32.get_base_model(), cast_lm_head_to_fp32=True)
-        input_ids = torch.randint(0, base_fp32.config.vocab_size, (2, 12), device=torch_device)
-
-        with torch.autocast(torch_device, dtype=torch.bfloat16):
-            out = model_fp32(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
-            hidden = model_fp32.get_base_model().model(input_ids=input_ids).last_hidden_state[:, :-1]
-        expected_lp = (
-            model_fp32.get_output_embeddings()(hidden.float())
-            .log_softmax(-1)
-            .gather(-1, input_ids[:, 1:].unsqueeze(-1))
-            .squeeze(-1)
-        )
-        torch.testing.assert_close(out.log_probs, expected_lp, atol=1e-5, rtol=1e-5)
-
-        # 2. bf16 base model with fp32 LoRA adapter and `cast_lm_head_to_fp32=True`
-        base_bf16 = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.bfloat16, device_map=torch_device
-        )
-        model_bf16 = get_peft_model(base_bf16, LoraConfig(r=4, target_modules=["q_proj", "lm_head"]))
-        self._init_nonzero_lora_b(model_bf16)
-        add_fused_lm_head(model_bf16.get_base_model(), cast_lm_head_to_fp32=True)
-
-        out_bf16 = model_bf16(input_ids=input_ids, labels=input_ids, fused_lm_head=True)
-        out_bf16.loss.backward()
-        assert torch.isfinite(out_bf16.loss)
-        # Base weight dtype must remain bf16 (no in-place mutation)
-        assert model_bf16.get_output_embeddings().weight.dtype == torch.bfloat16
-        for param in model_bf16.get_output_embeddings().parameters():
-            if param.requires_grad:
-                assert param.grad is not None and torch.isfinite(param.grad).all()
-
     def test_support_ids_score_ids_and_logit_transforms(self, monkeypatch):
         """`support_ids`, `score_ids`, `temperature`, `final_logit_softcapping`, `logit_scale`, and `vocab_size`
         slicing match non-fused reference in both forward and backward."""

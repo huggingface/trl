@@ -1743,7 +1743,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         logit_scale: float,
         outputs: tuple[str, ...],
         vocab_size: int | None,
-        cast_lm_head_to_fp32: bool,
         *param_tensors: torch.Tensor,
     ) -> tuple[torch.Tensor | None, ...]:
         ctx.set_materialize_grads(False)
@@ -1762,10 +1761,7 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         # `_chunked_adapter_logprobs` wraps `.apply(...)` in `maybe_gather_lm_head_ctx` so ZeRO-3 params already have
         # full shapes when PyTorch records `input_metadata` at `.apply(...)` entry.
         with torch.no_grad():
-            call_params = {
-                name: (p.float() if cast_lm_head_to_fp32 and p.is_floating_point() else p)
-                for name, p in zip(param_names, param_tensors, strict=True)
-            }
+            call_params = dict(zip(param_names, param_tensors, strict=True))
             if num_tokens == 0:
                 log_probs = torch.empty((0,), device=device, dtype=torch.float32)
                 entropy = torch.empty((0,), device=device, dtype=torch.float32) if "entropy" in outputs else None
@@ -1821,7 +1817,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         ctx.logit_scale = logit_scale
         ctx.outputs = outputs
         ctx.vocab_size = vocab_size
-        ctx.cast_lm_head_to_fp32 = cast_lm_head_to_fp32
         ctx.device_type = device_type
         ctx.autocast_enabled = autocast_enabled
         ctx.autocast_dtype = autocast_dtype
@@ -1836,7 +1831,7 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
         param_names = ctx.param_names
         raw_params = ctx.raw_params
         needs_hidden_grad = ctx.needs_input_grad[0]
-        needs_param_grads = ctx.needs_input_grad[14:]
+        needs_param_grads = ctx.needs_input_grad[13:]
         num_tokens = hidden.shape[0]
         has_any_grad = grad_log_probs is not None or grad_entropy is not None or grad_score is not None
 
@@ -1853,12 +1848,11 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
             grad_params: list[torch.Tensor | None] = [None] * len(param_tensors)
             if has_any_grad and (needs_hidden_grad or any(needs_param_grads)):
                 active_param_indices = [i for i, need in enumerate(needs_param_grads) if need]
-                base_call_params = {}
-                for name, p, need in zip(param_names, param_tensors, needs_param_grads, strict=True):
-                    if not need:
-                        base_call_params[name] = (
-                            p.detach().float() if ctx.cast_lm_head_to_fp32 and p.is_floating_point() else p.detach()
-                        )
+                base_call_params = {
+                    param_names[i]: param_tensors[i].detach()
+                    for i in range(len(param_tensors))
+                    if not needs_param_grads[i]
+                }
                 if num_tokens == 0:
                     # Run a zero-token projection so active adapter params receive connected zero gradients (needed by
                     # DDP/FSDP2/ZeRO-3) while inactive trainable adapters keep `None` gradients, matching `lm_head`.
@@ -1867,13 +1861,10 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                             diff_params = [
                                 param_tensors[i].detach().requires_grad_(True) for i in active_param_indices
                             ]
-                            call_params = dict(base_call_params)
-                            for i, p_leaf in zip(active_param_indices, diff_params, strict=True):
-                                call_params[param_names[i]] = (
-                                    p_leaf.float()
-                                    if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point()
-                                    else p_leaf
-                                )
+                            call_params = {
+                                **base_call_params,
+                                **{param_names[i]: p for i, p in zip(active_param_indices, diff_params, strict=True)},
+                            }
                             zero_logits = _project_adapter_chunk(lm_head, call_params, hidden[:0].detach())
                             if zero_logits.requires_grad:
                                 grads = torch.autograd.grad(zero_logits.sum(), diff_params, allow_unused=True)
@@ -1890,13 +1881,10 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
                             diff_params = [
                                 param_tensors[i].detach().requires_grad_(True) for i in active_param_indices
                             ]
-                            call_params = dict(base_call_params)
-                            for i, p_leaf in zip(active_param_indices, diff_params, strict=True):
-                                call_params[param_names[i]] = (
-                                    p_leaf.float()
-                                    if ctx.cast_lm_head_to_fp32 and p_leaf.is_floating_point()
-                                    else p_leaf
-                                )
+                            call_params = {
+                                **base_call_params,
+                                **{param_names[i]: p for i, p in zip(active_param_indices, diff_params, strict=True)},
+                            }
 
                             if ctx.rng_states:
                                 cpu_state, devs, dev_states = ctx.rng_states[chunk_idx]
@@ -1966,7 +1954,6 @@ class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
             None,
             None,
             None,
-            None,
             *out_grad_params,
         )
 
@@ -2006,7 +1993,6 @@ def _chunked_adapter_logprobs(
     support_ids: torch.Tensor | None,
     score_ids: torch.Tensor | None,
     vocab_size: int | None,
-    cast_lm_head_to_fp32: bool,
     fwd_module: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
     named_params = list(lm_head.named_parameters())
@@ -2032,7 +2018,6 @@ def _chunked_adapter_logprobs(
             logit_scale,
             outputs,
             vocab_size,
-            cast_lm_head_to_fp32,
             *param_tensors,
         )
 
@@ -2246,7 +2231,6 @@ def add_fused_lm_head(
                         support_ids,
                         score_ids,
                         vocab_size,
-                        cast_lm_head_to_fp32,
                         fwd_module=self,
                     )
             else:
