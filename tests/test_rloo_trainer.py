@@ -3798,6 +3798,8 @@ class TestRLOOTrainerVLM(TrlTestCase):
 
     @require_wandb
     def test_train_vlm_log_completions_wandb_text_only_rows(self, monkeypatch):
+        import wandb
+
         # Regression test for #9301: logging a batch that mixes image and text-only rows must not crash
         monkeypatch.setenv("WANDB_MODE", "offline")
         monkeypatch.setenv("WANDB_DIR", self.tmp_dir)
@@ -3824,7 +3826,10 @@ class TestRLOOTrainerVLM(TrlTestCase):
         )
         trainer.train()
 
-        assert trainer.state.log_history[-1]["train_loss"] is not None
+        with open(os.path.join(wandb.run.dir, wandb.run.summary.completions["path"]), encoding="utf-8") as f:
+            table = json.load(f)
+        images = [row[table["columns"].index("image")] for row in table["data"]]
+        assert sorted(images) == [[], [], ["Image"], ["Image"]]
 
     def test_train_vlm_log_multimodal_false(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
