@@ -4857,7 +4857,14 @@ class TestPackingAwareBatching(TrlTestCase):
 
     def test_token_budget_batcher_respects_budget_and_fills_every_row(self):
         source = (_rollout_sample(3) for _ in range(100))
-        batcher = TokenBudgetBatcher(source, num_processes=2, token_budget=8, metrics=defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            source,
+            num_processes=2,
+            token_budget=8,
+            metrics=defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
+        )
 
         micro_batches = list(itertools.islice(_micro_batches(batcher), 5))
         assert len(micro_batches) == 5
@@ -4869,10 +4876,20 @@ class TestPackingAwareBatching(TrlTestCase):
     def test_token_budget_batcher_sizes_rows_dynamically(self):
         # Long samples pack few per row, short samples pack many — same budget, different counts.
         long_batcher = TokenBudgetBatcher(
-            (_rollout_sample(5) for _ in range(100)), num_processes=2, token_budget=8, metrics=defaultdict(list)
+            (_rollout_sample(5) for _ in range(100)),
+            num_processes=2,
+            token_budget=8,
+            metrics=defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
         )
         short_batcher = TokenBudgetBatcher(
-            (_rollout_sample(2) for _ in range(100)), num_processes=2, token_budget=8, metrics=defaultdict(list)
+            (_rollout_sample(2) for _ in range(100)),
+            num_processes=2,
+            token_budget=8,
+            metrics=defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
         )
 
         long_mb = next(_micro_batches(long_batcher))
@@ -4885,7 +4902,14 @@ class TestPackingAwareBatching(TrlTestCase):
         # A sample longer than the whole budget (12 > 8) fits in no row, so it is dropped, never emptying a row.
         PartialState()  # the drop path logs via accelerate's logger, which needs an initialized state
         source = (_rollout_sample(n) for n in ([12] + [3] * 60))
-        batcher = TokenBudgetBatcher(source, num_processes=2, token_budget=8, metrics=defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            source,
+            num_processes=2,
+            token_budget=8,
+            metrics=defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
+        )
         for groups in itertools.islice(_micro_batches(batcher), 5):
             assert len(groups) == 2
             assert all(len(group) > 0 for group in groups)  # every row stays non-empty
@@ -4895,7 +4919,14 @@ class TestPackingAwareBatching(TrlTestCase):
     def test_token_budget_batcher_closes_the_step_at_the_first_sample_that_fits_no_row(self):
         # Each sample goes to the row it leaves most loaded among those it fits, so the rows fill together
         source = iter([_rollout_sample(n) for n in (3, 3, 3, 3, 6, 8)])
-        batcher = TokenBudgetBatcher(source, num_processes=2, token_budget=12, metrics=defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            source,
+            num_processes=2,
+            token_budget=12,
+            metrics=defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
+        )
 
         micro_batch = next(_micro_batches(batcher))
 
@@ -5139,7 +5170,13 @@ class TestTreePacking(TrlTestCase):
                 yield _tree_sample([1000 * g + t for t in range(6)] + [100 + i, 200 + i], n_prompt=6, group_id=g)
 
     def test_budget_bounds_unique_tokens_so_more_rows_fit(self):
-        tree = next(_micro_batches(TokenBudgetBatcher(self._stream(50), 2, 22, defaultdict(list))))
+        tree = next(
+            _micro_batches(
+                TokenBudgetBatcher(
+                    self._stream(50), 2, 22, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+                )
+            )
+        )
 
         assert sum(len(group) for group in tree) == 8  # two 11-unique-token groups per row, of two rows each
 
@@ -5152,7 +5189,9 @@ class TestTreePacking(TrlTestCase):
                 reads += 1
                 yield sample
 
-        batcher = TokenBudgetBatcher(counted(self._stream(50)), 2, 22, defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            counted(self._stream(50)), 2, 22, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+        )
         micro_batch = next(_micro_batches(batcher))
 
         assert reads == sum(len(group) for group in micro_batch) + 1
@@ -5171,14 +5210,14 @@ class TestTreePacking(TrlTestCase):
     def test_identical_samples_fill_every_row(self):
         # The step's trie holds one copy of them, but each row needs its own: both rows still take five
         source = (_tree_sample(list(range(10)), n_prompt=6) for _ in range(40))
-        batcher = TokenBudgetBatcher(source, 2, 20, defaultdict(list))
+        batcher = TokenBudgetBatcher(source, 2, 20, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0)
 
         for micro_batch in itertools.islice(_micro_batches(batcher), 3):
             assert [len(group) for group in micro_batch] == [5, 5]
 
     def test_rows_of_identical_samples_still_close_a_micro_batch(self):
         source = (_tree_sample(list(range(10)), n_prompt=6) for _ in range(10_000))
-        batcher = TokenBudgetBatcher(source, 2, 20, defaultdict(list))
+        batcher = TokenBudgetBatcher(source, 2, 20, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0)
 
         micro_batch = next(_micro_batches(batcher))
 
@@ -5191,7 +5230,14 @@ class TestTreePacking(TrlTestCase):
 
     def test_a_step_is_split_longest_first(self):
         # The two 6s arrive first and last: split longest first, each row gets one
-        batcher = TokenBudgetBatcher(iter(self._unshared([6, 2, 2, 2, 2, 6, 3])), 2, 10, defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            iter(self._unshared([6, 2, 2, 2, 2, 6, 3])),
+            2,
+            10,
+            defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
+        )
 
         micro_batch = next(_micro_batches(batcher))
 
@@ -5200,7 +5246,15 @@ class TestTreePacking(TrlTestCase):
 
     def test_a_step_emits_rows_of_similar_load_together(self):
         stream = self._unshared([2] * 5 + [10] + [2] * 5 + [10] + [3])
-        batcher = TokenBudgetBatcher(iter(stream), 2, 10, defaultdict(list), gradient_accumulation_steps=2)
+        batcher = TokenBudgetBatcher(
+            iter(stream),
+            2,
+            10,
+            defaultdict(list),
+            model_version_fn=lambda: 0,
+            max_staleness=0,
+            gradient_accumulation_steps=2,
+        )
 
         heavy, light = itertools.islice(_micro_batches(batcher), 2)
 
@@ -5209,7 +5263,9 @@ class TestTreePacking(TrlTestCase):
 
     def test_a_sample_that_fits_no_row_goes_first_in_the_next_step(self):
         stream = self._unshared([6, 6, 5, 3] + [2] * 10)
-        batcher = TokenBudgetBatcher(iter(stream), 2, 10, defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            iter(stream), 2, 10, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+        )
 
         first, second = itertools.islice(_micro_batches(batcher), 2)
 
@@ -5229,7 +5285,9 @@ class TestTreePacking(TrlTestCase):
                 reads += 1
                 yield sample
 
-        batcher = TokenBudgetBatcher(counted(iter(stream)), 2, 20, defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            counted(iter(stream)), 2, 20, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+        )
         micro_batch = next(_micro_batches(batcher))
 
         assert [[len(s["input_ids"]) for s in group] for group in micro_batch] == [[12] * 3] * 2
@@ -5257,7 +5315,9 @@ class TestTreePacking(TrlTestCase):
     def test_a_sample_that_would_take_its_row_past_its_share_waits_for_the_next_step(self):
         # Three 6s on two ranks: the third would double one rank's time, so it waits for the next step
         stream = self._unshared([6, 6, 6, 8] + [2] * 14)
-        batcher = TokenBudgetBatcher(iter(stream), 2, 12, defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            iter(stream), 2, 12, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+        )
 
         first, second = itertools.islice(_micro_batches(batcher), 2)
 
@@ -5265,7 +5325,9 @@ class TestTreePacking(TrlTestCase):
         assert any(sample is stream[2] for group in second for sample in group)
 
     def test_a_group_stays_on_one_row_within_its_share(self):
-        batcher = TokenBudgetBatcher(self._stream(50, rows_per_group=3), 2, 28, defaultdict(list))
+        batcher = TokenBudgetBatcher(
+            self._stream(50, rows_per_group=3), 2, 28, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0
+        )
 
         micro_batch = next(_micro_batches(batcher))
 
@@ -5277,7 +5339,7 @@ class TestTreePacking(TrlTestCase):
 
     def test_a_group_is_split_rather_than_let_a_rank_starve(self):
         source = (_tree_sample(list(range(6)) + [100 + i, 200 + i], n_prompt=6, group_id=0) for i in range(100))
-        batcher = TokenBudgetBatcher(source, 2, 10, defaultdict(list))
+        batcher = TokenBudgetBatcher(source, 2, 10, defaultdict(list), model_version_fn=lambda: 0, max_staleness=0)
 
         for micro_batch in itertools.islice(_micro_batches(batcher), 3):
             assert all(len(group) > 0 for group in micro_batch)

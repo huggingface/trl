@@ -2799,13 +2799,13 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             Maximum tokens forwarded in a single row (one rank's forward).
         metrics (`dict`):
             The trainer's metric sink, appended to when a sample is dropped for exceeding the budget or going stale.
-        gradient_accumulation_steps (`int`, *optional*, defaults to `1`):
-            Number of micro-batches in an optimizer step, all split at once.
-        model_version_fn (`Callable[[], int]`, *optional*):
+        model_version_fn (`Callable[[], int]`):
             Returns the trainer's current policy version, to check the staleness of carried samples.
-        max_staleness (`int`, *optional*, defaults to `0`):
+        max_staleness (`int`):
             Maximum number of weight update steps a carried sample can lag behind `model_version_fn()` before being
             dropped.
+        gradient_accumulation_steps (`int`, *optional*, defaults to `1`):
+            Number of micro-batches in an optimizer step, all split at once.
     """
 
     def __init__(
@@ -2814,9 +2814,9 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
         num_processes: int,
         token_budget: int,
         metrics: dict,
+        model_version_fn: Callable[[], int],
+        max_staleness: int,
         gradient_accumulation_steps: int = 1,
-        model_version_fn: Callable[[], int] = lambda: 0,
-        max_staleness: int = 0,
     ):
         self.dataset = dataset
         self.num_processes = num_processes
@@ -4047,9 +4047,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 num_processes,
                 self.args.token_budget,
                 self._metrics["train"],
-                self.args.gradient_accumulation_steps,
                 model_version_fn=lambda: self.model_version,
                 max_staleness=self.args.max_staleness,
+                gradient_accumulation_steps=self.args.gradient_accumulation_steps,
             )
         else:
             dataset = _EmptyIterableDataset()
