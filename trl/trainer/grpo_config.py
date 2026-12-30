@@ -186,8 +186,10 @@ class GRPOConfig(_BaseConfig):
             Epsilon value for clipping.
         delta (`float`, *optional*):
             Enables the upper clipping bound in two-sided GRPO loss when set to a float. If `None` (default), standard
-            GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. This method is introduced in
-            the [INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291).
+            GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. Originally introduced as
+            Dual-Clip PPO in [Mastering Complex Control in MOBA Games with Deep Reinforcement
+            Learning](https://huggingface.co/papers/1912.09729) (Ye et al., AAAI 2020) and adopted for GRPO in the
+            [INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291).
         epsilon_high (`float`, *optional*):
             Upper-bound epsilon value for clipping. If not specified, it defaults to the same value as the lower-bound
             specified in argument `epsilon`. Paper [DAPO](https://huggingface.co/papers/2503.14476) recommends `0.28`.
@@ -724,8 +726,10 @@ class GRPOConfig(_BaseConfig):
         default=None,
         metadata={
             "help": "Enables the upper clipping bound in two-sided GRPO loss when set to a float. If `None` "
-            "(default), standard GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. This "
-            "method is introduced in the [INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291)."
+            "(default), standard GRPO clipping is used. Recommended to be greater than `1 + ε` when enabled. "
+            "Originally introduced as Dual-Clip PPO in [Mastering Complex Control in MOBA Games with Deep "
+            "Reinforcement Learning](https://huggingface.co/papers/1912.09729) (Ye et al., AAAI 2020) and adopted "
+            "for GRPO in the [INTELLECT-2 tech report](https://huggingface.co/papers/2505.07291)."
         },
     )
     epsilon_high: float | None = field(

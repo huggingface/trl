@@ -9,6 +9,21 @@
 
 Papers relating to the [`GRPOTrainer`].
 
+### Mastering Complex Control in MOBA Games with Deep Reinforcement Learning
+
+**📜 Paper**: https://huggingface.co/papers/1912.09729
+
+Introduces Dual-Clip PPO, which bounds the token probability ratio with a constant c when the advantage is negative, to keep the gradient from growing without limit on tokens that become unlikely. TRL exposes this bound as `GRPOConfig(delta=...)`: when set, the token probability ratio is capped at `delta`, which should be greater than `1 + ε`. The paper trains PPO agents for MOBA games and gives no setting for GRPO. Used in TRL via [`GRPOTrainer`].
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    delta=3,  # c in the paper; the value is for PPO, the paper gives none for GRPO
+    epsilon=0.2,  # ε in the paper
+)
+```
+
 ### DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models
 
 **📜 Paper**: https://huggingface.co/papers/2402.03300
@@ -240,7 +255,7 @@ The reward's \\( \alpha \\) is a script argument (`--alpha`, default `0.05`, the
 
 **📜 Paper**: https://huggingface.co/papers/2505.07291
 
-INTELLECT-2 is the first globally distributed reinforcement learning training run of a 32 billion parameter language model using fully asynchronous RL across a dynamic, heterogeneous swarm of permissionless compute contributors. The authors propose modifications to the standard GRPO training recipe, including two-sided GRPO clipping for increased training stability. To reproduce the paper's setting, use this configuration:
+INTELLECT-2 is the first globally distributed reinforcement learning training run of a 32 billion parameter language model using fully asynchronous RL across a dynamic, heterogeneous swarm of permissionless compute contributors. The authors propose modifications to the standard GRPO training recipe, including two-sided GRPO clipping ([Dual-Clip PPO](https://huggingface.co/papers/1912.09729)) for increased training stability. To reproduce the paper's setting, use this configuration:
 
 ```python
 from trl import GRPOConfig
