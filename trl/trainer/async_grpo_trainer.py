@@ -526,8 +526,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     OLMo-Hybrid, ...), through `causal_conv1d_fn` and `torch_chunk_gated_delta_rule`, or Mamba2 (Nemotron-H,
     Granite-4.0-H, Bamba, ...), through `causal_conv1d_fn`, `mamba2_chunk_scan` and the fused
     `mamba2_split_conv1d_scan_combined`. LFM2's `"conv"` layers run through `causal_conv1d_fn` alone.
-    `"indexed_attention"` layers (Qwen3.8-Flash-Next, Qwen4) select their keys through `prepare_compression_groups` and
-    `select_compression_indices`, and their n-gram embedding shifts through its `_shift_right_ignore_eos` method. From
+    `"indexed_attention"` layers select their keys through `prepare_compression_groups` and
+    `select_compression_indices` (Qwen3.8-Flash-Next, Qwen4), and their n-gram embedding shifts through its
+    `_shift_right_ignore_eos` method, or through `prepare_indexer_keys` and `select_indexer_tokens` (GLM-5). From
     transformers 5.28.0, the selection is called by an indexer selector layer, whose call is wrapped too. `"hybrid"`
     layers (Inkling 2) run their short convolutions through `causal_conv1d_fn` and `dynamic_causal_conv1d_fn`, and
     their relative bias reads the distances of `get_relative_distance`. The functions of the model's family are
@@ -551,7 +552,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     from ..kernels.tree_indexed_attention import (
         tree_indexer_selector,
         tree_prepare_compression_groups,
+        tree_prepare_indexer_keys,
         tree_select_compression_indices,
+        tree_select_indexer_tokens,
         tree_shift_right_ignore_eos,
     )
     from ..kernels.tree_mamba2 import tree_mamba2_chunk_scan, tree_mamba2_split_conv1d_scan_combined
@@ -569,6 +572,10 @@ def patch_tree_ops(model, layer_type: str) -> bool:
     indexed_attention = {
         "prepare_compression_groups": tree_prepare_compression_groups,
         "select_compression_indices": tree_select_compression_indices,
+    }
+    indexed_tokens = {
+        "prepare_indexer_keys": tree_prepare_indexer_keys,
+        "select_indexer_tokens": tree_select_indexer_tokens,
     }
     hybrid = {
         "causal_conv1d_fn": tree_causal_conv1d,
@@ -589,6 +596,9 @@ def patch_tree_ops(model, layer_type: str) -> bool:
         ngrams = [cls for cls in names.values() if isinstance(cls, type) and cls.__name__.endswith("NGramEmbedding")]
         if any("_shift_right_ignore_eos" not in vars(cls) for cls in ngrams):
             return False
+    elif layer_type == "indexed_attention" and all(name in names for name in indexed_tokens):
+        tree_ops = indexed_tokens
+        ngrams = []
     elif layer_type == "hybrid" and all(name in names for name in hybrid):
         text_config = model.config.get_text_config()
         relative_distance = functools.partial(
@@ -3509,12 +3519,13 @@ class AsyncGRPOTrainer(_BaseTrainer):
             {"linear_attention"},
             {"conv"},
             {"hybrid", "hybrid_sliding"},
+            {"indexed_attention"},
             {"linear_attention", "indexed_attention"},
         ):
             raise ValueError(
                 f"{type(model).__name__} has {sorted(layer_types)} layers. Tree packing routes attention, "
                 "transformers' gated DeltaNet and Mamba2 layers, LFM2's short convolutions, Inkling 2's hybrid layers "
-                "and Qwen4-Exp's and Qwen4-MoE's indexed attention along each sample's own path; any other recurrent "
+                "and transformers' indexed attention layers along each sample's own path; any other recurrent "
                 "or convolutional layer would scan across samples."
             )
         if "linear_attention" in layer_types and Version(transformers.__version__) < Version("5.15.0"):
@@ -3560,9 +3571,16 @@ class AsyncGRPOTrainer(_BaseTrainer):
         if "indexed_attention" in layer_types and not patch_tree_ops(model, "indexed_attention"):
             raise ValueError(
                 f"{type(model).__name__}'s indexed attention layers don't run through the functions tree packing "
-                "patches (transformers' `prepare_compression_groups` and `select_compression_indices`), so their "
-                "selection would read across samples."
+                "patches (transformers' `prepare_compression_groups` and `select_compression_indices`, or "
+                "`prepare_indexer_keys` and `select_indexer_tokens`), so their selection would read across samples."
             )
+        if layer_types == {"indexed_attention"}:
+            head_dim = text_config.qk_nope_head_dim + text_config.qk_rope_head_dim
+            if head_dim.bit_count() != 1:
+                raise ValueError(
+                    f"{type(model).__name__} has queries and keys with a head dim of {head_dim}, but the sparse "
+                    "attention kernel used by tree packing only supports powers of 2."
+                )
         modeling = sys.modules[type(model.get_decoder()).forward.__module__]
         if "indexed_attention" in layer_types and (modeling, "topk_mask") not in _PATCHED:
             # Tree attention takes the selected keys as `indices`: skip the mask transformers builds from them
