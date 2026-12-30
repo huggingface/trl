@@ -61,6 +61,7 @@ from trl.generation.weight_transfer import WeightTransferClient
 from trl.kernels.tree_indexed_attention import (
     tree_prepare_compression_groups,
     tree_select_compression_indices,
+    tree_select_indexer_tokens,
     tree_shift_right_ignore_eos,
 )
 from trl.trainer import async_grpo_trainer as async_grpo_trainer_module
@@ -5634,6 +5635,19 @@ class TestTreeIndexedAttention(TrlTestCase):
             expected = sorted([p for j in best for p in members[j].tolist()] + tail)
             assert sorted(p for p in indices[0, token].tolist() if p >= 0) == expected
 
+    def test_selection_keeps_the_best_tokens_of_each_path(self):
+        _, tree, token_paths = self._tree()
+        budget, n_tokens = 8, len(token_paths)
+        # Distinct scores, so the best tokens are unique
+        scores = torch.randperm(n_tokens**2, generator=torch.Generator().manual_seed(0)).float()
+        scores = scores.view(1, n_tokens, n_tokens)
+
+        indices = tree_select_indexer_tokens(None, scores, None, budget, **tree)
+
+        for token, path in enumerate(token_paths):
+            best = sorted(path, key=lambda p: -scores[0, token, p].item())[:budget]
+            assert sorted(p for p in indices[0, token].tolist() if p >= 0) == sorted(best)
+
     def test_selection_of_a_chunk_of_queries_matches_the_full_selection(self):
         _, tree, token_paths = self._tree()
         last, _ = tree["tree_paths"].groups(4)
@@ -5891,6 +5905,32 @@ class TestTreeIndexedAttention(TrlTestCase):
             ),
         ),
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", {}, id="glm4-moe"),
+        pytest.param(
+            "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+            {
+                "dtype": torch.float32,
+                # All keys kept: many scores tie, and devices break ties differently
+                "index_topk": 512,
+                # Equal to the query head dim, like the real model
+                "v_head_dim": 16,
+                "ignore_mismatched_sizes": True,
+            },
+            id="glm-moe-dsa",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.27.0"),
+                reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+            # All keys kept: many scores tie, and devices break ties differently
+            {"dtype": torch.float32, "text_config": {"index_topk": 512}},
+            id="mistral-large4",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.27.0"),
+                reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", {}, id="phi3"),
         pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", {}, id="phi3.5"),
         pytest.param("trl-internal-testing/tiny-CohereForCausalLM", {}, id="cohere"),
@@ -6068,25 +6108,7 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
                     reason="Tree packing refuses GLM-5.3-Flash on its linear attention layers from transformers-5.26.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
-                "deepseek_sparse_attention|indexed_attention",
-                id="glm-moe-dsa",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.11.0"),
-                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", "attention sinks", id="gpt-oss"),
-            pytest.param(
-                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
-                "indexed_attention",
-                id="mistral-large4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
-                ),
-            ),
         ],
     )
     def test_init_raises(self, model_id, match):
@@ -6135,6 +6157,23 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
         model = AutoModelForImageTextToText.from_config(type(config).from_dict(config_dict))
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         with pytest.raises(ValueError, match="head dim of 512"):
+            AsyncGRPOTrainer(
+                model=model,
+                reward_funcs=str_length_reward,
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.27.0"),
+        reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
+    )
+    def test_init_raises_on_indexed_attention_head_dim_not_power_of_2(self):
+        # Like DeepSeek-V3.2, whose queries and keys have a head dim of 192
+        config = AutoConfig.from_pretrained("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", qk_nope_head_dim=16)
+        model = AutoModelForCausalLM.from_config(config)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="head dim of 24"):
             AsyncGRPOTrainer(
                 model=model,
                 reward_funcs=str_length_reward,
