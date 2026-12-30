@@ -1415,8 +1415,8 @@ class AsyncRolloutLoop:
 
         Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a group has
         been scored there is no mean, so groups start one at a time. A group that yields no tokens (every rollout a
-        failed agent session) does not count toward the mean, so failures neither shrink it nor hold back the other
-        groups.
+        failed agent session) does not count toward the mean, so an all-failed group neither shrinks it nor holds back
+        the other groups.
         """
         if self._rollouts_unqueued and not self._total_groups_scored:
             return False
