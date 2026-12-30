@@ -465,7 +465,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -498,7 +497,7 @@ class TestKTOTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = KTOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -512,7 +511,6 @@ class TestKTOTrainer(TrlTestCase):
             router_aux_loss_coef=0.5,
             max_steps=1,  # running the training loop once is enough
             logging_steps=1,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM", args=training_args, train_dataset=dataset
@@ -574,7 +572,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -609,7 +606,6 @@ class TestKTOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             loss_type=loss_type,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
             eval_strategy="steps",
             eval_steps=3,
         )
@@ -658,7 +654,7 @@ class TestKTOTrainer(TrlTestCase):
         # undesirable examples
         dataset = Dataset.from_dict(data)
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=4, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=4)
         trainer = KTOTrainer(model=self.model_id, args=training_args, train_dataset=dataset)
 
         labels = [batch["label"] for batch in trainer.get_train_dataloader()]
@@ -676,7 +672,7 @@ class TestKTOTrainer(TrlTestCase):
             }
         )
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, max_length=6, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, max_length=6)
         trainer = KTOTrainer(model=self.model_id, args=training_args, train_dataset=dataset)
 
         # Only the short-prompt example survives.
@@ -717,7 +713,6 @@ class TestKTOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             loss_type="apo_zero_unpaired",
             precompute_ref_log_probs=precompute_ref_log_probs,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
@@ -743,12 +738,7 @@ class TestKTOTrainer(TrlTestCase):
         # That's valid only before training; a dataset passed to `evaluate()` afterwards can't get a correct reference.
         train_dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
         eval_dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="test")
-        training_args = KTOConfig(
-            output_dir=self.tmp_dir,
-            max_steps=1,
-            precompute_ref_log_probs=True,
-            report_to="none",
-        )
+        training_args = KTOConfig(output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True)
         trainer = KTOTrainer(model=self.model_id, args=training_args, train_dataset=train_dataset)
 
         # Before training the reference is available, so evaluating a new dataset works.
@@ -773,12 +763,7 @@ class TestKTOTrainer(TrlTestCase):
         else:  # "dict_of_dataset"
             eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = KTOConfig(
-            output_dir=self.tmp_dir,
-            max_steps=1,
-            precompute_ref_log_probs=True,
-            report_to="none",
-        )
+        training_args = KTOConfig(output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True)
         trainer = KTOTrainer(
             model=self.model_id, args=training_args, train_dataset=train_dataset, eval_dataset=eval_dataset
         )
@@ -799,13 +784,13 @@ class TestKTOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             KTOTrainer(
                 model=model_id,
-                args=KTOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=KTOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = KTOTrainer(
             model=model_id,
-            args=KTOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=KTOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
@@ -827,7 +812,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -851,7 +835,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-GptOssForCausalLM", args=training_args, train_dataset=dataset
@@ -873,12 +856,7 @@ class TestKTOTrainer(TrlTestCase):
         assert trainer.state.log_history[-1]["aux_loss"] is not None
 
     def test_train_with_ref_model_is_model_raises(self):
-        training_args = KTOConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            max_steps=3,
-            report_to="none",
-        )
+        training_args = KTOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=2, max_steps=3)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
 
@@ -905,7 +883,6 @@ class TestKTOTrainer(TrlTestCase):
             learning_rate=9e-1,
             eval_strategy="steps",
             beta=0.1,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", "standard_unpaired_preference")
@@ -950,7 +927,6 @@ class TestKTOTrainer(TrlTestCase):
             learning_rate=9e-1,
             eval_strategy="steps",
             beta=0.1,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference")
@@ -994,7 +970,6 @@ class TestKTOTrainer(TrlTestCase):
             learning_rate=9e-1,
             eval_strategy="steps",
             beta=0.1,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference")
@@ -1040,7 +1015,6 @@ class TestKTOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=1,
             per_device_eval_batch_size=2,
-            report_to="none",
         )
 
         trainer = KTOTrainer(
@@ -1064,7 +1038,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         # When specifying a ref model, it's usually because we want it to be a different checkpoint, but for testing
         # purposes we will just use the same checkpoint
@@ -1099,7 +1072,6 @@ class TestKTOTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1126,7 +1098,7 @@ class TestKTOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype=torch.bfloat16, attn_implementation="eager"
         )
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert trainer.ref_model.dtype == torch.bfloat16
@@ -1139,7 +1111,6 @@ class TestKTOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             model_init_kwargs={"dtype": torch.float16},
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1171,7 +1142,7 @@ class TestKTOTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = KTOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=KTOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=KTOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -1188,7 +1159,7 @@ class TestKTOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         model = get_peft_model(model, LoraConfig())
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
 
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1205,7 +1176,7 @@ class TestKTOTrainer(TrlTestCase):
         with torch.no_grad():
             expected_logits = model(input_ids).logits
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
 
         corda_config = CordaConfig() if init_lora_weights == "corda" else None
         peft_config = LoraConfig(
@@ -1243,7 +1214,7 @@ class TestKTOTrainer(TrlTestCase):
                     param.fill_(0.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert "ref" in trainer.model.peft_config
@@ -1279,7 +1250,7 @@ class TestKTOTrainer(TrlTestCase):
                     param.fill_(0.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert "ref" in trainer.model.peft_config
@@ -1310,7 +1281,7 @@ class TestKTOTrainer(TrlTestCase):
                     param.fill_(2.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert "ref" in trainer.model.peft_config
@@ -1337,7 +1308,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1380,7 +1350,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1417,7 +1386,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
 
@@ -1447,7 +1415,7 @@ class TestKTOTrainer(TrlTestCase):
         # The chunked projection reads `lm_head.weight` directly, so a LoRA adapter on `lm_head` is silently
         # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1468,7 +1436,7 @@ class TestKTOTrainer(TrlTestCase):
     @require_peft
     def test_peft_ref_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         ref_model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32"
         )
@@ -1487,7 +1455,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1510,12 +1477,7 @@ class TestKTOTrainer(TrlTestCase):
     @pytest.mark.skipif(not is_bf16_supported(), reason="test requires bf16 support")
     def test_logps_use_mixed_precision(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
-        training_args = KTOConfig(
-            output_dir=self.tmp_dir,
-            bf16=True,
-            per_device_train_batch_size=2,
-            report_to="none",
-        )
+        training_args = KTOConfig(output_dir=self.tmp_dir, bf16=True, per_device_train_batch_size=2)
         trainer = KTOTrainer(model=self.model_id, args=training_args, train_dataset=dataset)
         projection = next(module for name, module in trainer.model.named_modules() if name.endswith("q_proj"))
         projection_dtypes = []
@@ -1532,11 +1494,7 @@ class TestKTOTrainer(TrlTestCase):
     def test_train_with_precomputed_ref_logps(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
         training_args = KTOConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            max_steps=1,
-            precompute_ref_log_probs=True,
-            report_to="none",
+            output_dir=self.tmp_dir, per_device_train_batch_size=2, max_steps=1, precompute_ref_log_probs=True
         )
         trainer = KTOTrainer(model=self.model_id, args=training_args, train_dataset=dataset)
 
@@ -1568,11 +1526,7 @@ class TestKTOTrainer(TrlTestCase):
         # surfaces. `max_steps` lets the iterable-train case reach the precompute check instead of failing earlier on
         # the missing dataset length required by the learning-rate scheduler.
         training_args = KTOConfig(
-            output_dir=self.tmp_dir,
-            loss_type="apo_zero_unpaired",
-            max_steps=1,
-            report_to="none",
-            precompute_ref_log_probs=True,
+            output_dir=self.tmp_dir, loss_type="apo_zero_unpaired", max_steps=1, precompute_ref_log_probs=True
         )
         with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with `IterableDataset`"):
             KTOTrainer(
@@ -1597,7 +1551,6 @@ class TestKTOTrainer(TrlTestCase):
             loss_type=loss_type,
             per_device_train_batch_size=2,  # KL-term loss types require a per-device train batch size greater than 1
             max_steps=3,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1622,7 +1575,7 @@ class TestKTOTrainer(TrlTestCase):
         # have, so the tokenized prompt is not a prefix of the tokenized prompt+completion
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Olmo3ForCausalLM",
             args=training_args,
@@ -1641,7 +1594,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
 
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
@@ -1692,7 +1644,6 @@ class TestKTOTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # toolcall sequences are longer than standard data, reduce batch size to avoid OOM
             max_length=512,  # toolcall sequences are longer than standard data, limit length to avoid OOM
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1714,7 +1665,7 @@ class TestKTOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
         dataset = dataset.add_column("tools", [[]] * len(dataset))
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-LlamaForCausalLM-3.2", args=training_args, train_dataset=dataset
         )
@@ -1725,7 +1676,7 @@ class TestKTOTrainer(TrlTestCase):
     def test_train_with_eval(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference")
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1740,7 +1691,7 @@ class TestKTOTrainer(TrlTestCase):
     def test_train_with_multiple_eval_dataset(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference")
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1766,7 +1717,7 @@ class TestKTOTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = KTOConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -1819,7 +1770,7 @@ class TestKTOTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, loss_type="apo_zero_unpaired", report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, loss_type="apo_zero_unpaired")
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1845,7 +1796,6 @@ class TestKTOTrainer(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = KTOTrainer(
@@ -1871,7 +1821,6 @@ class TestKTOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             fp16=True,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1924,9 +1873,7 @@ class TestKTOTrainer(TrlTestCase):
     def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
 
-        training_args = KTOConfig(
-            output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16, report_to="none"
-        )
+        training_args = KTOConfig(output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -1964,7 +1911,7 @@ class TestKTOTrainer(TrlTestCase):
     def test_train_peft_dora_and_quantization(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, learning_rate=0.1, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir, learning_rate=0.1)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -2007,7 +1954,7 @@ class TestKTOTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_unpaired_preference", split="train")
 
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2", args=training_args, train_dataset=dataset
         )
@@ -2223,7 +2170,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            report_to="none",
         )
         trainer = KTOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -2284,7 +2230,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             KTOTrainer(
@@ -2314,7 +2259,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # so that batches mix text-only and image+text examples
-            report_to="none",
         )
         trainer = KTOTrainer(
             model=model_id,
@@ -2341,7 +2285,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             loss_type="apo_zero_unpaired",
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2363,7 +2306,7 @@ class TestKTOTrainerVLM(TrlTestCase):
     )
     def test_train_vlm_text_only_data(self, model_id, dataset_config):
         dataset = load_dataset("trl-internal-testing/zen", dataset_config, split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         trainer = KTOTrainer(
             model=model_id,
             args=training_args,
@@ -2403,7 +2346,6 @@ class TestKTOTrainerVLM(TrlTestCase):
         training_args = KTOConfig(
             output_dir=self.tmp_dir,
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
@@ -2423,7 +2365,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             max_length=37,  # total_len=38, prompt_len=34 — truncates completion, not image tokens
             per_device_train_batch_size=2,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2441,7 +2382,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,
             pad_to_multiple_of=128,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2470,7 +2410,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            report_to="none",
         )
         trainer = KTOTrainer(
             model=model,
@@ -2512,7 +2451,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            report_to="none",
         )
         trainer = KTOTrainer(
             model=model,
@@ -2536,7 +2474,7 @@ class TestKTOTrainerVLM(TrlTestCase):
 
     def test_vision_dataset_with_text_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_unpaired_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = KTOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="vision-related.*vision-language model"):
             KTOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2546,7 +2484,7 @@ class TestKTOTrainerVLM(TrlTestCase):
 
     def test_precompute_ref_log_probs_raises_for_vision(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_unpaired_preference", split="train")
-        training_args = KTOConfig(output_dir=self.tmp_dir, report_to="none", precompute_ref_log_probs=True)
+        training_args = KTOConfig(output_dir=self.tmp_dir, precompute_ref_log_probs=True)
         with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported for vision datasets"):
             KTOTrainer(
                 model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2584,7 +2522,6 @@ class TestKTOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_steps=3,
-            report_to="none",
         )
         trainer = KTOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",

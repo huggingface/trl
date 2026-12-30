@@ -89,7 +89,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -260,7 +259,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_train_epochs=1,  # one pass over the dataset is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model_id,
@@ -298,7 +296,7 @@ class TestRLOOTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = RLOOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -318,7 +316,6 @@ class TestRLOOTrainer(TrlTestCase):
             router_aux_loss_coef=0.5,
             max_steps=1,  # running the training loop once is enough
             logging_steps=1,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -344,7 +341,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             temperature=0.7,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -386,7 +382,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -408,7 +403,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -446,7 +440,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model_id, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
@@ -475,14 +468,14 @@ class TestRLOOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             RLOOTrainer(
                 model=model_id,
-                args=RLOOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=RLOOConfig(output_dir=self.tmp_dir),
                 reward_funcs=str_length_reward,
                 train_dataset=dataset,
             )
 
         trainer = RLOOTrainer(
             model=model_id,
-            args=RLOOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=RLOOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             reward_funcs=str_length_reward,
             train_dataset=dataset,
         )
@@ -500,7 +493,6 @@ class TestRLOOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             max_steps=3,  # training resumes after the evaluation at step 2
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -525,7 +517,6 @@ class TestRLOOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             max_steps=2,  # stops right after the evaluation at step 2
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -548,7 +539,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=4,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -585,7 +575,7 @@ class TestRLOOTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = RLOOConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -642,7 +632,7 @@ class TestRLOOTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -662,9 +652,7 @@ class TestRLOOTrainer(TrlTestCase):
         # `dispatch_batches=True` is incompatible with iterable datasets (see get_train_dataloader).
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, accelerator_config={"dispatch_batches": True}, report_to="none"
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, accelerator_config={"dispatch_batches": True})
         with pytest.raises(ValueError, match="Iterable datasets require `dispatch_batches=False`"):
             RLOOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -678,7 +666,7 @@ class TestRLOOTrainer(TrlTestCase):
         # `dataloader_num_workers` is forced to 0 for iterable datasets.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, dataloader_num_workers=4, max_steps=1, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, dataloader_num_workers=4, max_steps=1)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -702,7 +690,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             dataloader_num_workers=4,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -751,7 +738,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -781,7 +767,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -817,7 +802,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_iterations=2,  # a generation block spans two steps, so checkpoint-1 falls inside one
             max_steps=3,
             save_steps=1,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -854,7 +838,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,
             num_train_epochs=2,
             save_steps=20,  # 17 prompts in batches of 3 make 17 steps per epoch, so step 20 is in epoch 2
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -886,7 +869,7 @@ class TestRLOOTrainer(TrlTestCase):
             trainer = RLOOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 reward_funcs=str_length_reward,
-                args=RLOOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=RLOOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -909,7 +892,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,
@@ -936,7 +918,7 @@ class TestRLOOTrainer(TrlTestCase):
     def test_quantization_config_with_instantiated_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="your model is already instantiated"):
             RLOOTrainer(
                 model=model,
@@ -965,7 +947,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=compute_dtype == torch.float16,
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -1012,7 +993,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -1058,7 +1038,7 @@ class TestRLOOTrainer(TrlTestCase):
         # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head (#4612).
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1084,9 +1064,7 @@ class TestRLOOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         model = get_peft_model(model, LoraConfig())
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3)
 
         trainer = RLOOTrainer(model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset)
 
@@ -1103,9 +1081,7 @@ class TestRLOOTrainer(TrlTestCase):
         with torch.no_grad():
             expected_logits = model(input_ids).logits
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3)
 
         corda_config = CordaConfig() if init_lora_weights == "corda" else None
         peft_config = LoraConfig(
@@ -1144,9 +1120,7 @@ class TestRLOOTrainer(TrlTestCase):
                     param.fill_(0.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3)
         trainer = RLOOTrainer(
             model=model,
             reward_funcs=str_length_reward,
@@ -1187,9 +1161,7 @@ class TestRLOOTrainer(TrlTestCase):
                     param.fill_(0.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3)
         trainer = RLOOTrainer(
             model=model,
             reward_funcs=str_length_reward,
@@ -1225,9 +1197,7 @@ class TestRLOOTrainer(TrlTestCase):
                     param.fill_(2.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3, report_to="none"
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=3, num_generations=3)
         trainer = RLOOTrainer(
             model=model,
             reward_funcs=str_length_reward,
@@ -1259,7 +1229,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,
@@ -1308,7 +1277,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,
@@ -1351,7 +1319,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = RLOOTrainer(
@@ -1387,7 +1354,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1424,7 +1390,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=2,
             save_only_model=True,
-            report_to="none",
         )
         generated_prompts = []
         completions_match = []
@@ -1478,7 +1443,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1518,7 +1482,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1567,7 +1530,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1606,7 +1568,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
 
         trainer = RLOOTrainer(
@@ -1651,7 +1612,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             reward_weights=[0.7, 0.3],  # weight of reward_func1 and reward_func2 respectively
         )
         trainer = RLOOTrainer(
@@ -1694,7 +1654,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
             reward_weights=[0.7, 0.3],
         )
         trainer = RLOOTrainer(
@@ -1726,7 +1685,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1768,7 +1726,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1797,7 +1754,6 @@ class TestRLOOTrainer(TrlTestCase):
         training_args = RLOOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,  # set beta to a non-zero value so that the trainer needs a reference model
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,
@@ -1822,7 +1778,6 @@ class TestRLOOTrainer(TrlTestCase):
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1856,7 +1811,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1887,7 +1841,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1918,7 +1871,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
         )
         trainer = RLOOTrainer(
@@ -1945,7 +1897,7 @@ class TestRLOOTrainer(TrlTestCase):
     def test_vllm_and_peft_copies_of_tied_embeddings_raises(self):
         # PEFT trains separate copies of tied embeddings in `modules_to_save`, which vLLM cannot hold
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True)
+        training_args = RLOOConfig(output_dir=self.tmp_dir, use_vllm=True)
         lora_config = LoraConfig(target_modules="all-linear", modules_to_save=["embed_tokens", "lm_head"])
         with pytest.raises(ValueError, match="ensure_weight_tying"):
             RLOOTrainer(
@@ -1962,7 +1914,7 @@ class TestRLOOTrainer(TrlTestCase):
         # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which can't express the virtual
         # tokens of prompt tuning or a LoRA bias
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True)
+        training_args = RLOOConfig(output_dir=self.tmp_dir, use_vllm=True)
         peft_config = {
             "prompt_tuning": PromptTuningConfig(task_type=TaskType.CAUSAL_LM, num_virtual_tokens=4),
             "lora_bias": LoraConfig(lora_bias=True),
@@ -1982,7 +1934,7 @@ class TestRLOOTrainer(TrlTestCase):
         # The trainer loads the MXFP4 checkpoint dequantized, but vLLM would build a quantized engine from it, which the
         # unquantized weights of the sync can't load
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="colocate")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, use_vllm=True, vllm_mode="colocate")
         with pytest.raises(ValueError, match="quantized engine"):
             RLOOTrainer(
                 model="trl-internal-testing/tiny-GptOssForCausalLM",
@@ -2004,7 +1956,6 @@ class TestRLOOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = RLOOConfig(
             output_dir=self.tmp_dir,
-            report_to="none",
             beta=0.04,
             use_vllm=True,
             vllm_mode="colocate",
@@ -2038,7 +1989,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
         )
         lora_config = LoraConfig(
@@ -2080,7 +2030,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             vllm_structured_outputs_regex=r"<reasoning>\n.*\n</reasoning>\n<answer>\n.*\n</answer>",
         )
@@ -2113,7 +2062,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             top_p=0.9,
             top_k=10,
             min_p=0.01,
@@ -2149,7 +2097,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             top_p=0.9,
             top_k=10,
@@ -2194,7 +2141,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=2,  # continuous batching adds about 1s per step
-            report_to="none",
             use_transformers_continuous_batching=True,
             transformers_continuous_batching_config={"num_blocks": 16},  # reduce the KV cache size, see #7824
         )
@@ -2227,7 +2173,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             normalize_advantages=True,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2262,7 +2207,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             reward_clip_range=(-1, 1),
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2313,7 +2257,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2352,7 +2295,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             mask_truncated_completions=True,  # Enable masking of truncated completions
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2387,7 +2329,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2413,7 +2354,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=6,  # the number of generations is larger than the batch size, but
             gradient_accumulation_steps=2,  # gradient accumulation should allow that
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2455,7 +2395,6 @@ class TestRLOOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2487,7 +2426,6 @@ class TestRLOOTrainer(TrlTestCase):
             # Pass gen kwargs
             generation_kwargs={"do_sample": True, "top_k": 50, "num_beams": 2, "length_penalty": -0.1},
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2523,7 +2461,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2548,7 +2485,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
             log_completions=True,
         )
         trainer = RLOOTrainer(
@@ -2575,7 +2511,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2601,7 +2536,6 @@ class TestRLOOTrainer(TrlTestCase):
             per_device_train_batch_size=6,  # reduce the batch size to reduce memory usage
             num_iterations=2,
             shuffle_dataset=False,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2649,7 +2583,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
@@ -2681,7 +2614,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM",
@@ -2714,7 +2646,6 @@ class TestRLOOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
         trainer = RLOOTrainer(
@@ -2750,7 +2681,7 @@ class TestRLOOTrainer(TrlTestCase):
             "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5"
         )
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
 
         with pytest.raises(ValueError, match="must match"):
             RLOOTrainer(
@@ -2777,7 +2708,7 @@ class TestRLOOTrainer(TrlTestCase):
         )
         processing_class2 = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForSequenceClassification")
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
 
         # Correct list length should work
         correct_processing_classes = [processing_class1, processing_class2]
@@ -2804,7 +2735,7 @@ class TestRLOOTrainer(TrlTestCase):
             "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5"
         )
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
 
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2822,7 +2753,7 @@ class TestRLOOTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
             reward_funcs=str_length_reward,
@@ -2846,7 +2777,7 @@ class TestRLOOTrainer(TrlTestCase):
         )
         reward_processing_class.pad_token = reward_processing_class.eos_token
 
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=reward_model,
@@ -2862,9 +2793,7 @@ class TestRLOOTrainer(TrlTestCase):
     def test_init_reward_model_with_model_revision(self):
         # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(
-            output_dir=self.tmp_dir, report_to="none", model_init_kwargs={"revision": "8913f5819566"}
-        )
+        training_args = RLOOConfig(output_dir=self.tmp_dir, model_init_kwargs={"revision": "8913f5819566"})
         RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
@@ -3094,7 +3023,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model_id,
@@ -3157,7 +3085,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model_id,
@@ -3188,7 +3115,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             RLOOTrainer(
@@ -3201,7 +3127,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             reward_funcs=str_length_reward,
@@ -3214,7 +3140,7 @@ class TestRLOOTrainerVLM(TrlTestCase):
     def test_generation_suppresses_vision_start_token(self):
         # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RLOOConfig(output_dir=self.tmp_dir)
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
             reward_funcs=str_length_reward,
@@ -3241,7 +3167,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=7,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3277,7 +3202,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=None,
             max_steps=1,
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3337,7 +3261,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -3371,7 +3294,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -3406,7 +3328,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model_id,
@@ -3446,7 +3367,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,
@@ -3492,7 +3412,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,
@@ -3534,7 +3453,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -3588,7 +3506,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -3687,7 +3604,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             vllm_mode="server",
         )
@@ -3729,7 +3645,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_train_epochs=1,  # one pass over the dataset is enough
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model_id,
@@ -3805,7 +3720,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
             log_completions=True,
             log_multimodal=False,
         )
@@ -3826,7 +3740,6 @@ class TestRLOOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",

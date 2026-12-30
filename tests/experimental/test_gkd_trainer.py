@@ -50,7 +50,6 @@ def test_fsdp_teacher_body():
         max_new_tokens=4,
         max_steps=1,
         per_device_train_batch_size=1,
-        report_to="none",
     )
     trainer = GKDTrainer(
         model=model_id,
@@ -85,7 +84,6 @@ def test_fsdp1_teacher_generation_body():
         max_new_tokens=4,
         max_steps=1,
         per_device_train_batch_size=1,
-        report_to="none",
     )
     trainer = GKDTrainer(
         model=model_id,
@@ -435,7 +433,7 @@ class TestGKDTrainer(TrlTestCase):
         trainer = GKDTrainer(
             model=self.model_id,
             teacher_model=self.model_id,
-            args=GKDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False, report_to="none"),
+            args=GKDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False),
             train_dataset=dataset,
             processing_class=self.tokenizer,
         )
@@ -467,7 +465,6 @@ class TestGKDTrainer(TrlTestCase):
             save_steps=2,
             per_device_train_batch_size=2,
             per_device_eval_batch_size=2,
-            report_to="none",
         )
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
@@ -516,7 +513,7 @@ class TestGKDTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = GKDConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GKDConfig(output_dir=self.tmp_dir)
         trainer = GKDTrainer(
             model=self.model_id,
             teacher_model=self.model_id,
@@ -558,7 +555,7 @@ class TestGKDTrainer(TrlTestCase):
         """Multimodal configs keep vocab_size in their text_config; the vocab check must handle them."""
         model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
         tokenizer = AutoTokenizer.from_pretrained(model_id)
-        training_args = GKDConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GKDConfig(output_dir=self.tmp_dir)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
         trainer = GKDTrainer(
@@ -577,12 +574,7 @@ class TestGKDTrainer(TrlTestCase):
         model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
         tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
         training_args = GKDConfig(
-            output_dir=self.tmp_dir,
-            lmbda=1.0,
-            max_steps=1,
-            per_device_train_batch_size=2,
-            max_new_tokens=8,
-            report_to="none",
+            output_dir=self.tmp_dir, lmbda=1.0, max_steps=1, per_device_train_batch_size=2, max_new_tokens=8
         )
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
@@ -605,7 +597,6 @@ class TestGKDTrainer(TrlTestCase):
         # forced to CPU.
         common = dict(
             output_dir=self.tmp_dir,
-            report_to="none",
             per_device_train_batch_size=2,
             max_length=64,
         )
@@ -654,7 +645,7 @@ class TestGKDTrainer(TrlTestCase):
         # width); because `labels` is padded to the full-sequence width independently of `prompts`, that slice
         # dropped completion tokens for samples whose prompt was shorter than the batch maximum, mis-scaling the
         # loss when normalized by `num_items_in_batch`. See issue #4719.
-        common = dict(output_dir=self.tmp_dir, report_to="none", per_device_train_batch_size=2, max_length=64)
+        common = dict(output_dir=self.tmp_dir, per_device_train_batch_size=2, max_length=64)
         # Two conversations with deliberately different prompt lengths.
         dataset = Dataset.from_dict(
             {
@@ -702,13 +693,7 @@ class TestGKDTrainer(TrlTestCase):
     def test_num_items_in_batch_counts_generated_tokens(self):
         # On-policy generation replaces the dataset labels, so the label tokens that normalize the loss must be counted
         # on the generated completions, not on the dataset ones. See issue #7924.
-        training_args = GKDConfig(
-            output_dir=self.tmp_dir,
-            lmbda=1.0,
-            max_new_tokens=2,
-            per_device_train_batch_size=2,
-            report_to="none",
-        )
+        training_args = GKDConfig(output_dir=self.tmp_dir, lmbda=1.0, max_new_tokens=2, per_device_train_batch_size=2)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
         trainer = GKDTrainer(
             model=self.model_id,

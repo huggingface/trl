@@ -88,13 +88,13 @@ class TestSDFTTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             SDFTTrainer(
                 model=model_id,
-                args=SDFTConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=SDFTConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = SDFTTrainer(
             model=model_id,
-            args=SDFTConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=SDFTConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
@@ -112,7 +112,7 @@ class TestSDFTTrainer(TrlTestCase):
         )
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM",
-            args=SDFTConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=SDFTConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
         )
         assert trainer.eos_token_ids == [1, 107]
@@ -137,7 +137,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=1,
             num_generations=1,
-            report_to="none",
         )
 
         trainer = SDFTTrainer(
@@ -188,7 +187,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=1,
             num_generations=1,
-            report_to="none",
         )
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -229,7 +227,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=1,
             num_generations=1,
-            report_to="none",
         )
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -256,7 +253,7 @@ class TestSDFTTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype=torch.bfloat16, attn_implementation="eager"
         )
-        training_args = SDFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SDFTConfig(output_dir=self.tmp_dir)
         trainer = SDFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert trainer.teacher_model.dtype == torch.bfloat16
@@ -282,7 +279,7 @@ class TestSDFTTrainer(TrlTestCase):
         else:  # "dict_of_dataset"
             eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = SDFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SDFTConfig(output_dir=self.tmp_dir)
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -312,7 +309,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=1,
             num_generations=1,
-            report_to="none",
         )
 
         trainer = SDFTTrainer(
@@ -343,7 +339,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_steps=1,
             num_generations=1,
             generate_from_teacher=True,
-            report_to="none",
         )
 
         capture_callback = SelfDistillationCaptureCallback()
@@ -388,7 +383,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_steps=1,
             num_generations=1,
             chat_template_kwargs={"enable_thinking": False},
-            report_to="none",
         )
 
         trainer = SDFTTrainer(
@@ -418,7 +412,7 @@ class TestSDFTTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = SDFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=SDFTConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=SDFTConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -447,7 +441,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=1,
             num_generations=1,
-            report_to="none",
         )
 
         trainer = SDFTTrainer(
@@ -489,7 +482,6 @@ class TestSDFTTrainer(TrlTestCase):
             teacher_model_kind="ema",
             teacher_update_rate=1.0,
             teacher_sync_steps=1,
-            report_to="none",
         )
 
         trainer = SDFTTrainer(
@@ -541,7 +533,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=1,
             num_generations=1,
-            report_to="none",
         )
 
         capture_callback = SelfDistillationCaptureCallback()
@@ -577,7 +568,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_steps=1,
             num_generations=1,
             generate_from_teacher=True,
-            report_to="none",
         )
 
         capture_callback = SelfDistillationCaptureCallback()
@@ -611,7 +601,6 @@ class TestSDFTTrainer(TrlTestCase):
             max_completion_length=8,
             max_steps=2,
             num_generations=1,
-            report_to="none",
         )
 
         capture_callback = SelfDistillationCaptureCallback()
@@ -641,7 +630,6 @@ class TestSDFTTrainer(TrlTestCase):
             distillation_alpha=0.5,
             distillation_add_tail=True,
             distillation_is_clip=None,
-            report_to="none",
         )
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -684,7 +672,7 @@ class TestSDFTTrainer(TrlTestCase):
             }
         )
 
-        training_args = SDFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SDFTConfig(output_dir=self.tmp_dir)
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2", args=training_args, train_dataset=dataset
         )

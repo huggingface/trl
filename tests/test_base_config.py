@@ -21,6 +21,12 @@ from packaging.version import Version
 from trl import SFTConfig
 
 
+def test_report_to_defaults_to_no_integration(tmp_path):
+    # transformers < 5 defaults `report_to` to every installed integration, so a tracker installed on the machine
+    # would log the run without being asked for.
+    assert SFTConfig(output_dir=tmp_path).report_to == []
+
+
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.23.0"), reason="`gradient_checkpointing` is deprecated from 5.23"
 )
@@ -29,7 +35,7 @@ def test_checkpointing_default_does_not_warn(tmp_path):
     # `activation_checkpointing`, and the default must not trip the deprecation warning on every run.
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
-        args = SFTConfig(output_dir=tmp_path, report_to="none")
+        args = SFTConfig(output_dir=tmp_path)
     assert args.gradient_checkpointing is True
     assert args.activation_checkpointing is True
 
@@ -39,7 +45,7 @@ def test_checkpointing_default_does_not_warn(tmp_path):
 )
 def test_gradient_checkpointing_warns(tmp_path):
     with pytest.warns(FutureWarning, match="`gradient_checkpointing` is deprecated"):
-        args = SFTConfig(output_dir=tmp_path, report_to="none", gradient_checkpointing=False)
+        args = SFTConfig(output_dir=tmp_path, gradient_checkpointing=False)
     assert args.gradient_checkpointing is False
     assert args.activation_checkpointing is False
 
@@ -50,6 +56,6 @@ def test_gradient_checkpointing_warns(tmp_path):
 def test_activation_checkpointing_overrides_the_default(tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
-        args = SFTConfig(output_dir=tmp_path, report_to="none", activation_checkpointing=False)
+        args = SFTConfig(output_dir=tmp_path, activation_checkpointing=False)
     assert args.activation_checkpointing is False
     assert args.gradient_checkpointing is False

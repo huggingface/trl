@@ -34,7 +34,7 @@ from ..testing_utils import TrlTestCase
 
 
 def _make_distillation_config_kwargs(tmp_path):
-    return {"output_dir": str(tmp_path), "report_to": "none"}
+    return {"output_dir": str(tmp_path)}
 
 
 def _build_server_result(teacher_logits, inputs, temperature=1.0):
@@ -158,11 +158,7 @@ def test_distillation_config_rejects_invalid_iw_opd_epsilon(tmp_path):
 
 def test_distillation_config_rejects_iw_opd_when_not_fully_on_policy(tmp_path):
     with pytest.raises(ValueError, match="`distillation_objective='iw_opd'` requires `lmbda=1.0`"):
-        IWOPDConfig(
-            **_make_distillation_config_kwargs(tmp_path),
-            distillation_objective="iw_opd",
-            lmbda=0.5,
-        )
+        IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), distillation_objective="iw_opd", lmbda=0.5)
 
 
 def test_distillation_config_rejects_iw_opd_with_argmax_top_1_mode(tmp_path):
@@ -200,12 +196,7 @@ def test_distillation_config_rejects_teacher_server_mixed_loss_without_top_1(tmp
 
 def test_distillation_config_requires_teacher_server_url(tmp_path):
     with pytest.raises(ValueError, match="`teacher_model_server_url` must be set when `use_teacher_server=True`"):
-        IWOPDConfig(
-            **_make_distillation_config_kwargs(tmp_path),
-            use_teacher_server=True,
-            beta=0.5,
-            loss_top_k=1,
-        )
+        IWOPDConfig(**_make_distillation_config_kwargs(tmp_path), use_teacher_server=True, beta=0.5, loss_top_k=1)
 
 
 @pytest.mark.parametrize(
@@ -299,7 +290,6 @@ class TestGetTeacherTokenLogprobsFromServer(TrlTestCase):
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=IWOPDConfig(
                 output_dir=self.tmp_dir,
-                report_to="none",
                 use_teacher_server=True,
                 teacher_model_server_url="http://localhost:8000",
             ),
@@ -459,7 +449,6 @@ class TestIWOPDTrainer(TrlTestCase):
             "gradient_accumulation_steps": 1,
             "max_steps": 1,
             "save_strategy": "no",
-            "report_to": "none",
             "disable_tqdm": True,
             "use_cpu": True,
             "bf16": False,
@@ -561,7 +550,7 @@ class TestIWOPDTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = IWOPDConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = IWOPDConfig(output_dir=self.tmp_dir)
         trainer = IWOPDTrainer(
             model=self.model_id,
             teacher_model=self.model_id,
@@ -890,7 +879,7 @@ class TestIWOPDTrainer(TrlTestCase):
         trainer = IWOPDTrainer(
             model=model_id,
             teacher_model=model_id,
-            args=IWOPDConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=IWOPDConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
         )
 
@@ -932,7 +921,6 @@ class TestIWOPDTrainerServerPath(TrlTestCase):
             distillation_objective="jsd",
             loss_add_tail=True,
             save_strategy="no",
-            report_to="none",
             logging_steps=1,
             bf16=False,
         )

@@ -631,7 +631,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_steps=1,
             max_completion_length=8,
             per_device_train_batch_size=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
         assert all(isinstance(layer, FSDPModule) for layer in trainer.teacher_models[None].model.layers)
@@ -654,7 +653,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_steps=1,
             max_completion_length=8,
             per_device_train_batch_size=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(model=model_id, teacher_model=model_id, args=args, train_dataset=dataset)
         assert not isinstance(trainer.teacher_models[None], FullyShardedDataParallel)
@@ -684,7 +682,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -853,7 +850,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -903,7 +899,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -929,9 +924,7 @@ class TestDistillationTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = DistillationConfig(
-            output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none"
-        )
+        training_args = DistillationConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -948,7 +941,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -974,7 +966,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1006,7 +997,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=128,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -1077,7 +1067,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_steps=1,
             logging_steps=1,
             log_completions=True,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -1112,7 +1101,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
@@ -1142,7 +1130,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM",
@@ -1173,14 +1160,14 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model=model_id,
                 teacher_model=model_id,
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DistillationConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = DistillationTrainer(
             model=model_id,
             teacher_model=model_id,
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=DistillationConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
@@ -1194,7 +1181,6 @@ class TestDistillationTrainer(TrlTestCase):
             bf16=True,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1226,7 +1212,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             eval_strategy="steps",
             eval_steps=2,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1250,7 +1235,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=4,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1270,9 +1254,7 @@ class TestDistillationTrainer(TrlTestCase):
         # `dispatch_batches=True` is incompatible with iterable datasets (see get_train_dataloader).
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
-        training_args = DistillationConfig(
-            output_dir=self.tmp_dir, accelerator_config={"dispatch_batches": True}, report_to="none"
-        )
+        training_args = DistillationConfig(output_dir=self.tmp_dir, accelerator_config={"dispatch_batches": True})
         with pytest.raises(ValueError, match="Iterable datasets require `dispatch_batches=False`"):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1286,9 +1268,7 @@ class TestDistillationTrainer(TrlTestCase):
         # `_prepare_inputs` relies on, so `dataloader_num_workers` is forced to 0 for iterable datasets.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
-        training_args = DistillationConfig(
-            output_dir=self.tmp_dir, dataloader_num_workers=4, max_steps=1, report_to="none"
-        )
+        training_args = DistillationConfig(output_dir=self.tmp_dir, dataloader_num_workers=4, max_steps=1)
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -1311,7 +1291,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             dataloader_num_workers=4,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1334,7 +1313,7 @@ class TestDistillationTrainer(TrlTestCase):
         )
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = DistillationConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1, report_to="none")
+        training_args = DistillationConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1)
 
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1374,7 +1353,7 @@ class TestDistillationTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DistillationConfig(output_dir=self.tmp_dir)
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -1423,7 +1402,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1453,7 +1431,6 @@ class TestDistillationTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             eval_on_start=True,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1473,7 +1450,6 @@ class TestDistillationTrainer(TrlTestCase):
             beta=0.5,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1494,7 +1470,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1515,7 +1490,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             top_p=0.9,
             top_k=10,
             min_p=0.01,
@@ -1542,7 +1516,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             # Pass gen kwargs
             generation_kwargs={"do_sample": True, "top_k": 50, "num_beams": 2, "length_penalty": -0.1},
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1562,7 +1535,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
         trainer = DistillationTrainer(
@@ -1595,7 +1567,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1620,7 +1591,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             gradient_accumulation_steps=2,  # accumulate over 2 micro-batches
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1652,7 +1622,6 @@ class TestDistillationTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=None,
             max_steps=2,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -1695,7 +1664,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             logging_strategy="no",
             use_vllm=True,
         )
@@ -1761,7 +1729,7 @@ class TestDistillationTrainer(TrlTestCase):
             trainer = DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DistillationConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -1782,7 +1750,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model,
@@ -1824,7 +1791,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=compute_dtype == torch.float16,
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -1869,7 +1835,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -1921,7 +1886,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model,
@@ -1957,7 +1921,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = DistillationTrainer(
@@ -1992,7 +1955,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2022,7 +1984,7 @@ class TestDistillationTrainer(TrlTestCase):
         DistillationTrainer(  # must construct without raising
             model=model,
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=DistillationConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
             peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
         )
@@ -2037,7 +1999,7 @@ class TestDistillationTrainer(TrlTestCase):
         DistillationTrainer(  # must construct without raising
             model=model,
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=DistillationConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
             peft_config=LoraConfig(target_modules=["q_proj", "v_proj"], modules_to_save=["lm_head"]),
         )
@@ -2050,7 +2012,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DistillationConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(target_modules=["q_proj", "lm_head"]),
             )
@@ -2063,7 +2025,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DistillationConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=PrefixTuningConfig(num_virtual_tokens=4, task_type="CAUSAL_LM"),
             )
@@ -2076,7 +2038,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model="trl-internal-testing/tiny-LlamaForCausalLM-3.2",
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DistillationConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
@@ -2088,9 +2050,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model=AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM"),
-                args=DistillationConfig(
-                    output_dir=self.tmp_dir, report_to="none", teacher_model_init_kwargs={"dtype": "float32"}
-                ),
+                args=DistillationConfig(output_dir=self.tmp_dir, teacher_model_init_kwargs={"dtype": "float32"}),
                 train_dataset=dataset,
             )
 
@@ -2102,7 +2062,7 @@ class TestDistillationTrainer(TrlTestCase):
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            args=DistillationConfig(output_dir=self.tmp_dir, beta=0.5, report_to="none"),
+            args=DistillationConfig(output_dir=self.tmp_dir, beta=0.5),
             train_dataset=dataset,
         )
 
@@ -2139,7 +2099,7 @@ class TestDistillationTrainer(TrlTestCase):
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
-            args=DistillationConfig(output_dir=self.tmp_dir, beta=0.25, report_to="none"),
+            args=DistillationConfig(output_dir=self.tmp_dir, beta=0.25),
             train_dataset=dataset,
         )
 
@@ -2181,7 +2141,7 @@ class TestDistillationTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DistillationConfig(output_dir=self.tmp_dir)
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
             teacher_model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
@@ -2208,7 +2168,6 @@ class TestDistillationTrainer(TrlTestCase):
             logging_steps=1,
             shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
             remove_unused_columns=True,  # `teacher_id` must survive column removal
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2245,7 +2204,6 @@ class TestDistillationTrainer(TrlTestCase):
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2273,7 +2231,6 @@ class TestDistillationTrainer(TrlTestCase):
                 gradient_accumulation_steps=2,  # normalize the loss across micro-batches routed differently
                 max_completion_length=8,  # reduce the completion length to reduce memory usage
                 optim="sgd",  # the update stays proportional to the gradient, so rounding differences stay small
-                report_to="none",
             )
             trainer = DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2300,7 +2257,7 @@ class TestDistillationTrainer(TrlTestCase):
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM",
             teacher_model={"a": teacher, "b": teacher},
-            args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=DistillationConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
         )
         assert trainer.teacher_models["a"] is trainer.teacher_models["b"]
@@ -2329,7 +2286,6 @@ class TestDistillationTrainer(TrlTestCase):
             args=DistillationConfig(
                 output_dir=self.tmp_dir,
                 teacher_model_init_kwargs={"a": {"dtype": "bfloat16"}, "b": {"dtype": "float32"}},
-                report_to="none",
             ),
             train_dataset=dataset,
         )
@@ -2340,9 +2296,7 @@ class TestDistillationTrainer(TrlTestCase):
             DistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
                 teacher_model=teacher_model,
-                args=DistillationConfig(
-                    output_dir=self.tmp_dir, teacher_model_init_kwargs={"typo": {}}, report_to="none"
-                ),
+                args=DistillationConfig(output_dir=self.tmp_dir, teacher_model_init_kwargs={"typo": {}}),
                 train_dataset=dataset,
             )
 
@@ -2355,7 +2309,7 @@ class TestDistillationTrainer(TrlTestCase):
                     "a": "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
                     "b": "trl-internal-testing/tiny-LlamaForCausalLM-3.2",
                 },
-                args=DistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DistillationConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
@@ -2380,7 +2334,6 @@ class TestDistillationTrainer(TrlTestCase):
                 optim="sgd",  # the update stays proportional to the gradient, so rounding differences stay small
                 bf16=False,  # DeepSpeed keeps bf16 weights, which round differently once the loss is split per teacher
                 save_strategy="no",
-                report_to="none",
                 **json.loads(os.environ["TRL_TEST_DISTILLATION_CONFIG"]),
             )
             trainer = DistillationTrainer(
@@ -2423,7 +2376,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_steps=2,
-            report_to="none",
         )
 
         trainer = DistillationTrainer(
@@ -2487,7 +2439,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_tool_calling_iterations=2,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2531,7 +2482,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_steps=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2581,7 +2531,6 @@ class TestDistillationTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=64,
             max_steps=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2631,7 +2580,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=4,  # a batch mixes both environments
             remove_unused_columns=True,  # `environment` must survive column removal
-            report_to="none",
         )
 
         trainer = DistillationTrainer(
@@ -2707,7 +2655,6 @@ class TestDistillationTrainer(TrlTestCase):
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
             per_device_train_batch_size=4,  # a batch mixes both environments
-            report_to="none",
         )
 
         trainer = DistillationTrainer(
@@ -2754,7 +2701,6 @@ class TestDistillationTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=4,  # 2 examples per teacher, so a batch mixes both teachers
             remove_unused_columns=True,  # `teacher_id` must survive column removal
-            report_to="none",
         )
 
         trainer = DistillationTrainer(
@@ -2804,7 +2750,6 @@ class TestDistillationTrainer(TrlTestCase):
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
-            report_to="none",
         )
 
         trainer = DistillationTrainer(
@@ -2837,7 +2782,6 @@ class TestDistillationTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_steps=2,  # the first batch resets the pooled instances, the second re-lists their tools
-            report_to="none",
         )
 
         trainer = DistillationTrainer(
@@ -2878,7 +2822,6 @@ class TestDistillationTrainer(TrlTestCase):
         training_args = DistillationConfig(
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # one batch holds the 3 environments
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2934,7 +2877,7 @@ class TestDistillationTrainer(TrlTestCase):
                 return float(self._counter)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DistillationConfig(output_dir=self.tmp_dir)
         for environment_factory in (AsyncToolEnvironment, AsyncRewardEnvironment):
             with pytest.raises(ValueError, match="Async"):
                 DistillationTrainer(
@@ -3153,7 +3096,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3204,7 +3146,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # both prompts in the same batch
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -3237,7 +3178,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # both prompts in the same batch
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -3268,7 +3208,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=None,
             max_steps=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3307,7 +3246,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3338,7 +3276,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             DistillationTrainer(
@@ -3366,7 +3303,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             DistillationTrainer(
@@ -3387,7 +3323,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             remove_unused_columns=True,  # `teacher_id` must survive column removal
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3429,7 +3364,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             logging_steps=1,
             shuffle_dataset=False,  # keep the [a, b, a, b] batch layout deterministic
             remove_unused_columns=True,  # `teacher_id` must survive column removal
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3460,7 +3394,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             shuffle_dataset=False,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3487,7 +3420,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             max_steps=1,
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             shuffle_dataset=False,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3502,7 +3434,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DistillationConfig(output_dir=self.tmp_dir)
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -3515,7 +3447,7 @@ class TestDistillationTrainerVLM(TrlTestCase):
     def test_generation_suppresses_vision_start_token(self):
         # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = DistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DistillationConfig(output_dir=self.tmp_dir)
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
             teacher_model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -3551,7 +3483,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             gradient_accumulation_steps=2,  # several micro-batches, each with the image inputs of its own samples
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model_id,
@@ -3583,7 +3514,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model,
@@ -3633,7 +3563,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model,
@@ -3719,7 +3648,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             vllm_mode="server",
         )
@@ -3765,7 +3693,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=512,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
@@ -3832,7 +3759,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=512,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
@@ -3895,7 +3821,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=512,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
@@ -3940,7 +3865,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_completion_length=128,
             max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -3977,7 +3901,6 @@ class TestDistillationTrainerVLM(TrlTestCase):
             per_device_train_batch_size=2,  # both images in one batch
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",

@@ -385,7 +385,7 @@ class TestGetHighEntropyMask(TrlTestCase):
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
-            args=GRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=GRPOConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
         )
         return trainer.get_high_entropy_mask(entropies, mask, threshold)
@@ -458,7 +458,7 @@ class TestGRPORolloutDispatch(TrlTestCase):
         return GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
-            args=GRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=GRPOConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
             rollout_func=rollout_func,
         )
@@ -561,7 +561,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -732,7 +731,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_train_epochs=1,  # one pass over the dataset is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id,
@@ -770,7 +768,7 @@ class TestGRPOTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = GRPOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -790,7 +788,6 @@ class TestGRPOTrainer(TrlTestCase):
             router_aux_loss_coef=0.5,
             max_steps=1,  # running the training loop once is enough
             logging_steps=1,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -818,7 +815,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -856,7 +852,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
@@ -885,14 +880,14 @@ class TestGRPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             GRPOTrainer(
                 model=model_id,
-                args=GRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=GRPOConfig(output_dir=self.tmp_dir),
                 reward_funcs=str_length_reward,
                 train_dataset=dataset,
             )
 
         trainer = GRPOTrainer(
             model=model_id,
-            args=GRPOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=GRPOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             reward_funcs=str_length_reward,
             train_dataset=dataset,
         )
@@ -912,7 +907,6 @@ class TestGRPOTrainer(TrlTestCase):
             gradient_accumulation_steps=2,  # set to 2 to test than DAPO can operate with accumulated batch
             loss_type=loss_type,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -941,7 +935,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             temperature=0.7,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -982,7 +975,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1016,7 +1008,6 @@ class TestGRPOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             max_steps=3,  # training resumes after the evaluation at step 2
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1041,7 +1032,6 @@ class TestGRPOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=2,
             max_steps=2,  # stops right after the evaluation at step 2
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1064,7 +1054,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=4,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1101,7 +1090,7 @@ class TestGRPOTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = GRPOConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -1158,7 +1147,7 @@ class TestGRPOTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -1178,9 +1167,7 @@ class TestGRPOTrainer(TrlTestCase):
         # `dispatch_batches=True` is incompatible with iterable datasets (see get_train_dataloader).
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
-        training_args = GRPOConfig(
-            output_dir=self.tmp_dir, accelerator_config={"dispatch_batches": True}, report_to="none"
-        )
+        training_args = GRPOConfig(output_dir=self.tmp_dir, accelerator_config={"dispatch_batches": True})
         with pytest.raises(ValueError, match="Iterable datasets require `dispatch_batches=False`"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1194,7 +1181,7 @@ class TestGRPOTrainer(TrlTestCase):
         # `dataloader_num_workers` is forced to 0 for iterable datasets.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train", streaming=True)
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, dataloader_num_workers=4, max_steps=1, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, dataloader_num_workers=4, max_steps=1)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -1218,7 +1205,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             dataloader_num_workers=4,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1267,7 +1253,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_eval_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1303,7 +1288,6 @@ class TestGRPOTrainer(TrlTestCase):
             eval_steps=2,
             eval_on_start=True,
             max_steps=2,  # stops right after the evaluation at step 2
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1325,7 +1309,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1361,7 +1344,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_iterations=2,  # a generation block spans two steps, so checkpoint-1 falls inside one
             max_steps=3,
             save_steps=1,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1398,7 +1380,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,
             num_train_epochs=2,
             save_steps=20,  # 17 prompts in batches of 3 make 17 steps per epoch, so step 20 is in epoch 2
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1430,7 +1411,7 @@ class TestGRPOTrainer(TrlTestCase):
             trainer = GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 reward_funcs=str_length_reward,
-                args=GRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=GRPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -1453,7 +1434,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1480,7 +1460,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_quantization_config_with_instantiated_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="your model is already instantiated"):
             GRPOTrainer(
                 model=model,
@@ -1510,7 +1490,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=compute_dtype == torch.float16,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -1557,7 +1536,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -1603,7 +1581,7 @@ class TestGRPOTrainer(TrlTestCase):
         # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head (#4612).
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1629,7 +1607,7 @@ class TestGRPOTrainer(TrlTestCase):
         # workaround in the guard's error message, so it must stay unblocked.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1660,7 +1638,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1696,7 +1673,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1728,7 +1704,6 @@ class TestGRPOTrainer(TrlTestCase):
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             beta=0.1,  # set beta to a non-zero value so that the trainer needs a reference model
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1753,7 +1728,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,
             num_generations=3,
             max_completion_length=8,
-            report_to="none",
         )
 
         trainer = GRPOTrainer(model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset)
@@ -1777,7 +1751,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
 
         corda_config = CordaConfig() if init_lora_weights == "corda" else None
@@ -1823,7 +1796,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1871,7 +1843,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1914,7 +1885,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1959,7 +1929,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             beta=0.1,  # set beta to a non-zero value so that the trainer needs a reference model
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -2002,7 +1971,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = GRPOTrainer(
@@ -2039,7 +2007,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2076,7 +2043,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=2,
             save_only_model=True,
-            report_to="none",
         )
         generated_prompts = []
         completions_match = []
@@ -2130,7 +2096,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2170,7 +2135,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2219,7 +2183,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2258,7 +2221,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -2303,7 +2265,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             reward_weights=[0.7, 0.3],  # weight of reward_func1 and reward_func2 respectively
         )
         trainer = GRPOTrainer(
@@ -2347,7 +2308,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
             reward_weights=[0.7, 0.3],
             multi_objective_aggregation=multi_objective_aggregation,
         )
@@ -2380,7 +2340,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2422,7 +2381,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2455,7 +2413,6 @@ class TestGRPOTrainer(TrlTestCase):
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2489,7 +2446,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2520,7 +2476,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=8,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2644,7 +2599,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,
             max_completion_length=8,
             max_steps=1,
-            report_to="none",
             # Exercise the off-policy mask as well, which is the third consumer of the sampling logprobs. The
             # threshold is large enough that every sequence is under it, so with the fix in place nothing is
             # dropped; a NaN sequence KL would compare false and drop the negative-advantage ones instead.
@@ -2760,7 +2714,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -2793,7 +2746,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2826,7 +2778,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2854,7 +2805,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             cast_lm_head_to_fp32=True,
         )
         trainer = GRPOTrainer(
@@ -2884,7 +2834,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             entropy_coef=0.1,
         )
         trainer = GRPOTrainer(
@@ -2916,7 +2865,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             entropy_coef=0.01,
             use_adaptive_entropy=True,
             entropy_target=15.0,  # above any realistic entropy → coef is always incremented
@@ -2976,7 +2924,6 @@ class TestGRPOTrainer(TrlTestCase):
                 top_entropy_quantile=top_entropy_quantile,
                 logging_steps=1,
                 max_steps=8,  # the ratio is the same at every step
-                report_to="none",
                 entropy_coef=entropy_coef,
             )
             trainer = GRPOTrainer(
@@ -3021,7 +2968,6 @@ class TestGRPOTrainer(TrlTestCase):
             loss_type="luspo",
             beta=beta,
             importance_sampling_level=importance_sampling_level,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3100,7 +3046,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             gradient_accumulation_steps=2,  # exercise the accumulation window
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             entropy_coef=0.01,
             use_adaptive_entropy=True,
             entropy_target=15.0,  # above any realistic entropy → coef incremented once per optimizer step
@@ -3136,7 +3081,7 @@ class TestGRPOTrainer(TrlTestCase):
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
-            args=GRPOConfig(output_dir=self.tmp_dir, report_to="none", entropy_coef=0.1),
+            args=GRPOConfig(output_dir=self.tmp_dir, entropy_coef=0.1),
             train_dataset=dataset,
         )
         model = trainer.model
@@ -3160,7 +3105,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             top_entropy_quantile=0.2,
         )
         trainer = GRPOTrainer(
@@ -3192,7 +3136,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
         )
         trainer = GRPOTrainer(
@@ -3228,7 +3171,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
-            report_to="none",
             use_vllm=True,
             top_k=10,
         )
@@ -3264,7 +3206,7 @@ class TestGRPOTrainer(TrlTestCase):
     )
     def test_vllm_filtered_sampling_requires_top_k(self, sampling_kwargs):
         with pytest.raises(ValueError, match="top_k"):
-            GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, report_to="none", **sampling_kwargs)
+            GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, **sampling_kwargs)
 
     @pytest.mark.parametrize(
         "server_returns_sampling_mask",
@@ -3285,7 +3227,6 @@ class TestGRPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            report_to="none",
             use_vllm=True,
             vllm_mode="server",
             top_k=10,
@@ -3332,7 +3273,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_vllm_server_lora_sync(self, lora_config, lora_sync):
         # Only the adapter is synced when the server was started with `--enable-lora`
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, vllm_mode="server")
         server_info = {
             "lora_config": lora_config,
             "model_config": {"logprobs_mode": "processed_logprobs"},
@@ -3359,7 +3300,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_vllm_server_lora_sync_needs_two_adapter_slots(self):
         # Each sync loads the new adapter before unloading the previous one
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, vllm_mode="server")
         server_info = {
             "lora_config": {"max_lora_rank": 16, "max_loras": 1},
             "parallel_config": {"data_parallel_size": 1},
@@ -3380,7 +3321,7 @@ class TestGRPOTrainer(TrlTestCase):
 
     def test_vllm_repetition_penalty_requires_no_importance_sampling_correction(self):
         with pytest.raises(ValueError, match="repetition_penalty"):
-            GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, report_to="none", repetition_penalty=1.2)
+            GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, repetition_penalty=1.2)
 
     @require_peft
     @require_vllm
@@ -3395,7 +3336,6 @@ class TestGRPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            report_to="none",
             beta=0.04,
             use_vllm=True,
             vllm_mode="colocate",
@@ -3419,7 +3359,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_vllm_and_peft_copies_of_tied_embeddings_raises(self):
         # PEFT trains separate copies of tied embeddings in `modules_to_save`, which vLLM cannot hold
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True)
+        training_args = GRPOConfig(output_dir=self.tmp_dir, use_vllm=True)
         lora_config = LoraConfig(target_modules="all-linear", modules_to_save=["embed_tokens", "lm_head"])
         with pytest.raises(ValueError, match="ensure_weight_tying"):
             GRPOTrainer(
@@ -3436,7 +3376,7 @@ class TestGRPOTrainer(TrlTestCase):
         # The weight sync sends vLLM the base weights with the LoRA deltas merged in, which can't express the virtual
         # tokens of prompt tuning or a LoRA bias
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True)
+        training_args = GRPOConfig(output_dir=self.tmp_dir, use_vllm=True)
         peft_config = {
             "prompt_tuning": PromptTuningConfig(task_type=TaskType.CAUSAL_LM, num_virtual_tokens=4),
             "lora_bias": LoraConfig(lora_bias=True),
@@ -3456,7 +3396,7 @@ class TestGRPOTrainer(TrlTestCase):
         # The trainer loads the MXFP4 checkpoint dequantized, but vLLM would build a quantized engine from it, which the
         # unquantized weights of the sync can't load
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="colocate")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, use_vllm=True, vllm_mode="colocate")
         with pytest.raises(ValueError, match="quantized engine"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-GptOssForCausalLM",
@@ -3481,7 +3421,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
         )
         lora_config = LoraConfig(
@@ -3526,7 +3465,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             logging_steps=1,
             use_vllm=True,
             top_k=10,  # the trainer normalizes its log-probs over the candidate set the grammar leaves to vLLM
@@ -3574,7 +3512,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             vllm_importance_sampling_correction=True,
             vllm_importance_sampling_clip_min=vllm_importance_sampling_clip_min,
@@ -3609,7 +3546,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             top_p=0.9,
             top_k=10,
             min_p=0.01,
@@ -3645,7 +3581,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             top_p=0.9,
             top_k=10,
@@ -3691,7 +3626,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=2,  # continuous batching adds about 1s per step
-            report_to="none",
             use_transformers_continuous_batching=True,
             transformers_continuous_batching_config={"num_blocks": 16},  # reduce the KV cache size, see #7824
         )
@@ -3732,7 +3666,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             multi_objective_aggregation="normalize_then_sum",
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3778,7 +3711,6 @@ class TestGRPOTrainer(TrlTestCase):
             generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
             multi_objective_aggregation="sum_then_normalize",
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3820,7 +3752,6 @@ class TestGRPOTrainer(TrlTestCase):
             generation_batch_size=24,  # divisible by every num_generations above, so 4 or 2 groups
             multi_objective_aggregation="normalize_then_sum",
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3847,7 +3778,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             scale_rewards=scale_rewards,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3899,7 +3829,6 @@ class TestGRPOTrainer(TrlTestCase):
             mask_truncated_completions=True,  # Enable masking of truncated completions
             loss_type="dapo",  # we test specifically dapo because it normalizes by num_items_in_batch
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3942,7 +3871,6 @@ class TestGRPOTrainer(TrlTestCase):
             mask_truncated_completions=True,  # Enable masking of truncated completions
             loss_type="dapo",  # we test specifically dapo because it normalizes by num_items_in_batch
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3977,7 +3905,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4005,7 +3932,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         with caplog.at_level("WARNING", logger="trl.trainer.grpo_trainer"):
             GRPOTrainer(
@@ -4029,7 +3955,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=6,  # the number of generations is larger than the batch size, but
             gradient_accumulation_steps=2,  # gradient accumulation should allow that
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4060,7 +3985,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             delta=2.0,  # set delta to a non-None value
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4102,7 +4026,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             dataloader_num_workers=2,  # use multiple dataloader workers
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4134,7 +4057,6 @@ class TestGRPOTrainer(TrlTestCase):
             # Pass gen kwargs
             generation_kwargs={"do_sample": True, "top_k": 50, "num_beams": 2, "length_penalty": -0.1},
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4170,7 +4092,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4195,7 +4116,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
             log_completions=True,
         )
         trainer = GRPOTrainer(
@@ -4222,7 +4142,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4248,7 +4167,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=6,  # reduce the batch size to reduce memory usage
             num_iterations=2,
             shuffle_dataset=False,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4307,7 +4225,6 @@ class TestGRPOTrainer(TrlTestCase):
             steps_per_generation=4,  # 4 batches cut from each generation batch, so 2 optimizer steps per generation
             pad_to_multiple_of=None,
             max_steps=4,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4366,7 +4283,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_iterations=num_iterations,
             pad_to_multiple_of=None,
             max_steps=4,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4428,7 +4344,6 @@ class TestGRPOTrainer(TrlTestCase):
                 pad_to_multiple_of=None,
                 bf16=False,  # in bf16, batches of different shapes round differently (~1% on these gradients)
                 max_steps=1,
-                report_to="none",
             )
             trainer = GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4460,7 +4375,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_iterations=2,  # the importance sampling weights won't be 0 in this case
             importance_sampling_level="sequence",
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4490,7 +4404,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Phi3ForCausalLM-3.5",
@@ -4522,7 +4435,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM",
@@ -4555,7 +4467,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
         trainer = GRPOTrainer(
@@ -4597,7 +4508,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -4665,7 +4575,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -4703,7 +4612,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3NextForCausalLM-Coder-Next",
@@ -4751,7 +4659,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Glm4MoeForCausalLM",
@@ -4804,7 +4711,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-LlamaForCausalLM-MiniCPM5",
@@ -4865,7 +4771,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
@@ -4934,7 +4839,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
-            report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
         trainer = GRPOTrainer(
@@ -4999,7 +4903,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Olmo3ForCausalLM",
@@ -5053,7 +4956,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_steps=1,
             logging_steps=1,
             log_completions=True,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5098,7 +5000,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_steps=1,
             logging_steps=1,
             log_completions=True,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5139,7 +5040,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_steps=1,
             logging_steps=1,
             log_completions=True,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5180,7 +5080,6 @@ class TestGRPOTrainer(TrlTestCase):
             max_completion_length=128,
             vllm_mode="server",
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5236,7 +5135,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=2,
-            report_to="none",
             use_vllm=True,
             vllm_mode="colocate",
             vllm_enable_sleep_mode=True,
@@ -5283,7 +5181,7 @@ class TestGRPOTrainer(TrlTestCase):
         # jmespath is never imported. Guards against an over-broad regression: none of the openenv examples install
         # jmespath, so a spurious guard breaks them before training starts.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         with patch("trl.trainer.grpo_trainer.is_jmespath_available", return_value=False):
             GRPOTrainer(  # must construct without raising
                 model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5317,7 +5215,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=2,
             shuffle_dataset=False,  # keep the [counter, counter, echo, echo] batch layout deterministic
             remove_unused_columns=True,  # `environment` must survive column removal
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -5393,7 +5290,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=4,  # 2 prompts x 2 generations, so a batch mixes both environments
             num_generations=2,
             shuffle_dataset=False,  # keep the [zip, zip, count, count] batch layout deterministic
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -5442,7 +5338,6 @@ class TestGRPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -5473,7 +5368,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=5,  # required with environment_factory
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -5531,7 +5425,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=2,  # the first batch resets the pooled instances, the second re-lists their tools
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -5569,7 +5462,6 @@ class TestGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=5,  # required with environment_factory
-            report_to="none",
         )
 
         # No `reward_funcs`: the reward is supplied entirely by the environment.
@@ -5626,7 +5518,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=5,  # required with environment_factory
             reward_weights=[0.5],  # weight only applies to the trainer-owned reward func
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5684,7 +5575,6 @@ class TestGRPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=9,  # one generation batch holds the 3 environments
             num_generations=3,  # reduce the number of generations to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5720,7 +5610,7 @@ class TestGRPOTrainer(TrlTestCase):
         # `reward_funcs` is optional, but a reward must come from somewhere: with neither `reward_funcs` nor an
         # environment-owned `get_reward`, construction fails fast instead of training on an all-zero reward.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="No reward source provided"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -5731,7 +5621,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_dataset_required_without_environment(self):
         # The data has to come from somewhere: an external `train_dataset`, or an environment that owns it. With
         # neither, construction fails fast.
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="`train_dataset` is required"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -5749,7 +5639,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_environment_owned_data_requires_max_steps(self):
         # When the environment owns the data and no external `train_dataset` is provided, `max_steps` must set the
         # training length.
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")  # max_steps unset
+        training_args = GRPOConfig(output_dir=self.tmp_dir)  # max_steps unset
         with pytest.raises(ValueError, match="max_steps"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -5774,7 +5664,7 @@ class TestGRPOTrainer(TrlTestCase):
         class EnvB:
             def reset(self, **kwargs): ...
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, max_steps=1, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, max_steps=1)
         with pytest.raises(ValueError, match="requires a `train_dataset`"):
             GRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -5800,7 +5690,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=5,  # the environment owns the data, so `max_steps` sets the training length
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
 
         trainer = GRPOTrainer(
@@ -5842,7 +5731,6 @@ class TestGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -5889,7 +5777,7 @@ class TestGRPOTrainer(TrlTestCase):
             "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5"
         )
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
 
         with pytest.raises(ValueError, match="must match"):
             GRPOTrainer(
@@ -5916,7 +5804,7 @@ class TestGRPOTrainer(TrlTestCase):
         )
         processing_class2 = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForSequenceClassification")
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
 
         # Correct list length should work
         correct_processing_classes = [processing_class1, processing_class2]
@@ -5943,7 +5831,7 @@ class TestGRPOTrainer(TrlTestCase):
             "trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5"
         )
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
 
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -5961,7 +5849,7 @@ class TestGRPOTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
             reward_funcs=str_length_reward,
@@ -5985,7 +5873,7 @@ class TestGRPOTrainer(TrlTestCase):
         )
         reward_processing_class.pad_token = reward_processing_class.eos_token
 
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=reward_model,
@@ -6001,9 +5889,7 @@ class TestGRPOTrainer(TrlTestCase):
     def test_init_reward_model_with_model_revision(self):
         # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(
-            output_dir=self.tmp_dir, report_to="none", model_init_kwargs={"revision": "8913f5819566"}
-        )
+        training_args = GRPOConfig(output_dir=self.tmp_dir, model_init_kwargs={"revision": "8913f5819566"})
         GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
@@ -6256,7 +6142,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id,
@@ -6319,7 +6204,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             steps_per_generation=2,  # each generation batch holds 2 prompts of different lengths x 2 generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id,
@@ -6350,7 +6234,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             GRPOTrainer(
@@ -6363,7 +6246,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
     def test_generation_suppresses_image_token(self):
         # Gemma3: its processor's `image_token_id` is not the placeholder token, unlike its config's
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
             reward_funcs=str_length_reward,
@@ -6376,7 +6259,7 @@ class TestGRPOTrainerVLM(TrlTestCase):
     def test_generation_suppresses_vision_start_token(self):
         # transformers<5.3.0 crashes when a completion ends with <|vision_start|> (see #8163)
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GRPOConfig(output_dir=self.tmp_dir)
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
             reward_funcs=str_length_reward,
@@ -6403,7 +6286,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=7,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -6439,7 +6321,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             pad_to_multiple_of=None,
             max_steps=1,
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -6499,7 +6380,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -6533,7 +6413,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -6568,7 +6447,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id,
@@ -6608,7 +6486,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -6654,7 +6531,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -6696,7 +6572,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -6750,7 +6625,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -6808,7 +6682,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             steps_per_generation=2,  # increase the steps per generation to trigger IS
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id,
@@ -6887,7 +6760,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
             use_vllm=True,
             vllm_mode="server",
         )
@@ -6917,7 +6789,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            report_to="none",
             use_vllm=True,
             vllm_mode="colocate",
             max_steps=1,
@@ -6943,7 +6814,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
         dataset = dataset.select([2, 7])  # a two-image example and a text-only one
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            report_to="none",
             use_vllm=True,
             vllm_mode="colocate",
             max_steps=1,
@@ -6968,7 +6838,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
         dataset = dataset.select([0] * 4)  # the same image at every step
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
-            report_to="none",
             use_vllm=True,
             vllm_mode="colocate",
             max_steps=2,  # the second step generates after a weight sync
@@ -7006,7 +6875,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_train_epochs=1,  # one pass over the dataset is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model_id,
@@ -7082,7 +6950,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
             log_completions=True,
             log_multimodal=False,
         )
@@ -7114,7 +6981,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=512,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
@@ -7170,7 +7036,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,
             max_completion_length=512,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
@@ -7223,7 +7088,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,
             max_completion_length=512,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
@@ -7279,7 +7143,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=512,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         processor = AutoProcessor.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
         # Gemma 4's eos is `<eos>`, but fine-tuned copies may set it to `<turn|>`, e.g., `SFTConfig(eos_token="<turn|>")`
@@ -7340,7 +7203,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -7390,7 +7252,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-DeepseekV3ForCausalLM-0528",
@@ -7455,7 +7316,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             max_steps=8,  # a few steps are enough for every parameter to change
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -7518,7 +7378,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,
             max_completion_length=128,
             max_steps=1,  # one batch, so the assertion below counts its 2 tool calls
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -7556,7 +7415,6 @@ class TestGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",

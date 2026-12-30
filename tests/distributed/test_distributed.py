@@ -860,7 +860,7 @@ class TestModelParallel:
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32", device_map=device_map)
         dataset = load_dataset("trl-internal-testing/zen", "standard_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=str(tmp_path), report_to="none")
+        training_args = SFTConfig(output_dir=str(tmp_path))
         trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -898,7 +898,6 @@ class TestModelParallel:
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model, teacher_model=teacher_model, args=training_args, train_dataset=dataset
@@ -939,7 +938,6 @@ class TestModelParallel:
             output_dir=str(tmp_path),
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = DistillationTrainer(
             model=model, teacher_model=teacher_model, args=training_args, train_dataset=dataset
@@ -966,7 +964,6 @@ class TestModelParallel:
         training_args = DPOConfig(
             output_dir=str(tmp_path),
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -999,7 +996,6 @@ class TestModelParallel:
         training_args = KTOConfig(
             output_dir=str(tmp_path),
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = KTOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1031,7 +1027,7 @@ class TestModelParallel:
         )
         dataset = load_dataset("trl-internal-testing/zen", "standard_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=str(tmp_path), report_to="none")
+        training_args = RewardConfig(output_dir=str(tmp_path))
         trainer = RewardTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -1066,7 +1062,6 @@ class TestModelParallel:
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = GRPOTrainer(
             model=model,
@@ -1107,7 +1102,6 @@ class TestModelParallel:
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
-            report_to="none",
         )
         trainer = RLOOTrainer(
             model=model,

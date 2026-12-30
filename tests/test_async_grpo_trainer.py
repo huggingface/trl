@@ -1079,7 +1079,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model_id,
@@ -1245,7 +1244,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_router_aux_loss_coef_defaults_to_the_architecture(self, model_id, expect_coef, expect_aux_loss):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train[:2]")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         trainer = AsyncGRPOTrainer(
             model=model_id, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
         )
@@ -1255,7 +1254,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
     def test_router_aux_loss_coef_fails_without_router_logits(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train[:2]")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5)
 
         # Dense model: no `output_router_logits` on its config, so there is nothing to compute the term from
         with pytest.raises(ValueError, match="not a Mixture-of-Experts model"):
@@ -1269,7 +1268,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     @pytest.mark.usefixtures("stub_weight_transfer")
     def test_router_aux_loss_coef_explicit_value_overrides_the_architecture(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train[:2]")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5)
 
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -1289,14 +1288,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             AsyncGRPOTrainer(
                 model=model_id,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir),
                 reward_funcs=str_length_reward,
                 train_dataset=dataset,
             )
 
         trainer = AsyncGRPOTrainer(
             model=model_id,
-            args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             reward_funcs=str_length_reward,
             train_dataset=dataset,
         )
@@ -1312,7 +1311,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match=key):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, model_init_kwargs={key: value}, report_to="none"),
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir, model_init_kwargs={key: value}),
                 reward_funcs=str_length_reward,
                 train_dataset=dataset,
             )
@@ -1325,7 +1324,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             bf16=False,  # compare in full precision
             temperature=0.7,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1359,7 +1357,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=2,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1393,7 +1390,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             max_steps=4,
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1428,7 +1424,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, max_steps=4 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -1468,7 +1464,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model, reward_funcs=str_length_reward, args=training_args, train_dataset=dataset
@@ -1500,7 +1495,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1532,7 +1526,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1556,7 +1549,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = _FirstRowOnlyTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1580,7 +1572,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             trainer = AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 reward_funcs=str_length_reward,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, vllm_server_base_url=server.url, report_to="none"),
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir, vllm_server_base_url=server.url),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -1603,7 +1595,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model,
@@ -1635,7 +1626,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         # The check is on the module rather than on `target_modules`, which a regex can match without naming the head.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1664,7 +1655,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         training_args = AsyncGRPOConfig(
             output_dir=self.tmp_dir,
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
@@ -1693,7 +1683,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
                 reward_funcs=str_length_reward,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=PrefixTuningConfig(num_virtual_tokens=4, task_type="CAUSAL_LM"),
             )
@@ -1713,7 +1703,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model,
@@ -1751,7 +1740,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model,
@@ -1789,7 +1777,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = AsyncGRPOTrainer(
@@ -1826,7 +1813,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             fp16=True,
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1857,7 +1843,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1889,7 +1874,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1920,7 +1904,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -1958,7 +1941,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1989,7 +1971,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2012,7 +1993,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = AsyncGRPOTrainer(
@@ -2044,7 +2024,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             gradient_accumulation_steps=2,  # accumulate over 2 micro-batches
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2073,7 +2052,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             # Tree attention runs on FlashAttention, which needs half precision
-            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16", report_to="none"),
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16"),
             train_dataset=dataset,
         )
         trainer.current_gradient_accumulation_steps = 1
@@ -2105,9 +2084,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
-            args=AsyncGRPOConfig(
-                output_dir=self.tmp_dir, dtype="bfloat16", report_to="none", score_centering=score_centering
-            ),
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16", score_centering=score_centering),
             train_dataset=dataset,
         )
         trainer.current_gradient_accumulation_steps = 1
@@ -2158,7 +2135,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
             # Tree attention runs on FlashAttention, which needs half precision
-            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16", report_to="none"),
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, dtype="bfloat16"),
             train_dataset=dataset,
         )
         short = _tree_sample(list(range(1, 11)), n_prompt=8, advantage=1.0)
@@ -2196,7 +2173,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             logging_steps=1,
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen3ForCausalLM").url,
-            report_to="none",
             top_k=10,
         )
         trainer = AsyncGRPOTrainer(
@@ -2222,7 +2198,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     @pytest.mark.parametrize("sampling_kwargs", [{"top_p": 0.9}, {"min_p": 0.05}])
     def test_vllm_top_p_and_min_p_require_top_k(self, sampling_kwargs):
         with pytest.raises(ValueError, match="top_k"):
-            AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none", **sampling_kwargs)
+            AsyncGRPOConfig(output_dir=self.tmp_dir, **sampling_kwargs)
 
     def test_warning_raised_all_rewards_none(self, make_vllm_server, capfd):
         """Test that a proper warning is raised when all rewards are None."""
@@ -2235,7 +2211,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2261,7 +2236,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=6,  # the number of generations is larger than the batch size, but
             gradient_accumulation_steps=2,  # gradient accumulation should allow that
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2291,7 +2265,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen3ForCausalLM").url,
-            report_to="none",
             chat_template_kwargs={"enable_thinking": False},
         )
         trainer = AsyncGRPOTrainer(
@@ -2329,7 +2302,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2385,7 +2357,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             logging_steps=1,
             log_completions=True,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2421,7 +2392,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         # jmespath is never imported. Guards against an over-broad regression: none of the openenv examples install
         # jmespath, so a spurious guard breaks them before training starts.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         with patch("trl.trainer.async_grpo_trainer.is_jmespath_available", return_value=False):
             AsyncGRPOTrainer(  # must construct without raising
                 model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2449,7 +2420,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=2,
             max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -2521,7 +2491,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=2,
             max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -2564,7 +2533,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
             num_generations=3,  # reduce the number of generations to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM").url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -2596,7 +2564,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             # the 3 scripted first turns
             max_concurrent_rollouts=3,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -2647,7 +2614,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=2,  # the first batch resets the pooled instances, the second re-lists their tools
             vllm_server_base_url=server.url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -2683,7 +2649,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             # the 3 scripted first turns
             max_concurrent_rollouts=3,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
 
         # No `reward_funcs`: the reward is supplied entirely by the environment.
@@ -2731,7 +2696,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_steps=5,  # required with environment_factory
             reward_weights=[0.5],  # weight only applies to the trainer-owned reward func
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2772,7 +2736,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             per_device_train_batch_size=9,  # one generation batch holds the 3 environments
             num_generations=3,  # reduce the number of generations to reduce memory usage
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2807,7 +2770,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         # `reward_funcs` is optional, but a reward must come from somewhere: with neither `reward_funcs` nor an
         # environment-owned `get_reward`, construction fails fast instead of training on an all-zero reward.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="No reward source provided"):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2818,7 +2781,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     def test_dataset_required_without_environment(self):
         # The data has to come from somewhere: an external `train_dataset`, or an environment that owns it. With
         # neither, construction fails fast.
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="`train_dataset` is required"):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2836,7 +2799,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
     def test_environment_owned_data_requires_max_steps(self):
         # When the environment owns the data and no external `train_dataset` is provided, `max_steps` must set the
         # training length.
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")  # max_steps unset
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)  # max_steps unset
         with pytest.raises(ValueError, match="max_steps"):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2855,7 +2818,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         class EnvB:
             def reset(self, **kwargs): ...
 
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, max_steps=1, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, max_steps=1)
         with pytest.raises(ValueError, match="requires a `train_dataset`"):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen3ForCausalLM",
@@ -2877,7 +2840,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_steps=5,  # the environment owns the data, so `max_steps` sets the training length
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=server.url,
-            report_to="none",
         )
 
         trainer = AsyncGRPOTrainer(
@@ -2914,7 +2876,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=128,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -2951,11 +2912,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
-            args=AsyncGRPOConfig(
-                output_dir=self.tmp_dir,
-                report_to="none",
-                model_init_kwargs={"revision": "8913f5819566"},
-            ),
+            args=AsyncGRPOConfig(output_dir=self.tmp_dir, model_init_kwargs={"revision": "8913f5819566"}),
             train_dataset=dataset,
         )
         # This revision's chat template is 2558 chars; the one on `main` is 2507. Comparing the length is enough to
@@ -2968,7 +2925,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
             reward_funcs=str_length_reward,
@@ -3004,7 +2961,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             args=AsyncGRPOConfig(
                 output_dir=self.tmp_dir,
                 vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
-                report_to="none",
             ),
             train_dataset=dataset,
             peft_config=LoraConfig(),
@@ -3029,7 +2985,7 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         sent = []
         monkeypatch.setattr("trl.trainer.base_trainer.send_telemetry", lambda **kwargs: sent.append(kwargs))
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         trainer_cls(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=str_length_reward,
@@ -3052,7 +3008,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,
             token_budget=64,
             vllm_server_timeout=5.0,
-            report_to="none",
             **config_kwargs,
         )
         trainer = AsyncGRPOTrainer(
@@ -3125,7 +3080,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             token_budget=64,
             vllm_server_timeout=5.0,
             save_only_model=True,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
@@ -3167,7 +3121,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             vllm_server_timeout=5.0,
             save_only_model=True,
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen3MoeForCausalLM").url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -3216,7 +3169,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             vllm_server_timeout=5.0,
             save_only_model=True,
             vllm_server_base_url=server_url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
@@ -3310,7 +3262,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,
             token_budget=64,
             vllm_server_timeout=5.0,
-            report_to="none",
             **correction,
         )
         trainer = AsyncGRPOTrainer(
@@ -3439,7 +3390,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,
             token_budget=64,
             vllm_server_timeout=5.0,
-            report_to="none",
         )
 
         # First run: train for 2 steps, which saves a checkpoint at step 1.
@@ -3464,7 +3414,6 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             max_completion_length=8,
             token_budget=64,
             vllm_server_timeout=5.0,
-            report_to="none",
         )
         trainer2 = AsyncGRPOTrainer(
             model=model_id,
@@ -3611,7 +3560,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server(model_id).url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model_id,
@@ -3791,7 +3739,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server(model_id).url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model_id,
@@ -3827,7 +3774,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
 
     def test_vision_dataset_with_text_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="vision-related"):
             AsyncGRPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -3857,7 +3804,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server(model_id).url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model,
@@ -3902,7 +3848,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server(model_id).url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model,
@@ -3938,7 +3883,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server(model_id).url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model=model_id,
@@ -3969,7 +3913,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             num_generations=2,  # VLM training is memory intensive, reduce num_generations to avoid OOM
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Gemma3ForConditionalGeneration").url,
-            report_to="none",
             log_completions=True,
             log_multimodal=False,
         )
@@ -3999,7 +3942,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             # note: num_generations=2 is only suitable for CI testing; production training should use more generations
             max_completion_length=512,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
@@ -4049,7 +3991,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             num_generations=2,
             max_completion_length=512,
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
@@ -4094,7 +4035,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             # render a `zen` row to ~36 tokens: at 256 no row ever closes and training blocks on an empty queue.
             token_budget=64,
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
-            report_to="none",
             **config_kwargs,
         )
         return AsyncGRPOTrainer(
@@ -4294,7 +4234,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             max_completion_length=512,
             max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -4357,7 +4296,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             max_completion_length=128,
             max_concurrent_rollouts=2,  # one group at a time, so that each group gets the 2 scripted first turns
             vllm_server_base_url=server.url,
-            report_to="none",
         )
         trainer = AsyncGRPOTrainer(
             model="trl-internal-testing/tiny-DeepseekV3ForCausalLM",
@@ -4399,7 +4337,7 @@ def _checkpoint_trainer(output_dir, dataset_start_index=0):
     trainer = AsyncGRPOTrainer(
         model=model_id,
         reward_funcs=str_length_reward,
-        args=AsyncGRPOConfig(output_dir=output_dir, report_to="none"),
+        args=AsyncGRPOConfig(output_dir=output_dir),
         train_dataset=dataset,
     )
     trainer.rollout_worker._loop_kwargs["dataset_start_index"] = dataset_start_index
@@ -4559,7 +4497,7 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
     config_kwargs.setdefault("max_completion_length", 32)
     config_kwargs.setdefault("max_concurrent_rollouts", 128)
     config_kwargs.setdefault("score_centering", "num_sampler_logprobs" in config_kwargs)
-    config = AsyncGRPOConfig(report_to="none", **config_kwargs)
+    config = AsyncGRPOConfig(**config_kwargs)
     kwargs = {
         "model_name": model_id,
         "dataset": load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train"),
@@ -5637,7 +5575,6 @@ class TestTreePackingParity(TrlTestCase):
                 output_dir=self.tmp_dir,
                 model_init_kwargs={"dtype": torch.bfloat16, **model_init_kwargs},
                 router_aux_loss_coef=0.0,
-                report_to="none",
             ),
             train_dataset=dataset,
         )
@@ -5746,14 +5683,14 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
             AsyncGRPOTrainer(
                 model=model_id,
                 reward_funcs=str_length_reward,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
     def test_init_raises_on_short_conv_before_transformers_5_22(self):
         model_id = "trl-internal-testing/tiny-Lfm2ForCausalLM"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         with patch("transformers.__version__", "5.21.0"), pytest.raises(ValueError, match="transformers>=5.22.0"):
             AsyncGRPOTrainer(
                 model=model_id,
@@ -5765,7 +5702,7 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
     def test_init_raises_on_gated_deltanet_before_transformers_5_15(self):
         model_id = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir)
         with patch("transformers.__version__", "5.14.0"), pytest.raises(ValueError, match="transformers>=5.15.0"):
             AsyncGRPOTrainer(
                 model=model_id,
@@ -5789,7 +5726,7 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
             AsyncGRPOTrainer(
                 model=model,
                 reward_funcs=str_length_reward,
-                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
@@ -6636,7 +6573,6 @@ class TestCustomRolloutLoop(TrlTestCase):
                 max_steps=1,
                 score_centering=False,
                 vllm_server_base_url="http://127.0.0.1:9",
-                report_to="none",
             ),
             train_dataset=dataset,
         )
@@ -6675,11 +6611,7 @@ class TestCustomRolloutLoop(TrlTestCase):
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs=two_reward,
             args=AsyncGRPOConfig(
-                output_dir=self.tmp_dir,
-                num_generations=2,
-                max_steps=1,
-                vllm_server_base_url=server.url,
-                report_to="none",
+                output_dir=self.tmp_dir, num_generations=2, max_steps=1, vllm_server_base_url=server.url
             ),
             train_dataset=dataset,
         )
@@ -6976,7 +6908,6 @@ class TestEpochStop(TrlTestCase):
             max_completion_length=8,
             token_budget=64,
             vllm_server_timeout=5.0,
-            report_to="none",
         )
         rollout_worker = partial(_StubRolloutWorker, fork_k=fork_k, drop_every=drop_every, samples_per_weight_sync=30)
         with patch.object(async_grpo_trainer_module, "AsyncRolloutWorker", rollout_worker):
@@ -7213,7 +7144,7 @@ class TestSelectAdapterSync(TrlTestCase):
 
     def _args(self, **kwargs):
         kwargs.setdefault("max_staleness", 1)
-        return AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none", **kwargs)
+        return AsyncGRPOConfig(output_dir=self.tmp_dir, **kwargs)
 
     def test_lora_server_selects_adapter_sync(self):
         assert select_adapter_sync(_server_info(SERVER_LORA_CONFIG), self._peft_model(), self._args()) is True
@@ -7339,7 +7270,6 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
             token_budget=64,  # set explicitly so the batcher does not size itself from the server's max_model_len
             vllm_server_base_url=server.url,
             vllm_server_timeout=5.0,
-            report_to="none",
             **config_kwargs,
         )
         with (

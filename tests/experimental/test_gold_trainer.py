@@ -89,7 +89,6 @@ def test_gold_fsdp1_quantized_body():
         max_steps=1,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=1,
-        report_to="none",
     )
     teacher = AutoModelForCausalLM.from_pretrained(
         model_id,
@@ -389,7 +388,7 @@ def _gold_trainer(tmp_path, **config_kwargs):
     return GOLDTrainer(
         model=_TINY_QWEN2,
         teacher_model=_TINY_QWEN2,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", **config_kwargs),
+        args=GOLDConfig(output_dir=str(tmp_path), **config_kwargs),
         train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
     )
 
@@ -598,9 +597,7 @@ def test_gold_trainer_init_defaults_vllm_max_model_length_to_max_length(monkeypa
     GOLDTrainer(
         model=_TINY_QWEN2,
         teacher_model=_TINY_QWEN2,
-        args=GOLDConfig(
-            output_dir=str(tmp_path), report_to="none", max_length=128, max_completion_length=16, use_vllm=True
-        ),
+        args=GOLDConfig(output_dir=str(tmp_path), max_length=128, max_completion_length=16, use_vllm=True),
         train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
     )
 
@@ -665,7 +662,7 @@ def _prepared_row(tmp_path, model_id, tokenizer, dataset, **config_kwargs):
     trainer = GOLDTrainer(
         model=model_id,
         teacher_model=model_id,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", **config_kwargs),
+        args=GOLDConfig(output_dir=str(tmp_path), **config_kwargs),
         train_dataset=dataset,
         processing_class=tokenizer,
     )
@@ -899,13 +896,7 @@ def test_prepare_dataset_positional_uld_works_without_backend_tokenizer(tmp_path
     trainer = GOLDTrainer(
         model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
         teacher_model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
-        args=GOLDConfig(
-            output_dir=str(tmp_path),
-            report_to="none",
-            max_length=64,
-            max_completion_length=16,
-            use_extended_uld=False,
-        ),
+        args=GOLDConfig(output_dir=str(tmp_path), max_length=64, max_completion_length=16, use_extended_uld=False),
         train_dataset=dataset,
         processing_class=gemma4_tokenizer,
     )
@@ -1106,7 +1097,7 @@ def test_on_policy_completion_byte_offsets_match_encode_offsets(tmp_path, model_
     trainer = GOLDTrainer(
         model=model_id,
         teacher_model=_TINY_QWEN2,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=True, use_extended_uld=True),
+        args=GOLDConfig(output_dir=str(tmp_path), use_uld_loss=True, use_extended_uld=True),
         train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
         processing_class=tokenizer,
     )
@@ -1378,7 +1369,7 @@ def _llama_trainer(tmp_path, tokenizer):
     return GOLDTrainer(
         model=_TINY_LLAMA,
         teacher_model=_TINY_LLAMA,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+        args=GOLDConfig(output_dir=str(tmp_path)),
         train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
         processing_class=tokenizer,
     )
@@ -1547,7 +1538,7 @@ def test_generate_on_policy_outputs_masks_prompt_smollm(tmp_path, smollm_tokeniz
     trainer = GOLDTrainer(
         model=_TINY_SMOLLM3,
         teacher_model=_TINY_SMOLLM3,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+        args=GOLDConfig(output_dir=str(tmp_path)),
         train_dataset=load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train"),
         processing_class=smollm_tokenizer,
     )
@@ -1819,7 +1810,7 @@ def test_build_teacher_vlm_inputs_feeds_images_and_completion_byte_offsets(tmp_p
         trainer = GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=_TINY_QWEN3_VL,
-            args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=True, use_extended_uld=True),
+            args=GOLDConfig(output_dir=str(tmp_path), use_uld_loss=True, use_extended_uld=True),
             train_dataset=vlm_dataset,
         )
 
@@ -1864,7 +1855,7 @@ def test_gold_trainer_init_rejects_llm_with_vision_dataset(tmp_path, vlm_dataset
         GOLDTrainer(
             model=_TINY_QWEN2,
             teacher_model=_TINY_QWEN2,
-            args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+            args=GOLDConfig(output_dir=str(tmp_path)),
             train_dataset=vlm_dataset,
         )
 
@@ -2119,7 +2110,7 @@ def test_gold_trainer_init_rejects_non_vlm_teacher(tmp_path, vlm_dataset):
         GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=teacher_model,
-            args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+            args=GOLDConfig(output_dir=str(tmp_path)),
             train_dataset=vlm_dataset,
         )
 
@@ -2127,7 +2118,7 @@ def test_gold_trainer_init_rejects_non_vlm_teacher(tmp_path, vlm_dataset):
 def test_gold_trainer_init_rejects_keep_end_truncation_for_vlm(tmp_path, vlm_dataset):
     """GOLDTrainer should raise ValueError when truncation_mode='keep_end' is used with a VLM."""
     with pytest.warns(FutureWarning, match="keep_end.*deprecated"):
-        training_args = GOLDConfig(output_dir=str(tmp_path), report_to="none", truncation_mode="keep_end")
+        training_args = GOLDConfig(output_dir=str(tmp_path), truncation_mode="keep_end")
     with pytest.raises(ValueError, match="`truncation_mode='keep_end'` is not supported for vision-language models"):
         GOLDTrainer(
             model=_TINY_SMOLVLM,
@@ -2154,9 +2145,7 @@ def test_gold_trainer_vlm_vllm_init_uses_identity_collator(monkeypatch, tmp_path
     trainer = GOLDTrainer(
         model=_TINY_SMOLVLM,
         teacher_model=_TINY_SMOLVLM,
-        args=GOLDConfig(
-            output_dir=str(tmp_path), report_to="none", max_length=128, max_completion_length=16, use_vllm=True
-        ),
+        args=GOLDConfig(output_dir=str(tmp_path), max_length=128, max_completion_length=16, use_vllm=True),
         train_dataset=vlm_dataset,
     )
 
@@ -2178,7 +2167,7 @@ def test_cross_architecture_vlm_without_uld_raises_error(tmp_path, vlm_dataset):
             GOLDTrainer(
                 model=_TINY_SMOLVLM,
                 teacher_model=_TINY_QWEN3_VL,
-                args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+                args=GOLDConfig(output_dir=str(tmp_path)),
                 train_dataset=vlm_dataset,
             )
 
@@ -2195,7 +2184,7 @@ def test_cross_architecture_vlm_with_uld_sets_teacher_processor(tmp_path, vlm_da
         trainer = GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=_TINY_QWEN3_VL,
-            args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=True),
+            args=GOLDConfig(output_dir=str(tmp_path), use_uld_loss=True),
             train_dataset=vlm_dataset,
         )
 
@@ -2222,7 +2211,7 @@ def test_same_architecture_vlm_no_teacher_processor(tmp_path, vlm_dataset):
         trainer = GOLDTrainer(
             model=_TINY_SMOLVLM,
             teacher_model=_TINY_SMOLVLM,
-            args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+            args=GOLDConfig(output_dir=str(tmp_path)),
             train_dataset=vlm_dataset,
         )
 
@@ -2247,7 +2236,6 @@ def test_same_architecture_vlm_cross_tokenizer_loss_sets_teacher_processor(tmp_p
         teacher_model=_TINY_SMOLVLM,
         args=GOLDConfig(
             output_dir=str(tmp_path),
-            report_to="none",
             lmbda=0.0,
             max_length=_VLM_SMOKE_MAX_LENGTH,
             per_device_train_batch_size=1,
@@ -2280,7 +2268,7 @@ def _gold_vlm_trainer(tmp_path, vlm_dataset, **config_kwargs):
     return GOLDTrainer(
         model=_TINY_SMOLVLM,
         teacher_model=_TINY_SMOLVLM,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", **config_kwargs),
+        args=GOLDConfig(output_dir=str(tmp_path), **config_kwargs),
         train_dataset=vlm_dataset,
     )
 
@@ -2334,7 +2322,6 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
         teacher_model=_TINY_SMOLVLM,
         args=GOLDConfig(
             output_dir=str(tmp_path),
-            report_to="none",
             use_vllm=True,
             num_generations=num_generations,
             lmbda=1.0,
@@ -2406,7 +2393,6 @@ def test_on_policy_vlm_vllm_prompts_of_different_lengths(monkeypatch, tmp_path):
         teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
         args=GOLDConfig(
             output_dir=str(tmp_path),
-            report_to="none",
             use_vllm=True,
             lmbda=1.0,
             per_device_train_batch_size=2,  # both prompts in the same batch
@@ -2498,9 +2484,7 @@ def test_on_policy_vlm_without_vllm_collates_only_consumed_slice(tmp_path, vlm_d
     trainer = GOLDTrainer(
         model=_TINY_LFM2_VL,
         teacher_model=_TINY_LFM2_VL,
-        args=GOLDConfig(
-            output_dir=str(tmp_path), report_to="none", gradient_accumulation_steps=2, max_completion_length=2
-        ),
+        args=GOLDConfig(output_dir=str(tmp_path), gradient_accumulation_steps=2, max_completion_length=2),
         train_dataset=vlm_dataset,
     )
     trainer.model.train()
@@ -2534,7 +2518,7 @@ def test_model_forward_kwargs_preserve_processor_tensor_fields(tmp_path, vlm_dat
     trainer = GOLDTrainer(
         model=_TINY_SMOLVLM,
         teacher_model=_TINY_SMOLVLM,
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none"),
+        args=GOLDConfig(output_dir=str(tmp_path)),
         train_dataset=vlm_dataset,
     )
     inputs = {
@@ -2591,7 +2575,6 @@ def test_vlm_jsd_same_family_train_step_smoke(tmp_path, vlm_dataset):
 
     args = GOLDConfig(
         output_dir=str(tmp_path),
-        report_to="none",
         bf16=True,
         max_steps=1,
         per_device_train_batch_size=1,
@@ -2627,7 +2610,7 @@ def test_generation_suppresses_image_token(tmp_path, vlm_dataset):
     trainer = GOLDTrainer(
         model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
         teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=False),
+        args=GOLDConfig(output_dir=str(tmp_path), use_uld_loss=False),
         train_dataset=vlm_dataset,
     )
 
@@ -2639,7 +2622,7 @@ def test_generation_suppresses_vision_start_token(tmp_path, vlm_dataset):
     trainer = GOLDTrainer(
         model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
         teacher_model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
-        args=GOLDConfig(output_dir=str(tmp_path), report_to="none", use_uld_loss=False),
+        args=GOLDConfig(output_dir=str(tmp_path), use_uld_loss=False),
         train_dataset=vlm_dataset,
     )
 
@@ -2676,7 +2659,6 @@ def test_vlm_uld_cross_arch_train_step_smoke(tmp_path, vlm_dataset):
 
     args = GOLDConfig(
         output_dir=str(tmp_path),
-        report_to="none",
         bf16=True,
         max_steps=1,
         per_device_train_batch_size=1,
@@ -2717,7 +2699,6 @@ _TINY_QWEN2_REVISION = "8913f5819566"
 def _uld_revision_trainer(tmp_path, teacher_tokenizer_name_or_path):
     args = GOLDConfig(
         output_dir=str(tmp_path),
-        report_to="none",
         use_vllm=False,
         use_uld_loss=True,
         teacher_model_revision=_TINY_QWEN2_REVISION,
@@ -2771,7 +2752,7 @@ class TestGOLDTrainerLoss(TrlTestCase):
         trainer = GOLDTrainer(
             model=self.model_id,
             teacher_model=self.model_id,
-            args=GOLDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False, report_to="none"),
+            args=GOLDConfig(output_dir=self.tmp_dir, use_cpu=True, bf16=False),
             train_dataset=dataset,
             processing_class=self.tokenizer,
         )
@@ -2815,7 +2796,6 @@ class TestGOLDTrainerLoss(TrlTestCase):
             teacher_model=self.model_id,
             args=GOLDConfig(
                 output_dir=self.tmp_dir,
-                report_to="none",
                 per_device_train_batch_size=2,
                 max_length=64,
                 max_completion_length=20,
@@ -2886,7 +2866,7 @@ class TestGOLDTrainerLoss(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = GOLDConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GOLDConfig(output_dir=self.tmp_dir)
         trainer = GOLDTrainer(
             model=self.model_id,
             teacher_model=self.model_id,
@@ -3007,7 +2987,6 @@ def test_privileged_context_teacher_prompt_rendered_like_student(
             max_length=512,
             use_cpu=True,
             bf16=False,
-            report_to="none",
         ),
         train_dataset=Dataset.from_list([row]),
         processing_class=tokenizer,
@@ -3043,7 +3022,6 @@ def test_privileged_context_preparation_preserves_shared_completion_tokens(tmp_p
             max_completion_length=8,
             use_cpu=True,
             bf16=False,
-            report_to="none",
         ),
         train_dataset=dataset,
     )
@@ -3072,12 +3050,7 @@ def test_privileged_context_preparation_requires_context_column(tmp_path, privil
             model=_TINY_QWEN2,
             teacher_model=_TINY_QWEN2,
             args=GOLDConfig(
-                output_dir=str(tmp_path),
-                use_privileged_context=True,
-                lmbda=0.0,
-                use_cpu=True,
-                bf16=False,
-                report_to="none",
+                output_dir=str(tmp_path), use_privileged_context=True, lmbda=0.0, use_cpu=True, bf16=False
             ),
             train_dataset=privileged_context_dataset.remove_columns("privileged_context"),
         )
@@ -3094,7 +3067,6 @@ def test_privileged_context_preparation_custom_column(tmp_path, privileged_conte
             privileged_context_column="my_context",
             use_cpu=True,
             bf16=False,
-            report_to="none",
         ),
         train_dataset=privileged_context_dataset.rename_column("privileged_context", "my_context"),
     )
@@ -3105,7 +3077,7 @@ def test_privileged_context_default_behavior_unchanged(tmp_path, privileged_cont
     trainer = GOLDTrainer(
         model=_TINY_QWEN2,
         teacher_model=_TINY_QWEN2,
-        args=GOLDConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none"),
+        args=GOLDConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False),
         train_dataset=privileged_context_dataset.remove_columns("privileged_context"),
     )
 
@@ -3117,14 +3089,7 @@ def test_privileged_context_loss_uses_enriched_teacher_prompt(tmp_path, privileg
     trainer = GOLDTrainer(
         model=_TINY_QWEN2,
         teacher_model=_TINY_QWEN2,
-        args=GOLDConfig(
-            output_dir=str(tmp_path),
-            use_privileged_context=True,
-            lmbda=0.0,
-            use_cpu=True,
-            bf16=False,
-            report_to="none",
-        ),
+        args=GOLDConfig(output_dir=str(tmp_path), use_privileged_context=True, lmbda=0.0, use_cpu=True, bf16=False),
         train_dataset=privileged_context_dataset,
     )
     batch = trainer.data_collator([trainer.train_dataset[0]])
@@ -3549,7 +3514,6 @@ def test_xtoken_train_step_smoke(tmp_path, loss_type, teacher_id):
     )
     args = GOLDConfig(
         output_dir=str(tmp_path),
-        report_to="none",
         bf16=True,
         max_steps=1,
         per_device_train_batch_size=1,
@@ -3605,7 +3569,6 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
         initial = {name: param.detach().clone() for name, param in student.named_parameters()}
         args = GOLDConfig(
             output_dir=str(tmp_path / str(accumulation_steps)),
-            report_to="none",
             use_cpu=True,
             bf16=False,
             max_steps=2,
@@ -3657,7 +3620,6 @@ def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
         output_dir=str(tmp_path),
         # On the language model only, which transformers does not check (#8862)
         model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-        report_to="none",
     )
     with pytest.raises(ValueError, match="FlashAttention"):
         GOLDTrainer(
@@ -3685,7 +3647,6 @@ def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_datas
         output_dir=str(tmp_path),
         # On the language model only, which transformers does not check (#8862)
         teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-        report_to="none",
     )
     with pytest.raises(ValueError, match="FlashAttention"):
         GOLDTrainer(

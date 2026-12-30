@@ -49,7 +49,6 @@ class TestRichProgressCallback(TrlTestCase):
             logging_strategy="steps",
             logging_steps=1,
             save_strategy="no",
-            report_to="none",
             disable_tqdm=True,
         )
         callbacks = [RichProgressCallback()]

@@ -99,14 +99,14 @@ class TestSDPOTrainer(TrlTestCase):
             SDPOTrainer(
                 model=model_id,
                 reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
-                args=SDPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=SDPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = SDPOTrainer(
             model=model_id,
             reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
-            args=SDPOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=SDPOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
@@ -125,7 +125,7 @@ class TestSDPOTrainer(TrlTestCase):
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM",
             reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
-            args=SDPOConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=SDPOConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
         )
         assert trainer.eos_token_ids == [1, 107]
@@ -149,7 +149,6 @@ class TestSDPOTrainer(TrlTestCase):
             max_completion_length=8,
             include_environment_feedback=True,
             max_steps=1,
-            report_to="none",
         )
 
         trainer = SDPOTrainer(
@@ -183,7 +182,6 @@ class TestSDPOTrainer(TrlTestCase):
             distillation_mode="topk_logits",
             distillation_topk=5,
             distillation_is_clip=None,
-            report_to="none",
         )
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -224,7 +222,6 @@ class TestSDPOTrainer(TrlTestCase):
                 loss_type="dapo",
                 bf16=False,  # in bf16, batches of different shapes round differently
                 max_steps=1,
-                report_to="none",
             )
             trainer = SDPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -272,7 +269,6 @@ class TestSDPOTrainer(TrlTestCase):
             per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
             num_generations=2,
             max_completion_length=8,
-            report_to="none",
         )
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
@@ -306,7 +302,6 @@ class TestSDPOTrainer(TrlTestCase):
             per_device_train_batch_size=4,  # 2 distinct prompts x 2 generations in the same batch
             num_generations=2,
             max_completion_length=8,
-            report_to="none",
         )
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
@@ -337,7 +332,6 @@ class TestSDPOTrainer(TrlTestCase):
             teacher_model_kind="ema",
             teacher_update_rate=1.0,
             teacher_sync_steps=1,
-            report_to="none",
         )
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -375,7 +369,7 @@ class TestSDPOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype=torch.bfloat16, attn_implementation="eager"
         )
-        training_args = SDPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SDPOConfig(output_dir=self.tmp_dir)
         trainer = SDPOTrainer(
             model=model,
             reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
@@ -399,7 +393,7 @@ class TestSDPOTrainer(TrlTestCase):
         else:  # "dict_of_dataset"
             eval_dataset = {"data1": dataset["test"], "data2": dataset["test"]}
 
-        training_args = SDPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SDPOConfig(output_dir=self.tmp_dir)
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
@@ -425,7 +419,6 @@ class TestSDPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             distillation_is_clip=None,
-            report_to="none",
         )
 
         def zero_reward(**kwargs):
@@ -455,7 +448,6 @@ class TestSDPOTrainer(TrlTestCase):
             num_generations=2,
             max_completion_length=8,
             max_steps=1,
-            report_to="none",
         )
 
         capture_callback = SelfDistillationCaptureCallback()
@@ -487,7 +479,6 @@ class TestSDPOTrainer(TrlTestCase):
             dont_reprompt_on_self_success=False,
             distillation_is_clip=None,
             max_steps=1,
-            report_to="none",
         )
 
         def eval_rewards(**kwargs):
@@ -535,7 +526,6 @@ class TestSDPOTrainer(TrlTestCase):
             success_reward_threshold=0.5,
             dont_reprompt_on_self_success=False,
             max_steps=1,
-            report_to="none",
         )
 
         def reward_with_one_success(**kwargs):
@@ -582,7 +572,6 @@ class TestSDPOTrainer(TrlTestCase):
             max_completion_length=8,
             include_environment_feedback=False,
             max_steps=1,
-            report_to="none",
         )
 
         def reward(**kwargs):
@@ -621,7 +610,6 @@ class TestSDPOTrainer(TrlTestCase):
             distillation_is_clip=None,
             success_reward_threshold=0.5,
             max_steps=1,
-            report_to="none",
         )
 
         def first_only_reward(**kwargs):
@@ -669,7 +657,6 @@ class TestSDPOTrainer(TrlTestCase):
             distillation_is_clip=None,
             include_environment_feedback=True,
             max_steps=1,
-            report_to="none",
         )
 
         def zero_reward(**kwargs):
@@ -703,7 +690,6 @@ class TestSDPOTrainer(TrlTestCase):
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             diagnostics_warning_interval=2,
             max_steps=2,
-            report_to="none",
         )
 
         def zero_reward(**kwargs):
@@ -734,7 +720,6 @@ class TestSDPOTrainer(TrlTestCase):
             max_completion_length=8,
             success_reward_threshold=0.5,
             max_steps=1,
-            report_to="none",
         )
 
         def first_only_reward(**kwargs):
@@ -773,7 +758,6 @@ class TestSDPOTrainer(TrlTestCase):
             distillation_alpha=0.5,
             distillation_add_tail=True,
             distillation_is_clip=None,
-            report_to="none",
         )
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -817,7 +801,7 @@ class TestSDPOTrainer(TrlTestCase):
             }
         )
 
-        training_args = SDPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SDPOConfig(output_dir=self.tmp_dir)
         trainer = SDPOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2",
             reward_funcs=lambda **kwargs: [0.0] * len(kwargs["prompts"]),
@@ -833,9 +817,7 @@ class TestSDPOTrainer(TrlTestCase):
     def test_init_reward_model_with_model_revision(self):
         # The policy's revision is a ref of the policy's repo, not of the reward model's (#8532)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = SDPOConfig(
-            output_dir=self.tmp_dir, report_to="none", model_init_kwargs={"revision": "8913f5819566"}
-        )
+        training_args = SDPOConfig(output_dir=self.tmp_dir, model_init_kwargs={"revision": "8913f5819566"})
         SDPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",

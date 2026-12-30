@@ -42,6 +42,9 @@ class _BaseConfig(TrainingArguments):
         lr_scheduler_kwargs (`dict` or `str`, *optional*):
             Additional parameters for the lr_scheduler, such as `{'num_cycles': 1}` for cosine with hard restarts. See
             the documentation of each scheduler for possible values.
+        report_to (`str` or `list`, *optional*, defaults to `[]`):
+            The list of integrations to report the results and logs to. The default reports to no integration, whatever
+            is installed.
         use_liger_kernel (`bool`, *optional*, defaults to `False`):
             Enable [Liger Kernel](https://github.com/linkedin/Liger-Kernel) optimizations: transformers patches the
             model's layers with Liger's Triton kernels. Deprecated in [`SFTTrainer`], [`DPOTrainer`], [`KTOTrainer`],
@@ -110,6 +113,11 @@ class _BaseConfig(TrainingArguments):
 
     def __post_init__(self):
         self.bf16 = not (self.fp16) if self.bf16 is None else self.bf16
+
+        # transformers < 5 defaults `report_to` to every installed integration. Remove once: transformers >= 5 is
+        # required.
+        if self.report_to is None:
+            self.report_to = []
 
         # TRL enables activation checkpointing by default, under the name this transformers version reads: from 5.23,
         # `activation_checkpointing`. A `gradient_checkpointing` the user passes still gets transformers' deprecation

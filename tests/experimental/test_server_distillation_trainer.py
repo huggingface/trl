@@ -34,7 +34,6 @@ from ..testing_utils import TrlTestCase
 def _make_server_config_kwargs(tmp_path):
     return {
         "output_dir": str(tmp_path),
-        "report_to": "none",
         "teacher_model_server_url": "http://localhost:8000",
     }
 
@@ -267,7 +266,6 @@ class TestServerDistillationTrainerRaggedGrad(TrlTestCase):
             beta=1.0,
             loss_add_tail=True,
             save_strategy="no",
-            report_to="none",
             logging_steps=1,
             bf16=False,
         )

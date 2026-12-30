@@ -42,14 +42,14 @@ class TestCPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             CPOTrainer(
                 model=model_id,
-                args=CPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=CPOConfig(output_dir=self.tmp_dir),
                 processing_class=tokenizer,
                 train_dataset=dataset,
             )
 
         trainer = CPOTrainer(
             model=model_id,
-            args=CPOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=CPOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             processing_class=tokenizer,
             train_dataset=dataset,
         )
@@ -78,7 +78,6 @@ class TestCPOTrainer(TrlTestCase):
             beta=0.1,
             loss_type=loss_type,
             cpo_alpha=1.0,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", config_name)
@@ -115,11 +114,11 @@ class TestCPOTrainer(TrlTestCase):
         # Each response is truncated to `max_length` minus the prompt length. A prompt that fills `max_length` leaves no
         # response, so its example is dropped.
         dataset = load_dataset("trl-internal-testing/zen", "standard_preference", split="train")
-        training_args = CPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = CPOConfig(output_dir=self.tmp_dir)
         full = CPOTrainer(
             model=self.model, args=training_args, processing_class=self.tokenizer, train_dataset=dataset
         ).train_dataset
-        training_args = CPOConfig(output_dir=self.tmp_dir, max_length=8, report_to="none")
+        training_args = CPOConfig(output_dir=self.tmp_dir, max_length=8)
         truncated = CPOTrainer(
             model=self.model, args=training_args, processing_class=self.tokenizer, train_dataset=dataset
         ).train_dataset
@@ -140,11 +139,7 @@ class TestCPOTrainer(TrlTestCase):
             }
         )
 
-        training_args = CPOConfig(
-            output_dir=self.tmp_dir,
-            max_length=6,
-            report_to="none",
-        )
+        training_args = CPOConfig(output_dir=self.tmp_dir, max_length=6)
         trainer = CPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -175,7 +170,7 @@ class TestCPOTrainer(TrlTestCase):
             else:  # "dataset_dict"
                 eval_dataset = DatasetDict({"data1": eval_split, "data2": eval_split})
 
-        training_args = CPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = CPOConfig(output_dir=self.tmp_dir)
         trainer = CPOTrainer(
             model=self.model,
             args=training_args,
@@ -198,11 +193,7 @@ class TestCPOTrainer(TrlTestCase):
         # processing_class is documented as optional: when omitted it should be
         # auto-loaded from the model, consistent with DPOTrainer / RewardTrainer.
         training_args = CPOConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            max_steps=3,
-            remove_unused_columns=False,
-            report_to="none",
+            output_dir=self.tmp_dir, per_device_train_batch_size=2, max_steps=3, remove_unused_columns=False
         )
         dataset = load_dataset("trl-internal-testing/zen", "standard_preference")
         trainer = CPOTrainer(
@@ -225,7 +216,7 @@ class TestCPOTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = CPOTrainer(
                 model=self.model_id,
-                args=CPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=CPOConfig(output_dir=self.tmp_dir),
                 processing_class=self.tokenizer,
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
@@ -267,7 +258,6 @@ class TestCPOTrainer(TrlTestCase):
             eval_strategy="steps",
             beta=0.1,
             cpo_alpha=1.0,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", config_name)
@@ -308,7 +298,6 @@ class TestCPOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=1,
             per_device_eval_batch_size=2,
-            report_to="none",
         )
 
         trainer = CPOTrainer(
@@ -337,7 +326,6 @@ class TestCPOTrainer(TrlTestCase):
             loss_type="alphapo",
             alpha=0.5,
             simpo_gamma=0.5,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", "standard_preference")
@@ -366,7 +354,7 @@ class TestCPOTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "standard_preference", split="train")
 
-        training_args = CPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = CPOConfig(output_dir=self.tmp_dir)
         trainer = CPOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2", args=training_args, train_dataset=dataset
         )

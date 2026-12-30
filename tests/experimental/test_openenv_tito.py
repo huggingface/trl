@@ -159,12 +159,7 @@ def make_loop(vllm_server_url):
         config_kwargs.setdefault("temperature", 0.8)
         config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
         config_kwargs.setdefault("score_centering", False)
-        config = AsyncGRPOConfig(
-            max_completion_length=32,
-            max_concurrent_rollouts=8,
-            report_to="none",
-            **config_kwargs,
-        )
+        config = AsyncGRPOConfig(max_completion_length=32, max_concurrent_rollouts=8, **config_kwargs)
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3MoeForCausalLM")
         loop = openenv_harness._HarnessRolloutLoop(
             config=config,
@@ -302,7 +297,6 @@ def make_harness_trainer(tmp_path, vllm_server_url, factory, session_processes):
             temperature=0.8,
             score_centering=False,
             vllm_server_base_url=vllm_server_url,
-            report_to="none",
         ),
         train_dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "Count to ten."}]] * 4}),
         rollout_reward_fn=random_reward,

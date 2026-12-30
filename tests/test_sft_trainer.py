@@ -314,18 +314,14 @@ class TestDataCollatorForLanguageModeling(TrlTestCase):
 class TestSFTTrainer(TrlTestCase):
     def test_init_with_training_arguments(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
+        args = TrainingArguments(output_dir=self.tmp_dir)
         SFTTrainer(model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=args, train_dataset=dataset)
 
     def test_init_auto_processing_class_uses_model_revision(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            args=SFTConfig(
-                output_dir=self.tmp_dir,
-                report_to="none",
-                model_init_kwargs={"revision": "8913f5819566"},
-            ),
+            args=SFTConfig(output_dir=self.tmp_dir, model_init_kwargs={"revision": "8913f5819566"}),
             train_dataset=dataset,
         )
         # This revision's chat template is 2558 chars; the one on `main` is 2507. Comparing the length is enough to
@@ -498,7 +494,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -530,7 +526,7 @@ class TestSFTTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = SFTConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -548,7 +544,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_dataset_format(self, config_name):
         dataset = load_dataset("trl-internal-testing/zen", config_name, split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -571,13 +567,13 @@ class TestSFTTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             SFTTrainer(
                 model=model_id,
-                args=SFTConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=SFTConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = SFTTrainer(
             model=model_id,
-            args=SFTConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=SFTConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
@@ -586,7 +582,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_gpt_oss(self):
         dataset = load_dataset("trl-internal-testing/harmony", "language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-GptOssForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -647,7 +643,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -675,7 +671,7 @@ class TestSFTTrainer(TrlTestCase):
 
     def test_dft_loss_matches_reference(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, loss_type="dft", report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, loss_type="dft")
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -697,7 +693,7 @@ class TestSFTTrainer(TrlTestCase):
     @pytest.mark.parametrize("num_items_in_batch", [None, 0])
     def test_dft_loss_without_trainable_tokens(self, num_items_in_batch):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, loss_type="dft", report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, loss_type="dft")
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -721,7 +717,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             loss_type="dft",
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
             eval_strategy="steps",
             eval_steps=3,
         )
@@ -751,7 +746,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "standard_implicit_prompt_preference", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -777,7 +772,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             model_init_kwargs={"dtype": torch.float16},
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -809,7 +803,7 @@ class TestSFTTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=SFTConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=SFTConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -827,7 +821,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
 
         trainer = SFTTrainer(
             model=model_id,
@@ -872,7 +866,7 @@ class TestSFTTrainer(TrlTestCase):
             checkpointing_args = {"activation_checkpointing": False}
         else:
             checkpointing_args = {"gradient_checkpointing": False}
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none", **checkpointing_args)
+        training_args = SFTConfig(output_dir=self.tmp_dir, **checkpointing_args)
         if peft_type == "prompt_tuning":
             peft_config = PromptTuningConfig(task_type=TaskType.CAUSAL_LM, num_virtual_tokens=4)
         elif peft_type == "prefix_tuning":
@@ -912,7 +906,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
 
         trainer = SFTTrainer(
             model=model_id,
@@ -956,7 +950,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
 
         trainer = SFTTrainer(
             model=model,
@@ -1152,7 +1146,7 @@ class TestSFTTrainer(TrlTestCase):
         self, model_id, target_modules, target_parameters, expect_error
     ):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         peft_config = LoraConfig(target_modules=target_modules, target_parameters=target_parameters)
 
         if expect_error:
@@ -1315,7 +1309,7 @@ class TestSFTTrainer(TrlTestCase):
         self, model_id, target_modules, expect_warning, caplog
     ):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
 
         with caplog.at_level("WARNING", logger="trl.trainer.sft_trainer"):
             SFTTrainer(
@@ -1562,7 +1556,7 @@ class TestSFTTrainer(TrlTestCase):
     )
     def test_router_aux_loss_coef_defaults_to_the_architecture(self, model_id, expect_coef, expect_aux_loss):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train[:2]")
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
         assert trainer.router_aux_loss_coef == expect_coef
@@ -1570,7 +1564,7 @@ class TestSFTTrainer(TrlTestCase):
 
     def test_router_aux_loss_coef_fails_without_router_logits(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train[:2]")
-        training_args = SFTConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5)
 
         # Dense model: no `output_router_logits` on its config, so there is nothing to compute the term from
         with pytest.raises(ValueError, match="not a Mixture-of-Experts model"):
@@ -1580,7 +1574,7 @@ class TestSFTTrainer(TrlTestCase):
 
     def test_router_aux_loss_coef_explicit_value_overrides_the_architecture(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train[:2]")
-        training_args = SFTConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.5)
 
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM", args=training_args, train_dataset=dataset
@@ -1605,7 +1599,6 @@ class TestSFTTrainer(TrlTestCase):
                 learning_rate=1.0,  # with plain SGD and no clipping, the update is the gradient
                 max_grad_norm=0.0,
                 router_aux_loss_coef=router_aux_loss_coef,
-                report_to="none",
             )
             trainer = SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen3MoeForCausalLM", args=training_args, train_dataset=dataset
@@ -1628,7 +1621,6 @@ class TestSFTTrainer(TrlTestCase):
             router_aux_loss_coef=0.5,
             max_steps=1,  # running the training loop once is enough
             logging_steps=1,
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM", args=training_args, train_dataset=dataset
@@ -1654,7 +1646,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -1682,7 +1674,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         assert training_args.gradient_checkpointing
 
         trainer = SFTTrainer(
@@ -1726,7 +1718,7 @@ class TestSFTTrainer(TrlTestCase):
                 "gradient_checkpointing": True,
                 "gradient_checkpointing_kwargs": {"use_reentrant": use_reentrant},
             }
-        training_args = SFTConfig(output_dir=self.tmp_dir, **checkpointing_args, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, **checkpointing_args)
 
         trainer = SFTTrainer(
             model=model_id,
@@ -1763,9 +1755,7 @@ class TestSFTTrainer(TrlTestCase):
 
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, deepspeed={"zero_optimization": {"stage": 3}}, report_to="none"
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, deepspeed={"zero_optimization": {"stage": 3}})
         trainer = SFTTrainer(
             model=model,
             args=training_args,
@@ -1787,7 +1777,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = dataset.map(rename_fields, remove_columns="messages")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -1814,7 +1804,7 @@ class TestSFTTrainer(TrlTestCase):
         # Apply tokenization
         tokenized_dataset = dataset.map(tokenize_example, remove_columns=["text"])
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=tokenized_dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -1836,7 +1826,7 @@ class TestSFTTrainer(TrlTestCase):
             return batch
 
         dataset = dataset.with_transform(add_suffix)
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
 
         with pytest.raises(
             ValueError,
@@ -1851,7 +1841,7 @@ class TestSFTTrainer(TrlTestCase):
             "trl-internal-testing/zen", "conversational_language_modeling", split="train", streaming=True
         )
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, max_steps=3, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, max_steps=3)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -1884,7 +1874,6 @@ class TestSFTTrainer(TrlTestCase):
                 )
             },
             bf16=True,  # flash_attention_2 only supports bf16 and fp16
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
@@ -1908,7 +1897,7 @@ class TestSFTTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
         training_args = SFTConfig(
-            output_dir=self.tmp_dir, packing=True, packing_strategy=packing_strategy, max_length=256, report_to="none"
+            output_dir=self.tmp_dir, packing=True, packing_strategy=packing_strategy, max_length=256
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1938,9 +1927,7 @@ class TestSFTTrainer(TrlTestCase):
             "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink", dtype="float32"
         )
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, packing=True, max_length=64, per_device_train_batch_size=4, report_to="none"
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=64, per_device_train_batch_size=4)
         trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         batch = next(iter(trainer.get_train_dataloader()))
@@ -1951,12 +1938,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_eval_packing(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir,
-            packing=True,
-            max_length=256,
-            report_to="none",
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=256)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1983,13 +1965,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_only_train_packing(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir,
-            packing=True,
-            eval_packing=False,
-            max_length=256,
-            report_to="none",
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, eval_packing=False, max_length=256)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -2019,7 +1995,7 @@ class TestSFTTrainer(TrlTestCase):
         # have, so the tokenized prompt is not a prefix of the tokenized prompt+completion
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Olmo3ForCausalLM",
             args=training_args,
@@ -2035,7 +2011,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_with_chat_template_kwargs(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
 
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         # The following template is a simplified version of the Qwen chat template, where an additional argument
@@ -2078,7 +2054,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_assistant_only(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -2098,7 +2074,7 @@ class TestSFTTrainer(TrlTestCase):
         """Dataset preparation must bake the assistant masks into a labels column."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -2125,7 +2101,6 @@ class TestSFTTrainer(TrlTestCase):
             assistant_only_loss=True,
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
@@ -2153,7 +2128,7 @@ class TestSFTTrainer(TrlTestCase):
         """The vision data collator must mask the non-assistant tokens in the labels."""
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
             args=training_args,
@@ -2178,7 +2153,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_vlm_assistant_only_loss_requires_transformers_5_18(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True)
         with pytest.raises(ValueError, match="requires transformers>=5.18.0"):
             SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
@@ -2196,7 +2171,7 @@ class TestSFTTrainer(TrlTestCase):
             ]
         )
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, max_length=3, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, max_length=3)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2208,7 +2183,7 @@ class TestSFTTrainer(TrlTestCase):
         """Dataset preparation truncates every example to `max_length`, with or without padding-free."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, max_length=4, padding_free=padding_free, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, max_length=4, padding_free=padding_free)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2224,7 +2199,7 @@ class TestSFTTrainer(TrlTestCase):
         if dataset_text_field != "text":
             dataset = dataset.rename_column("text", dataset_text_field)
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, dataset_text_field=dataset_text_field, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, dataset_text_field=dataset_text_field)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2253,7 +2228,7 @@ class TestSFTTrainer(TrlTestCase):
         )
 
         for dataset in (raw_dataset, rendered_dataset):
-            training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+            training_args = SFTConfig(output_dir=self.tmp_dir)
             trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
             for example in trainer.train_dataset:
                 assert example["input_ids"][0] == tokenizer.bos_token_id
@@ -2265,7 +2240,7 @@ class TestSFTTrainer(TrlTestCase):
         resolves to True (the default for prompt-completion datasets)."""
         dataset = load_dataset("trl-internal-testing/zen", config_name, split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2288,7 +2263,7 @@ class TestSFTTrainer(TrlTestCase):
             ]
         )
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2304,7 +2279,7 @@ class TestSFTTrainer(TrlTestCase):
             ]
         )
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2315,7 +2290,7 @@ class TestSFTTrainer(TrlTestCase):
         """With packing enabled, the labels column must be packed alongside input_ids (replacing the masks)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=256, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=256)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2333,9 +2308,7 @@ class TestSFTTrainer(TrlTestCase):
         consume the mask columns; such datasets must be rejected instead of silently training on the full sequence."""
         dataset = Dataset.from_list([{"input_ids": [1, 2, 3, 4], "assistant_masks": [0, 0, 1, 1]} for _ in range(2)])
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, dataset_kwargs={"skip_prepare_dataset": True}, report_to="none"
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, dataset_kwargs={"skip_prepare_dataset": True})
         with pytest.raises(ValueError, match="Add a `'labels'` column"):
             SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -2344,7 +2317,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_completion_only(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, completion_only_loss=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, completion_only_loss=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -2363,7 +2336,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_completion_only_harmony(self):
         dataset = load_dataset("trl-internal-testing/harmony", "prompt_completion", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, completion_only_loss=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, completion_only_loss=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-GptOssForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -2390,9 +2363,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = dataset.map(add_to_completion)
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, assistant_only_loss=True, completion_only_loss=True, report_to="none"
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, completion_only_loss=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -2413,7 +2384,7 @@ class TestSFTTrainer(TrlTestCase):
             "trl-internal-testing/zen", "conversational_language_modeling", split="train", streaming=True
         )
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, max_steps=3, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, assistant_only_loss=True, max_steps=3)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -2432,7 +2403,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_with_set_chat_template_from_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, chat_template_path="Qwen/Qwen3-4B", report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, chat_template_path="Qwen/Qwen3-4B")
         # trl-internal-testing/tiny-GPTNeoXForCausalLM doesn't have a chat template set by default
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-GPTNeoXForCausalLM", args=training_args, train_dataset=dataset
@@ -2453,9 +2424,7 @@ class TestSFTTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
         training_args = SFTConfig(
-            output_dir=self.tmp_dir,
-            chat_template_path=str(lazy_shared_datadir / "template.jinja"),
-            report_to="none",
+            output_dir=self.tmp_dir, chat_template_path=str(lazy_shared_datadir / "template.jinja")
         )
         # trl-internal-testing/tiny-GPTNeoXForCausalLM doesn't have a chat template set by default
         trainer = SFTTrainer(
@@ -2490,7 +2459,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # toolcall sequences are longer than standard data, reduce batch size to avoid OOM
             max_length=512,  # toolcall sequences are longer than standard data, limit length to avoid OOM
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -2523,7 +2491,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # toolcall sequences are longer than standard data, reduce batch size to avoid OOM
             max_length=512,  # toolcall sequences are longer than standard data, limit length to avoid OOM
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -2545,7 +2512,7 @@ class TestSFTTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
         dataset = dataset.add_column("tools", [[]] * len(dataset))
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-LlamaForCausalLM-3.2", args=training_args, train_dataset=dataset
         )
@@ -2556,7 +2523,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_with_eval(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -2595,7 +2562,7 @@ class TestSFTTrainer(TrlTestCase):
         else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
             eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
         )
@@ -2614,7 +2581,7 @@ class TestSFTTrainer(TrlTestCase):
         # Each split of a dict passed to `evaluate` is prepared once: preparing a packed split again would re-pack it
         # and merge the boundaries between its sequences, changing the loss.
         train_dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=128, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, packing=True, max_length=128)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
         )
@@ -2633,7 +2600,6 @@ class TestSFTTrainer(TrlTestCase):
             # It's important to use a key that SFTTrainer adds itself (not one from the base Trainer), since the bug is
             # that trainer-specific metrics don't reach the dict returned by `evaluate()`.
             metric_for_best_model="eval_mean_token_accuracy",
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2647,7 +2613,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_with_multiple_eval_dataset(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -2673,7 +2639,7 @@ class TestSFTTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = SFTConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -2725,7 +2691,7 @@ class TestSFTTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -2751,12 +2717,7 @@ class TestSFTTrainer(TrlTestCase):
             assert eval_pred.predictions.shape[-1] == trainer.model.config.vocab_size
             return {"my_metric": 0.123}
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir,
-            eval_strategy="steps",
-            eval_steps=3,
-            report_to="none",
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -2780,7 +2741,7 @@ class TestSFTTrainer(TrlTestCase):
             logits = outputs.logits[:, :-1].flatten(0, 1)
             return torch.nn.functional.cross_entropy(logits, labels[:, 1:].flatten(), ignore_index=-100)
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, max_steps=2, logging_steps=1, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, max_steps=2, logging_steps=1)
         with pytest.warns(FutureWarning, match="`compute_loss_func` is deprecated"):
             trainer = SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2801,7 +2762,7 @@ class TestSFTTrainer(TrlTestCase):
 
     def test_predict_returns_logits(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="test")
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2813,13 +2774,13 @@ class TestSFTTrainer(TrlTestCase):
 
     def test_chunked_nll_is_deprecated_alias_of_nll(self):
         with pytest.warns(FutureWarning, match="`loss_type='chunked_nll'` is deprecated"):
-            training_args = SFTConfig(output_dir=self.tmp_dir, loss_type="chunked_nll", report_to="none")
+            training_args = SFTConfig(output_dir=self.tmp_dir, loss_type="chunked_nll")
         assert training_args.loss_type == "nll"
 
     def test_label_smoothing(self):
         # Label smoothing goes through `Trainer`'s label smoother, on the full logits
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, label_smoothing_factor=0.1, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, label_smoothing_factor=0.1)
         with pytest.warns(FutureWarning, match="`label_smoothing_factor` is deprecated"):
             trainer = SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -2838,7 +2799,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_with_gradient_checkpointing(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         assert training_args.gradient_checkpointing
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -2885,7 +2846,7 @@ class TestSFTTrainer(TrlTestCase):
                 "gradient_checkpointing": True,
                 "gradient_checkpointing_kwargs": gradient_checkpointing_kwargs,
             }
-        training_args = SFTConfig(output_dir=self.tmp_dir, **checkpointing_args, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, **checkpointing_args)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2905,7 +2866,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_with_fp16(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, fp16=True, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, fp16=True)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -2931,9 +2892,7 @@ class TestSFTTrainer(TrlTestCase):
             checkpointing_args = {"activation_checkpointing_kwargs": {"selective": selective}}
         else:
             checkpointing_args = {"gradient_checkpointing_kwargs": {"selective": selective}}
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, activation_offloading=True, **checkpointing_args, report_to="none"
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, activation_offloading=True, **checkpointing_args)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -3185,7 +3144,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -3485,7 +3443,6 @@ class TestSFTTrainer(TrlTestCase):
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             model_init_kwargs={"attn_implementation": attn_implementation},
             bf16=True,  # FlashAttention only supports bf16 and fp16
-            report_to="none",
         )
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -3564,7 +3521,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
@@ -3578,7 +3534,6 @@ class TestSFTTrainer(TrlTestCase):
             chat_template_path="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -3622,7 +3577,6 @@ class TestSFTTrainer(TrlTestCase):
             per_device_train_batch_size=2,  # so that batches mix text-only and image+text examples
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model=model_id,
@@ -3700,7 +3654,6 @@ class TestSFTTrainer(TrlTestCase):
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model=model_id,
@@ -3732,7 +3685,6 @@ class TestSFTTrainer(TrlTestCase):
             per_device_train_batch_size=2,
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             pad_to_multiple_of=128,
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -3759,7 +3711,6 @@ class TestSFTTrainer(TrlTestCase):
         training_args = SFTConfig(
             output_dir=self.tmp_dir,
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -3790,7 +3741,6 @@ class TestSFTTrainer(TrlTestCase):
         training_args = SFTConfig(
             output_dir=self.tmp_dir,
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
@@ -3821,7 +3771,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -3842,7 +3791,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=len(dataset),  # a single batch, which mixes both values
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -3870,7 +3818,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model=model,
@@ -3912,7 +3859,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=1,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = SFTTrainer(
             model=model,
@@ -3953,7 +3899,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_vlm_text_only_data(self, model_id, dataset_config):
         dataset = load_dataset("trl-internal-testing/zen", dataset_config, split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model=model_id,
             args=training_args,
@@ -3988,7 +3934,6 @@ class TestSFTTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             packing=True,
-            report_to="none",
         )
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -4013,7 +3958,7 @@ class TestSFTTrainer(TrlTestCase):
     @require_vision
     def test_vision_dataset_with_text_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="vision-related.*vision-language model"):
             SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -4026,7 +3971,7 @@ class TestSFTTrainer(TrlTestCase):
         """Test that SFT works with Prompt Tuning."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -4063,9 +4008,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(
-            output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16, report_to="none"
-        )
+        training_args = SFTConfig(output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -4104,7 +4047,7 @@ class TestSFTTrainer(TrlTestCase):
     def test_train_peft_dora_and_quantization(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, learning_rate=0.1, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, learning_rate=0.1)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -4151,7 +4094,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -4176,7 +4119,7 @@ class TestSFTTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2", args=training_args, train_dataset=dataset
         )
@@ -4191,7 +4134,7 @@ class TestSFTTrainer(TrlTestCase):
         # A vision dataset takes the other collator branch, which used to skip the pad token handling entirely.
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, max_length=None, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, max_length=None)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
             args=training_args,
@@ -4221,7 +4164,7 @@ class TestSFTTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
 
-        training_args = SFTConfig(output_dir=self.tmp_dir, eos_token="<|im_start|>", report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir, eos_token="<|im_start|>")
         trainer = SFTTrainer(model=model, args=training_args, train_dataset=dataset)
 
         eos_token_id = trainer.processing_class.eos_token_id
@@ -4241,7 +4184,7 @@ class TestSFTTrainer(TrlTestCase):
                 },
                 remove_columns="messages",
             )
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(
             model="trl-internal-testing/tiny-GemmaForCausalLM", args=training_args, train_dataset=dataset
         )
@@ -4254,7 +4197,7 @@ class TestSFTTrainer(TrlTestCase):
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
         dataset = dataset.map(lambda example: tokenizer(" ".join(m["content"] for m in example["messages"])))
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer = SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
         assert trainer.model.generation_config.eos_token_id == tokenizer.eos_token_id
@@ -4274,7 +4217,7 @@ class TestSFTTrainer(TrlTestCase):
         sent = []
         monkeypatch.setattr("trl.trainer.base_trainer.send_telemetry", lambda **kwargs: sent.append(kwargs))
         dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
-        training_args = SFTConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = SFTConfig(output_dir=self.tmp_dir)
         trainer_cls(model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset)
 
         assert [kwargs["topic"] for kwargs in sent] == [topic]
