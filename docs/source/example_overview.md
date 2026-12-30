@@ -4,7 +4,7 @@ The [`examples/`](https://github.com/huggingface/trl/tree/main/examples) directo
 
 Basic single-trainer training scripts are not examples: they live in [`trl/scripts`](https://github.com/huggingface/trl/tree/main/trl/scripts) and are exposed through the [command line interface](clis) (`trl sft`, `trl dpo`, `trl grpo`, …). Each trainer's documentation page also contains a complete runnable snippet.
 
-For end-to-end training recipes with ready-to-run launch commands for [Hugging Face Jobs](jobs_training) and local GPUs, browse the [TRL Recipes](https://huggingface.co/spaces/trl-lib/trl-recipes) Space.
+For end-to-end training recipes with launch commands for [Hugging Face Jobs](jobs_training) and local GPUs, browse the [TRL Recipes](https://huggingface.co/spaces/trl-lib/trl-recipes) Space. This page lists the scripts, and each recipe there pairs a script with a model, its hardware and its results.
 
 Shared resources sit at the root of `examples/`:
 
