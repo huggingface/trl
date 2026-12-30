@@ -752,7 +752,7 @@ The harness trainer logs the [tool metrics](async_grpo_trainer#tool-metrics) of 
 
 ### Requirements
 
-The OpenEnv Harbor server owns the dataset and the sandboxes. It needs the credential of the sandbox backend (for example `E2B_API_KEY`):
+The OpenEnv Harbor server owns the dataset and the sandboxes. It needs the credential of the sandbox backend: `E2B_API_KEY` for E2B (`sandbox="e2b"`), or an `HF_TOKEN` that can run Jobs for Hugging Face Sandboxes (`sandbox="hf-sandbox"`). HF Sandboxes need some extra setup of the tasks and the server, described in the [example README](https://github.com/huggingface/trl/tree/main/examples/async_grpo_harbor#hugging-face-jobs). Start the server with:
 
 ```bash
 MAX_CONCURRENT_ENVS=9 openenv harbor serve --dataset <hf-dataset> --port 8200 --capture-port 8300 --expose gradio
