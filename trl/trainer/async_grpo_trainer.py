@@ -101,7 +101,6 @@ from ..kernels.tree_indexed_attention import TreePaths
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
-    _peft_layer_has_adapter,
     add_fused_lm_head,
     compute_flops_per_token,
     compute_mfu,
@@ -3091,16 +3090,10 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
             f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
         )
-    # PEFT keeps wrappers for inactive adapters, so check which adapters are actually installed on each layer.
-    # A merged adapter also changes the base weights that vLLM would otherwise load from the original checkpoint.
-    if any(
-        isinstance(layer, BaseTunerLayer)
-        and (_peft_layer_has_adapter(layer, model.active_adapters[0]) or layer.merged)
-        for layer in (model.get_output_embeddings(), model.get_input_embeddings())
-    ):
+    embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
+    if any(isinstance(m, BaseTunerLayer) for m in embeddings):
         raise ValueError(
-            f"An active or merged adapter targets the head or the embeddings (`target_modules={peft_config.target_modules}`). "
-            f"vLLM restricts LoRA "
+            f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
             f"on those layers and drops the head delta from `prompt_logprobs` entirely "
             f"(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
             f"every logprob. Sync merged weights instead."

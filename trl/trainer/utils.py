@@ -1576,31 +1576,6 @@ _CHUNKED_LOGPROB_CHUNK_SIZE = 32768
 _ADAPTER_LOGPROB_CHUNK_SIZE = 512
 
 
-def _peft_layer_has_adapter(layer: "BaseTunerLayer", adapter_name: str) -> bool:
-    """Check the layer's adapter containers, which may not include every active model adapter."""
-    return any(adapter_name in getattr(layer, name) for name in layer.adapter_layer_names)
-
-
-def _can_project_lora_functionally(lm_head: torch.nn.Module, param_names: tuple[str, ...]) -> bool:
-    """
-    Whether `lm_head` can be projected purely functionally with `F.linear` / `F.dropout`, avoiding submodule `__call__`
-    invocations whose DeepSpeed ZeRO-3 / FSDP2 hooks would fire once per chunk and deadlock across ranks with differing
-    valid-token counts.
-    """
-    if not (is_peft_available() and isinstance(lm_head, LoraLayer)):
-        return False
-    if type(lm_head.get_base_layer()) is not torch.nn.Linear:
-        return False
-    if "base_layer.weight" not in param_names:
-        return False
-    for adapter in lm_head.active_adapters:
-        if adapter not in lm_head.lora_A:
-            continue
-        if lm_head.use_dora.get(adapter, False) or adapter in lm_head.lora_variant:
-            return False
-    return True
-
-
 def _project_adapter_chunk(
     lm_head: torch.nn.Module,
     call_params: dict[str, torch.Tensor],
@@ -1609,8 +1584,6 @@ def _project_adapter_chunk(
     autocast_enabled = torch.is_autocast_enabled(chunk_hidden.device.type)
     base_weight = call_params["base_layer.weight"]
     base_bias = call_params.get("base_layer.bias")
-    if lm_head.fan_in_fan_out:
-        base_weight = base_weight.T
     # Under FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` (no `torch.autocast`), `chunk_hidden` is bf16 while
     # `full_tensor()` returns fp32 master weights; cast base weights to `chunk_hidden.dtype` like `_ChunkedLogProbFunction`.
     if not autocast_enabled:
@@ -1626,29 +1599,13 @@ def _project_adapter_chunk(
         if adapter not in lm_head.lora_A:
             continue
         lora_a_weight = call_params[f"lora_A.{adapter}.weight"]
-        lora_a_bias = call_params.get(f"lora_A.{adapter}.bias")
         lora_b_weight = call_params[f"lora_B.{adapter}.weight"]
         lora_b_bias = call_params.get(f"lora_B.{adapter}.bias")
-        scaling = lm_head.scaling[adapter]
-        dropout = lm_head.lora_dropout[adapter]
         x = lm_head._cast_input_dtype(x, lora_a_weight.dtype)
-        if not autocast_enabled:
-            if lora_a_weight.dtype != x.dtype:
-                lora_a_weight = lora_a_weight.to(x.dtype)
-            if lora_a_bias is not None and lora_a_bias.dtype != x.dtype:
-                lora_a_bias = lora_a_bias.to(x.dtype)
-            if lora_b_weight.dtype != x.dtype:
-                lora_b_weight = lora_b_weight.to(x.dtype)
-            if lora_b_bias is not None and lora_b_bias.dtype != x.dtype:
-                lora_b_bias = lora_b_bias.to(x.dtype)
-
-        x_drop = (
-            F.dropout(x, p=dropout.p, training=True)
-            if isinstance(dropout, torch.nn.Dropout) and dropout.p > 0 and lm_head.training
-            else x
-        )
-        lora_result = F.linear(F.linear(x_drop, lora_a_weight, lora_a_bias), lora_b_weight, lora_b_bias)
-        result = result + lora_result * scaling
+        dropout = lm_head.lora_dropout[adapter]  # `Identity` without dropout
+        x_drop = F.dropout(x, dropout.p, lm_head.training) if isinstance(dropout, torch.nn.Dropout) else x
+        lora_result = F.linear(F.linear(x_drop, lora_a_weight), lora_b_weight, lora_b_bias)
+        result = result + lora_result * lm_head.scaling[adapter]
 
     return result.to(result_dtype)
 
@@ -2183,22 +2140,16 @@ def add_fused_lm_head(
                 hidden_states = hidden_states.float()
                 autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
 
-            if (
-                is_peft_available()
-                and isinstance(lm_head, BaseTunerLayer)
-                and lm_head.disable_adapters
-                and lm_head.merged
-            ):
-                lm_head.unmerge()
             use_adapter_path = (
                 is_peft_available()
                 and isinstance(lm_head, BaseTunerLayer)
                 and not lm_head.disable_adapters
                 and not lm_head.merged
-                and any(_peft_layer_has_adapter(lm_head, name) for name in lm_head.active_adapters)
             )
-            if use_adapter_path and not _can_project_lora_functionally(
-                lm_head, tuple(name for name, _ in lm_head.named_parameters())
+            if use_adapter_path and not (
+                isinstance(lm_head, LoraLayer)
+                and type(lm_head.get_base_layer()) is torch.nn.Linear
+                and not any(adapter in lm_head.lora_variant for adapter in lm_head.active_adapters)  # e.g., DoRA
             ):
                 raise ValueError(
                     "`fused_lm_head=True` supports only LoRA and rsLoRA on a linear `lm_head`. "

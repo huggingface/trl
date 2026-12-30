@@ -3083,18 +3083,9 @@ class TestAddFusedLMHeadPeft:
         assert any("base_layer.weight" in n for n in lm_head_grad_names)
         assert any("base_layer.bias" in n for n in lm_head_grad_names)
 
-    @pytest.mark.parametrize(
-        "variant",
-        [
-            "rslora",
-            "lora_bias",
-            "lora_dropout_eval",
-            "lora_dropout_train",
-            "multiple_active_adapters",
-        ],
-    )
+    @pytest.mark.parametrize("variant", ["rslora", "lora_bias", "lora_dropout_eval"])
     def test_peft_variants(self, variant):
-        """Adapter path supports rsLoRA, `lora_bias`, `lora_dropout`, and multiple active adapters."""
+        """Adapter path supports rsLoRA, `lora_bias`, and `lora_dropout`."""
         torch.manual_seed(1)
 
         base = AutoModelForCausalLM.from_pretrained(
@@ -3104,15 +3095,10 @@ class TestAddFusedLMHeadPeft:
             cfg = LoraConfig(r=4, lora_alpha=8, use_rslora=True, target_modules=["q_proj", "lm_head"])
         elif variant == "lora_bias":
             cfg = LoraConfig(r=4, lora_alpha=8, lora_bias=True, target_modules=["q_proj", "lm_head"])
-        elif variant in ("lora_dropout_eval", "lora_dropout_train"):
-            cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
         else:
-            cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+            cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.2, target_modules=["q_proj", "lm_head"])
 
         ref_model = get_peft_model(copy.deepcopy(base), cfg)
-        if variant == "multiple_active_adapters":
-            ref_model.add_adapter("second", LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj", "lm_head"]))
-            ref_model.base_model.set_adapter(["default", "second"])
         self._init_nonzero_lora_b(ref_model)
         if variant == "lora_dropout_eval":
             ref_model.eval()
@@ -3128,15 +3114,6 @@ class TestAddFusedLMHeadPeft:
 
         out = fused_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True)
         out.loss.backward()
-
-        if variant == "lora_dropout_train":
-            # Dropout RNG consumption differs between chunked and unchunked calls, so check finiteness & non-zero grads
-            assert torch.isfinite(out.loss)
-            for name, param in fused_model.named_parameters():
-                if param.requires_grad and "lm_head" in name:
-                    assert param.grad is not None and torch.isfinite(param.grad).all()
-                    assert param.grad.abs().sum().item() > 0
-            return
 
         ref_out = ref_model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
         ref_out.loss.backward()
@@ -3189,13 +3166,6 @@ class TestAddFusedLMHeadPeft:
                 input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
             )
             torch.testing.assert_close(out_merged.loss, out_active.loss, atol=1e-5, rtol=1e-5)
-
-            # Disabled while merged -> unmerges cleanly and matches base model
-            with fused_model.disable_adapter():
-                out_merged_disabled = fused_model(
-                    input_ids=input_ids, labels=labels, num_items_in_batch=num_items, fused_lm_head=True
-                )
-            torch.testing.assert_close(out_merged_disabled.loss, ref_disabled.loss, atol=1e-5, rtol=1e-5)
 
     def test_support_ids_score_ids_and_logit_transforms(self):
         """`support_ids`, `score_ids`, `temperature`, `final_logit_softcapping`, `logit_scale`, and `vocab_size`
@@ -3443,36 +3413,6 @@ class TestAddFusedLMHeadPeft:
                         param.grad, ref_params[f"base_model.model.lm_head.{name}"].grad, atol=1e-5, rtol=1e-5
                     )
 
-    @pytest.mark.parametrize("all_masked", [False, True])
-    # CPU tensors stand in for an accelerator without Triton (e.g., Trainium): TRL does not target CPU training
-    @pytest.mark.parametrize("device", [torch_device, "cpu"])
-    def test_frozen_active_head_with_trainable_inactive_adapter(self, all_masked, device):
-        """When active `lm_head` params are frozen while an inactive adapter remains trainable, backward succeeds
-        without `RuntimeError` (including on 0-valid-token compact batches) and leaves inactive grads as `None`."""
-        torch.manual_seed(9)
-
-        base = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=device
-        )
-        model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
-        model.add_adapter("inactive", LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"]))
-        model.set_adapter("default")
-        # Freeze active `lm_head` params (and backbone) while keeping the inactive `lm_head` adapter trainable
-        for name, param in model.named_parameters():
-            param.requires_grad_("lm_head" in name and "inactive" in name)
-        add_fused_lm_head(model.get_base_model())
-
-        input_ids = torch.randint(0, base.config.vocab_size, (2, 10), device=device)
-        labels = torch.full_like(input_ids, -100) if all_masked else input_ids.clone()
-
-        out = model(input_ids=input_ids, labels=labels, fused_lm_head=True)
-        out.loss.backward()
-
-        for name, param in model.get_output_embeddings().named_parameters():
-            if "inactive" in name:
-                assert param.requires_grad
-                assert param.grad is None, f"Inactive adapter param {name} unexpectedly got non-None grad"
-
     @pytest.mark.parametrize("tuner", ["ia3", "dora"])
     def test_unsupported_lm_head_adapter(self, tuner):
         from peft import IA3Config
@@ -3502,38 +3442,6 @@ class TestAddFusedLMHeadPeft:
             ref = model(input_ids=input_ids, labels=labels).loss
             fused = model(input_ids=input_ids, labels=labels, fused_lm_head=True).loss
             torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
-
-        model.merge_adapter()
-        ref = model(input_ids=input_ids, labels=labels).loss
-        fused = model(input_ids=input_ids, labels=labels, fused_lm_head=True).loss
-        torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
-
-        with model.disable_adapter():
-            ref = model(input_ids=input_ids, labels=labels).loss
-            fused = model(input_ids=input_ids, labels=labels, fused_lm_head=True).loss
-            torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
-
-    @pytest.mark.parametrize("tuner", ["lora", "ia3", "dora"])
-    def test_inactive_lm_head_adapter_does_not_block_fused_forward(self, tuner):
-        from peft import IA3Config
-
-        base = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-Qwen3ForCausalLM", dtype=torch.float32, device_map=torch_device
-        )
-        if tuner in ("lora", "dora"):
-            attention_config = LoraConfig(target_modules=["q_proj"])
-            head_config = LoraConfig(target_modules=["lm_head"], use_dora=tuner == "dora")
-        else:
-            attention_config = IA3Config(target_modules=["q_proj"], feedforward_modules=[])
-            head_config = IA3Config(target_modules=["lm_head"], feedforward_modules=[])
-        model = get_peft_model(base, attention_config)
-        model.add_adapter("head", head_config)
-        model.set_adapter("default")
-        add_fused_lm_head(model.get_base_model())
-        input_ids = torch.randint(0, base.config.vocab_size, (1, 8), device=torch_device)
-        ref = model(input_ids=input_ids, labels=input_ids).loss
-        fused = model(input_ids=input_ids, labels=input_ids, fused_lm_head=True).loss
-        torch.testing.assert_close(fused, ref, atol=1e-5, rtol=1e-5)
 
     def test_fsdp2_mixed_precision_bf16_hidden_fp32_head_weights(self):
         """A bf16 backbone and fp32 head weights follow FSDP2's mixed-precision projection semantics."""

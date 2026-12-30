@@ -897,16 +897,15 @@ class TestSFTTrainer(TrlTestCase):
 
     @pytest.mark.skipif("TRL_TEST_LM_HEAD_LORA_CONFIG" not in os.environ, reason="launched by tests/distributed")
     @require_peft
-    def test_distributed_peft_lm_head_unbalanced_chunks_body(self, monkeypatch):
-        # Force a small token chunk size and give every example a distinct length so rank 0 and rank 1 always score
-        # different numbers of chunks on every step (catches mismatched ZeRO-3 / FSDP2 backward gather collectives).
-        monkeypatch.setattr(trainer_utils, "_ADAPTER_LOGPROB_CHUNK_SIZE", 8)
+    def test_distributed_peft_lm_head_unbalanced_chunks_body(self):
+        # Every example is at least one 512-token chunk longer than the previous one, so rank 0 and rank 1 always score
+        # different numbers of chunks (catches mismatched ZeRO-3 / FSDP2 backward gather collectives).
         dataset = Dataset.from_dict(
             {
                 "messages": [
                     [
                         {"role": "user", "content": "Hi"},
-                        {"role": "assistant", "content": " ".join(f"tok{j}" for j in range(1 + 6 * i))},
+                        {"role": "assistant", "content": " ".join(f"tok{j}" for j in range(1 + 300 * i))},
                     ]
                     for i in range(8)
                 ]
@@ -915,6 +914,7 @@ class TestSFTTrainer(TrlTestCase):
         training_args = SFTConfig(
             output_dir=os.environ["TRL_TEST_LM_HEAD_LORA_OUTPUT_DIR"],
             per_device_train_batch_size=1,  # one example per rank, so the ranks score a different number of chunks
+            max_length=None,  # keep the length differences
             max_steps=3,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             save_strategy="no",

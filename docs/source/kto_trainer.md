@@ -153,6 +153,7 @@ While training and evaluating, we record the following metrics:
 
 Some argument combinations are intentionally restricted in the current [`KTOTrainer`] implementation:
 
+- PEFT adapters targeting `lm_head` must be LoRA without DoRA.
 - `sync_ref_model=True` is not supported when training with PEFT models that do not keep a standalone `ref_model`.
 - `sync_ref_model=True` cannot be combined with `precompute_ref_log_probs=True`.
 - `precompute_ref_log_probs=True` is not supported with `IterableDataset` (train or eval) or with vision datasets.
@@ -181,8 +182,6 @@ Note that all keyword arguments of [`~transformers.AutoModelForCausalLM.from_pre
 ### Train adapters with PEFT
 
 We support tight integration with 🤗 PEFT library, allowing any user to conveniently train adapters and share them on the Hub, rather than training the entire model.
-
-When using the fused LM-head projection, active adapters on a linear `lm_head` must be LoRA or rsLoRA. DoRA and other tuners such as IA3 must target other layers.
 
 ```python
 from datasets import load_dataset
