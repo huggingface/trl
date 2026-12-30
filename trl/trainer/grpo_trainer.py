@@ -1132,16 +1132,18 @@ class GRPOTrainer(_BaseTrainer):
             def _cast_lm_head_to_fp32(target_model: PreTrainedModel):
                 """Cast lm_head to fp32 while preserving embedding output dtype if tied."""
 
-                if is_peft_available() and isinstance(target_model.lm_head, BaseTunerLayer):
+                lm_head = target_model.get_output_embeddings()
+                embed_tokens = target_model.get_input_embeddings()
+
+                if is_peft_available() and isinstance(lm_head, BaseTunerLayer):
                     raise ValueError(
                         "`cast_lm_head_to_fp32=True` is not supported when the `lm_head` carries a PEFT "
                         "adapter (e.g., `target_modules` includes `lm_head`). Remove `lm_head` from the "
                         "adapter's target modules, or set `cast_lm_head_to_fp32=False`."
                     )
 
-                original_dtype_local = target_model.lm_head.weight.dtype
-                lm_head = target_model.lm_head.float()
-                target_model.lm_head = lm_head
+                original_dtype_local = embed_tokens.weight.dtype
+                lm_head.float()
 
                 def cast_forward_to_fp32(hidden_states):
                     return nn.functional.linear(
@@ -1152,13 +1154,13 @@ class GRPOTrainer(_BaseTrainer):
 
                 lm_head.forward = cast_forward_to_fp32
 
-                if target_model.config.tie_word_embeddings:
+                if embed_tokens.weight.dtype != original_dtype_local:
 
                     def cast_outputs_to_original_dtype(module, args, output):
                         return output.to(original_dtype_local)
 
                     # Only cast activations; weights are now fp32 (intentional for numerical stability of logits)
-                    target_model.model.embed_tokens.register_forward_hook(cast_outputs_to_original_dtype)
+                    embed_tokens.register_forward_hook(cast_outputs_to_original_dtype)
 
             _cast_lm_head_to_fp32(model)
             if self.ref_model is not None:
