@@ -415,8 +415,9 @@ class _AsyncRolloutLoop:
         """Whether a new rollout fits in the token allowance the trainer sets.
 
         Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a rollout
-        has finished there is no mean, so rollouts start one at a time. A rollout that yields no sample (a failed agent
-        session) does not count toward the mean, so failures neither shrink it nor hold back the other rollouts.
+        has finished there is no mean, so rollouts start one at a time. A rollout that yields no tokens (a failed agent
+        session) does not count toward the mean, so a failed rollout neither shrinks it nor holds back the other
+        rollouts.
         """
         if self._rollouts_unqueued and not self._total_rollouts:
             return False

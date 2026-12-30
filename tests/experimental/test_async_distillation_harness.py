@@ -223,7 +223,6 @@ def make_loop(teacher_server):
             heartbeat_value=mp.Value("d", 0.0),
             failed_event=threading.Event(),
             exception_info_queue=queue.Queue(),
-            metrics_queue=queue.Queue(),
             max_concurrent_rollouts=max_concurrent_rollouts,
             teacher_server_urls=dict.fromkeys(teacher_ids, teacher_server.url),
             teacher_top_k=TEACHER_TOP_K,
@@ -335,11 +334,8 @@ def test_timed_out_session_trains_its_captured_turns(make_loop):
     sample = run(loop, 1)[0]
     assert sample.input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7]
     assert sample.completion_mask.tolist() == [0, 0, 1, 0, 0, 1, 1]
-    payloads = []
-    while not loop._metrics_queue.empty():
-        payloads.append(loop._metrics_queue.get_nowait())
-    timed_out = [payload["rollout/timed_out_frac"] for payload in payloads if "rollout/timed_out_frac" in payload]
-    assert sum(num for num, _ in timed_out) == 1
+    loop._push_metrics({})
+    assert loop._metric_window.snapshot()["rollout/timed_out_frac"][0] == 1
 
 
 def test_failed_agent_with_untrainable_capture_is_dropped(make_loop, caplog):
