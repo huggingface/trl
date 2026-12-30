@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Gemma4 rope validation fails when passing text_config as a dict through AutoConfig,
-# so the config is loaded first and then mutated in place.
-
 import torch
 from transformers import AutoConfig, AutoProcessor, Gemma4ForConditionalGeneration, GenerationConfig
 
