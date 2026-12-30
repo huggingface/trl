@@ -73,13 +73,7 @@ vision_config = {
     "text_hidden_size": text_config["hidden_size"],
 }
 
-config = AutoConfig.from_pretrained(MODEL_ID)
-for k, v in text_config.items():
-    setattr(config.text_config, k, v)
-# The config derives the loop range from `loop_config` when it's built, so rebuild it
-config.text_config = type(config.text_config)(**config.text_config.to_dict())
-for k, v in vision_config.items():
-    setattr(config.vision_config, k, v)
+config = AutoConfig.from_pretrained(MODEL_ID, text_config=text_config, vision_config=vision_config)
 
 model = Inkling2LoopForConditionalGeneration(config).to(dtype=torch.bfloat16)
 init_weights_tiny_model(model)
