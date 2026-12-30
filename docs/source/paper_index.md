@@ -221,7 +221,7 @@ trainer = GRPOTrainer(
 
 **📜 Paper**: https://huggingface.co/papers/2505.07291
 
-INTELLECT-2 is the first globally distributed reinforcement learning training run of a 32 billion parameter language model using fully asynchronous RL across a dynamic, heterogeneous swarm of permissionless compute contributors. The authors propose modifications to the standard GRPO training recipe, including two-sided GRPO clipping for increased training stability. To reproduce the paper's setting, use this configuration:
+INTELLECT-2 is the first globally distributed reinforcement learning training run of a 32 billion parameter language model using fully asynchronous RL across a dynamic, heterogeneous swarm of permissionless compute contributors. The authors propose modifications to the standard GRPO training recipe, including two-sided GRPO clipping (originally introduced as Dual-Clip PPO in [Mastering Complex Control in MOBA Games with Deep Reinforcement Learning](https://huggingface.co/papers/1912.09729)) for increased training stability. To reproduce the paper's setting, use this configuration:
 
 ```python
 from trl import GRPOConfig
