@@ -7506,6 +7506,17 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         with pytest.raises(ValueError, match="LoRA adapters without `lora_bias` only"):
             self._build(server, self._lora_config(lora_bias=True))
 
+    # peft warns about this config before TRL raises (#8387)
+    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
+    def test_merged_sync_and_lora_on_tied_embeddings_raises(self, server):
+        # vLLM holds tied embeddings as one tensor, and a LoRA delta applies to only one of the two
+        with pytest.raises(ValueError, match="can't target either of them"):
+            self._build(
+                server,
+                self._lora_config(target_modules=["q_proj", "embed_tokens", "lm_head"]),
+                model="trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
+            )
+
     def test_merged_sync_sends_merged_lora_weights(self, server):
         from peft.tuners.lora import LoraLayer
 

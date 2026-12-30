@@ -654,6 +654,12 @@ class VLLMGeneration:
                     "as separate copies, which vLLM cannot hold. Set `ensure_weight_tying=True` in the PEFT config "
                     f"(PEFT >= 0.18) to train a single copy, or remove {copies} from `modules_to_save`."
                 )
+            # Nor can a LoRA adapter target them, since its delta applies to only one of the two
+            if embeddings[0].weight is embeddings[1].weight and any(isinstance(m, LoraLayer) for m in embeddings):
+                raise ValueError(
+                    "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
+                    "adapter can't target either of them. Remove them from `target_modules`."
+                )
 
         self._init_vllm()
 

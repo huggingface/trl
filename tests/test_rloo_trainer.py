@@ -1970,6 +1970,23 @@ class TestRLOOTrainer(TrlTestCase):
                 peft_config=lora_config,
             )
 
+    @require_peft
+    # peft warns about this config before TRL raises (#8387)
+    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
+    def test_vllm_and_peft_lora_on_tied_embeddings_raises(self):
+        # vLLM holds tied embeddings as one tensor, and a LoRA delta applies to only one of the two
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = RLOOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True)
+        lora_config = LoraConfig(target_modules=["q_proj", "embed_tokens", "lm_head"])
+        with pytest.raises(ValueError, match="can't target either of them"):
+            RLOOTrainer(
+                model="trl-internal-testing/tiny-LlamaForCausalLM-3.2",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=lora_config,
+            )
+
     @pytest.mark.parametrize("peft_config_name", ["prompt_tuning", "lora_bias"])
     @require_peft
     def test_vllm_and_peft_without_lora_merge_raises(self, peft_config_name):

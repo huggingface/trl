@@ -1545,6 +1545,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
                     "base weights with the LoRA deltas merged in."
                 )
+            # vLLM holds tied word embeddings as one tensor, so a LoRA adapter can't target them, since its delta applies
+            # to only one of the two
+            embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
+            if embeddings[0].weight is embeddings[1].weight and any(isinstance(m, LoraLayer) for m in embeddings):
+                raise ValueError(
+                    "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
+                    "adapter can't target either of them. Remove them from `target_modules`."
+                )
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self.train_dataset is None:
