@@ -3135,6 +3135,15 @@ class GRPOTrainer(_BaseTrainer):
         elif self.importance_sampling_level == "sequence":
             log_importance_weights = (log_ratio * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
             log_importance_weights = log_importance_weights.unsqueeze(-1)
+            if (
+                self.use_vllm
+                and self.vllm_importance_sampling_correction
+                and self.vllm_importance_sampling_mode in ["token_truncate", "token_mask"]
+            ):
+                # Token-level vLLM MIS correction is applied per token after the sequence ratio. Keep the
+                # sequence-level ratio in the forward pass and for clipping, but let each token carry its own
+                # gradient so that rejected or truncated token weights act on that token's gradient only.
+                log_importance_weights = log_importance_weights.detach() + (log_ratio - log_ratio.detach())
         else:
             raise ValueError(
                 f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are `'token'` "

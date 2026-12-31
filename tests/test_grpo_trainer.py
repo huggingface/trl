@@ -2785,6 +2785,112 @@ class TestGRPOTrainer(TrlTestCase):
                 "threshold is high enough to keep every sequence"
             )
 
+    @pytest.mark.parametrize("vllm_importance_sampling_mode", ["token_mask", "token_truncate"])
+    def test_token_level_vllm_mis_correction_filters_token_gradients_with_sequence_is(
+        self, vllm_importance_sampling_mode
+    ):
+        # Regression test for #9311: with sequence-level IS, the ratio is broadcast to every completion token, so a
+        # token-level vLLM MIS correction applied afterwards only scales the broadcast scalar. A token rejected by
+        # `token_mask` still receives a non-zero direct policy gradient, and `token_truncate` loses the position-wise
+        # weights. The sequence-level ratio must stay in the forward pass and for clipping, while each token carries
+        # its own gradient so that the token-level correction acts on that token's gradient.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=4,
+            loss_type="grpo",
+            importance_sampling_level="sequence",
+            max_steps=1,
+            report_to="none",
+            seed=42,
+        )
+
+        def varied_reward(completions, **kwargs):
+            return [float(i) for i in range(len(completions))]
+
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=varied_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # Enable the token-level vLLM MIS correction after construction so that no vLLM server is required.
+        trainer.use_vllm = True
+        trainer.vllm_importance_sampling_correction = True
+        trainer.vllm_importance_sampling_mode = vllm_importance_sampling_mode
+        trainer.vllm_importance_sampling_clip_min = None
+        trainer.vllm_importance_sampling_clip_max = 3.0
+
+        original_generate = trainer._generate
+
+        def generate_with_one_out_of_range_token(prompts):
+            trainer.use_vllm = False
+            try:
+                outputs = list(original_generate(prompts))
+            finally:
+                trainer.use_vllm = True
+            prompt_ids_list, completion_ids_list = outputs[0], outputs[1]
+            sampling_logps_list = []
+            for prompt_ids, completion_ids in zip(prompt_ids_list, completion_ids_list, strict=True):
+                input_ids = torch.tensor([list(prompt_ids) + list(completion_ids)], device=trainer.model.device)
+                attention_mask = torch.ones_like(input_ids)
+                with torch.no_grad():
+                    logps, _, _ = trainer._get_per_token_logps_and_entropies(
+                        trainer.model, input_ids, attention_mask, len(completion_ids)
+                    )
+                # A correction ratio of 4 on the last completion token exceeds the clip max of 3: token_mask
+                # rejects that token, token_truncate clamps its weight to 3, and all other tokens keep ratio 1.
+                ratios = torch.ones_like(logps[0])
+                ratios[-1] = 4.0
+                sampling_logps_list.append((logps[0] - ratios.log()).tolist())
+            outputs[4] = sampling_logps_list
+            return tuple(outputs)
+
+        trainer._generate = generate_with_one_out_of_range_token
+
+        valid_masks = []
+        gradients = []
+
+        def observe(module, args, kwargs, output):
+            if not torch.is_grad_enabled() or getattr(output, "log_probs", None) is None:
+                return
+            labels = kwargs.get("labels")
+            if labels is None:
+                return
+            valid = labels[:, 1:] != -100
+
+            def collect(grad):
+                valid_masks.append(valid.detach().clone())
+                gradients.append(grad.detach().clone())
+
+            output.log_probs.register_hook(collect)
+
+        handle = trainer.model.register_forward_hook(observe, with_kwargs=True)
+        try:
+            trainer.train()
+        finally:
+            handle.remove()
+
+        assert gradients, "the training step never computed a loss, so nothing was verified"
+        for valid, grad in zip(valid_masks, gradients, strict=True):
+            for row in range(valid.size(0)):
+                positions = valid[row].nonzero(as_tuple=False).flatten()
+                assert positions.numel() > 0
+                last, others = positions[-1], positions[:-1]
+                if vllm_importance_sampling_mode == "token_mask":
+                    assert grad[row, last] == 0, (
+                        f"token_mask-rejected token received a policy gradient: {grad[row, last]}"
+                    )
+                    assert torch.any(grad[row, others] != 0), "accepted tokens should get a policy gradient"
+                else:
+                    # token_truncate keeps weight 3 on the out-of-range token and weight 1 on the others, so its
+                    # gradient must be 3x theirs rather than equal to them.
+                    assert grad[row, last] != 0
+                    torch.testing.assert_close(grad[row, last], 3 * grad[row, others[0]])
+
     def test_train_with_off_policy_mask(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
