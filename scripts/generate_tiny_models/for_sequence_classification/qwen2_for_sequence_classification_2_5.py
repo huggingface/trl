@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import torch
-from transformers import AutoConfig, AutoTokenizer, GenerationConfig, Qwen2ForSequenceClassification
+from transformers import AutoTokenizer, GenerationConfig, Qwen2Config, Qwen2ForSequenceClassification
 
 from .._common import (
     check_dtype_pattern,
@@ -34,18 +34,20 @@ MODEL_ID = "Qwen/Qwen2.5-32B-Instruct"
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 generation_config = GenerationConfig.from_pretrained(MODEL_ID)
-config = AutoConfig.from_pretrained(
-    MODEL_ID,
-    num_labels=1,
+config = Qwen2Config(
+    vocab_size=152064,
     hidden_size=16,
     num_attention_heads=4,
     num_key_value_heads=2,
+    head_dim=8,  # a multiple of 8, as Flash Attention requires
     num_hidden_layers=2,
     intermediate_size=32,
+    rope_theta=1000000.0,
+    max_window_layers=70,
+    bos_token_id=151643,
+    eos_token_id=151645,
+    num_labels=1,
 )
-# Bug in transformers: it ignores num_hidden_layers to build layer_types
-config.layer_types = config.layer_types[:2]
-config.head_dim = 8  # a multiple of 8, as Flash Attention requires
 model = Qwen2ForSequenceClassification(config).to(dtype=torch.bfloat16)
 init_weights_tiny_model(model)
 smoke_test(model, tokenizer)
