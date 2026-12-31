@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import math
+import os
 from unittest.mock import patch
 
 import pytest
@@ -322,6 +324,40 @@ class TestSDPOTrainer(TrlTestCase):
         for call in compute_loss.call_args_list:
             inputs = call.args[1]
             assert pad_token_id not in inputs["prompt_ids"][inputs["prompt_mask"].bool()]
+
+    @pytest.mark.skipif(os.environ.get("ACCELERATE_USE_DEEPSPEED") != "true", reason="Launched by test_distributed.py")
+    def test_topk_logits_fp16_zero3(self):
+        dataset = Dataset.from_dict({"prompt": ["Solve 2+2."] * 4})
+        training_args = SDPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=1,
+            num_generations=2,
+            steps_per_generation=2,
+            max_completion_length=1,
+            max_steps=1,
+            distillation_mode="topk_logits",
+            distillation_topk=5,
+            distillation_alpha=1.0,
+            distillation_is_clip=None,
+            fp16=True,
+            bf16=False,
+            logging_steps=1,
+            save_strategy="no",
+            report_to="none",
+        )
+        trainer = SDPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+
+        assert trainer.model_wrapped.zero_optimization_stage() == 3
+        assert trainer.model_wrapped.fp16_enabled()
+        grad_norm = next(log["grad_norm"] for log in trainer.state.log_history if "grad_norm" in log)
+        assert math.isfinite(grad_norm) and grad_norm > 0
+        assert not trainer.accelerator.optimizer_step_was_skipped
 
     @require_peft
     def test_train_with_peft_model_and_ema_teacher_sync(self):

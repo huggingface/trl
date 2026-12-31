@@ -207,6 +207,7 @@ class _BaseTrainer(Trainer):
             hf_jobs_flavor = os.environ.get("HF_JOB_FLAVOR")
         tags.update(self._tag_names)
 
+        wandb_url = wandb.run.url if is_wandb_available() and wandb.run is not None and not wandb.run.offline else None
         trackio_url = get_trackio_space_url()
         # Pop existing Trackio tag and re-add the one with the proper url parameters
         if trackio_url is not None:
@@ -223,7 +224,7 @@ class _BaseTrainer(Trainer):
             hub_model_id=self.hub_model_id,
             dataset_name=dataset_name,
             tags=tags,
-            wandb_url=wandb.run.url if is_wandb_available() and wandb.run is not None else None,
+            wandb_url=wandb_url,
             trackio_url=trackio_url,
             comet_url=get_comet_experiment_url(),
             trainer_name=self._name,

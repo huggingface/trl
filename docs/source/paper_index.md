@@ -9,6 +9,21 @@
 
 Papers relating to the [`GRPOTrainer`].
 
+### Mastering Complex Control in MOBA Games with Deep Reinforcement Learning
+
+**📜 Paper**: https://huggingface.co/papers/1912.09729
+
+Introduces Dual-Clip PPO, which bounds the token probability ratio with a constant c when the advantage is negative, to keep the gradient from growing without limit on tokens that become unlikely. TRL exposes this bound as `GRPOConfig(delta=...)`: when set, the token probability ratio is capped at `delta`, which should be greater than `1 + ε`. The paper trains PPO agents for MOBA games and gives no setting for GRPO. Used in TRL via [`GRPOTrainer`].
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    delta=3,  # c in the paper; the value is for PPO, the paper gives none for GRPO
+    epsilon=0.2,  # ε in the paper
+)
+```
+
 ### DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models
 
 **📜 Paper**: https://huggingface.co/papers/2402.03300
@@ -217,11 +232,30 @@ trainer = GRPOTrainer(
 )
 ```
 
+### GRPO-LEAD: A Difficulty-Aware Reinforcement Learning Approach for Concise Mathematical Reasoning in Language Models
+
+**📜 Paper**: https://huggingface.co/papers/2504.09696
+
+GRPO-LEAD rewards shorter correct completions relative to the other correct completions of the same prompt: their lengths are standardized to a z-score \\( z \\) within the group, a correct completion gets \\( \exp(-\alpha z) \\) and an incorrect one gets \\( -1 \\). Unlike [`~rewards.get_cosine_scaled_reward`], it needs no fixed length budget. The [`grpo_lead_math`](https://github.com/huggingface/trl/tree/main/examples/grpo_lead_math) example implements this reward inline (the paper's difficulty-aware advantage reweighting is not included). Under the default `scale_rewards="group"`, the rewards are re-standardized within each group, so \\( \alpha \\) mostly matters in groups that mix correct and incorrect completions, or with `scale_rewards="none"`.
+
+```python
+from trl import GRPOConfig
+
+training_args = GRPOConfig(
+    num_generations=8, # number of sampled completions per prompt in the paper
+    learning_rate=1e-6, # learning rate in the paper
+    beta=0.0, # no KL penalty in the paper
+    scale_rewards="group", # GRPO's default group standardization
+)
+```
+
+The reward's \\( \alpha \\) is a script argument (`--alpha`, default `0.05`, the value used in section 4.2 of the paper).
+
 ### INTELLECT-2: A Reasoning Model Trained Through Globally Decentralized Reinforcement Learning
 
 **📜 Paper**: https://huggingface.co/papers/2505.07291
 
-INTELLECT-2 is the first globally distributed reinforcement learning training run of a 32 billion parameter language model using fully asynchronous RL across a dynamic, heterogeneous swarm of permissionless compute contributors. The authors propose modifications to the standard GRPO training recipe, including two-sided GRPO clipping for increased training stability. To reproduce the paper's setting, use this configuration:
+INTELLECT-2 is the first globally distributed reinforcement learning training run of a 32 billion parameter language model using fully asynchronous RL across a dynamic, heterogeneous swarm of permissionless compute contributors. The authors propose modifications to the standard GRPO training recipe, including two-sided GRPO clipping ([Dual-Clip PPO](https://huggingface.co/papers/1912.09729)) for increased training stability. To reproduce the paper's setting, use this configuration:
 
 ```python
 from trl import GRPOConfig

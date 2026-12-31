@@ -402,6 +402,78 @@ class TestDistributed(TrlTestCase):
         )
         # fmt: on
 
+    @pytest.mark.parametrize(
+        "config",
+        [
+            pytest.param(
+                "zero3",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) == Version("5.1.0"),
+                    reason="Upstream incompatibility: deepspeed and transformers==5.1.0 (see transformers#43780)",
+                ),
+            ),
+            "fsdp2",
+        ],
+    )
+    @require_peft
+    def test_sft_peft_lm_head_unbalanced_chunks(self, config, lazy_shared_datadir):
+        if config == "zero3":
+            deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
+            # Below the persistence threshold, ZeRO-3 keeps the tiny LoRA weights whole on every rank and skips gathers
+            deepspeed_config["zero_optimization"]["stage3_param_persistence_threshold"] = 0
+            deepspeed_config["zero_optimization"]["stage3_gather_16bit_weights_on_model_save"] = True
+            config_kwargs = {"deepspeed": deepspeed_config}
+        else:
+            config_kwargs = {
+                "fsdp": "full_shard",
+                "fsdp_config": json.loads((lazy_shared_datadir / "fsdp2.json").read_text()),
+            }
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_sft_trainer.py",
+                "-k",
+                "test_distributed_peft_lm_head_unbalanced_chunks_body",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {
+                **os.environ,
+                "TRL_TEST_LM_HEAD_LORA_OUTPUT_DIR": self.tmp_dir,
+                "TRL_TEST_LM_HEAD_LORA_CONFIG": json.dumps(config_kwargs),
+            },
+        )
+
+    @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    def test_topk_logits_fp16_zero3(self, test_file, lazy_shared_datadir):
+        deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
+        deepspeed_config["fp16"] = {"enabled": "auto", "initial_scale_power": 16}
+        config_file = Path(self.tmp_dir) / "zero3.json"
+        config_file.write_text(json.dumps(deepspeed_config))
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                f"tests/{test_file}",
+                "-k",
+                "test_topk_logits_fp16_zero3",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "ACCELERATE_USE_DEEPSPEED": "true", "ACCELERATE_DEEPSPEED_CONFIG_FILE": str(config_file)},
+        )
+
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
     @require_peft
     def test_peft_ema_teacher_zero3(self, test_file, lazy_shared_datadir):

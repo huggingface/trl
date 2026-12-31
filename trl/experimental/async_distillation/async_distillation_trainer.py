@@ -971,10 +971,8 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
             f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
         )
-    target_modules = peft_config.target_modules or []
-    if isinstance(target_modules, str):  # a regex matching module names, rather than a collection of them
-        target_modules = [target_modules]
-    if any("lm_head" in module or "embed_tokens" in module for module in target_modules):
+    embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
+    if any(isinstance(m, BaseTunerLayer) for m in embeddings):
         raise ValueError(
             f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
             f"on those layers and drops the head delta from `prompt_logprobs` entirely "
@@ -1533,6 +1531,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 raise ValueError(
                     "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
                     "base weights with the LoRA deltas merged in."
+                )
+            # vLLM holds tied word embeddings as one tensor, so a LoRA adapter can't target them, since its delta applies
+            # to only one of the two
+            embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
+            if embeddings[0].weight is embeddings[1].weight and any(isinstance(m, LoraLayer) for m in embeddings):
+                raise ValueError(
+                    "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
+                    "adapter can't target either of them. Remove them from `target_modules`."
                 )
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
