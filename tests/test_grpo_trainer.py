@@ -3392,7 +3392,13 @@ class TestGRPOTrainer(TrlTestCase):
 
     @require_peft
     @require_vllm
-    def test_vllm_server_lora_sync_needs_lora_in_text_model_only(self):
+    @pytest.mark.parametrize(
+        ("exclude_modules", "lora_sync"),
+        [(r".*vision_tower.*", True), (None, False)],
+        ids=["text-model-only", "vision-tower"],
+    )
+    def test_vllm_server_lora_sync_needs_lora_in_text_model_only(self, exclude_modules, lora_sync):
+        # vLLM applies an adapter to the text model only, so the merged weights are synced when it covers more than that
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
         training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
         server_info = {
@@ -3412,9 +3418,9 @@ class TestGRPOTrainer(TrlTestCase):
                 reward_funcs=str_length_reward,
                 args=training_args,
                 train_dataset=dataset,
-                peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+                peft_config=LoraConfig(target_modules=["q_proj", "v_proj"], exclude_modules=exclude_modules),
             )
-        assert trainer.vllm_generation.lora_sync is False
+        assert trainer.vllm_generation.lora_sync is lora_sync
 
     @require_peft
     @require_vllm
