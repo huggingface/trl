@@ -88,20 +88,31 @@ TRAIN_SCRIPT_URL = (
     "https://raw.githubusercontent.com/huggingface/trl/main/examples/async_grpo_harbor/async_grpo_harbor.py"
 )
 OPENENV_REVISION = "v0.15.0"
+# Only the Harbor server and the trainer get the job's secrets. The vLLM server loads public or mounted weights.
+SECRETS = ("HF_TOKEN", "E2B_API_KEY")
+# The warm-up rollout runs the agent in a sandbox, so it only gets the credential its backend creates sandboxes with.
+SANDBOX_SECRETS = {"e2b": ("E2B_API_KEY",), "hf-sandbox": ("HF_TOKEN",)}
 
 _children: list[subprocess.Popen] = []
 _stopping = threading.Event()
 
 
-def _spawn(cmd: list[str], log_path: pathlib.Path | None, env: dict[str, str] | None = None) -> subprocess.Popen:
+def _spawn(
+    cmd: list[str], log_path: pathlib.Path | None, env: dict[str, str] | None = None, secrets: bool = True
+) -> subprocess.Popen:
     """Start a child in a process group so cleanup also stops its workers."""
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
+    child_env = dict(os.environ)
+    if not secrets:
+        for key in SECRETS:
+            child_env.pop(key, None)
+    child_env.update(env or {})
     proc = subprocess.Popen(
         cmd,
         stdout=open(log_path, "w", encoding="utf-8") if log_path is not None else None,
         stderr=subprocess.STDOUT,
-        env={**os.environ, **(env or {})},
+        env=child_env,
         start_new_session=True,
     )
     _children.append(proc)
@@ -154,7 +165,7 @@ def _http_json_has(url: str, key: str, timeout: float = 15.0) -> bool:
         return False
 
 
-def wait_for_public_proxy(log: pathlib.Path, capture_port: int, deadline_s: float = 420.0) -> str:
+def wait_for_public_proxy(log: pathlib.Path, capture_port: int, deadline_s: float = 1200.0) -> str:
     """Return the public URL after its health endpoint reaches the capture proxy."""
     started = time.monotonic()
     url: str | None = None
@@ -281,7 +292,8 @@ def warm_sandbox_template(args: argparse.Namespace, vllm_url: str, logs: pathlib
     log = logs / "warm-template.log"
     print("[launcher] warming the sandbox template (one serial rollout) ...", flush=True)
     started = time.monotonic()
-    rc = _spawn(cmd, log).wait()
+    sandbox_env = {key: os.environ[key] for key in SANDBOX_SECRETS.get(args.sandbox, ()) if key in os.environ}
+    rc = _spawn(cmd, log, env=sandbox_env, secrets=False).wait()
     took = time.monotonic() - started
     if rc != 0:
         # A verifier failure does not imply that the image build failed.
@@ -294,7 +306,7 @@ def warm_sandbox_template(args: argparse.Namespace, vllm_url: str, logs: pathlib
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="Qwen/Qwen3.5-2B")
-    p.add_argument("--split", default="AdithyaSK/data_agent_rl_environment_train")
+    p.add_argument("--split", default="FineEnvs/SmolDataEnvs-harbor-train")
     p.add_argument("--harness", default="mini-swe-agent")
     p.add_argument("--sandbox", default="e2b")
     p.add_argument("--max-concurrent-rollouts", type=int, default=8)
@@ -425,7 +437,7 @@ def main() -> None:
             "--max-loras", str(args.max_staleness + 2),
         ]  # fmt: skip
         vllm_env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
-    proc = _spawn(vllm_cmd, vllm_log, env=vllm_env)
+    proc = _spawn(vllm_cmd, vllm_log, env=vllm_env, secrets=False)
     wait_for_vllm(vllm_url, proc, vllm_log)
 
     if args.sandbox != "hf-sandbox" and not args.skip_warm:
