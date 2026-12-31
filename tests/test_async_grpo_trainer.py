@@ -46,7 +46,14 @@ from datasets import Dataset, DatasetDict, load_dataset
 from huggingface_hub import RepoUrl, hf_hub_download
 from packaging.version import Version
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, PreTrainedModel
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    PreTrainedModel,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -96,6 +103,7 @@ from .testing_utils import (
     TrlTestCase,
     is_ampere_or_newer,
     is_bf16_supported,
+    require_bitsandbytes,
     require_peft,
     require_response_parsing,
     require_torch_accelerator,
@@ -858,6 +866,7 @@ class InProcessWeightTransferClient:
         assert vllm_client.server_url == server.url
         self.server = server
         self.shapes = dict(zip(weight_update_info["names"], weight_update_info["shapes"], strict=True))
+        self.dtype_names = dict(zip(weight_update_info["names"], weight_update_info["dtype_names"], strict=True))
         self.weights = server.model.state_dict()  # parameters and persistent buffers, sharing storage
 
     def init_weight_transfer(self):
@@ -1633,6 +1642,90 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert adapters[0]
         for n, param in adapters[0].items():
             assert torch.equal(param, adapters[1][n]), f"Parameter {n} differs between the two trainers."
+
+    def test_quantization_config_with_instantiated_model_raises(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        with pytest.raises(ValueError, match="your model is already instantiated"):
+            AsyncGRPOTrainer(
+                model=model,
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            )
+
+    def test_quantization_config_set_twice_raises(self):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        quantization_config = BitsAndBytesConfig(load_in_4bit=True)
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir, model_init_kwargs={"quantization_config": quantization_config}, report_to="none"
+        )
+        with pytest.raises(ValueError, match="only one place"):
+            AsyncGRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                quantization_config=quantization_config,
+            )
+
+    @pytest.mark.parametrize(
+        ("compute_dtype", "adapter_dtype"),
+        [
+            pytest.param(torch.bfloat16, torch.bfloat16, id="bf16"),
+            pytest.param(torch.float16, torch.float32, id="fp16"),
+        ],
+    )
+    @require_peft
+    @require_bitsandbytes
+    def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype, make_vllm_server):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            fp16=compute_dtype == torch.float16,
+            max_steps=8,  # a few steps are enough for every parameter to change
+            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            report_to="none",
+        )
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",  # identifier, so that the trainer quantizes it
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            quantization_config=quantization_config,
+            peft_config=LoraConfig(),
+        )
+
+        # Check that the trainer applied the quantization config when loading the model
+        assert trainer.model.is_loaded_in_4bit
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the peft params have changed, and that they are in bfloat16 in bf16, as recommended by the QLoRA
+        # paper, and in float32 in fp16. The base model params are not checked: bitsandbytes casts the biases of a
+        # Linear4bit in-place during the forward pass, so some of them change in a way that is unrelated to training.
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            if "lora" in n:  # We expect the peft params to be different
+                assert param.dtype == adapter_dtype, f"Parameter {n} is not in {adapter_dtype}."
+                assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @require_peft
     def test_train_peft_config(self, make_vllm_server):
@@ -7221,6 +7314,44 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
             assert unloaded != named
             assert named_is_loaded
 
+    @require_bitsandbytes
+    def test_adapter_sync_with_qlora_base(self, make_vllm_server):
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        server.lora_config = SERVER_LORA_CONFIG
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=1,
+            max_staleness=1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            peft_config=LoraConfig(),
+        )
+        assert trainer.model.is_loaded_in_4bit
+
+        trainer.train()
+
+        # Adapter sync sends the adapter alone: the quantized base stays in the trainer, and the server gets a
+        # loadable adapter directory at train start, then after the step
+        assert trainer.weight_transfer is None
+        assert server.weight_syncs == []
+        assert list(server.loaded) == ["trl-policy-v1", "trl-policy-v2"]
+        for path in server.loaded.values():
+            with safe_open(os.path.join(path, "adapter_model.safetensors"), "pt") as f:
+                assert f.keys()
+                assert all("lora_" in key for key in f.keys())
+
     # --- merged fallback ---------------------------------------------------------------------------------------
 
     def test_merged_sync_sends_base_names_only(self, make_vllm_server):
@@ -7398,6 +7529,97 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
                 rtol=0,
                 atol=0,
                 msg=f"Parameter {name} has changed.",
+            )
+
+    def test_merged_sync_with_offloaded_weights(self, make_vllm_server):
+        # With `fsdp_offload_params`, the model's parameters live on CPU while the accelerator reports the GPU. The
+        # merge has to happen where the base and the adapter both are, before the merged weight moves to the device.
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, vllm_server_base_url=server.url, report_to="none")
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(init_lora_weights=False),
+        )
+        trainer.model.to(torch.device("cpu"))  # as `fsdp_offload_params` leaves the parameters
+        sent = dict(trainer._streaming_iter())
+
+        assert sent
+        for tensor in sent.values():
+            assert tensor.device.type == torch.device(torch_device).type
+
+    @require_bitsandbytes
+    def test_merged_sync_sends_dequantized_qlora_weights(self, make_vllm_server):
+        import bitsandbytes as bnb
+
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            max_steps=1,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            # Non-zero adapters, so that the merged weights differ from the base ones
+            peft_config=LoraConfig(init_lora_weights=False),
+        )
+        assert trainer.model.is_loaded_in_4bit
+        lora_layers = {
+            name.removeprefix("base_model.model.") + ".weight": module
+            for name, module in trainer.model.named_modules()
+            if isinstance(module, LoraLayer)
+        }
+        base_weights = {
+            name: bnb.functional.dequantize_4bit(
+                module.get_base_layer().weight.data, module.get_base_layer().weight.quant_state
+            )
+            for name, module in lora_layers.items()
+        }
+
+        trainer.train()
+
+        sent = dict(trainer._streaming_iter())
+        assert lora_layers
+        for name, module in lora_layers.items():
+            # The manifest announces the dequantized shape and the load dtype, which vLLM sizes its buffers from
+            assert trainer.weight_transfer.dtype_names[name] == "float32", name
+            assert trainer.weight_transfer.shapes[name] == list(base_weights[name].shape), name
+            # vLLM holds the model unquantized, so it gets the dequantized base weight with the adapter merged in
+            expected = base_weights[name] + module.get_delta_weight("default")
+            assert sent[name].dtype == base_weights[name].dtype
+            assert torch.equal(sent[name], expected.to(sent[name].dtype)), name
+            served = server.model.get_parameter(name)
+            assert torch.equal(served, expected.to(served.dtype)), name
+            # The training model keeps its packed 4-bit base weight
+            assert isinstance(module.get_base_layer().weight, bnb.nn.Params4bit)
+
+    @require_bitsandbytes
+    def test_merged_sync_with_8bit_base_raises(self, make_vllm_server):
+        # The merged sync dequantizes 4-bit weights only: an 8-bit weight would go out as raw int8 codes
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, vllm_server_base_url=server.url, report_to="none")
+        with pytest.raises(ValueError, match="bitsandbytes 4-bit weights only"):
+            AsyncGRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+                peft_config=LoraConfig(),
             )
 
 

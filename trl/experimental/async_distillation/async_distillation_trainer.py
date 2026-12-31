@@ -49,7 +49,7 @@ from transformers import (
 )
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy
-from transformers.utils import is_peft_available
+from transformers.utils import is_bitsandbytes_available, is_peft_available
 
 from ...chat_template_utils import get_chat_template_end_of_turn_token_id
 from ...data_utils import is_conversational
@@ -70,6 +70,9 @@ from .weight_transfer import WeightTransferClient
 
 
 logger = get_logger(__name__)
+
+if is_bitsandbytes_available():
+    import bitsandbytes as bnb
 
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
@@ -1540,6 +1543,16 @@ class AsyncDistillationTrainer(_BaseTrainer):
                     "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
                     "adapter can't target either of them. Remove them from `target_modules`."
                 )
+        # vLLM holds the model unquantized, and only bitsandbytes 4-bit weights are sent dequantized: an 8-bit weight
+        # would go out as raw int8 codes
+        if not self._lora_sync and is_bitsandbytes_available():
+            for module in model.modules():
+                if isinstance(module, bnb.nn.Linear8bitLt):
+                    raise ValueError(
+                        "Syncing merged weights to vLLM supports bitsandbytes 4-bit weights only: 8-bit weights are "
+                        "not sent dequantized. Load the model in 4-bit, or start the vLLM server with `--enable-lora` "
+                        "to sync the adapter only."
+                    )
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
             if self.train_dataset is None:
@@ -1555,8 +1568,14 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 weight_names, weight_dtype_names, weight_shapes = [], [], []
                 base_model = model.get_base_model() if is_peft_model(model) else model
                 for name, param in _iter_vllm_named_params(model):
+                    # vLLM holds the model unquantized, so a bitsandbytes 4-bit weight is sent dequantized, in the
+                    # shape and dtype it was loaded in
+                    if is_bitsandbytes_available() and isinstance(param, bnb.nn.Params4bit):
+                        dtype, shape = param.quant_state.dtype, param.quant_state.shape
+                    else:
+                        dtype, shape = param.dtype, param.shape
                     # Reverted on the meta device, which gives the checkpoint names and shapes without gathering
-                    meta = torch.empty(param.shape, dtype=param.dtype, device="meta")
+                    meta = torch.empty(shape, dtype=dtype, device="meta")
                     for checkpoint_name, tensor in _revert_weight_conversion(base_model, name, meta):
                         weight_names.append(checkpoint_name)
                         weight_dtype_names.append(str(tensor.dtype).split(".")[-1])
@@ -2098,15 +2117,19 @@ class AsyncDistillationTrainer(_BaseTrainer):
             }
         base_model = model.get_base_model() if is_peft_model(model) else model
         for name, param in _iter_vllm_named_params(model):
+            weight = param
+            # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
+            if is_bitsandbytes_available() and isinstance(weight, bnb.nn.Params4bit):
+                weight = bnb.functional.dequantize_4bit(weight.data, weight.quant_state)
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
                 # is treated as replicated. No-op without DTensors.
                 with implicit_replication():
-                    param = _merge_lora(lora_layers[param], param)
+                    weight = _merge_lora(lora_layers[param], weight)
             # With `fsdp_offload_params`, the local shard lives on CPU; the all-gather needs it on device.
-            if param.is_cpu:
-                param = param.to(device)
-            full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
+            if weight.is_cpu:
+                weight = weight.to(device)
+            full = weight.full_tensor() if isinstance(weight, DTensor) else weight.detach()
             yield from _revert_weight_conversion(base_model, name, full)
 
     def _sync_weight(self):
