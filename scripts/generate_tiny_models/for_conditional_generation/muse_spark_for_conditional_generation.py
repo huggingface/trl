@@ -44,7 +44,9 @@ text_config = {
     "head_dim": 16,
     "intermediate_size": 32,
     # The reference alternates sliding and full attention; keep one of each so both are exercised.
-    "layer_types": ["full_attention", "sliding_attention"],
+    "layer_types": ["sliding_attention", "full_attention"],
+    # Derived from `num_hidden_layers`, not copied from the reference: RoPE on sliding, NoPE on full (#9124).
+    "layer_rope_theta": None,
     "sliding_window": 32,
     # Both MoE, so every layer goes through the expert path. 16 experts divide every expert-parallel
     # width up to 16, which is what the tensor/expert parallel tests shard over.
