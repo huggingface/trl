@@ -66,7 +66,7 @@ Some argument combinations are intentionally restricted in the current [`AsyncGR
 - The trainer needs `transformers>=5.2.0`.
 - Sharded training uses FSDP2. DeepSpeed is not supported, and neither are context and sequence parallelism (`cp_size > 1` or `sp_size > 1` in `parallelism_config`).
 - `use_liger_kernel=True` is not supported.
-- PEFT adapters targeting `lm_head` are not supported.
+- PEFT adapters targeting `lm_head` must be LoRA without DoRA. If the model ties `lm_head` and `embed_tokens` (e.g. Qwen3-0.6B), adapters can't target either of them, since vLLM holds the two as one tensor.
 - Models with attention sinks are not supported. The only non-attention layers supported are the gated DeltaNet layers of hybrid models (Qwen3.5, Qwen3.6, Qwen3-Next, ...) and the Mamba2 layers of Nemotron-H hybrids (Nemotron 3), which need `transformers>=5.15.0`, and the short convolutions of LFM2, which need `transformers>=5.22.0`.
 - Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
 - Images are not supported, see [Training vision language models](#training-vision-language-models).
@@ -395,6 +395,7 @@ A few consequences:
 - **LFM2 is supported**: its short convolutions read each token's own predecessors.
 - **Inkling 2 and Inkling 2 Mini are supported**: their short convolutions and attention follow each sample's path, with the whole tree in one FlexAttention call per layer: the relative position bias is a `score_mod` along each path and the attention sinks rescale its output.
 - **Qwen3.8-Flash-Next and Qwen4 are supported** (transformers>=5.27.0): their n-gram shift, PLE short convolution and indexer selection follow each sample's path, and their attention runs a Triton kernel over the keys each query selects.
+- **GLM-5 and Mistral Large 4 are supported** (transformers>=5.27.0): their indexer selection follows each sample's path, and their attention runs the same Triton kernel.
 
 `token_budget` bounds the tokens of a row, counting a shared token once. By default, it is the server's `max_model_len`, so no sample can exceed it. With nothing shared, tree packing runs at about the speed of plain padding-free packing, and the speed-up grows roughly with the packing ratio (about 2.8 to 3x at a ratio of 3.4 on Qwen3-0.6B and 1.7B, on H100). The ratio is shared prefix times samples per row, so `batch/samples_per_row` is the leading indicator: near 1, nothing can be shared, and the lever is `token_budget`. `batch/row_fill_frac` matters when samples are long: a 10k-token sample tiles a 32k budget badly (three fit, four never do, so the planner often gets two and the row runs about 77% full), while 1k-token samples tile it almost perfectly.
 
