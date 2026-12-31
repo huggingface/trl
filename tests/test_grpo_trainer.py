@@ -2874,15 +2874,16 @@ class TestGRPOTrainer(TrlTestCase):
             trainer.train()
 
     @pytest.mark.parametrize(
-        "model_name",
+        "model_name, config_name",
         [
-            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
-            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", "conversational_prompt_only", id="qwen3"),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", "conversational_prompt_only", id="gemma2"),
+            pytest.param("trl-internal-testing/tiny-GPT2LMHeadModel", "standard_prompt_only", id="gpt2"),
         ],
-        # Gemma2 has the input word embeddings and lm_head tied, Qwen3 does not
+        # Gemma2 and GPT-2 have the input word embeddings and lm_head tied, Qwen3 does not
     )
-    def test_train_with_cast_lm_head_to_fp32(self, model_name):
-        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+    def test_train_with_cast_lm_head_to_fp32(self, model_name, config_name):
+        dataset = load_dataset("trl-internal-testing/zen", config_name, split="train")
         training_args = GRPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
@@ -2905,6 +2906,49 @@ class TestGRPOTrainer(TrlTestCase):
 
         assert trainer.state.log_history[-1]["train_loss"] is not None
         assert trainer.model.lm_head.weight.dtype == torch.float32
+
+        # Check that the params have changed
+        for n, param in previous_trainable_params.items():
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen3ForCausalLM", id="qwen3"),
+            pytest.param("trl-internal-testing/tiny-Gemma2ForCausalLM", id="gemma2"),
+        ],
+        # Gemma2 has the input word embeddings and lm_head tied, Qwen3 does not
+    )
+    @require_peft
+    def test_train_peft_with_cast_lm_head_to_fp32(self, model_name):
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            max_steps=8,  # a few steps are enough for every parameter to change
+            report_to="none",
+            cast_lm_head_to_fp32=True,
+            model_init_kwargs={"dtype": "bfloat16"},
+        )
+        trainer = GRPOTrainer(
+            model=model_name,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+        )
+        previous_trainable_params = {n: p.clone() for n, p in trainer.model.named_parameters() if p.requires_grad}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        assert trainer.model.get_output_embeddings().weight.dtype == torch.float32
+        input_ids = torch.tensor([[0]], device=trainer.model.device)
+        assert trainer.model.get_input_embeddings()(input_ids).dtype == torch.bfloat16
 
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
