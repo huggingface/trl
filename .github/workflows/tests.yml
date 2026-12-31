@@ -105,6 +105,22 @@ jobs:
       - name: Check that pytest completed
         run: test -f .pytest-completed  # The runner can report a cut-off test step as passed: #8004
 
+      - name: Test Comet logging with pytest
+        timeout-minutes: 10
+        if: ${{ !cancelled() }}
+        env:
+          COMET_API_KEY: offline  # transformers requires a key at import, the test runs offline: any value works
+        run: |
+          source .venv/bin/activate
+          # Separate step: transformers imports comet_ml, which installs import hooks, in every test once it is installed
+          uv pip install comet_ml
+          pytest -v tests/test_callbacks.py -k comet
+          touch .pytest-comet-completed
+
+      - name: Check that the Comet pytest completed
+        if: ${{ !cancelled() }}
+        run: test -f .pytest-comet-completed  # The runner can report a cut-off test step as passed: #8004
+
       - name: Save the Triton kernel cache
         if: github.ref == 'refs/heads/main' && !cancelled()  # Check if the branch is main
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
