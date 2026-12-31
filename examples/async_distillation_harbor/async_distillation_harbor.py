@@ -45,7 +45,7 @@ Requirements:
   - The student's vLLM server (below) reachable at `--vllm-url`, and the teacher's at `--teacher-url`.
   - `harbor_env`, which the `openenv` wheel does not package. Check out OpenEnv at the installed version and put its
     `envs` folder on `PYTHONPATH`:
-        git clone --depth 1 --branch v1.2.0 https://github.com/openenv/OpenEnv.git OpenEnv
+        git clone --depth 1 --branch v1.2.1 https://github.com/openenv/OpenEnv.git OpenEnv
         export PYTHONPATH="$PWD/OpenEnv/envs${PYTHONPATH:+:$PYTHONPATH}"
 
 Run (2 GPUs: both vLLM servers on one, the trainer on the other):
