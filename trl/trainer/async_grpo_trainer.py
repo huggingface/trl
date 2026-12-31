@@ -1424,9 +1424,11 @@ class AsyncRolloutLoop:
         """Whether a new group of rollouts fits in the token allowance the trainer sets.
 
         Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a group has
-        been scored there is no mean, so groups start one at a time.
+        been scored there is no mean, so groups start one at a time. A group that yields no tokens (every rollout a
+        failed agent session) does not count toward the mean, so an all-failed group neither shrinks it nor holds back
+        the other groups.
         """
-        if self._rollouts_unqueued and not self._tokens_per_rollout:
+        if self._rollouts_unqueued and not self._total_groups_scored:
             return False
         expected_tokens = self._produced_tokens + self._rollouts_unqueued * self._tokens_per_rollout
         return expected_tokens < self._token_allowance.value
@@ -1809,9 +1811,10 @@ class AsyncRolloutLoop:
             self._rollouts_unqueued -= self.config.num_generations
             tokens = sum(len(seq.input_ids) for seqs in group.completions_sequences for seq in seqs)
             tokens /= self.config.num_generations
-            self._tokens_per_rollout = (
-                tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
-            )
+            if tokens:
+                self._tokens_per_rollout = (
+                    tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
+                )
 
             t_idle_start = time.monotonic()
 

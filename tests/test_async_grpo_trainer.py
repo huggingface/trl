@@ -4660,7 +4660,7 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
         app.router.add_get("/v1/models", models)
         loop = _rollout_loop(num_generations=2, max_concurrent_rollouts=8, score_queue_maxsize=1000)
         loop._metrics_poll_s = 0.02
-        loop._tokens_per_rollout = 1.0
+        loop._total_groups_scored = 1  # past the first group, so groups no longer start one at a time
         running = {"now": 0, "peak": 0}
 
         async def fake_generate_one(prompt, tools, group_id=0):
