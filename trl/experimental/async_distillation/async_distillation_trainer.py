@@ -64,7 +64,7 @@ from ...trainer.utils import (
     pad,
 )
 from .async_distillation_config import AsyncDistillationConfig
-from .async_rollout_worker import AsyncRolloutWorker, RolloutSample, _scalar_reduction
+from .async_rollout_worker import AsyncRolloutWorker, RolloutSample, _AsyncRolloutLoop, _scalar_reduction
 from .vllm_client import VLLMClient
 from .weight_transfer import WeightTransferClient
 
@@ -470,9 +470,9 @@ class _EpochStopCallback(TrainerCallback):
     """Stop after `num_train_epochs` full passes over the prompt dataset.
 
     An epoch is counted in distinct prompts actually trained (recorded on the main process once their micro-batch's
-    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here yields exactly
-    one training sample, so a prompt and a group are the same thing. Only the main process collates
-    (`dispatch_batches=True`), so the stop decision is reduced across ranks to keep data-parallel workers in lockstep.
+    training step returns). Where [`~trainer.async_grpo_trainer`] counts prompt-groups, one prompt here is one rollout,
+    so a prompt and a group are the same thing. Only the main process collates (`dispatch_batches=True`), so the stop
+    decision is reduced across ranks to keep data-parallel workers in lockstep.
     """
 
     def __init__(self, trainer: "AsyncDistillationTrainer", target_prompts: int):
@@ -1172,6 +1172,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
             weights; see the LoRA section of the AsyncDistillation documentation.
     """
 
+    _loop_cls: type[_AsyncRolloutLoop] = _AsyncRolloutLoop
+    _rollout_loop_kwargs: dict[str, Any] = {}
     loss_is_scaled_for_ga = True
 
     _tag_names = ["trl", "async-distillation"]
@@ -1431,8 +1433,8 @@ class AsyncDistillationTrainer(_BaseTrainer):
         self._peak_flops_per_device = get_peak_flops_per_device(self.accelerator, self.compute_dtype)
 
         # Epoch handling: stop after num_train_epochs full passes over the PROMPT dataset, counted as distinct
-        # prompts trained. Unlike AsyncGRPOTrainer there is no num_generations multiplier and no forking: each dataset
-        # row yields exactly one training sample, not a group of them.
+        # prompts trained. Unlike AsyncGRPOTrainer there is no num_generations multiplier: each dataset row is one
+        # rollout, not a group of them. It yields one training sample, or several or none with the harness trainer.
         self._trained_prompts: set[int] = set()
         # Tracks restart to match `num_train_epochs`
         self._prompts_before_resume = 0
@@ -1571,6 +1573,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 )
 
             self.rollout_worker = AsyncRolloutWorker(
+                loop_cls=self._loop_cls,
                 model_name=get_config_model_id(model.config),
                 lora_name=self._lora_name if self._lora_sync else None,
                 dataset=train_dataset,
@@ -1592,6 +1595,7 @@ class AsyncDistillationTrainer(_BaseTrainer):
                 log_completions=self.args.log_completions,
                 log_completions_steps=self.args.log_completions_steps,
                 num_completions_to_print=self.args.num_completions_to_print,
+                **self._rollout_loop_kwargs,
             )
             self.rollout_queue = self.rollout_worker.rollout_buffer
         else:

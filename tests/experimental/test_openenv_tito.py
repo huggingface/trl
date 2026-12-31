@@ -479,6 +479,48 @@ def test_capture_error_closes_other_inflight_sessions(make_loop):
     assert loop._stop_event.is_set()
 
 
+class SandboxSession(Session):
+    """An agent that runs until its sandbox is closed, then fails like a remote sandbox closed under it."""
+
+    def __init__(self, row, started):
+        super().__init__(row)
+        self.started = started
+
+    def wait_for_completion(self):
+        self.started.set()
+        self.closed.wait(10)
+        raise ConnectionError("sandbox closed")
+
+
+class SandboxSessionFactory:
+    def __init__(self):
+        self.started = threading.Event()
+        self.sessions = []
+
+    def create(self, prompt, **kwargs):
+        session = SandboxSession(captured_entry(), self.started)
+        self.sessions.append(session)
+        return session
+
+
+def test_sessions_closed_on_stop_are_dropped_without_a_warning(make_loop, caplog):
+    factory = SandboxSessionFactory()
+    loop = make_loop(factory)
+    stop_event = mp.Event()
+    async_grpo_trainer._spawn_stop_watcher(loop, stop_event)
+    worker = threading.Thread(target=loop._run)
+    with caplog.at_level("WARNING"):
+        worker.start()
+        assert factory.started.wait(10)
+        stop_event.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    assert all(session.closed.is_set() for session in factory.sessions)
+    # Only the ids of dropped groups, no samples
+    assert all(isinstance(item, int) for item in loop.rollout_buffer.queue)
+    assert "harness rollout failed" not in caplog.text
+
+
 def test_concurrent_correctness_metrics_stay_on_event_loop(make_loop):
     owner = threading.get_ident()
 

@@ -166,6 +166,7 @@ class _MetricWindow:
 
 
 def _child_main(
+    loop_cls: "type[_AsyncRolloutLoop]",
     loop_kwargs: dict[str, Any],
     samples_queue: MPQueue,
     model_version_value: MPValue,
@@ -183,7 +184,7 @@ def _child_main(
 
     PartialState()
 
-    rollout_loop = _AsyncRolloutLoop(
+    rollout_loop = loop_cls(
         **loop_kwargs,
         rollout_buffer=samples_queue,
         model_version_value=model_version_value,
@@ -240,11 +241,11 @@ class _AsyncRolloutLoop:
     """Asyncio generate-and-score loop. Lives entirely inside the spawned child process.
 
     Structurally this is [`~trainer.async_grpo_trainer.AsyncRolloutLoop`] with the group-relative-advantage machinery
-    removed (distillation has no group baseline: each prompt yields exactly one on-policy sample) and the reward
-    scoring step replaced by a teacher-scoring HTTP call. Because there is no grouping, generation and scoring happen
-    in a single task per sample (`_generate_and_score_one`) rather than two loops connected by an internal queue,
-    concurrency across in-flight samples still comes from running up to `max_concurrent_rollouts` such tasks at once,
-    exactly as in the GRPO worker.
+    removed (distillation has no group baseline: each prompt is one rollout, which yields one on-policy sample here and
+    can yield several or none in a subclass) and the reward scoring step replaced by a teacher-scoring HTTP call.
+    Because there is no grouping, generation and scoring happen in a single task per rollout (`_generate_and_score`)
+    rather than two loops connected by an internal queue, concurrency across in-flight rollouts still comes from
+    running up to `max_concurrent_rollouts` such tasks at once, exactly as in the GRPO worker.
 
     Every server it talks to is a plain `vllm serve`, reached through the same OpenAI-compatible `/v1/completions`
     endpoint, in two different modes: the student's server samples a real completion (`_generate_one_turn`), and one or
@@ -340,6 +341,7 @@ class _AsyncRolloutLoop:
 
         self._total_completion_tokens = 0
         self._total_samples_scored = 0
+        self._total_rollouts = 0
         self.session: aiohttp.ClientSession | None = None
 
         self._loop = asyncio.new_event_loop()
@@ -394,8 +396,8 @@ class _AsyncRolloutLoop:
 
         Doubles as the readiness wait for the teachers: the retry budget is the same generous one the generation and
         scoring calls use, so a teacher still loading its weights when the worker starts is waited out rather than
-        failing the run. Also records each teacher's `max_model_len`, which `_generate_and_score_one` checks every
-        sequence against before scoring it.
+        failing the run. Also records each teacher's `max_model_len`, which every sequence is checked against before it
+        is scored.
         """
         for teacher_id, url in self.teacher_server_urls.items():
             models = await self._retry(
@@ -413,9 +415,11 @@ class _AsyncRolloutLoop:
         """Whether a new rollout fits in the token allowance the trainer sets.
 
         Counts the tokens already queued, plus the rollouts in flight at the mean tokens per rollout. Until a rollout
-        has been scored there is no mean, so rollouts start one at a time.
+        has finished there is no mean, so rollouts start one at a time. A rollout that yields no tokens (a failed agent
+        session) does not count toward the mean, so a failed rollout neither shrinks it nor holds back the other
+        rollouts.
         """
-        if self._rollouts_unqueued and not self._tokens_per_rollout:
+        if self._rollouts_unqueued and not self._total_rollouts:
             return False
         expected_tokens = self._produced_tokens + self._rollouts_unqueued * self._tokens_per_rollout
         return expected_tokens < self._token_allowance.value
@@ -432,7 +436,7 @@ class _AsyncRolloutLoop:
                 while free_slots and not stop_event.is_set() and self._fits_token_allowance():
                     prompt_id, row = next(work_iter)
                     slot = free_slots.pop()
-                    task = asyncio.create_task(self._generate_and_score_one(prompt_id, row))
+                    task = asyncio.create_task(self._generate_and_score(prompt_id, row))
                     rollout_tasks[task] = slot
                     self._rollouts_unqueued += 1
                     if t_gated is not None:
@@ -459,9 +463,29 @@ class _AsyncRolloutLoop:
                     free_slots.add(slot)
                     if task.exception() is not None:
                         raise task.exception()
-                    sample = task.result()
-                    self._total_completion_tokens += sum(sample.completion_mask)
-                    self._total_samples_scored += 1
+                    self._total_rollouts += 1
+                    tokens = 0
+                    for sample in task.result():
+                        self._total_completion_tokens += sum(sample.completion_mask)
+                        self._total_samples_scored += 1
+
+                        # Each scored sample is its own single-element batch (no group-relative multi-sample scoring
+                        # the way GRPO has), so unlike GRPO's per-group call, `num_completions_to_print` has nothing
+                        # to subsample here without this gate: printing on every sample would flood logs over a long
+                        # run.
+                        if self.log_completions and self._total_samples_scored % self.log_completions_steps == 0:
+                            print_prompt_completions_sample(
+                                prompts=redact_secrets([sample.prompt]),
+                                completions=redact_secrets([sample.completion]),
+                                rewards={},
+                                advantages=None,  # no group-relative advantage in distillation
+                                step=self._total_samples_scored,
+                                num_samples=self.num_completions_to_print,
+                            )
+
+                        sample.enqueued_at = time.time()
+                        self.rollout_buffer.put_nowait(sample)
+                        tokens += len(sample.input_ids)
                     now = time.monotonic()
                     self._push_metrics(
                         {
@@ -475,28 +499,12 @@ class _AsyncRolloutLoop:
                     )
                     self._pushed_completion_tokens = self._total_completion_tokens
                     self._pushed_at = now
-
-                    # Each scored sample is its own single-element batch (no group-relative multi-sample scoring the
-                    # way GRPO has), so unlike GRPO's per-group call, `num_completions_to_print` has nothing to
-                    # subsample here without this gate — printing on every sample would flood logs over a long run.
-                    if self.log_completions and self._total_samples_scored % self.log_completions_steps == 0:
-                        print_prompt_completions_sample(
-                            prompts=redact_secrets([sample.prompt]),
-                            completions=redact_secrets([sample.completion]),
-                            rewards={},
-                            advantages=None,  # no group-relative advantage in distillation
-                            step=self._total_samples_scored,
-                            num_samples=self.num_completions_to_print,
-                        )
-
-                    sample.enqueued_at = time.time()
-                    self.rollout_buffer.put_nowait(sample)
-                    tokens = len(sample.input_ids)
                     self._produced_tokens += tokens
                     self._rollouts_unqueued -= 1
-                    self._tokens_per_rollout = (
-                        tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
-                    )
+                    if tokens:
+                        self._tokens_per_rollout = (
+                            tokens if not self._tokens_per_rollout else 0.9 * self._tokens_per_rollout + 0.1 * tokens
+                        )
         finally:
             for task in rollout_tasks:
                 task.cancel()
@@ -551,9 +559,10 @@ class _AsyncRolloutLoop:
     ) -> None:
         """One rollout: what the student generated, and the teacher call that scored it.
 
-        A rollout yields exactly one training sample here — one turn, no group baseline, no re-tokenization forking —
-        so unlike [`~trainer.async_grpo_trainer.AsyncRolloutLoop._push_rollout_metrics`] there is no
-        `rollout/samples_per_rollout`, `rollout/turns_*`, drift or tool metrics to report.
+        A rollout of this loop yields exactly one training sample (one turn, no group baseline, no re-tokenization
+        forking), so unlike [`~trainer.async_grpo_trainer.AsyncRolloutLoop._push_rollout_metrics`] there is no
+        `rollout/samples_per_rollout`, `rollout/turns_*`, drift or tool metrics to report here. A subclass whose
+        rollout spans several turns logs those itself.
         """
         completion_tokens = len(completion_ids)
         self._rates["completions/mean_length"][0] += completion_tokens
@@ -599,7 +608,7 @@ class _AsyncRolloutLoop:
             except StopIteration:
                 self._dataset_iter = iter(self.dataset)
                 row = next(self._dataset_iter)
-            # One sample per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
+            # One rollout per row, so this is `AsyncGRPOTrainer`'s `group_id` with `num_generations` fixed at 1.
             if prompt_id not in self._trained_prompts:
                 yield prompt_id, row
             prompt_id += 1
@@ -623,6 +632,14 @@ class _AsyncRolloutLoop:
                 f"`teacher_server_urls`. Expected one of: {list(self.teacher_server_urls)}."
             )
         return teacher_id, self.teacher_server_urls[teacher_id]
+
+    async def _generate_and_score(self, prompt_id: int, row: dict[str, Any]) -> list[RolloutSample]:
+        """Training samples from one dataset row: a single sampled turn here.
+
+        A subclass whose rollout yields several sequences per row (an agent whose history was rewritten mid-episode)
+        overrides this to return one sample per sequence, or none for a rollout it cannot score.
+        """
+        return [await self._generate_and_score_one(prompt_id, row)]
 
     async def _generate_and_score_one(self, prompt_id: int, row: dict[str, Any]) -> RolloutSample:
         model_version = self.model_version
@@ -777,12 +794,15 @@ class AsyncRolloutWorker:
     Ported from [`~trainer.async_grpo_trainer.AsyncRolloutWorker`], same lifecycle contract
     (start/stop/check_health/update_model_version), same picklability validation, same `CUDA_VISIBLE_DEVICES=""` child
     isolation. No `reward_funcs`/`tools`/`environment_factory` to forward: distillation's only external calls are the
-    vLLM servers already carried by `loop_kwargs` (`vllm_server_url`, `teacher_server_urls`).
+    vLLM servers already carried by `loop_kwargs` (`vllm_server_url`, `teacher_server_urls`). Constructor kwargs other
+    than `loop_cls` and `child_ready_timeout` are forwarded as-is to `loop_cls` (a `_AsyncRolloutLoop` subclass) when
+    the child spawns.
     """
 
     def __init__(
         self,
         *,
+        loop_cls: "type[_AsyncRolloutLoop]" = _AsyncRolloutLoop,
         child_ready_timeout: int = 300,
         **loop_kwargs: Any,
     ):
@@ -804,6 +824,7 @@ class AsyncRolloutWorker:
         # Forwarded verbatim to _AsyncRolloutLoop in the child.
         loop_kwargs.setdefault("dataset_start_index", 0)
         self._loop_kwargs = loop_kwargs
+        self._loop_cls = loop_cls
         self._child_ready_timeout = child_ready_timeout
         self._process: mp.Process | None = None
 
@@ -839,6 +860,7 @@ class AsyncRolloutWorker:
         self._process = self._mp_ctx.Process(
             target=_child_main,
             args=(
+                self._loop_cls,
                 self._loop_kwargs,
                 self.rollout_buffer,
                 self._model_version_value,
