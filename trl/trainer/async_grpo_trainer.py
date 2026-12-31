@@ -1395,7 +1395,8 @@ class AsyncRolloutLoop:
         """
 
     async def _run_loops(self, stop_event: asyncio.Event) -> None:
-        connector = aiohttp.TCPConnector(limit=self.config.max_concurrent_rollouts + 1)
+        # vLLM closes a connection idle for 5 s by default: drop it first, so no request lands on a closing one
+        connector = aiohttp.TCPConnector(limit=self.config.max_concurrent_rollouts + 1, keepalive_timeout=4)
         timeout = aiohttp.ClientTimeout(total=self.config.vllm_server_timeout)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             self.session = session
