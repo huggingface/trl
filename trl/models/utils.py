@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 import transformers
 from accelerate import Accelerator
-from accelerate.utils import fsdp2_prepare_model
+from accelerate.utils import broadcast_object_list, fsdp2_prepare_model
 from accelerate.utils.fsdp_utils import get_parameters_from_modules
 from packaging.version import Version
 from torch.distributed.fsdp import FSDPModule
@@ -322,6 +322,11 @@ def prepare_fsdp(model, accelerator: Accelerator) -> FSDP | FSDPModule:
             if Version(accelerate.__version__) >= Version("1.13.0"):
                 # Frozen, otherwise accelerate upcasts the parameters to fp32 as it does for a trained model
                 model.requires_grad_(False)
+                # `fsdp2_prepare_model` ties from the config, even if the checkpoint has its own `lm_head` (#9299)
+                if model.get_output_embeddings() is not None:
+                    is_tied = model.get_output_embeddings().weight is model.get_input_embeddings().weight
+                    # Other ranks can hold placeholder weights, so rank 0 decides
+                    model.config.tie_word_embeddings = broadcast_object_list([is_tied])[0]
                 model = fsdp2_prepare_model(accelerator, model)
             else:
                 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard

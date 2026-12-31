@@ -387,6 +387,24 @@ class TestDPOTrainer(TrlTestCase):
             if name in checkpoint:
                 torch.testing.assert_close(param.full_tensor().cpu(), checkpoint[name].to(param.dtype), msg=name)
 
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp_ref_model_keeps_separate_lm_head_body(self):
+        # The checkpoint has its own `lm_head`, but the config says it is tied to the embeddings
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(
+            output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
+            report_to="none",
+        )
+        ref_model = AutoModelForCausalLM.from_pretrained(model_id, tie_word_embeddings=True)
+        trainer = DPOTrainer(model=model_id, ref_model=ref_model, args=training_args, train_dataset=dataset)
+
+        lm_head = load_file(hf_hub_download(model_id, "model.safetensors"))["lm_head.weight"]
+        param = trainer.ref_model.lm_head.weight
+        torch.testing.assert_close(param.full_tensor().cpu(), lm_head.to(param.dtype))
+
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
     @require_cudnn_sdpa
     def test_pad_to_multiple_of_auto_with_cudnn_sdpa(self, attn_implementation, expected):

@@ -214,7 +214,7 @@ class TestDistributed(TrlTestCase):
                 "pytest",
                 "tests/test_dpo_trainer.py",
                 "-k",
-                "test_fsdp_ref_model_body",
+                "test_fsdp_ref_model",
                 "-x",
                 "-q",
                 "-p",
