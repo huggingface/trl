@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import torch
-from transformers import AutoConfig, AutoTokenizer, GenerationConfig, Qwen3ForSequenceClassification
+from transformers import AutoTokenizer, GenerationConfig, Qwen3Config, Qwen3ForSequenceClassification
 
 from .._common import (
     check_dtype_pattern,
@@ -34,17 +34,21 @@ MODEL_ID = "Qwen/Qwen3-4B"
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 generation_config = GenerationConfig.from_pretrained(MODEL_ID)
-config = AutoConfig.from_pretrained(
-    MODEL_ID,
-    num_labels=1,
+config = Qwen3Config(
+    vocab_size=151936,
     hidden_size=16,
     num_attention_heads=4,
     num_key_value_heads=2,
     num_hidden_layers=2,
     intermediate_size=32,
+    tie_word_embeddings=True,
+    max_position_embeddings=40960,
+    rope_theta=1000000,
+    max_window_layers=36,
+    bos_token_id=151643,
+    eos_token_id=151645,
+    num_labels=1,
 )
-# Bug in transformers: it ignores num_hidden_layers to build layer_types
-config.layer_types = config.layer_types[:2]
 model = Qwen3ForSequenceClassification(config).to(dtype=torch.bfloat16)
 init_weights_tiny_model(model)
 smoke_test(model, tokenizer)
