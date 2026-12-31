@@ -897,7 +897,7 @@ class SFTTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -1344,7 +1344,7 @@ class SFTTrainer(_BaseTrainer):
         if coef and not hasattr(text_config, "output_router_logits"):
             raise ValueError(
                 f"`router_aux_loss_coef` is set to {coef} but {type(model).__name__} is not a Mixture-of-Experts model "
-                f"that returns its router logits, so there is no auxiliary loss to weight."
+                "that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
@@ -1790,8 +1790,8 @@ class SFTTrainer(_BaseTrainer):
             if "Image features and image tokens do not match" in str(e) and self.args.max_length is not None:
                 raise ValueError(
                     f"The current `max_length` ({self.args.max_length}) is too short and causes image placeholder "
-                    f"tokens in `input_ids` to be truncated, while the corresponding image features remain intact. "
-                    f"Please increase `max_length` or set it to `None` to disable truncation."
+                    "tokens in `input_ids` to be truncated, while the corresponding image features remain intact. "
+                    "Please increase `max_length` or set it to `None` to disable truncation."
                 ) from e
             raise
 

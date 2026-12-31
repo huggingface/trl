@@ -4644,9 +4644,9 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
             load["polls"] += 1
             usage = load.pop("spike", load["usage"])  # a spike is served to one poll only
             return web.Response(
-                text=f'vllm:cache_config_info{{block_size="16",engine="0",kv_cache_size_tokens="4000"}} 1.0\n'
+                text='vllm:cache_config_info{block_size="16",engine="0",kv_cache_size_tokens="4000"} 1.0\n'
                 f'vllm:kv_cache_usage_perc{{engine="0"}} {usage}\n'
-                f'vllm:num_requests_waiting{{engine="0"}} 0.0\n'
+                'vllm:num_requests_waiting{engine="0"} 0.0\n'
                 f'vllm:num_preemptions_total{{engine="0"}} {100 + load["polls"]}\n'  # counts since server start
             )
 

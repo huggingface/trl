@@ -615,7 +615,7 @@ class DistillationTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -861,7 +861,7 @@ class DistillationTrainer(_BaseTrainer):
         # `_prepare_inputs` relies on. Map-style train keeps its workers.
         if isinstance(train_dataset, IterableDataset) and args.dataloader_num_workers != 0:
             logger.warning(
-                f"Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
+                "Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
                 f"provided value ({args.dataloader_num_workers})."
             )
             args.dataloader_num_workers = 0
@@ -922,8 +922,8 @@ class DistillationTrainer(_BaseTrainer):
                 raise ValueError(
                     f"The student model has `vocab_size` {student_vocab_size} but the teacher model "
                     f"{'' if teacher_id is None else f'{teacher_id!r} '}has `vocab_size` {teacher_vocab_size}. "
-                    f"Distillation compares the teacher's full next-token distribution, which requires a shared "
-                    f"vocabulary. Use a teacher with the same `vocab_size`, or GOLD for cross-tokenizer distillation."
+                    "Distillation compares the teacher's full next-token distribution, which requires a shared "
+                    "vocabulary. Use a teacher with the same `vocab_size`, or GOLD for cross-tokenizer distillation."
                 )
             # FlashAttention drops the bidirectional attention mask over image tokens of these models (#8325, #8862)
             if (

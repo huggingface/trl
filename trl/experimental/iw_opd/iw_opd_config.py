@@ -460,9 +460,9 @@ class IWOPDConfig(_BaseConfig):
 
         if self.use_teacher_server and self.beta == 0 and self.loss_top_k < 1:
             raise ValueError(
-                f"`loss_top_k` must be positive when using `use_teacher_server=True` with `beta=0` "
+                "`loss_top_k` must be positive when using `use_teacher_server=True` with `beta=0` "
                 f"(got `loss_top_k={self.loss_top_k}`). The pure forward server path only has access to the "
-                f"teacher's top-k logprobs, so it cannot compute the exact full-vocabulary loss when `loss_top_k=0`."
+                "teacher's top-k logprobs, so it cannot compute the exact full-vocabulary loss when `loss_top_k=0`."
             )
         if self.use_teacher_server and self.reverse_kl_top_1_mode == "argmax":
             raise ValueError(
@@ -471,7 +471,7 @@ class IWOPDConfig(_BaseConfig):
             )
         if self.use_teacher_server and self.beta > 0 and self.loss_top_k != 1:
             raise ValueError(
-                f"`loss_top_k` must be 1 when using `use_teacher_server=True` with `beta>0` "
+                "`loss_top_k` must be 1 when using `use_teacher_server=True` with `beta>0` "
                 f"(got `loss_top_k={self.loss_top_k}`). Mixed forward/reverse distillation with an external teacher "
                 "is only implemented for top-1 support."
             )

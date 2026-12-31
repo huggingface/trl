@@ -376,7 +376,7 @@ class RLOOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -732,7 +732,7 @@ class RLOOTrainer(_BaseTrainer):
         # workers would shard and interleave it, splitting the num_generations groups. Map-style train keeps its workers.
         if isinstance(train_dataset, IterableDataset) and args.dataloader_num_workers != 0:
             logger.warning(
-                f"Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
+                "Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
                 f"provided value ({args.dataloader_num_workers})."
             )
             args.dataloader_num_workers = 0
@@ -750,7 +750,7 @@ class RLOOTrainer(_BaseTrainer):
         if coef and not hasattr(text_config, "output_router_logits"):
             raise ValueError(
                 f"`router_aux_loss_coef` is set to {coef} but {type(model).__name__} is not a Mixture-of-Experts model "
-                f"that returns its router logits, so there is no auxiliary loss to weight."
+                "that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
         # Tracks the number of iterations (forward + backward passes), including those within a grad accum cycle
@@ -1375,7 +1375,7 @@ class RLOOTrainer(_BaseTrainer):
                         raise ValueError(
                             f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            f"function returns exactly one reward per completion."
+                            "function returns exactly one reward per completion."
                         )
                     rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
@@ -1393,7 +1393,7 @@ class RLOOTrainer(_BaseTrainer):
                         raise ValueError(
                             f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            f"function returns exactly one reward per completion."
+                            "function returns exactly one reward per completion."
                         )
                     return i, rewards
 

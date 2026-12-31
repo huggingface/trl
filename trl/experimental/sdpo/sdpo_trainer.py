@@ -137,9 +137,9 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
     last_message = messages[-1]
     if last_message.get("role") != "user":
         raise ValueError(
-            f"Self-distillation teacher prompt construction expects the conversation to end with a user turn, "
+            "Self-distillation teacher prompt construction expects the conversation to end with a user turn, "
             f"but the last message has role `'{last_message.get('role')}'`. "
-            f"Prompts ending with assistant prefills or tool turns are not supported."
+            "Prompts ending with assistant prefills or tool turns are not supported."
         )
     content = last_message.get("content", "")
     if isinstance(content, list):
@@ -417,7 +417,7 @@ class SDPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):

@@ -722,7 +722,7 @@ class KTOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -977,8 +977,8 @@ class KTOTrainer(_BaseTrainer):
         if self.calculate_KL and args.train_sampling_strategy != "sequential":
             raise ValueError(
                 f"Loss type `'{args.loss_type}'` estimates the KL divergence term and requires "
-                f"`train_sampling_strategy='sequential'` because the KL completion for each example is precomputed "
-                f"against its neighbors in a fixed-order batch; any other strategy breaks that pairing. "
+                "`train_sampling_strategy='sequential'` because the KL completion for each example is precomputed "
+                "against its neighbors in a fixed-order batch; any other strategy breaks that pairing. "
                 f"Got `train_sampling_strategy='{args.train_sampling_strategy}'`."
             )
         if self.calculate_KL and args.per_device_train_batch_size <= 1:
@@ -1043,7 +1043,7 @@ class KTOTrainer(_BaseTrainer):
         if coef and not hasattr(text_config, "output_router_logits"):
             raise ValueError(
                 f"`router_aux_loss_coef` is set to {coef} but {type(model).__name__} is not a Mixture-of-Experts model "
-                f"that returns its router logits, so there is no auxiliary loss to weight."
+                "that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
@@ -1315,7 +1315,7 @@ class KTOTrainer(_BaseTrainer):
                         logger.warning(
                             "You have different amounts of desirable/positive and undesirable/negative examples but the "
                             "weights on the desirable and undesirable losses don't seem to be in an ideal range. Based "
-                            f"on your data, we recommend EITHER "
+                            "on your data, we recommend EITHER "
                             f"`desirable_weight` in [{des_weight_lower_bound}, {des_weight_upper_bound}] or "
                             f"`undesirable_weight` in [{und_weight_lower_bound}, {und_weight_upper_bound}] (but NOT "
                             "BOTH). See the documentation on how to optimally set these weights.",
@@ -1776,8 +1776,8 @@ class KTOTrainer(_BaseTrainer):
             if "Image features and image tokens do not match" in str(e) and self.args.max_length is not None:
                 raise ValueError(
                     f"The current `max_length` ({self.args.max_length}) is too short and causes image placeholder "
-                    f"tokens in `input_ids` to be truncated, while the corresponding image features remain intact. "
-                    f"Please increase `max_length` or set it to `None` to disable truncation."
+                    "tokens in `input_ids` to be truncated, while the corresponding image features remain intact. "
+                    "Please increase `max_length` or set it to `None` to disable truncation."
                 ) from e
             raise
 

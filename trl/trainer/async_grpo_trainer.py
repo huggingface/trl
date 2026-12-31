@@ -2185,7 +2185,7 @@ class AsyncRolloutLoop:
                 raise ValueError(
                     f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                     f"{len(group.completions)} were expected (one per prompt-completion pair). Make sure the reward "
-                    f"function returns exactly one reward per completion."
+                    "function returns exactly one reward per completion."
                 )
         # Each environment that owns its reward contributes one reward column (named after its env class, in
         # `_env_reward_types` order to match `reward_func_names`), summed in with weight 1 like any reward func. Scores
@@ -3103,7 +3103,7 @@ def round_lora_rank(adapter_rank: int) -> int:
             return rank
     raise ValueError(
         f"LoRA rank {adapter_rank} is larger than the largest rank vLLM can serve ({VLLM_LORA_RANKS[-1]}). Lower `r` "
-        f"(and `rank_pattern`) to sync the adapter to vLLM, or sync merged weights instead."
+        "(and `rank_pattern`) to sync the adapter to vLLM, or sync merged weights instead."
     )
 
 
@@ -3133,13 +3133,13 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     if not isinstance(peft_config, LoraConfig):
         raise ValueError(
             f"Adapter-only vLLM sync supports LoRA adapters only, got `{type(peft_config).__name__}`. Sync merged "
-            f"weights instead."
+            "weights instead."
         )
     if peft_config.modules_to_save:
         raise ValueError(
             f"`modules_to_save={peft_config.modules_to_save}` cannot ride in a LoRA adapter: those modules are "
-            f"fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. Sync "
-            f"merged weights instead."
+            "fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. Sync "
+            "merged weights instead."
         )
     if peft_config.use_dora:
         raise ValueError(
@@ -3149,22 +3149,22 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     if peft_config.bias != "none":
         raise ValueError(
             f"`bias='{peft_config.bias}'` trains bias terms, which are not part of a LoRA adapter and would be "
-            f"dropped on the way to vLLM. Use `bias='none'`, or sync merged weights instead."
+            "dropped on the way to vLLM. Use `bias='none'`, or sync merged weights instead."
         )
     if peft_config.target_parameters:
         raise ValueError(
             f"`target_parameters={peft_config.target_parameters}` (fused-MoE parameter LoRA) needs the adapter to be "
-            f"declared with `is_3d_lora_weight=True` against a server started with "
-            f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
-            f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
+            "declared with `is_3d_lora_weight=True` against a server started with "
+            "`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
+            "the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
         )
     embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
     if any(isinstance(m, BaseTunerLayer) for m in embeddings):
         raise ValueError(
             f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
-            f"on those layers and drops the head delta from `prompt_logprobs` entirely "
-            f"(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
-            f"every logprob. Sync merged weights instead."
+            "on those layers and drops the head delta from `prompt_logprobs` entirely "
+            "(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
+            "every logprob. Sync merged weights instead."
         )
     return peft_config
 
@@ -3292,7 +3292,7 @@ def select_adapter_sync(server_info: dict, model: "PeftModel", args: AsyncGRPOCo
         raise ValueError(
             f"The vLLM server was started with `--max-loras {server_lora_config['max_loras']}`, but "
             f"`max_staleness={args.max_staleness}` lets requests still name {min_loras - 1} distinct policy "
-            f"versions, and each sync loads the next one before unloading the oldest. Restart the server with "
+            "versions, and each sync loads the next one before unloading the oldest. Restart the server with "
             f"`--max-loras {min_loras}`, or lower `max_staleness`."
         )
     return True
@@ -3611,7 +3611,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         if coef and not hasattr(text_config, "output_router_logits"):
             raise ValueError(
                 f"`router_aux_loss_coef` is set to {coef} but {type(model).__name__} is not a Mixture-of-Experts model "
-                f"that returns its router logits, so there is no auxiliary loss to weight."
+                "that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
@@ -3644,7 +3644,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
