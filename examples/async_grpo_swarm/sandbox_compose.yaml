@@ -1,0 +1,12 @@
+# Every task sandbox: runs from the math image (math_image/, built on this node as swarm-math-py312:1) and mounts the
+# Legion boards' sockets of legion_world.py (its BOARDS, on this node). config.yaml passes it as `sandbox_compose`.
+services:
+  main:
+    image: swarm-math-py312:1
+    volumes:
+      - type: bind
+        source: /tmp/legion-boards-${USER:-legion}
+        target: /run/legion-boards
+        read_only: true
+        bind:
+          create_host_path: true
