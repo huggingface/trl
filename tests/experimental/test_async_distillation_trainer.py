@@ -405,14 +405,15 @@ class TestPackingAwareBatching:
         assert batch["mean_seq_len"].tolist() == [2.5, 2.5]
 
         # Sample and packing metrics are aggregated here on rank 0, not broadcast with the batch and reduced back.
-        assert collator.metrics["sample/forwarded_tokens_mean"] == [2.5]
-        assert collator.metrics["sample/trained_tokens_mean"] == [1.5]
-        assert collator.metrics["batch/masked_token_frac"] == [(2, 5)]  # the two prompt tokens earn no gradient
-        assert collator.metrics["batch/samples_per_row"] == [1.0]
-        assert collator.metrics["batch/row_tokens_max"] == [3.0]
-        assert collator.metrics["batch/row_imbalance"] == [9 / 6.5]  # Σ Lᵢ² of 9 and 4, against their mean
-        assert collator.metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
-        assert "batch/row_fill_frac" not in collator.metrics  # no budget passed, so nothing to fill
+        (metrics,) = collator.metrics
+        assert metrics["sample/forwarded_tokens_mean"] == [3, 2]
+        assert metrics["sample/trained_tokens_mean"] == [2, 1]
+        assert metrics["batch/masked_token_frac"] == [(2, 5)]  # the two prompt tokens earn no gradient
+        assert metrics["batch/samples_per_row"] == [1.0]
+        assert metrics["batch/row_tokens_max"] == [3.0]
+        assert metrics["batch/row_imbalance"] == [9 / 6.5]  # Σ Lᵢ² of 9 and 4, against their mean
+        assert metrics["batch/pad_frac"] == [(1, 6)]  # the one slot row b was padded with
+        assert "batch/row_fill_frac" not in metrics  # no budget passed, so nothing to fill
 
         # The prompts behind this micro-batch, recorded by the trainer once it is trained.
         assert batch["global_prompt_ids"].tolist() == [[7, 8], [7, 8]]

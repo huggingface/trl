@@ -199,6 +199,11 @@ def str_length_reward(completions, **kwargs):
     return [float(len(str(completion))) for completion in completions]
 
 
+def completion_tokens_reward(completion_ids, **kwargs):
+    """Reward function that rewards each completion with its number of tokens."""
+    return [float(len(ids)) for ids in completion_ids]
+
+
 def lookup_tool(query: str) -> list:
     """
     Looks up the items matching a query.
@@ -2200,6 +2205,52 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize(
+        ("gradient_accumulation_steps", "logging_steps"),
+        [pytest.param(1, 1, id="ga1-log1"), pytest.param(3, 2, id="ga3-log2")],
+    )
+    def test_reward_trained_covers_the_samples_of_the_logged_steps(
+        self, gradient_accumulation_steps, logging_steps, make_vllm_server
+    ):
+        # The dataloader collates one micro-batch ahead, and micro-batches hold different numbers of samples. Each
+        # logged `reward_trained` must still be the mean over exactly the samples trained in its logging window.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        server = make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # reduce the batch size to reduce memory usage
+            num_generations=2,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            token_budget=64,  # a few groups per micro-batch, so their sizes differ
+            gradient_accumulation_steps=gradient_accumulation_steps,  # with 3, a window spans several micro-batches
+            logging_steps=logging_steps,
+            max_steps=6,
+            vllm_server_base_url=server.url,
+            report_to="none",
+        )
+        trainer = AsyncGRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=completion_tokens_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        # The completion lengths depend on the prompt, so the mean reward differs between micro-batches
+        server.script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=lambda prompt: ["A<|im_end|>", "A" + " B" * (1 + len(prompt) % 6) + "<|im_end|>"],
+        )
+        trainer.train()
+
+        logs = [log for log in trainer.state.log_history if "reward_trained" in log]
+        assert [log["step"] for log in logs] == list(range(logging_steps, 7, logging_steps))
+        assert len({log["reward_trained"] for log in logs}) > 1
+        # The reward is the number of completion tokens, and the training step counts the tokens and samples it trains
+        for log in logs:
+            expected = log["batch/trained_tokens_per_step"] / log["batch/samples_per_step"]
+            assert log["reward_trained"] == pytest.approx(expected)
+
     def test_loss_normalizes_by_num_items_in_batch(self, make_vllm_server):
         # When `num_items_in_batch` is passed (as under gradient accumulation), the loss must be reduced as
         # sum / num_items_in_batch rather than the local per-microbatch mean.
@@ -2279,8 +2330,10 @@ class TestAsyncGRPOTrainer(TrlTestCase):
         assert torch.isfinite(loss)
         metrics = trainer._metrics["train"]
         assert math.isfinite(metrics["sampling/importance_sampling_ratio/max"][-1])
-        assert math.isfinite(metrics["sampling/importance_sampling_ratio/mean"][-1])
-        assert 0 < metrics["sampling/masked_mean"][-1] < 1
+        ratio_sum, n_tokens = metrics["sampling/importance_sampling_ratio/mean"][-1]
+        assert math.isfinite(ratio_sum / n_tokens)
+        masked_sum, n_tokens = metrics["sampling/masked_mean"][-1]
+        assert 0 < masked_sum / n_tokens < 1
         loss.backward()
         grads = [param.grad for param in trainer.model.parameters() if param.grad is not None]
         assert grads and all(torch.isfinite(grad).all() for grad in grads)
@@ -5262,8 +5315,9 @@ class TestPackingAwareBatching(TrlTestCase):
         assert batch["global_n_forward_tokens"].tolist() == [5.0, 5.0]  # every token forwarded, prompts included
         assert batch["global_group_ids"].tolist() == [sorted({a["group_id"], b["group_id"]})] * 2
         # Per-sample rewards are aggregated here on rank 0 rather than broadcast with the batch and reduced back.
-        assert collator.metrics["reward"] == [0.375]  # mean over the whole micro-batch: (0.5 + 0.25) / 2
-        assert collator.metrics["batch/packing_ratio"] == [(5, 5)]  # nothing shared, every raw token forwarded
+        (metrics,) = collator.metrics
+        assert metrics["reward"] == [0.5, 0.25]
+        assert metrics["batch/packing_ratio"] == [(5, 5)]  # nothing shared, every raw token forwarded
 
     def test_collator_lays_sampling_masks_end_to_end(self):
         # Candidate sets are ragged across tokens and samples: laid end to end per row with a count per position, each
@@ -5317,9 +5371,10 @@ class TestPackingAwareBatching(TrlTestCase):
         assert batch["segment_id"].tolist() == [[0, 0, 1], [0, 1, 1]]
         assert batch["global_n_tokens"].tolist() == [6.0, 6.0]  # a:2 + c:1 + b:1 + d:2 completion tokens
         assert batch["global_n_forward_tokens"].tolist() == [10.0, 10.0]  # 3 + 2 + 2 + 3
-        assert collator.metrics["reward"] == [0.5]  # (0.5 + 0.25 + 0.75 + 0.5) / 4
-        assert collator.metrics["batch/samples_per_row"] == [2.0]
-        assert collator.metrics["batch/pad_frac"] == [(0, 10)]  # rows pack equal -> no inter-rank padding
+        (metrics,) = collator.metrics
+        assert metrics["reward"] == [0.5, 0.25, 0.75, 0.5]
+        assert metrics["batch/samples_per_row"] == [2.0]
+        assert metrics["batch/pad_frac"] == [(0, 10)]  # rows pack equal -> no inter-rank padding
 
     def test_collator_handles_a_ragged_metric_key_set(self):
         # A micro-batch mixes samples that carry `rewards/<func>/*` with samples that do not. Both orderings matter: a
@@ -5330,10 +5385,10 @@ class TestPackingAwareBatching(TrlTestCase):
         plain = _rollout_sample(2, reward=0.0)
 
         for groups in ([[plain], [with_func]], [[with_func], [plain]]):
-            collator.metrics.clear()
             collator([[_tree_row(group) for group in groups]])
-            assert collator.metrics["reward"] == [0.5]  # (1.0 + 0.0) / 2, over both samples
-            assert collator.metrics["rewards/env/mean"] == [4.0]  # only the sample that carries it
+            metrics = collator.metrics.popleft()
+            assert sorted(metrics["reward"]) == [0.0, 1.0]  # both samples
+            assert metrics["rewards/env/mean"] == [4.0]  # only the sample that carries it
 
 
 def _tree_sample(tokens: list[int], n_prompt: int, advantage: float = 0.0, group_id: int = 0):
@@ -5412,7 +5467,7 @@ class TestTreePacking(TrlTestCase):
         assert batch["tree_segment_depths"][0].tolist() == [0, 1, 2, 2, 1]
         assert batch["tree_sizes"].tolist() == [[5, 6, 16, 3, 5, 1, 2, 2], [5, 5, 5, 1, 1, 1, 0, 0]]
         assert batch["shift_labels"][1].tolist() == [-100, -100, 201, 202] + [-100] * 6
-        assert collator.metrics["batch/packing_ratio"] == [(21, 15)]  # 21 raw tokens forwarded as 15
+        assert collator.metrics[0]["batch/packing_ratio"] == [(21, 15)]  # 21 raw tokens forwarded as 15
 
     def test_cost_counts_unique_tokens_and_surviving_score_pairs(self):
         row = _tree_row(self.ROWS)
@@ -6091,7 +6146,7 @@ class TestTreePackingParity(TrlTestCase):
         with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
             alone_loss, alone_grads = run(alone)
 
-        assert collator.metrics["batch/packing_ratio"] == [(1056, 378)]
+        assert collator.metrics[0]["batch/packing_ratio"] == [(1056, 378)]
         torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
         assert packed_grads.keys() == alone_grads.keys()
         packed_grads, alone_grads = (
