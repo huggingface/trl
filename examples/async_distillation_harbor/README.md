@@ -34,7 +34,7 @@ at the installed version and put its `envs` folder on `PYTHONPATH`:
 
 ```sh
 git clone --depth 1 --branch v1.2.0 https://github.com/openenv/OpenEnv.git OpenEnv
-pip install -e ".[vllm,kernels]" trackio datasets "openenv==1.2.0"
+pip install -e ".[vllm,kernels]" trackio datasets "openenv==1.2.1"
 export PYTHONPATH="$PWD/OpenEnv/envs${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -168,5 +168,5 @@ verifier run, found no `HF_TOKEN` variable and no `hf_` token value.
 On HF Sandboxes, every Harbor task needs a prebuilt `[environment].docker_image` in its `task.toml`.
 
 Harbor and vLLM need incompatible FastAPI versions, so the launcher installs the Harbor server in its own venv
-(`openenv==1.2.0` and `harbor[e2b,hf-sandbox]>=0.32.0`). The trainer only needs `openenv`, without the `harbor` extra.
+(`openenv==1.2.1` and `harbor[e2b,hf-sandbox]>=0.32.0`). The trainer only needs `openenv`, without the `harbor` extra.
 Do the same when running `openenv harbor serve` yourself.

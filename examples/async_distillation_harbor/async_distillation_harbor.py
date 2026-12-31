@@ -17,7 +17,7 @@
 #     "trl[vllm,kernels] @ git+https://github.com/huggingface/trl.git",
 #     "trackio",
 #     "datasets",
-#     "openenv==1.2.0",
+#     "openenv==1.2.1",
 # ]
 # ///
 

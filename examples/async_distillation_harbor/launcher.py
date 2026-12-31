@@ -16,7 +16,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "trl[vllm] @ git+https://github.com/huggingface/trl.git",
-#     "openenv==1.2.0",
+#     "openenv==1.2.1",
 #     "datasets>=3.2",
 #     "trackio",
 #     "kernels",
@@ -92,7 +92,7 @@ TRAIN_SCRIPT_URL = "https://raw.githubusercontent.com/huggingface/trl/main/examp
 OPENENV_REVISION = "v1.2.0"
 # Harbor needs a newer FastAPI than vLLM allows, so the server gets its own venv with the latest Harbor.
 # Not `openenv[harbor]`: 1.2.0 caps harbor below 0.26, https://github.com/openenv/OpenEnv/pull/2021 lifts the cap.
-SERVER_REQUIREMENTS = ["openenv==1.2.0", "harbor[e2b,hf-sandbox]>=0.32.0"]
+SERVER_REQUIREMENTS = ["openenv==1.2.1", "harbor[e2b,hf-sandbox]>=0.32.0"]
 SERVER_ENV = pathlib.Path("harbor-server-env").resolve()
 # The Harbor server and the trainer get the job's secrets. The vLLM servers load public or mounted weights and get none.
 SECRETS = ("HF_TOKEN", "E2B_API_KEY")
