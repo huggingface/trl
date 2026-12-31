@@ -85,7 +85,6 @@ if Version(transformers.__version__) >= Version("5.0.0"):
 if is_peft_available():
     import peft
     from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
-    from peft.tuners.tuners_utils import BaseTunerLayer
 
 
 logger = get_logger(__name__)
@@ -985,14 +984,6 @@ class KTOTrainer(_BaseTrainer):
         if self.calculate_KL and args.per_device_train_batch_size <= 1:
             raise ValueError(
                 "Actual (not effective) batch size must be > 1. KTO will not work properly because the KL term will be equivalent to the implied reward."
-            )
-        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
-            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
-            # adapter on the LM head would be ignored and never trained.
-            raise ValueError(
-                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
-                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
-                "`target_modules`."
             )
 
         # Dataset

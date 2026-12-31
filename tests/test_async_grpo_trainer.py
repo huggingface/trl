@@ -60,6 +60,7 @@ from trl.generation.weight_transfer import WeightTransferClient
 from trl.kernels.tree_indexed_attention import (
     tree_prepare_compression_groups,
     tree_select_compression_indices,
+    tree_select_indexer_tokens,
     tree_shift_right_ignore_eos,
 )
 from trl.trainer import async_grpo_trainer as async_grpo_trainer_module
@@ -79,6 +80,7 @@ from trl.trainer.async_grpo_trainer import (
     _chain_to_sequences,
     _common_prefix_len,
     _iter_vllm_named_params,
+    _MetricWindow,
     _reduce_metric,
     _spawn_stop_watcher,
     patch_tree_ops,
@@ -453,7 +455,6 @@ class _StubRolloutWorker:
         self.token_allowance = mp.Value("q", 0)
         self._loop_kwargs = {"dataset_start_index": 0, **kwargs}
         self._candidate_sets = config.top_k > 0
-        self.metrics_queue = queue.Queue()  # drained by the trainer in `log()`; this stub measures nothing
         self._samples_per_weight_sync = samples_per_weight_sync
         self._model_version = 0
         self._fork_k = fork_k
@@ -545,6 +546,9 @@ class _StubRolloutWorker:
 
     def stop(self):
         pass
+
+    def get_metrics(self, timeout):
+        return {}
 
     def check_health(self, stale_after_s):
         pass
@@ -1626,13 +1630,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
     @pytest.mark.parametrize("target_modules", [["q_proj", "v_proj", "lm_head"], r".*_head$"])
     @require_peft
-    def test_peft_lm_head_raises(self, target_modules):
-        # The chunked projection reads `lm_head.weight` directly, so a LoRA adapter on `lm_head` is silently
-        # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head (#4612).
-        # The check is on the module rather than on `target_modules`, which a regex can match without naming the head.
+    def test_peft_lm_head_allowed(self, target_modules, make_vllm_server):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            report_to="none",
+        )
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1642,20 +1647,21 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             target_modules=target_modules,
             **({"ensure_weight_tying": True} if needs_ensure_weight_tying else {}),
         )
-        with pytest.raises(ValueError, match="lm_head"):
-            AsyncGRPOTrainer(
-                model=model,
-                reward_funcs=str_length_reward,
-                args=training_args,
-                train_dataset=dataset,
-                peft_config=lora_config,
-            )
+        trainer = AsyncGRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=lora_config,
+        )
+        lm_head = trainer.model.get_output_embeddings()
+        assert any("lora_A" in n for n, _ in lm_head.named_parameters())
+        assert any("lora_B" in n for n, _ in lm_head.named_parameters())
 
     @require_peft
     def test_peft_modules_to_save_lm_head_allowed(self, make_vllm_server):
         # `modules_to_save=["lm_head"]` makes the head a fully trained copy (ModulesToSaveWrapper, not a tuner layer),
-        # so `lm_head.weight` resolves to the trained weight and the chunked projection trains it correctly. This is the documented
-        # workaround in the guard's error message, so it must stay unblocked.
+        # so `lm_head.weight` resolves to the trained weight and the chunked projection trains it correctly.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = AsyncGRPOConfig(
@@ -4569,7 +4575,6 @@ def _rollout_loop(loop_cls=AsyncRolloutLoop, **kwargs):
         "heartbeat_value": mp.Value("d", 0.0),
         "failed_event": mp.Event(),
         "exception_info_queue": mp.Queue(),
-        "metrics_queue": mp.Queue(),
         **kwargs,
     }
     return loop_cls(config, **kwargs)
@@ -4708,12 +4713,9 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
                 if group is not None:  # the loop ends on a `None` sentinel for the score loop
                     groups.append(group)
             assert groups and all(len(group.completions) == 2 for group in groups)
-            payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-            preemptions = [
-                p["rollout/vllm_preemption_count"] for p in payloads if "rollout/vllm_preemption_count" in p
-            ]
-            # The first poll only records the server's running total; each later poll reports what was added since
-            assert preemptions[0] == 0 and set(preemptions[1:]) == {1}
+            # One poll sizes the initial cap and the next only records the server's running total; each later poll reports
+            # what was added since
+            assert loop._metric_window.snapshot()["rollout/vllm_preemption_count"] == load["polls"] - 2
         finally:
             loop._loop.close()
 
@@ -4787,16 +4789,7 @@ class TestAsyncRolloutWorkerEnvironments(TrlTestCase):
         finally:
             loop._loop.close()
 
-        rates = defaultdict(lambda: [0.0, 0.0])
-        while True:
-            try:
-                payload = loop._metrics_queue.get(timeout=1)
-            except queue.Empty:
-                break
-            for key, value in payload.items():
-                if isinstance(value, tuple):
-                    rates[key][0] += value[0]
-                    rates[key][1] += value[1]
+        rates = loop._metric_window.snapshot()
         assert reset_threads and all(t is not threading.main_thread() for t in reset_threads)
         for key in ("env/reset_s", "env/reward_s", "tools/step/latency_s"):
             assert rates[key][0] / rates[key][1] >= 0.02
@@ -5295,6 +5288,19 @@ class TestTreeIndexedAttention(TrlTestCase):
             expected = sorted([p for j in best for p in members[j].tolist()] + tail)
             assert sorted(p for p in indices[0, token].tolist() if p >= 0) == expected
 
+    def test_selection_keeps_the_best_tokens_of_each_path(self):
+        _, tree, token_paths = self._tree()
+        budget, n_tokens = 8, len(token_paths)
+        # Distinct scores, so the best tokens are unique
+        scores = torch.randperm(n_tokens**2, generator=torch.Generator().manual_seed(0)).float()
+        scores = scores.view(1, n_tokens, n_tokens)
+
+        indices = tree_select_indexer_tokens(None, scores, None, budget, **tree)
+
+        for token, path in enumerate(token_paths):
+            best = sorted(path, key=lambda p: -scores[0, token, p].item())[:budget]
+            assert sorted(p for p in indices[0, token].tolist() if p >= 0) == sorted(best)
+
     def test_selection_of_a_chunk_of_queries_matches_the_full_selection(self):
         _, tree, token_paths = self._tree()
         last, _ = tree["tree_paths"].groups(4)
@@ -5552,6 +5558,32 @@ class TestTreeIndexedAttention(TrlTestCase):
             ),
         ),
         pytest.param("trl-internal-testing/tiny-Glm4MoeForCausalLM", {}, id="glm4-moe"),
+        pytest.param(
+            "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
+            {
+                "dtype": torch.float32,
+                # All keys kept: many scores tie, and devices break ties differently
+                "index_topk": 512,
+                # Equal to the query head dim, like the real model
+                "v_head_dim": 16,
+                "ignore_mismatched_sizes": True,
+            },
+            id="glm-moe-dsa",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.27.0"),
+                reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
+            ),
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+            # All keys kept: many scores tie, and devices break ties differently
+            {"dtype": torch.float32, "text_config": {"index_topk": 512}},
+            id="mistral-large4",
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.27.0"),
+                reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
+            ),
+        ),
         pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3", {}, id="phi3"),
         pytest.param("trl-internal-testing/tiny-Phi3ForCausalLM-3.5", {}, id="phi3.5"),
         pytest.param("trl-internal-testing/tiny-CohereForCausalLM", {}, id="cohere"),
@@ -5729,25 +5761,7 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
                     reason="Tree packing refuses GLM-5.3-Flash on its linear attention layers from transformers-5.26.0",
                 ),
             ),
-            pytest.param(
-                "trl-internal-testing/tiny-GlmMoeDsaForCausalLM",
-                "deepseek_sparse_attention|indexed_attention",
-                id="glm-moe-dsa",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.11.0"),
-                    reason="GLM-5.2's shared indexer was introduced in transformers-5.11.0",
-                ),
-            ),
             pytest.param("trl-internal-testing/tiny-GptOssForCausalLM", "attention sinks", id="gpt-oss"),
-            pytest.param(
-                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
-                "indexed_attention",
-                id="mistral-large4",
-                marks=pytest.mark.skipif(
-                    Version(transformers.__version__) < Version("5.22.0"),
-                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
-                ),
-            ),
         ],
     )
     def test_init_raises(self, model_id, match):
@@ -5803,6 +5817,23 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
                 train_dataset=dataset,
             )
 
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.27.0"),
+        reason="Tree packing of indexed attention layers requires transformers>=5.27.0",
+    )
+    def test_init_raises_on_indexed_attention_head_dim_not_power_of_2(self):
+        # Like DeepSeek-V3.2, whose queries and keys have a head dim of 192
+        config = AutoConfig.from_pretrained("trl-internal-testing/tiny-GlmMoeDsaForCausalLM", qk_nope_head_dim=16)
+        model = AutoModelForCausalLM.from_config(config)
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
+        with pytest.raises(ValueError, match="head dim of 24"):
+            AsyncGRPOTrainer(
+                model=model,
+                reward_funcs=str_length_reward,
+                args=AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                train_dataset=dataset,
+            )
+
 
 def _finalize(turns, rollout_id="r0"):
     rows, _drifts = _chain_to_sequences(Rollout([], [], turns, rollout_id=rollout_id))
@@ -5839,7 +5870,23 @@ class TestMetricReduction(TrlTestCase):
 
 
 class TestWorkerMetricPush(TrlTestCase):
-    """The worker's payload has the same shape as the trainer's sink, so draining it is an append."""
+    def test_snapshot_includes_every_update_once(self):
+        window = _MetricWindow()
+        for _ in range(2):
+            window.update({"rollout/concurrency": 2.0, "rollout/vllm_retry_count": 1})
+        window.update({"completions/mean_length": (9.0, 3), "completions/max_length": 8})
+        window.update({"completions/mean_length": (1.0, 1), "completions/max_length": 3})
+        first = window.snapshot()
+        window.update({"completions/max_length": 2})
+
+        assert first == {
+            "rollout/concurrency": (4.0, 2),
+            "rollout/vllm_retry_count": 2,
+            "completions/mean_length": (10.0, 4),
+            "completions/max_length": 8,
+        }
+        assert window.snapshot() == {"completions/max_length": 2}
+        assert window.snapshot() == {}
 
     def test_counters_and_rates_ride_along_and_reset(self):
         loop = _rollout_loop()
@@ -5848,20 +5895,15 @@ class TestWorkerMetricPush(TrlTestCase):
         loop._rates["tools/latency_s"][1] += 2
         loop._push_metrics({"rollout/score_s": 0.5})
 
-        payload = loop._metrics_queue.get(timeout=5)
+        payload = loop._metric_window.snapshot()
         assert payload == {
-            "rollout/score_s": 0.5,
+            "rollout/score_s": (0.5, 1),
             "tools/search/call_count": 2.0,
             "tools/latency_s": (3.0, 2.0),
         }
         # Counters carry deltas: whatever was pushed must not be pushed again.
         loop._push_metrics({})
-        assert loop._metrics_queue.get(timeout=5) == {}
-
-    def test_push_never_blocks_when_the_trainer_stops_draining(self):
-        loop = _rollout_loop(metrics_queue=mp.Queue(maxsize=1))
-        for _ in range(50):
-            loop._push_metrics({"rollout/score_s": 1.0})  # drops instead of blocking generation
+        assert loop._metric_window.snapshot() == {}
 
     @pytest.mark.parametrize(
         ("ends_on_eos", "clipped"),
@@ -5874,7 +5916,7 @@ class TestWorkerMetricPush(TrlTestCase):
         loop = _rollout_loop()
         completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
         loop._push_rollout_metrics(turns=1, sequences=1, completion_ids=completion_ids, drifts=[], duration_s=1.5)
-        payload = loop._metrics_queue.get(timeout=5)
+        payload = loop._metric_window.snapshot()
 
         assert payload["completions/mean_length"] == (3.0, 1.0)
         assert payload["completions/max_length"] == 3.0
@@ -5959,8 +6001,7 @@ class TestTokenAllowance(TrlTestCase):
                 await settled(worker, 2 * num_generations)
                 stop_event.set()
                 await worker
-                payloads = [loop._metrics_queue.get(timeout=5) for _ in range(loop._metrics_queue.qsize())]
-                assert sum(p.get("rollout/blocked_by_staleness_frac", (0.0, 0.0))[0] for p in payloads) > 0
+                assert loop._metric_window.snapshot()["rollout/blocked_by_staleness_frac"][0] > 0
 
         try:
             loop._loop.run_until_complete(run())
@@ -6640,9 +6681,19 @@ class TestCustomRolloutLoop(TrlTestCase):
             ),
             train_dataset=dataset,
         )
+        trainer.rollout_worker.token_allowance.value = 1
         trainer.rollout_worker.start()
         try:
             sample = trainer.rollout_queue.get(timeout=120)
+            trainer.model.train()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                trainer.log({})
+                if "reward" in trainer.state.log_history[-1]:
+                    break
+            assert trainer.state.log_history[-1]["reward"] == 2.0
+            trainer.log({})
+            assert "reward" not in trainer.state.log_history[-1]
         finally:
             trainer.rollout_worker.stop()
         assert sample.completion == [{"role": "assistant", "content": "x"}]
@@ -6875,6 +6926,7 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
         PartialState()
 
     def _score(self, loop, reward_funcs):
+        items, metrics = [], defaultdict(list)
         for group_id, reward_func in enumerate(reward_funcs):
             seq_a = TrainingSequence(
                 [1, 2, 10], [0, 0, 1], [0, 0, -0.1], [[]] * 3, np.zeros((3, 0)), np.zeros((3, 0)), "c0"
@@ -6892,14 +6944,11 @@ class TestDropZeroAdvantageGroups(TrlTestCase):
             loop._groups_to_score.put_nowait(group)
             loop._groups_to_score.put_nowait(None)
             loop._loop.run_until_complete(loop._score_loop(asyncio.Event()))
-        items, metrics = [], defaultdict(list)
+            for key, value in loop._metric_window.snapshot().items():
+                metrics[key].append(value)
         with contextlib.suppress(queue.Empty):
             while True:
                 items.append(loop.rollout_buffer.get(timeout=1))
-        with contextlib.suppress(queue.Empty):
-            while True:
-                for key, value in loop._metrics_queue.get(timeout=1).items():
-                    metrics[key].append(value)
         return items, metrics
 
     @pytest.mark.parametrize(
@@ -7054,6 +7103,8 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             ({"target_modules": None, "target_parameters": ["mlp.gate_proj.weight"]}, "is_3d_lora_weight"),
             ({"target_modules": ["q_proj", "lm_head"]}, "head or the embeddings"),
             ({"target_modules": ["q_proj", "embed_tokens"]}, "head or the embeddings"),
+            ({"target_modules": r".*_head$"}, "head or the embeddings"),
+            ({"target_modules": r".*embed.*"}, "head or the embeddings"),
         ],
     )
     def test_unservable_adapter_rejected(self, lora_kwargs, match):
@@ -7061,8 +7112,8 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             self._validate(**lora_kwargs)
 
     def test_regex_target_modules_do_not_crash(self):
-        # `target_modules` may be a regex string rather than a collection; iterating it character by character would
-        # both miss the check and never raise.
+        # `target_modules` may be a regex string rather than a collection; the head and embedding checks must match
+        # the adapted modules rather than the string itself.
         config = self._validate(target_modules=".*(q_proj|v_proj)$")
         assert config.target_modules == ".*(q_proj|v_proj)$"
 
@@ -7501,6 +7552,17 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which can't express a LoRA bias
         with pytest.raises(ValueError, match="LoRA adapters without `lora_bias` only"):
             self._build(server, self._lora_config(lora_bias=True))
+
+    # peft warns about this config before TRL raises (#8387)
+    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
+    def test_merged_sync_and_lora_on_tied_embeddings_raises(self, server):
+        # vLLM holds tied embeddings as one tensor, and a LoRA delta applies to only one of the two
+        with pytest.raises(ValueError, match="can't target either of them"):
+            self._build(
+                server,
+                self._lora_config(target_modules=["q_proj", "embed_tokens", "lm_head"]),
+                model="trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
+            )
 
     def test_merged_sync_sends_merged_lora_weights(self, server):
         from peft.tuners.lora import LoraLayer

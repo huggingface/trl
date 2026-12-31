@@ -4,6 +4,8 @@ The [`examples/`](https://github.com/huggingface/trl/tree/main/examples) directo
 
 Basic single-trainer training scripts are not examples: they live in [`trl/scripts`](https://github.com/huggingface/trl/tree/main/trl/scripts) and are exposed through the [command line interface](clis) (`trl sft`, `trl dpo`, `trl grpo`, …). Each trainer's documentation page also contains a complete runnable snippet.
 
+For end-to-end training recipes with launch commands for [Hugging Face Jobs](jobs_training) and local GPUs, browse the [TRL Recipes](https://huggingface.co/spaces/trl-lib/trl-recipes) Space. This page lists the scripts, and each recipe there pairs a script with a model, its hardware and its results.
+
 Shared resources sit at the root of `examples/`:
 
 - [`examples/deepspeed_configs`](https://github.com/huggingface/trl/tree/main/examples/deepspeed_configs): DeepSpeed ZeRO configuration files, passed with `--deepspeed`, used by many examples.
@@ -40,6 +42,7 @@ Check for additional optional dependencies [here](https://github.com/huggingface
 | [`grpo_catch`](https://github.com/huggingface/trl/tree/main/examples/grpo_catch) | GRPO with the Catch (OpenSpiel) [OpenEnv](openenv) environment. | |
 | [`grpo_continuous_batching`](https://github.com/huggingface/trl/tree/main/examples/grpo_continuous_batching) | GRPO with transformers' continuous batching engine for faster generation on large batches with variable completion lengths. | |
 | [`grpo_echo`](https://github.com/huggingface/trl/tree/main/examples/grpo_echo) | Minimal GRPO training with the Echo [OpenEnv](openenv) environment. | |
+| [`grpo_lead_math`](https://github.com/huggingface/trl/tree/main/examples/grpo_lead_math) | GRPO with the group-relative length-scaled accuracy reward from [GRPO-LEAD](https://huggingface.co/papers/2504.09696), defined inline, to favor shorter correct completions without a fixed length budget. | |
 | [`grpo_ministral3_vl`](https://github.com/huggingface/trl/tree/main/examples/grpo_ministral3_vl) | GRPO Ministral 3 with QLoRA on free Colab. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/huggingface/trl/blob/main/examples/grpo_ministral3_vl/grpo_ministral3_vl.ipynb) |
 | [`grpo_multi_env`](https://github.com/huggingface/trl/tree/main/examples/grpo_multi_env) | Multi-environment GRPO training: Wordle + Catch [OpenEnv](openenv) environments in the same training run. | |
 | [`grpo_qlora`](https://github.com/huggingface/trl/tree/main/examples/grpo_qlora) | GRPO using QLoRA on free Colab. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/huggingface/trl/blob/main/examples/grpo_qlora/grpo_qlora.ipynb) |
