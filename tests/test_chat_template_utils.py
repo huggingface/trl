@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 import transformers
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import EntryNotFoundError
 from packaging.version import Version
 from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoProcessor, AutoTokenizer
 
@@ -4343,9 +4344,11 @@ class TestChatTemplatesCoverage:
         tested = set(re.findall(r"\b(\w+)_chat_template\b", source))
         shipped = set()
         for model_id in set(re.findall(r'"(trl-internal-testing/[\w.-]+)"', source)):
-            path = Path(snapshot_download(model_id, revision=MODEL_REVISIONS[model_id], allow_patterns="*.jinja"))
-            if (path / "chat_template.jinja").exists():
-                shipped.add((path / "chat_template.jinja").read_text(encoding="utf-8").removesuffix("\n"))
+            try:
+                path = hf_hub_download(model_id, "chat_template.jinja", revision=MODEL_REVISIONS[model_id])
+            except EntryNotFoundError:
+                continue
+            shipped.add(Path(path).read_text(encoding="utf-8").removesuffix("\n"))
         untested = sorted(
             path.name
             for path in _CHAT_TEMPLATES_DIR.glob("*.jinja")

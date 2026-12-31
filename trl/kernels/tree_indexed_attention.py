@@ -133,6 +133,21 @@ def tree_select_compression_indices(
     return indices
 
 
+def tree_prepare_indexer_keys(op, keys, attention_mask, **tree):
+    """Tree version of transformers' `prepare_indexer_keys` (`op`, unused): a packed row has no padding to remove."""
+    return keys
+
+
+def tree_select_indexer_tokens(op, scores, attention_mask, budget, tree_queries=None, **tree):
+    """
+    Tree version of transformers' `select_indexer_tokens` (`op`, unused): [`tree_select_compression_indices`] with
+    groups of one token.
+    """
+    return tree_select_compression_indices(
+        op, scores, attention_mask, budget, group_size=1, include_tail=False, tree_queries=tree_queries, **tree
+    )
+
+
 _SCORES_PER_CHUNK = 2**26  # 256 MiB of fp32 scores
 
 
