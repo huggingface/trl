@@ -701,7 +701,15 @@ class _AsyncRolloutLoop:
         if self.min_p is not None:
             payload["min_p"] = self.min_p
         output = await self._retry(
-            lambda: self._post(self.vllm_server_url, "/v1/completions", payload, self.vllm_server_timeout),
+            # A retry can outlive a weight sync that unloads the adapter this request named, so each attempt names the
+            # adapter that is current when it is sent, and only this loop retries
+            lambda: self._post(
+                self.vllm_server_url,
+                "/v1/completions",
+                {**payload, "model": self._request_model, "cache_salt": f"v{self.model_version}"},
+                self.vllm_server_timeout,
+                max_retries=1,
+            ),
             max_attempts=30,
             label="student vllm /v1/completions",
         )

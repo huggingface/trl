@@ -702,7 +702,7 @@ class TestMultiTeacherRouting:
         async def fake_generate_one_turn(prompt_ids):
             return [7]
 
-        async def fake_post(base_url, path, payload, timeout):
+        async def fake_post(base_url, path, payload, timeout, max_retries=3):
             requests.append((base_url, payload))
             # vLLM scores every token of the sequence it was handed, not just the completion region.
             return {"choices": [{"prompt_logprobs": [_position((7, -0.5, 1))] * len(payload["prompt"])}]}
@@ -737,7 +737,7 @@ class TestMultiTeacherRouting:
         loop._model_version_value.value = 3
         requests = []
 
-        async def fake_post(base_url, path, payload, timeout):
+        async def fake_post(base_url, path, payload, timeout, max_retries=3):
             requests.append(payload)
             if "prompt_logprobs" in payload:
                 return {"choices": [{"prompt_logprobs": [_position((7, -0.5, 1))] * len(payload["prompt"])}]}

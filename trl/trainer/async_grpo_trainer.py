@@ -2122,7 +2122,14 @@ class AsyncRolloutLoop:
                 **sampling_params,
             }
             output = await self._retry(
-                lambda: self._post("/v1/completions", payload, self.config.vllm_server_timeout),
+                # A retry can outlive a weight sync that unloads the adapter this request named, so each attempt names
+                # the adapter that is current when it is sent, and only this loop retries
+                lambda: self._post(
+                    "/v1/completions",
+                    {**payload, "model": self._request_model, "cache_salt": f"v{self.model_version}"},
+                    self.config.vllm_server_timeout,
+                    max_retries=1,
+                ),
                 max_attempts=30,
                 label="vllm /v1/completions",
             )
@@ -2144,7 +2151,14 @@ class AsyncRolloutLoop:
             "cache_salt": f"v{self.model_version}",
         }
         output = await self._retry(
-            lambda: self._post("/inference/v1/generate", payload, self.config.vllm_server_timeout),
+            # A retry can outlive a weight sync that unloads the adapter this request named, so each attempt names the
+            # adapter that is current when it is sent, and only this loop retries
+            lambda: self._post(
+                "/inference/v1/generate",
+                {**payload, "model": self._request_model, "cache_salt": f"v{self.model_version}"},
+                self.config.vllm_server_timeout,
+                max_retries=1,
+            ),
             max_attempts=30,
             label="vllm /inference/v1/generate",
         )
