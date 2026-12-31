@@ -31,6 +31,7 @@ import torch
 import transformers
 from accelerate import Accelerator, PartialState
 from datasets import Dataset, load_dataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
 from requests.adapters import BaseAdapter
 from safetensors import safe_open
@@ -1406,8 +1407,16 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
-    def test_train_vlm(self):
+    def test_train_vlm(self, monkeypatch):
         # Gemma3 refuses FlashAttention, which its language model takes instead (#8400)
+        sent = []
+
+        class _RecordingWeightTransfer(_StubWeightTransfer):
+            def send_weights(self, iterator):
+                sent.extend(name for name, _ in iterator)
+
+        monkeypatch.setattr(async_distillation_trainer_module, "WeightTransferClient", _RecordingWeightTransfer)
+        model_id = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         training_args = AsyncDistillationConfig(
             output_dir=self.tmp_dir,
@@ -1421,7 +1430,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             report_to="none",
         )
         trainer = AsyncDistillationTrainer(
-            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            model=model_id,
             args=training_args,
             train_dataset=dataset,
         )
@@ -1435,6 +1444,11 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = language_model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+        # vLLM takes the checkpoint names, which transformers converts on load from 5.0 (#9027)
+        if Version(transformers.__version__) >= Version("5.0.0"):
+            with safe_open(hf_hub_download(model_id, "model.safetensors"), "pt") as f:
+                assert sent and set(sent) <= set(f.keys())
 
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("4.57.0"),
