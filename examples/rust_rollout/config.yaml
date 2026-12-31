@@ -1,0 +1,45 @@
+# One node: vLLM serves the policy (see README.md), the trainer runs train.py, the engine and the sandboxes run beside it.
+
+model_name_or_path: Qwen/Qwen3.5-9B
+vllm_server_base_url: http://127.0.0.1:8000
+
+# Tasks: a Hub dataset laid out as tasks/<name>/ (README.md). Pass --tasks_dir to use a local directory instead.
+dataset_name: HuggingFaceSwarms/aops-math-rl-tasks
+dataset_revision: e85291774427451e99f35422c90efa9ef77662a9
+task_manifest: tasks/manifest.json
+
+# Team program: 4 members, each on its own sandbox copy of the task
+team_agents: 4
+team_rounds: 4
+team_max_turns: 30
+team_max_tokens: 12288
+team_context: 32768
+team_wall_s: 3300
+team_deadline_s: 3600
+team_bash_timeout: 30
+team_thinking: false
+
+# Sandboxes: DOCKER_HOST from the environment
+sandbox_image: rust-rollout-sandbox
+exec_agent_dir: /tmp/rust-rollout-agents
+
+# Rollouts: 8 teams per task; the engine samples at T=1 with no top-p/top-k
+num_generations: 8
+max_concurrent_rollouts: 32
+max_completion_length: 12288
+token_budget: 32768
+temperature: 1.0
+top_p: 1.0
+top_k: 0
+
+# Training
+learning_rate: 1.0e-6
+gradient_accumulation_steps: 8
+bf16: true
+gradient_checkpointing: true
+max_steps: 100
+logging_steps: 1
+log_completions: true
+save_strategy: steps
+save_steps: 10
+output_dir: rust-rollout-teams
