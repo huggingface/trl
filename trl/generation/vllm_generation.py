@@ -217,7 +217,8 @@ def round_lora_rank(adapter_rank: int) -> int:
             return rank
     raise ValueError(
         f"LoRA rank {adapter_rank} is larger than the largest rank vLLM can serve ({VLLM_LORA_RANKS[-1]}). Lower `r` "
-        "(and `rank_pattern`) to sync the adapter to vLLM, or sync merged weights instead."
+        "(and `rank_pattern`) to sync the adapter to vLLM, or restart the server without `--enable-lora` to sync the "
+        "merged weights."
     )
 
 
@@ -241,36 +242,33 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
     if len(model.active_adapters) != 1:
         raise ValueError(
             f"Adapter-only vLLM sync serves a single adapter, but {len(model.active_adapters)} are active "
-            f"({model.active_adapters}). Activate one adapter, or sync merged weights instead."
+            f"({model.active_adapters}). To sync only the adapter, activate a single one."
         )
     peft_config = model.peft_config[model.active_adapters[0]]
     if not isinstance(peft_config, LoraConfig):
-        raise ValueError(
-            f"Adapter-only vLLM sync supports LoRA adapters only, got `{type(peft_config).__name__}`. Sync merged "
-            "weights instead."
-        )
+        raise ValueError(f"Adapter-only vLLM sync supports LoRA adapters only, got `{type(peft_config).__name__}`.")
     if peft_config.modules_to_save:
         raise ValueError(
             f"`modules_to_save={peft_config.modules_to_save}` cannot ride in a LoRA adapter: those modules are "
-            "fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. Sync "
-            "merged weights instead."
+            "fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. To "
+            "sync only the adapter, remove `modules_to_save`."
         )
     if peft_config.use_dora:
         raise ValueError(
-            "DoRA adapters are not servable by vLLM: the magnitude vector has no slot in the adapter format. Sync "
-            "merged weights instead."
+            "DoRA adapters are not servable by vLLM: the magnitude vector has no slot in the adapter format. To "
+            "sync only the adapter, set `use_dora=False`."
         )
     if peft_config.bias != "none":
         raise ValueError(
             f"`bias='{peft_config.bias}'` trains bias terms, which are not part of a LoRA adapter and would be "
-            "dropped on the way to vLLM. Use `bias='none'`, or sync merged weights instead."
+            "dropped on the way to vLLM. To sync only the adapter, set `bias='none'`."
         )
     if peft_config.target_parameters:
         raise ValueError(
             f"`target_parameters={peft_config.target_parameters}` (fused-MoE parameter LoRA) needs the adapter to be "
             "declared with `is_3d_lora_weight=True` against a server started with "
             "`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
-            "the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
+            "the weights into the wrong stacked buffers and silently produces garbage."
         )
     embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
     if any(isinstance(m, BaseTunerLayer) for m in embeddings):
@@ -278,7 +276,7 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
             "on those layers and drops the head delta from `prompt_logprobs` entirely "
             "(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
-            "every logprob. Sync merged weights instead."
+            "every logprob. To sync only the adapter, leave these layers out of `target_modules`."
         )
     return peft_config
 
