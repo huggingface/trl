@@ -58,7 +58,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from .tree_paths import tree_path_sources
-from .utils import device_ctx
+from .utils import device_ctx, supports_tf32
 
 
 def tree_plan(tree):
@@ -832,7 +832,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 # --- Fused 64-token Gram matrix and triangular solve ---
 
 
-SOLVE_TRIL_DOT_PRECISION = tl.constexpr("tf32")
+SOLVE_TRIL_DOT_PRECISION = tl.constexpr("tf32" if supports_tf32() else "ieee")
 
 
 @triton.autotune(
