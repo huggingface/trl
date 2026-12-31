@@ -244,6 +244,7 @@ class SDFTTrainer(_BaseTrainer):
             raise NotImplementedError("Iterable eval datasets are not yet supported in `SDFTTrainer`.")
 
         self.num_loss_tokens_to_skip = args.num_loss_tokens_to_skip
+        self.skip_loss_until_token_id = args.skip_loss_until_token_id
         self.teacher_context_builder = DemonstrationTeacherContextBuilder(self)
 
         if train_dataset is None:
@@ -929,6 +930,24 @@ class SDFTTrainer(_BaseTrainer):
         self._log_self_distillation_metric(mode, global_masked_mean(per_token_loss))
         return loss
 
+    def _build_loss_mask(self, completion_ids: torch.Tensor, completion_mask: torch.Tensor) -> torch.Tensor:
+        """Build the per-token distillation loss mask for completion tokens.
+
+        Applies both `num_loss_tokens_to_skip` and `skip_loss_until_token_id`. When both are set, the effective skip
+        for a row containing the delimiter at index `k` is `max(num_loss_tokens_to_skip, k)`. Rows without the
+        delimiter only apply `num_loss_tokens_to_skip`.
+        """
+        loss_mask = completion_mask
+        if self.num_loss_tokens_to_skip > 0:
+            token_positions = torch.arange(completion_mask.size(1), device=completion_mask.device).unsqueeze(0)
+            loss_mask = loss_mask * (token_positions >= self.num_loss_tokens_to_skip).to(completion_mask.dtype)
+        if self.skip_loss_until_token_id is not None:
+            is_delimiter = (completion_ids == self.skip_loss_until_token_id) & completion_mask.bool()
+            has_delimiter = is_delimiter.any(dim=1, keepdim=True)
+            keep_from_delimiter = ~has_delimiter | (is_delimiter.cumsum(dim=1) > 0)
+            loss_mask = loss_mask * keep_from_delimiter.to(completion_mask.dtype)
+        return loss_mask
+
     def _compute_server_distillation_loss(self, model, inputs: TrainingBatch) -> torch.Tensor:
         """Distillation loss with teacher logprobs served by the vLLM generation server (`teacher_model_kind='live'`).
 
@@ -949,11 +968,8 @@ class SDFTTrainer(_BaseTrainer):
         completion_mask = inputs["completion_mask"]
         logits_to_keep = completion_ids.size(1)
 
-        # SDFT skips the first few completion tokens in the distillation loss to suppress teacher-prompt artifacts.
-        loss_mask = completion_mask
-        if self.num_loss_tokens_to_skip > 0:
-            token_positions = torch.arange(completion_mask.size(1), device=completion_mask.device).unsqueeze(0)
-            loss_mask = completion_mask * (token_positions >= self.num_loss_tokens_to_skip).long()
+        # SDFT skips leading completion tokens (fixed count and/or before a delimiter token) from the loss.
+        loss_mask = self._build_loss_mask(completion_ids, completion_mask)
 
         student_input_ids = torch.cat([inputs["prompt_ids"], completion_ids], dim=1)
         student_attention_mask = torch.cat([inputs["prompt_mask"], completion_mask], dim=1)
@@ -1092,11 +1108,8 @@ class SDFTTrainer(_BaseTrainer):
         completion_mask = inputs["completion_mask"]
         logits_to_keep = completion_ids.size(1)
 
-        # SDFT skips the first few completion tokens in the distillation loss to suppress teacher-prompt artifacts.
-        loss_mask = completion_mask
-        if self.num_loss_tokens_to_skip > 0:
-            token_positions = torch.arange(completion_mask.size(1), device=completion_mask.device).unsqueeze(0)
-            loss_mask = completion_mask * (token_positions >= self.num_loss_tokens_to_skip).long()
+        # SDFT skips leading completion tokens (fixed count and/or before a delimiter token) from the loss.
+        loss_mask = self._build_loss_mask(completion_ids, completion_mask)
 
         student_input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
         student_attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)

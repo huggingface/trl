@@ -40,6 +40,12 @@ class SDFTConfig(_BaseConfig):
             Whether to add a tail bucket for non-top-k probability mass.
         num_loss_tokens_to_skip (`int`, *optional*, defaults to `0`):
             Number of initial completion tokens to exclude from the distillation loss.
+        skip_loss_until_token_id (`int`, *optional*):
+            Token ID delimiter for masking variable-length prefixes (such as reasoning blocks ending in `</think>` or
+            `<channel|>`). When set, completion tokens before the first occurrence of this token in each sequence are
+            excluded from the distillation loss. Combined with `num_loss_tokens_to_skip`, the effective skip is
+            `max(num_loss_tokens_to_skip, delimiter_pos)`. If the token does not appear in a completion, only
+            `num_loss_tokens_to_skip` applies.
 
         > Parameters that control the teacher
 
@@ -425,6 +431,18 @@ class SDFTConfig(_BaseConfig):
     num_loss_tokens_to_skip: int = field(
         default=0,
         metadata={"help": "Number of initial completion tokens to exclude from the distillation loss."},
+    )
+    skip_loss_until_token_id: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Token ID delimiter for masking variable-length prefixes (such as reasoning blocks ending in "
+                "`</think>` or `<channel|>`). Completion tokens before the first occurrence of this token in each "
+                "sequence are excluded from the distillation loss. Combined with `num_loss_tokens_to_skip`, the "
+                "effective skip is `max(num_loss_tokens_to_skip, delimiter_pos)`. If absent in a completion, only "
+                "`num_loss_tokens_to_skip` applies."
+            )
+        },
     )
 
     def __post_init__(self):
