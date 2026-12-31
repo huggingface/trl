@@ -249,6 +249,9 @@ class GRPOConfig(_BaseConfig):
             - `"grpo"`: Aggregates token-level losses by normalizing over sequence length. Not recommended due to
               length bias—this approach tends to prefer shorter completions with positive advantages and longer ones
               with negative advantages.
+            - `"gmpo"`: Clips token-level importance ratios before taking their geometric mean over each completion,
+              as in [Geometric-Mean Policy Optimization](https://huggingface.co/papers/2507.20673). Uses
+              `importance_sampling_level="token"` and the same ratio bounds as GRPO.
             - `"dr_grpo"`: Aggregates token-level losses by normalizing with a global constant. This method was
               introduced in the [Dr. GRPO paper](https://huggingface.co/papers/2503.20783) to eliminate length bias.
               The value of the constant corresponds to `max_completion_length`.
@@ -834,6 +837,9 @@ class GRPOConfig(_BaseConfig):
             "help": "Specifies the loss formulation to use. Supported values are: `'grpo'`: Aggregates token-level "
             "losses by normalizing over sequence length. Not recommended due to length bias—this approach tends to "
             "prefer shorter completions with positive advantages and longer ones with negative advantages. "
+            "`'gmpo'`: Clips token-level importance ratios before taking their geometric mean over each completion, "
+            "as in [Geometric-Mean Policy Optimization](https://huggingface.co/papers/2507.20673). Uses "
+            "`importance_sampling_level='token'` and the same ratio bounds as GRPO. "
             "`'dr_grpo'`: Aggregates token-level losses by normalizing with a global constant. This method was "
             "introduced in the [Dr. GRPO paper](https://huggingface.co/papers/2503.20783) to eliminate length bias. "
             "The value of the constant corresponds to `max_completion_length`. `'dapo'` (default): Aggregates "
@@ -1090,6 +1096,26 @@ class GRPOConfig(_BaseConfig):
     )
 
     def __post_init__(self):
+        if self.loss_type == "gmpo":
+            if self.use_liger_kernel:
+                raise ValueError("`loss_type='gmpo'` does not support `use_liger_kernel=True`.")
+            if self.importance_sampling_level != "token":
+                raise ValueError(
+                    "`loss_type='gmpo'` requires `importance_sampling_level='token'` to clip before averaging."
+                )
+            if self.delta is not None:
+                raise ValueError("`loss_type='gmpo'` does not support dual clipping (`delta`).")
+            if not 0 <= self.epsilon < 1:
+                raise ValueError("`loss_type='gmpo'` requires `0 <= epsilon < 1`.")
+            if self.epsilon_high is not None and not 0 <= self.epsilon_high < float("inf"):
+                raise ValueError("`loss_type='gmpo'` requires a finite, non-negative `epsilon_high`.")
+            if (
+                self.use_vllm
+                and self.vllm_importance_sampling_correction
+                and self.vllm_importance_sampling_mode.startswith("token")
+            ):
+                raise ValueError("`loss_type='gmpo'` requires a sequence-level `vllm_importance_sampling_mode`.")
+
         super().__post_init__()
         # The CLI passes the value as a string
         if isinstance(self.pad_to_multiple_of, str) and self.pad_to_multiple_of != "auto":

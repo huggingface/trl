@@ -1657,6 +1657,8 @@ class GRPOTrainer(_BaseTrainer):
         all_logps = []
         all_entropies = []
         all_aux_losses = []
+        # For a zero-width GMPO batch, -0: would select the entire prompt instead of an empty suffix.
+        completion_start = input_ids.size(1) if logits_to_keep == 0 and self.loss_type == "gmpo" else -logits_to_keep
         for start in range(0, input_ids.size(0), batch_size):
             end = min(start + batch_size, input_ids.size(0))  # the last chunk can be smaller than batch_size
             input_ids_batch = input_ids[start:end]
@@ -1673,17 +1675,17 @@ class GRPOTrainer(_BaseTrainer):
             # Normalize the log-probs over the candidate set each token was sampled from, as vLLM's are
             if sampling_mask is not None:
                 support_ids = sampling_mask.new_full((*input_ids_batch.shape, sampling_mask.size(-1)), -1)
-                support_ids[:, -logits_to_keep:] = sampling_mask[start:end]
+                support_ids[:, completion_start:] = sampling_mask[start:end]
                 model_inputs["support_ids"] = support_ids
 
             # Only the completion tokens are scored
             labels = input_ids_batch.masked_fill(attention_mask_batch == 0, -100)
-            labels[:, :-logits_to_keep] = -100
+            labels[:, :completion_start] = -100
             with self.accelerator.autocast():
                 outputs = model(**model_inputs, labels=labels, fused_lm_head=True)
-            all_logps.append(outputs.log_probs[:, -logits_to_keep:])
+            all_logps.append(outputs.log_probs[:, completion_start:])
             if compute_entropy:
-                all_entropies.append(outputs.entropy[:, -logits_to_keep:])
+                all_entropies.append(outputs.entropy[:, completion_start:])
             if compute_aux_loss:
                 all_aux_losses.append(outputs.aux_loss)
 
@@ -3022,6 +3024,14 @@ class GRPOTrainer(_BaseTrainer):
 
         return phi_seq  # (B, 1)
 
+    def _gmpo_global_mean(self, local_mean: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
+        # Trainer should see the same scalar on every rank. Gather only detached sums and counts, and compensate
+        # for DDP averaging gradients across ranks when local sequence or active-token counts differ.
+        local_sum = local_mean * count
+        stats = torch.stack([local_sum.detach(), count])
+        total, size = self.accelerator.gather(stats.unsqueeze(0)).sum(0)
+        return (total + (local_sum - local_sum.detach()) * self.accelerator.num_processes) / size.clamp(min=1)
+
     def _compute_loss(self, model, inputs):
         # Compute the per-token log probabilities for the model
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
@@ -3130,7 +3140,22 @@ class GRPOTrainer(_BaseTrainer):
             )
 
         log_ratio = per_token_logps - old_per_token_logps
-        if self.importance_sampling_level == "token":
+        if self.loss_type == "gmpo":
+            if advantages.size(1) != 1:
+                raise ValueError("GMPO requires one advantage per completion.")
+            # GMPO (Eq. 4): clip each token on the improving side of the objective, then take the geometric mean.
+            # Apply the sign to both operands of the minimum so asymmetric ratio bounds keep their original meaning.
+            log_low, log_high = math.log1p(-self.epsilon_low), math.log1p(self.epsilon_high)
+            # Padding must not enter the exponentials, including the optional bias correction for KL.
+            log_ratio = log_ratio.masked_fill(~mask.bool(), 0.0)
+            sign = advantages.sign()
+            clipped_log_ratio = sign * torch.minimum(sign * log_ratio, sign * log_ratio.clamp(log_low, log_high))
+            policy_mask = mask if entropy_mask is None else mask * entropy_mask
+            policy_lengths = policy_mask.sum(-1, keepdim=True)
+            log_importance_weights = (clipped_log_ratio * policy_mask).sum(-1, keepdim=True) / policy_lengths.clamp(
+                min=1
+            )
+        elif self.importance_sampling_level == "token":
             log_importance_weights = log_ratio
         elif self.importance_sampling_level == "sequence":
             log_importance_weights = (log_ratio * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
@@ -3146,6 +3171,8 @@ class GRPOTrainer(_BaseTrainer):
         # Compute the KL divergence between the model and the reference model
         if self.beta != 0.0:
             ref_per_token_logps = inputs["ref_per_token_logps"]
+            if self.loss_type == "gmpo":
+                ref_per_token_logps = torch.where(mask.bool(), ref_per_token_logps, per_token_logps.detach())
             per_token_kl = (
                 torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
             )
@@ -3154,8 +3181,7 @@ class GRPOTrainer(_BaseTrainer):
             if self.args.use_bias_correction_kl:
                 per_token_kl = per_token_kl * torch.exp(log_ratio)
 
-        # From here, log_importance_weights (and all subsequent tensors, coef_1, coef_2, etc.) shape depends on
-        # importance_sampling_level: "token" level: (B, T); "sequence" level: (B, 1)
+        # Importance weights are (B, T) at token level and (B, 1) at sequence level or after GMPO aggregation.
         if self.loss_type == "cispo":
             clamped_ratios = torch.clamp(coef_1, max=self.epsilon_high).detach()
             per_token_loss = -clamped_ratios * advantages * per_token_logps
@@ -3168,6 +3194,9 @@ class GRPOTrainer(_BaseTrainer):
             per_token_loss1 = coef_1 * advantages
             per_token_loss2 = coef_2 * advantages
             per_token_loss = -torch.min(per_token_loss1, per_token_loss2)
+        elif self.loss_type == "gmpo":
+            # Suppress exp(0) = 1 for completions with no active policy tokens.
+            per_token_loss = -coef_1 * advantages * (policy_lengths > 0)
         elif self.loss_type == "sapo":
             temperatures = torch.where(advantages > 0, self.args.sapo_temperature_pos, self.args.sapo_temperature_neg)
             soft_coef_1 = torch.sigmoid(temperatures * (coef_1 - 1)) * 4 / temperatures
@@ -3194,7 +3223,7 @@ class GRPOTrainer(_BaseTrainer):
         if self.off_policy_mask_threshold is not None:
             per_token_loss = per_token_loss * off_policy_mask
 
-        if entropy_mask is not None:
+        if entropy_mask is not None and self.loss_type != "gmpo":  # GMPO already applied the mask inside the mean
             per_token_loss = per_token_loss * entropy_mask
 
         if self.use_vllm and self.vllm_importance_sampling_correction and self.loss_type != "vespo":
@@ -3204,8 +3233,12 @@ class GRPOTrainer(_BaseTrainer):
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         mode = "train" if self.model.training else "eval"
-        if self.loss_type in ["grpo", "sapo"]:
+        sync_gmpo = self.loss_type == "gmpo" and self.accelerator.num_processes > 1
+        if self.loss_type in ["grpo", "sapo", "gmpo"]:
             loss = ((per_token_loss * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)).mean()
+            if sync_gmpo:
+                sequence_count = loss.new_tensor(mask.size(0))
+                loss = self._gmpo_global_mean(loss, sequence_count)
             normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
             policy_loss = loss.detach()
             loss = loss / normalizer
@@ -3253,6 +3286,8 @@ class GRPOTrainer(_BaseTrainer):
             entropy_loss = (
                 (entropies * effective_mask).sum() / effective_mask.sum().clamp(min=1.0) / accumulation_factor
             )
+            if sync_gmpo:
+                entropy_loss = self._gmpo_global_mean(entropy_loss, effective_mask.sum())
 
             # Apply the coefficient and gating from the end of the previous optimizer step, so that every
             # micro-batch in the current accumulation window applies the same entropy bonus. The adaptive
@@ -3301,17 +3336,22 @@ class GRPOTrainer(_BaseTrainer):
         # The policy loss above is scaled for gradient accumulation (HF auto-scaling is off here), so scale aux too
         if self.aux_loss_enabled:
             normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0
+            if sync_gmpo:
+                aux_loss = self._gmpo_global_mean(aux_loss, sequence_count)
             loss = loss + self.router_aux_loss_coef * aux_loss / normalizer
             self._metrics[mode]["aux_loss"].append(self.accelerator.gather_for_metrics(aux_loss).mean().item())
 
         # Log the metrics
         def masked_seq_mean(x):
+            if self.loss_type == "gmpo":
+                means = (x * mask).sum(-1) / mask.sum(-1).clamp(min=1)
+                return self.accelerator.pad_across_processes(means, dim=0, pad_index=float("nan"))
             if x.shape[1] == 1:  # when importance_sampling_level == "sequence": already one value per sequence
                 return x.squeeze(1)
             return (x * mask).sum(-1) / mask.sum(-1)
 
         def global_masked_mean(x):
-            if x.shape[1] == 1:  # when importance_sampling_level == "sequence": one value per sequence
+            if x.shape[1] == 1 and self.loss_type != "gmpo":  # GMPO metrics are per token even for length one
                 local_sum, local_count = x.sum(), torch.tensor(float(x.shape[0]), device=x.device)
             else:
                 local_sum, local_count = (x * mask).sum(), mask.sum().float()
@@ -3323,10 +3363,14 @@ class GRPOTrainer(_BaseTrainer):
 
         self._metrics[mode]["entropy"].append(global_masked_mean(entropies))
 
-        if self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
+        if self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo", "gmpo"]:
             # Compute the clipped probability ratios
-            is_low_clipped = (coef_1 < 1 - self.epsilon_low) & (advantages < 0)
-            is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages > 0)
+            if self.loss_type == "gmpo":
+                is_low_clipped = (log_ratio < log_low) & (advantages < 0)
+                is_high_clipped = (log_ratio > log_high) & (advantages > 0)
+            else:
+                is_low_clipped = (coef_1 < 1 - self.epsilon_low) & (advantages < 0)
+                is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages > 0)
             is_region_clipped = is_low_clipped | is_high_clipped
             self._metrics[mode]["clip_ratio/low_mean"].append(global_masked_mean(is_low_clipped.float()))
             self._metrics[mode]["clip_ratio/high_mean"].append(global_masked_mean(is_high_clipped.float()))
