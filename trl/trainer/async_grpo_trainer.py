@@ -1285,6 +1285,7 @@ class AsyncRolloutLoop:
         )
 
         self._kv_cap = config.max_concurrent_rollouts
+        self._max_model_len = None  # the vLLM server's context limit, read in `_init_kv_cap`
         self._total_rollouts = 0
         self._metrics_poll_s = 5.0
 
@@ -1432,7 +1433,8 @@ class AsyncRolloutLoop:
         return expected_tokens < self._token_allowance.value
 
     async def _init_kv_cap(self) -> None:
-        """Start the cap at `KV cache tokens / max_model_len`: as many requests as fit at full length."""
+        """Start the cap at `KV cache tokens / max_model_len`: as many requests as fit at full length. Also records
+        the server's `max_model_len`, which bounds a prompt and its completion."""
         try:
             async with self.session.get(f"{self.vllm_server_url}/metrics") as response:
                 response.raise_for_status()
@@ -1445,13 +1447,13 @@ class AsyncRolloutLoop:
                 f"Could not read the vLLM server's KV capacity, starting at `max_concurrent_rollouts`: {e!r}"
             )
             return
+        self._max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
         kv_matches = re.findall(r'^vllm:cache_config_info\{.*kv_cache_size_tokens="(\d+)"', text, re.M)
         if not kv_matches:
             logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`.")
             return
         kv_tokens = sum(map(int, kv_matches))
-        max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
-        self._kv_cap = max(1, min(self.config.max_concurrent_rollouts, kv_tokens // max_model_len))
+        self._kv_cap = max(1, min(self.config.max_concurrent_rollouts, kv_tokens // self._max_model_len))
 
     async def _control_loop(self, stop_event: asyncio.Event) -> None:
         """Size the KV cap from the vLLM server's load, polled from `/metrics`.
@@ -1693,7 +1695,7 @@ class AsyncRolloutLoop:
                     sequences, drifts = await asyncio.to_thread(_chain_to_sequences, rollout)
                     if rollout.turns:
                         self._push_rollout_metrics(
-                            turns=len(rollout.turns),
+                            turns=rollout.turns,
                             sequences=len(sequences),
                             completion_ids=rollout.completion_ids,
                             drifts=drifts,
@@ -1866,27 +1868,32 @@ class AsyncRolloutLoop:
 
     def _push_rollout_metrics(
         self,
-        turns: int,
+        turns: list[TurnRecord],
         sequences: int,
         completion_ids: list[int],
         drifts: list[int],
         duration_s: float,
     ) -> None:
         """One conversation's structure and its completion, aggregated per rollout."""
+        turn_count = len(turns)
         completion_tokens = len(completion_ids)
         self._rates["completions/mean_length"][0] += completion_tokens
         self._rates["completions/mean_length"][1] += 1
         self._rates["rollout/samples_per_rollout"][0] += sequences
         self._rates["rollout/samples_per_rollout"][1] += 1
-        self._rates["rollout/turns_mean"][0] += turns
+        self._rates["rollout/turns_mean"][0] += turn_count
         self._rates["rollout/turns_mean"][1] += 1
         terminated_lengths = {}
         if completion_ids:
-            # Truncation is read off the same way [`GRPOTrainer`] and [`RLOOTrainer`] define
-            # `completions/clipped_ratio`: a completion that does not end on EOS (or pad) was cut off by `max_tokens`
-            # rather than finishing. Deliberately NOT vLLM's `finish_reason`, so the metric means the same thing here.
+            # Truncation is read off the same way [`GRPOTrainer`], [`RLOOTrainer`] and [`DistillationTrainer`] define
+            # `completions/clipped_ratio`: only hitting a length limit means the completion was cut, so one that ended
+            # on its own (even without EOS, as with a stop string) is not counted. Deliberately NOT vLLM's
+            # `finish_reason`, so the metric means the same thing here.
+            last_turn = turns[-1]
+            budget = self.config.max_completion_length
+            room = math.inf if self._max_model_len is None else self._max_model_len - len(last_turn.prompt_ids)
             eos_and_pad = (*self.eos_token_ids, self.tokenizer.pad_token_id)
-            is_truncated = completion_ids[-1] not in eos_and_pad
+            is_truncated = completion_ids[-1] not in eos_and_pad and len(last_turn.output_ids) >= min(budget, room)
             self._rates["completions/clipped_ratio"][0] += is_truncated
             self._rates["completions/clipped_ratio"][1] += 1
             # Identify sequences that terminated with EOS and log their lengths
@@ -1897,15 +1904,15 @@ class AsyncRolloutLoop:
                     "completions/max_terminated_length": float(completion_tokens),
                     "completions/min_terminated_length": float(completion_tokens),
                 }
-        if turns > 1:
+        if turn_count > 1:
             self._rates["rollout/fork_frac"][0] += len(drifts)
-            self._rates["rollout/fork_frac"][1] += turns - 1
+            self._rates["rollout/fork_frac"][1] += turn_count - 1
             self._rates["rollout/drift_tokens_mean"][0] += sum(drifts)
-            self._rates["rollout/drift_tokens_mean"][1] += turns - 1
+            self._rates["rollout/drift_tokens_mean"][1] += turn_count - 1
         self._push_metrics(
             {
                 "rollout/duration_s": duration_s,
-                "rollout/turns_max": float(turns),
+                "rollout/turns_max": float(turn_count),
                 "rollout/drift_tokens_max": float(max(drifts, default=0)),
                 "completions/max_length": float(completion_tokens),
                 "completions/min_length": float(completion_tokens),

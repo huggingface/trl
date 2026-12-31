@@ -2392,6 +2392,41 @@ class GRPOTrainer(_BaseTrainer):
             tool_images,
         )
 
+    def _is_truncated(self, prompt_ids, completion_ids, tool_mask=None):
+        """Whether each completion ran out of room, rather than ending on its own.
+
+        A completion stopped by a stop string keeps the stop tokens in its token IDs, so its last token is not EOS even
+        though the model chose to end there. Only hitting a length limit means it was cut: the generation budget, which
+        is `max_completion_length` unless `generation_kwargs` overrides it, or fewer tokens when the prompt leaves less
+        than that within the model's context.
+
+        With tools, `max_completion_length` caps the whole completion while each turn gets the generation budget: a
+        completion is cut when it reaches `max_completion_length` or when its last turn, the trailing run of model
+        tokens in `tool_mask`, reaches the budget.
+        """
+        if self.use_vllm:
+            budget = self.vllm_generation.generation_kwargs.get("max_tokens", self.max_completion_length)
+            max_model_len = self.vllm_generation.max_model_len
+        else:
+            budget = self.generation_kwargs.get("max_new_tokens", self.max_completion_length)
+            config = self.model.config.text_config if self._is_vlm else self.model.config
+            max_model_len = getattr(config, "max_position_embeddings", None)
+        eos_and_pad = (*self.eos_token_ids, self._tokenizer.pad_token_id)
+        is_truncated = []
+        for i, ids in enumerate(completion_ids):
+            room = math.inf if max_model_len is None else max_model_len - len(prompt_ids[i])
+            if tool_mask is None or all(tool_mask[i]):  # single turn: the generation budget is the only limit
+                cut = len(ids) >= min(budget, room)
+            else:  # multi-turn: max_completion_length caps the whole completion, the budget the last turn
+                turn_start = len(ids)
+                while turn_start > 0 and tool_mask[i][turn_start - 1]:
+                    turn_start -= 1
+                cut = len(ids) >= min(self.max_completion_length, room) or len(ids) - turn_start >= min(
+                    budget, room - turn_start
+                )
+            is_truncated.append(len(ids) > 0 and ids[-1] not in eos_and_pad and cut)
+        return is_truncated
+
     def _generate(self, prompts: list):
         device = self.accelerator.device
         mode = "train" if self.model.training else "eval"
@@ -2500,8 +2535,9 @@ class GRPOTrainer(_BaseTrainer):
         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
         # Identify sequences that terminated with EOS and log their lengths
-        eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
-        is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids], device=device)
+        is_truncated = torch.tensor(
+            self._is_truncated(prompt_ids, completion_ids, tool_mask if self.tools else None), device=device
+        )
         agg_is_truncated = self.accelerator.gather(is_truncated)
         self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
         term_completion_lengths = agg_completion_lengths[~agg_is_truncated]
@@ -2707,8 +2743,10 @@ class GRPOTrainer(_BaseTrainer):
 
         # If mask_truncated_completions is enabled, zero out truncated completions for attention and loss masking
         if self.mask_truncated_completions:
-            eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
-            is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
+            is_truncated = torch.tensor(
+                self._is_truncated(prompt_ids_list, completion_ids_list, tool_mask_list if self.tools else None),
+                device=device,
+            )
             # Mask completion_mask for attention masking
             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
             # Also mask tool_mask for consistency in multi-turn training

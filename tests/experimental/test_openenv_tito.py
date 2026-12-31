@@ -128,10 +128,13 @@ def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter):
 
 
 class ServerInfoHandler(BaseHTTPRequestHandler):
-    """The `/server_info` of a vLLM server started with `--logprobs-mode processed_logprobs`."""
+    """The `/server_info` of a vLLM server started with `--logprobs-mode processed_logprobs`, and its `/v1/models`."""
 
     def do_GET(self):
-        body = json.dumps({"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs"}}}).encode()
+        if self.path.startswith("/v1/models"):
+            body = json.dumps({"data": [{"id": "test", "max_model_len": 512}]}).encode()
+        else:
+            body = json.dumps({"vllm_config": {"model_config": {"logprobs_mode": "processed_logprobs"}}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()

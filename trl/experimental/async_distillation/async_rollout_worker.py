@@ -337,6 +337,7 @@ class _AsyncRolloutLoop:
         # `/v1/completions` names the model it is addressing and a teacher serves a different one than the student.
         self.teacher_model_names: dict[str, str] = {}
         self.teacher_max_model_lens: dict[str, int | None] = {}
+        self._max_model_len: int | None = None  # the student server's context limit, read in `_run_loops`
 
         self._total_completion_tokens = 0
         self._total_samples_scored = 0
@@ -387,7 +388,17 @@ class _AsyncRolloutLoop:
                 f"repetition_penalty={self.repetition_penalty}"
             )
             await self._resolve_teacher_model_names()
+            await self._resolve_student_max_model_len()
             await self._generate_loop(stop_event=stop_event)
+
+    async def _resolve_student_max_model_len(self) -> None:
+        """Read the student server's `max_model_len`, the cap on a prompt and its completion."""
+        models = await self._retry(
+            lambda: self._get(self.vllm_server_url, "/v1/models", self.vllm_server_timeout),
+            max_attempts=30,
+            label="student /v1/models",
+        )
+        self._max_model_len = models["data"][0].get("max_model_len")
 
     async def _resolve_teacher_model_names(self) -> None:
         """Ask every teacher server which model it serves, so `_score_with_teacher` can name it in its request.
@@ -547,7 +558,13 @@ class _AsyncRolloutLoop:
         self._rates.clear()
 
     def _push_rollout_metrics(
-        self, *, completion_ids: list[int], teacher_id: str, score_s: float, duration_s: float
+        self,
+        *,
+        prompt_ids: list[int],
+        completion_ids: list[int],
+        teacher_id: str,
+        score_s: float,
+        duration_s: float,
     ) -> None:
         """One rollout: what the student generated, and the teacher call that scored it.
 
@@ -567,11 +584,14 @@ class _AsyncRolloutLoop:
             self._rates[f"teacher/{teacher_id}/score_s"][1] += 1
         terminated_lengths = {}
         if completion_ids:
-            # Truncation is read off the same way [`GRPOTrainer`] and [`RLOOTrainer`] define
-            # `completions/clipped_ratio`: a completion that does not end on EOS (or pad) was cut off by `max_tokens`
-            # rather than finishing. Deliberately NOT vLLM's `finish_reason`, so the metric means the same thing here.
+            # Truncation is read off the same way [`GRPOTrainer`], [`RLOOTrainer`] and [`DistillationTrainer`] define
+            # `completions/clipped_ratio`: only hitting a length limit means the completion was cut, so one that ended
+            # on its own (even without EOS, as with a stop string) is not counted. Deliberately NOT vLLM's
+            # `finish_reason`, so the metric means the same thing here.
+            budget = self.max_tokens
+            room = math.inf if self._max_model_len is None else self._max_model_len - len(prompt_ids)
             eos_and_pad = (*self.eos_token_ids, self.tokenizer.pad_token_id)
-            is_truncated = completion_ids[-1] not in eos_and_pad
+            is_truncated = completion_ids[-1] not in eos_and_pad and completion_tokens >= min(budget, room)
             self._rates["completions/clipped_ratio"][0] += is_truncated
             self._rates["completions/clipped_ratio"][1] += 1
             # Identify sequences that terminated with EOS and log their lengths
@@ -661,6 +681,7 @@ class _AsyncRolloutLoop:
             full_teacher_logprobs[len(prompt_ids) + i, : len(cand_lps)] = cand_lps
 
         self._push_rollout_metrics(
+            prompt_ids=prompt_ids,
             completion_ids=completion_ids,
             teacher_id=teacher_id,
             score_s=score_s,

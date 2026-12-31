@@ -484,6 +484,9 @@ class TestGRPORolloutDispatch(TrlTestCase):
         # Stand in for the vLLM server, which cannot run here, and start from the step __init__ sets with use_vllm=True
         trainer.use_vllm = True
         trainer.vllm_generation = MagicMock()
+        # `max_model_len` and `generation_kwargs` are read for the truncation check, so they must not be mocks
+        trainer.vllm_generation.max_model_len = 32768
+        trainer.vllm_generation.generation_kwargs = {}
         trainer._last_loaded_step = -1
 
         trainer._generate(["prompt"])
@@ -4533,6 +4536,123 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_train_does_not_count_a_stop_string_completion_as_truncated(self):
+        # A completion the model chose to end still ends on a non-EOS token, because vLLM keeps the token that completed
+        # the stop string in the token IDs and only trims the text. Only reaching a length limit means it was cut.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        def fake_generate(input_ids, **kwargs):
+            # '\n' is not an EOS token, so a real run only produces this completion with
+            # `generation_kwargs={"stop": ["\n"]}`: vLLM stops on the decoded text ' bot?\n' and keeps the newline token
+            # in the token IDs
+            completion_ids = torch.tensor([[10924, 30, 198]] * input_ids.shape[0], device=input_ids.device)
+            return torch.cat([input_ids, completion_ids], dim=-1)
+
+        with patch.object(trainer.model, "generate", side_effect=fake_generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["completions/clipped_ratio"] == 0.0
+
+    @pytest.mark.parametrize(
+        ("generation_kwargs", "after_tool", "expected_clipped_ratio"),
+        [
+            pytest.param({"max_new_tokens": 512}, "word " * 100, 1.0, id="cut-by-max-completion-length"),
+            pytest.param({"max_new_tokens": 32}, "Done!\n", 0.0, id="last-turn-ended-on-its-own"),
+        ],
+    )
+    @pytest.mark.xfail(
+        condition=Version(transformers.__version__) < Version("5.0.0"),
+        reason="Tool parsing is not supported in transformers versions below 5.0.0",
+        strict=True,
+    )
+    @require_response_parsing
+    def test_train_counts_a_tool_completion_cut_by_max_completion_length(
+        self, generation_kwargs, after_tool, expected_clipped_ratio
+    ):
+        # With tools, `max_completion_length` caps the whole completion while each turn gets the generation budget.
+        # A budget above `max_completion_length` lets the tool loop cut the last turn at the cap; a budget below it lets
+        # the whole completion pass the budget when the last turn ends on its own before reaching it.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            num_generations=3,  # reduce the number of generations to reduce memory usage
+            max_completion_length=128,  # the tool loop cuts the whole completion at this cap
+            generation_kwargs=generation_kwargs,
+            max_steps=1,  # running the training loop once is enough
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            tools=[multiply_tool],
+        )
+
+        script = ScriptedTurns(
+            trainer.processing_class,
+            first_turns=[
+                '<tool_call>\n{"name": "multiply_tool", "arguments": {"a": 3, "b": 4}}\n</tool_call><|im_end|>'
+            ],
+            after_tool=after_tool,
+        )
+        with patch.object(trainer.model, "generate", script.generate):
+            trainer.train()
+
+        assert trainer.state.log_history[-1]["completions/clipped_ratio"] == expected_clipped_ratio
+
+    @require_vllm
+    def test_vllm_server_truncation_uses_the_server_context_limit(self):
+        # A server started with `--max-model-len` below the model's configured context cuts completions at that limit
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            report_to="none",
+            use_vllm=True,
+            vllm_mode="server",
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+        )
+        server_info = {
+            "model_config": {"logprobs_mode": "processed_logprobs", "quantization": None},
+            "weight_transfer_config": {"backend": "nccl"},
+        }
+        with (  # stand in for the vLLM server
+            patch.object(VLLMClient, "check_server"),
+            patch.object(
+                VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct", "max_model_len": 64}]}
+            ),
+            patch.object(VLLMClient, "init_communicator"),
+            patch.object(VLLMClient, "_check_weight_transfer"),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
+        ):
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+            )
+        assert trainer.vllm_generation.max_model_len == 64
+        # 60 of the server's 64 tokens are the prompt, so a 4-token non-EOS completion was cut by the server
+        assert trainer._is_truncated([[1] * 60], [[2, 3, 4, 5]]) == [True]
+        # One more token in the prompt leaves 5 tokens, so a 4-token completion stopped on its own
+        assert trainer._is_truncated([[1] * 59], [[2, 3, 4, 5]]) == [False]
+
     def test_train_stops_on_every_eos_token_id(self):
         # Phi-3.5 ends a turn with `<|end|>`, which only its generation config declares as eos, not its tokenizer
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -5264,7 +5384,11 @@ class TestGRPOTrainer(TrlTestCase):
         trainer.use_vllm = True
         trainer._last_loaded_step = trainer.state.global_step
         trainer.vllm_generation = SimpleNamespace(
-            sync_weights=MagicMock(), generate=fake_server_generate, sleep=MagicMock()
+            sync_weights=MagicMock(),
+            generate=fake_server_generate,
+            sleep=MagicMock(),
+            generation_kwargs={},
+            max_model_len=40960,
         )
         trainer.train()
 

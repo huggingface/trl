@@ -656,29 +656,39 @@ class TestWorkerMetrics:
         assert loop._metric_window.snapshot() == {}
 
     @pytest.mark.parametrize(
-        ("teacher_server_urls", "ends_on_eos", "clipped", "per_teacher"),
+        ("teacher_server_urls", "ends_on_eos", "length", "max_model_len", "clipped", "per_teacher"),
         [
-            (ONE_TEACHER, True, 0.0, False),  # ends on eos: the model stopped on its own
-            (TWO_TEACHERS, False, 1.0, True),  # ends mid-sentence: cut off by max_completion_length
+            (ONE_TEACHER, True, 3, None, 0.0, False),  # ends on eos: the model stopped on its own
+            (TWO_TEACHERS, False, 32, None, 1.0, True),  # reaches max_tokens: cut off
+            (TWO_TEACHERS, False, 3, None, 0.0, True),  # ends off eos under the budget: a stop string, not a cut
+            # cut by the server's context limit: the 1-token prompt leaves room for 3
+            (TWO_TEACHERS, False, 3, 4, 1.0, True),
         ],
     )
     def test_rollout_push_reports_the_completion_and_the_teacher_call(
-        self, teacher_server_urls, ends_on_eos, clipped, per_teacher
+        self, teacher_server_urls, ends_on_eos, length, max_model_len, clipped, per_teacher
     ):
         loop = self._loop(teacher_server_urls)
-        completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
-        loop._push_rollout_metrics(completion_ids=completion_ids, teacher_id="math", score_s=0.25, duration_s=1.5)
+        loop._max_model_len = max_model_len
+        completion_ids = [7] * (length - 1) + [loop.eos_token_ids[0] if ends_on_eos else 9]
+        loop._push_rollout_metrics(
+            prompt_ids=[1], completion_ids=completion_ids, teacher_id="math", score_s=0.25, duration_s=1.5
+        )
         payload = loop._metric_window.snapshot()
 
         assert payload["rollout/duration_s"] == (1.5, 1)
-        assert payload["completions/mean_length"] == (3.0, 1.0)
-        assert payload["completions/max_length"] == 3.0
+        assert payload["completions/mean_length"] == (float(length), 1.0)
+        assert payload["completions/max_length"] == float(length)
         assert payload["completions/clipped_ratio"] == (clipped, 1.0)
-        # Only a completion that ended on EOS counts in the terminated lengths, as in GRPO
-        assert ("completions/mean_terminated_length" in payload) is ends_on_eos
-        if ends_on_eos:
-            assert payload["completions/mean_terminated_length"] == (3.0, 1.0)
-            assert payload["completions/min_terminated_length"] == payload["completions/max_terminated_length"] == 3.0
+        # Only a completion that was not cut off counts in the terminated lengths, as in GRPO
+        assert ("completions/mean_terminated_length" in payload) is (clipped == 0.0)
+        if clipped == 0.0:
+            assert payload["completions/mean_terminated_length"] == (float(length), 1.0)
+            assert (
+                payload["completions/min_terminated_length"]
+                == payload["completions/max_terminated_length"]
+                == float(length)
+            )
         assert payload["rollout/score_s"] == (0.25, 1.0)
         # A per-teacher latency series only exists under MOPD; with one teacher the blended mean is the whole story.
         assert ("teacher/math/score_s" in payload) is per_teacher

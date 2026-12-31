@@ -5906,26 +5906,34 @@ class TestWorkerMetricPush(TrlTestCase):
         assert loop._metric_window.snapshot() == {}
 
     @pytest.mark.parametrize(
-        ("ends_on_eos", "clipped"),
+        ("ends_on_eos", "length", "max_model_len", "clipped"),
         [
-            (True, 0.0),  # ends on eos: the model stopped on its own
-            (False, 1.0),  # ends mid-sentence: cut off by max_completion_length
+            (True, 3, None, 0.0),  # ends on eos: the model stopped on its own
+            (False, 32, None, 1.0),  # reaches max_completion_length: cut off
+            (False, 3, None, 0.0),  # ends off eos under the budget: a stop string, not a cut
+            (False, 3, 4, 1.0),  # cut by the server's context limit: the 1-token prompt leaves room for 3
         ],
     )
-    def test_rollout_push_reports_the_completion(self, ends_on_eos, clipped):
+    def test_rollout_push_reports_the_completion(self, ends_on_eos, length, max_model_len, clipped):
         loop = _rollout_loop()
-        completion_ids = [7, 8, loop.eos_token_ids[0] if ends_on_eos else 9]
-        loop._push_rollout_metrics(turns=1, sequences=1, completion_ids=completion_ids, drifts=[], duration_s=1.5)
+        loop._max_model_len = max_model_len
+        completion_ids = [7] * (length - 1) + [loop.eos_token_ids[0] if ends_on_eos else 9]
+        turn = TurnRecord([1], completion_ids, [-0.1] * length)
+        loop._push_rollout_metrics(turns=[turn], sequences=1, completion_ids=completion_ids, drifts=[], duration_s=1.5)
         payload = loop._metric_window.snapshot()
 
-        assert payload["completions/mean_length"] == (3.0, 1.0)
-        assert payload["completions/max_length"] == 3.0
+        assert payload["completions/mean_length"] == (float(length), 1.0)
+        assert payload["completions/max_length"] == float(length)
         assert payload["completions/clipped_ratio"] == (clipped, 1.0)
-        # Only a completion that ended on EOS counts in the terminated lengths, as in GRPO
-        assert ("completions/mean_terminated_length" in payload) is ends_on_eos
-        if ends_on_eos:
-            assert payload["completions/mean_terminated_length"] == (3.0, 1.0)
-            assert payload["completions/min_terminated_length"] == payload["completions/max_terminated_length"] == 3.0
+        # Only a completion that was not cut off counts in the terminated lengths, as in GRPO
+        assert ("completions/mean_terminated_length" in payload) is (clipped == 0.0)
+        if clipped == 0.0:
+            assert payload["completions/mean_terminated_length"] == (float(length), 1.0)
+            assert (
+                payload["completions/min_terminated_length"]
+                == payload["completions/max_terminated_length"]
+                == float(length)
+            )
 
 
 def alternating_reward(completions, **kwargs):
