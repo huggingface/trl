@@ -280,6 +280,24 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"(https://github.com/vllm-project/vllm/issues/51594), so the trainer and the server would disagree on "
             f"every logprob. Sync merged weights instead."
         )
+    base_model = model.get_base_model()
+    text_config = base_model.config.get_text_config()
+    if text_config is not base_model.config:
+        # The text model is located through the text config, since module names differ across architectures
+        # (`model.language_model` for Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
+        text_model = next(
+            module
+            for module in base_model.modules()
+            if isinstance(module, PreTrainedModel) and module is not base_model and module.config is text_config
+        )
+        text_params = {id(param) for param in text_model.parameters()}
+        if any(param.requires_grad and id(param) not in text_params for param in base_model.parameters()):
+            raise ValueError(
+                f"`target_modules={peft_config.target_modules}` trains LoRA layers outside the text model. vLLM "
+                f"applies an adapter to the text model only by default and silently drops the other deltas, so the "
+                f"trainer and the server would disagree on the logprobs of prompts with images. Sync merged weights "
+                f"instead."
+            )
     return peft_config
 
 

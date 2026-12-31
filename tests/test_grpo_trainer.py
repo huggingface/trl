@@ -3392,6 +3392,32 @@ class TestGRPOTrainer(TrlTestCase):
 
     @require_peft
     @require_vllm
+    def test_vllm_server_lora_sync_needs_lora_in_text_model_only(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none", use_vllm=True, vllm_mode="server")
+        server_info = {
+            "lora_config": {"max_lora_rank": 16, "max_loras": 2},
+            "model_config": {"logprobs_mode": "processed_logprobs"},
+            "parallel_config": {"data_parallel_size": 1},
+        }
+        with (  # stand in for the vLLM server
+            patch.object(VLLMClient, "check_server"),
+            patch.object(VLLMClient, "_get", return_value={"data": [{"id": "Qwen/Qwen2.5-0.5B-Instruct"}]}),
+            patch.object(VLLMClient, "init_communicator"),
+            patch.object(VLLMClient, "_check_weight_transfer"),
+            patch.object(VLLMClient, "get_server_info", return_value=server_info),
+        ):
+            trainer = GRPOTrainer(
+                model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+                reward_funcs=str_length_reward,
+                args=training_args,
+                train_dataset=dataset,
+                peft_config=LoraConfig(target_modules=["q_proj", "v_proj"]),
+            )
+        assert trainer.vllm_generation.lora_sync is False
+
+    @require_peft
+    @require_vllm
     def test_vllm_server_lora_sync_needs_two_adapter_slots(self):
         # Each sync loads the new adapter before unloading the previous one
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
