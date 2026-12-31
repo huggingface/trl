@@ -187,7 +187,6 @@ def _build(
         "max_steps": str(NUM_STEPS),
         "max_length": str(MAX_LENGTH),
         "logging_steps": "1",
-        "report_to": "none",
         "seed": str(SEED),
         "data_seed": str(SEED),
         "full_determinism": "True",

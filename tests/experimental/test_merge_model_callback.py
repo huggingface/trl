@@ -35,13 +35,7 @@ class TestMergeModelCallback(TrlTestCase):
         self.dataset = load_dataset("trl-internal-testing/zen", "standard_preference", split="train")
 
     def test_callback(self):
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            num_train_epochs=1,
-            report_to="none",
-            save_strategy="steps",
-            save_steps=1,
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, num_train_epochs=1, save_strategy="steps", save_steps=1)
         config = MergeConfig()
         merge_callback = MergeModelCallback(config)
         trainer = DPOTrainer(
@@ -57,13 +51,7 @@ class TestMergeModelCallback(TrlTestCase):
         assert os.path.isdir(merged_path), "Merged folder does not exist in the last checkpoint."
 
     def test_every_checkpoint(self):
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            num_train_epochs=1,
-            report_to="none",
-            save_strategy="steps",
-            save_steps=1,
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, num_train_epochs=1, save_strategy="steps", save_steps=1)
         config = MergeConfig()
         merge_callback = MergeModelCallback(config, merge_at_every_checkpoint=True)
         trainer = DPOTrainer(

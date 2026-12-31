@@ -133,7 +133,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match=r"reward models require `num_labels=1`"):
             RewardTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -217,7 +217,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train(self, model_id):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -252,7 +252,7 @@ class TestRewardTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = RewardConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -264,7 +264,6 @@ class TestRewardTrainer(TrlTestCase):
         training_args = RewardConfig(
             output_dir=self.tmp_dir,
             max_steps=1,  # running the training loop once is enough
-            report_to="none",
         )
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM", args=training_args, train_dataset=dataset
@@ -306,7 +305,7 @@ class TestRewardTrainer(TrlTestCase):
         else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
             eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
         )
@@ -328,13 +327,13 @@ class TestRewardTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             RewardTrainer(
                 model=model_id,
-                args=RewardConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=RewardConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = RewardTrainer(
             model=model_id,
-            args=RewardConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=RewardConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForSequenceClassification"
@@ -351,7 +350,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_dataset_types(self, config_name):
         dataset = load_dataset("trl-internal-testing/zen", config_name, split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -378,7 +377,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -395,7 +394,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_from_sequence_classification_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
             args=training_args,
@@ -420,7 +419,6 @@ class TestRewardTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             model_init_kwargs={"dtype": torch.float16},
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -453,7 +451,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
 
         trainer = RewardTrainer(
             model=model_id,
@@ -481,7 +479,9 @@ class TestRewardTrainer(TrlTestCase):
         model = AutoModelForSequenceClassification.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", num_labels=1, dtype="float32"
         )
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(
+            output_dir=self.tmp_dir,
+        )
         with pytest.raises(ValueError, match="your model is already instantiated"):
             RewardTrainer(
                 model=model,
@@ -502,9 +502,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(
-            output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16, report_to="none"
-        )
+        training_args = RewardConfig(output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -542,7 +540,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_peft_dora_and_quantization(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, learning_rate=0.1, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, learning_rate=0.1)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -592,7 +590,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
 
         trainer = RewardTrainer(
             model=model_id,
@@ -626,7 +624,7 @@ class TestRewardTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = RewardTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=RewardConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=RewardConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -652,7 +650,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(model=model, args=training_args, train_dataset=dataset)
 
         previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
@@ -680,7 +678,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         assert training_args.gradient_checkpointing
 
         trainer = RewardTrainer(
@@ -724,7 +722,7 @@ class TestRewardTrainer(TrlTestCase):
                 "gradient_checkpointing": True,
                 "gradient_checkpointing_kwargs": {"use_reentrant": use_reentrant},
             }
-        training_args = RewardConfig(output_dir=self.tmp_dir, **checkpointing_args, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, **checkpointing_args)
 
         trainer = RewardTrainer(
             model=model_id,
@@ -769,7 +767,7 @@ class TestRewardTrainer(TrlTestCase):
             checkpointing_args = {"activation_checkpointing": False}
         else:
             checkpointing_args = {"gradient_checkpointing": False}
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none", **checkpointing_args)
+        training_args = RewardConfig(output_dir=self.tmp_dir, **checkpointing_args)
         if peft_type == "prompt_tuning":
             peft_config = PromptTuningConfig(task_type=TaskType.SEQ_CLS, num_virtual_tokens=4)
         elif peft_type == "prefix_tuning":
@@ -818,7 +816,7 @@ class TestRewardTrainer(TrlTestCase):
         # Apply tokenization
         tokenized_dataset = dataset.map(tokenize_example, remove_columns=["chosen", "rejected"])
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         if expect_deprecation_warning:
             with pytest.warns(FutureWarning, match=r"will not be supported in v1"):
                 trainer = RewardTrainer(model=model_id, args=training_args, train_dataset=tokenized_dataset)
@@ -846,7 +844,7 @@ class TestRewardTrainer(TrlTestCase):
             "trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train", streaming=True
         )
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, max_steps=3, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, max_steps=3)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -867,7 +865,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_chat_template_kwargs(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
 
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         # The following template is a simplified version of the Qwen chat template, where an additional argument
@@ -911,7 +909,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_set_chat_template_from_model(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, chat_template_path="Qwen/Qwen3-4B", report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, chat_template_path="Qwen/Qwen3-4B")
         # trl-internal-testing/tiny-GPTNeoXForCausalLM doesn't have a chat template set by default
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-GPTNeoXForCausalLM",
@@ -939,9 +937,7 @@ class TestRewardTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
         training_args = RewardConfig(
-            output_dir=self.tmp_dir,
-            chat_template_path=str(lazy_shared_datadir / "template.jinja"),
-            report_to="none",
+            output_dir=self.tmp_dir, chat_template_path=str(lazy_shared_datadir / "template.jinja")
         )
         # trl-internal-testing/tiny-GPTNeoXForCausalLM doesn't have a chat template set by default
         trainer = RewardTrainer(
@@ -983,7 +979,6 @@ class TestRewardTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # toolcall sequences are longer than standard data, reduce batch size to avoid OOM
             max_length=512,  # toolcall sequences are longer than standard data, limit length to avoid OOM
-            report_to="none",
         )
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1018,7 +1013,6 @@ class TestRewardTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # toolcall sequences are longer than standard data, reduce batch size to avoid OOM
             max_length=512,  # toolcall sequences are longer than standard data, limit length to avoid OOM
-            report_to="none",
         )
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1042,7 +1036,7 @@ class TestRewardTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         dataset = dataset.add_column("tools", [[]] * len(dataset))
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-LlamaForCausalLM-3.2", args=training_args, train_dataset=dataset
         )
@@ -1053,7 +1047,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_eval(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1068,7 +1062,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_multiple_eval_dataset(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1097,7 +1091,7 @@ class TestRewardTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = RewardConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -1154,7 +1148,7 @@ class TestRewardTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1178,12 +1172,7 @@ class TestRewardTrainer(TrlTestCase):
         def dummy_compute_metrics(eval_pred):
             return {"my_metric": 0.123}
 
-        training_args = RewardConfig(
-            output_dir=self.tmp_dir,
-            eval_strategy="steps",
-            eval_steps=3,
-            report_to="none",
-        )
+        training_args = RewardConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1201,7 +1190,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_gradient_checkpointing(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         assert training_args.gradient_checkpointing
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1235,7 +1224,7 @@ class TestRewardTrainer(TrlTestCase):
                 "gradient_checkpointing": True,
                 "gradient_checkpointing_kwargs": {"use_reentrant": use_reentrant},
             }
-        training_args = RewardConfig(output_dir=self.tmp_dir, **checkpointing_args, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, **checkpointing_args)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
             args=training_args,
@@ -1257,7 +1246,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_fp16(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, fp16=True, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, fp16=True)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -1306,7 +1295,7 @@ class TestRewardTrainer(TrlTestCase):
 
         dataset = dataset.map(add_margin)
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1327,7 +1316,7 @@ class TestRewardTrainer(TrlTestCase):
     def test_train_with_center_rewards_coefficient(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, center_rewards_coefficient=0.01, report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, center_rewards_coefficient=0.01)
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1350,7 +1339,7 @@ class TestRewardTrainer(TrlTestCase):
         # `Trainer` realigns it at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_implicit_prompt_preference", split="train")
 
-        training_args = RewardConfig(output_dir=self.tmp_dir, eos_token="<|im_start|>", report_to="none")
+        training_args = RewardConfig(output_dir=self.tmp_dir, eos_token="<|im_start|>")
         trainer = RewardTrainer(
             model="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
             args=training_args,

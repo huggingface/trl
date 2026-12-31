@@ -42,14 +42,14 @@ class TestORPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             ORPOTrainer(
                 model=model_id,
-                args=ORPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=ORPOConfig(output_dir=self.tmp_dir),
                 processing_class=tokenizer,
                 train_dataset=dataset,
             )
 
         trainer = ORPOTrainer(
             model=model_id,
-            args=ORPOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=ORPOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             processing_class=tokenizer,
             train_dataset=dataset,
         )
@@ -73,7 +73,6 @@ class TestORPOTrainer(TrlTestCase):
             learning_rate=9e-1,
             eval_strategy="steps",
             beta=0.1,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", config_name)
@@ -110,11 +109,11 @@ class TestORPOTrainer(TrlTestCase):
         # Each response is truncated to `max_length` minus the prompt length. A prompt that fills `max_length` leaves no
         # response, so its example is dropped.
         dataset = load_dataset("trl-internal-testing/zen", "standard_preference", split="train")
-        training_args = ORPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = ORPOConfig(output_dir=self.tmp_dir)
         full = ORPOTrainer(
             model=self.model, args=training_args, processing_class=self.tokenizer, train_dataset=dataset
         ).train_dataset
-        training_args = ORPOConfig(output_dir=self.tmp_dir, max_length=8, report_to="none")
+        training_args = ORPOConfig(output_dir=self.tmp_dir, max_length=8)
         truncated = ORPOTrainer(
             model=self.model, args=training_args, processing_class=self.tokenizer, train_dataset=dataset
         ).train_dataset
@@ -135,11 +134,7 @@ class TestORPOTrainer(TrlTestCase):
             }
         )
 
-        training_args = ORPOConfig(
-            output_dir=self.tmp_dir,
-            max_length=6,
-            report_to="none",
-        )
+        training_args = ORPOConfig(output_dir=self.tmp_dir, max_length=6)
         trainer = ORPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -170,7 +165,7 @@ class TestORPOTrainer(TrlTestCase):
             else:  # "dataset_dict"
                 eval_dataset = DatasetDict({"data1": eval_split, "data2": eval_split})
 
-        training_args = ORPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = ORPOConfig(output_dir=self.tmp_dir)
         trainer = ORPOTrainer(
             model=self.model,
             args=training_args,
@@ -198,7 +193,6 @@ class TestORPOTrainer(TrlTestCase):
             max_steps=3,
             remove_unused_columns=False,
             beta=0.1,
-            report_to="none",
         )
         dataset = load_dataset("trl-internal-testing/zen", "standard_preference")
         trainer = ORPOTrainer(
@@ -221,7 +215,7 @@ class TestORPOTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = ORPOTrainer(
                 model=self.model_id,
-                args=ORPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=ORPOConfig(output_dir=self.tmp_dir),
                 processing_class=self.tokenizer,
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
@@ -262,7 +256,6 @@ class TestORPOTrainer(TrlTestCase):
             learning_rate=9e-1,
             eval_strategy="steps",
             beta=0.1,
-            report_to="none",
         )
 
         dataset = load_dataset("trl-internal-testing/zen", config_name)
@@ -307,7 +300,6 @@ class TestORPOTrainer(TrlTestCase):
             eval_strategy="steps",
             eval_steps=1,
             per_device_eval_batch_size=2,
-            report_to="none",
         )
 
         trainer = ORPOTrainer(

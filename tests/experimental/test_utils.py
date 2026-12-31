@@ -184,7 +184,7 @@ class TestPreparePeftModel(TrlTestCase):
             ),
             dtype=torch.bfloat16,
         )
-        args = TrainingArguments(output_dir=self.tmp_dir, bf16=True, report_to=[])
+        args = TrainingArguments(output_dir=self.tmp_dir, bf16=True)
         peft_config = LoraConfig(r=8, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"], task_type="CAUSAL_LM")
         model = prepare_peft_model(model, peft_config, args)
 
@@ -209,7 +209,7 @@ class TestPreparePeftModel(TrlTestCase):
             checkpointing_args = {"activation_checkpointing": True}
         else:
             checkpointing_args = {"gradient_checkpointing": True}
-        args = TrainingArguments(output_dir=self.tmp_dir, **checkpointing_args, report_to=[])
+        args = TrainingArguments(output_dir=self.tmp_dir, **checkpointing_args)
         peft_config = LoraConfig(r=8, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
         model = prepare_peft_model(model, peft_config, args)
         model.train()

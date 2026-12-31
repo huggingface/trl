@@ -41,7 +41,6 @@ class TestGMPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,  # the importance sampling weights won't be 0 in this case
-            report_to="none",
         )
         trainer = GMPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -75,7 +74,7 @@ class TestGMPOTrainer(TrlTestCase):
         else:  # "dict_of_dataset"
             eval_dataset = {"data1": dataset["test"], "data2": dataset["test"]}
 
-        training_args = GMPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = GMPOConfig(output_dir=self.tmp_dir)
         trainer = GMPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             reward_funcs="trl-internal-testing/tiny-Qwen2ForSequenceClassification-2.5",
@@ -102,7 +101,6 @@ class TestGMPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             num_iterations=2,  # the importance sampling weights won't be 0 in this case
-            report_to="none",
         )
         trainer = GMPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -126,7 +124,6 @@ class TestGMPOTrainer(TrlTestCase):
             num_generations=3,  # reduce the number of generations to reduce memory usage
             max_completion_length=8,  # reduce the completion length to reduce memory usage
             beta=0.1,  # enable KL regularization toward the reference model
-            report_to="none",
         )
         trainer = GMPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",

@@ -338,7 +338,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -374,7 +373,6 @@ class TestDPOTrainer(TrlTestCase):
             output_dir=os.environ["TRL_TEST_FSDP_OUTPUT_DIR"],
             fsdp="full_shard",
             fsdp_config={"fsdp_version": 2, "cpu_ram_efficient_loading": True},
-            report_to="none",
         )
         trainer = DPOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -393,7 +391,7 @@ class TestDPOTrainer(TrlTestCase):
         """`"auto"` pads to a multiple of 128 with SDPA, which uses cuDNN on these GPUs (#8439)."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         model_init_kwargs = {"attn_implementation": attn_implementation}
-        training_args = DPOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, model_init_kwargs=model_init_kwargs)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -407,7 +405,6 @@ class TestDPOTrainer(TrlTestCase):
             router_aux_loss_coef=0.5,
             max_steps=1,  # running the training loop once is enough
             logging_steps=1,
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen3MoeForCausalLM", args=training_args, train_dataset=dataset
@@ -449,9 +446,7 @@ class TestDPOTrainer(TrlTestCase):
         else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
             eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir, precompute_ref_log_probs=precompute_ref_log_probs, report_to="none"
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, precompute_ref_log_probs=precompute_ref_log_probs)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
         )
@@ -476,9 +471,7 @@ class TestDPOTrainer(TrlTestCase):
         # That's valid only before training; a dataset passed to `evaluate()` afterwards can't get a correct reference.
         train_dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         eval_dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="test")
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True, report_to="none"
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=train_dataset
         )
@@ -505,9 +498,7 @@ class TestDPOTrainer(TrlTestCase):
         else:  # "dict_of_dataset"
             eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True, report_to="none"
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -531,13 +522,13 @@ class TestDPOTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="custom code"):
             DPOTrainer(
                 model=model_id,
-                args=DPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
             )
 
         trainer = DPOTrainer(
             model=model_id,
-            args=DPOConfig(output_dir=self.tmp_dir, report_to="none", trust_remote_code=True),
+            args=DPOConfig(output_dir=self.tmp_dir, trust_remote_code=True),
             train_dataset=dataset,
         )
         assert type(trainer.model).__name__ == "RemoteForCausalLM"
@@ -557,7 +548,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -581,7 +571,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-GptOssForCausalLM", args=training_args, train_dataset=dataset
@@ -646,7 +635,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -702,7 +690,6 @@ class TestDPOTrainer(TrlTestCase):
             loss_type=loss_type,
             label_smoothing={"exo_pair": 1e-3, "udpo": 0.2}.get(loss_type, 0.0),
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
             eval_strategy="steps",
             eval_steps=3,
         )
@@ -732,7 +719,6 @@ class TestDPOTrainer(TrlTestCase):
             loss_type="udpo",
             label_smoothing=0.2,
             learning_rate=0.1,  # move the policy away from the reference model, so that the reward margin is non-zero
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -756,7 +742,7 @@ class TestDPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
         # `label_smoothing` is the flip probability ε, not the paper's a = ε / (1 - ε), so a = 0.8 passed as is fails
-        training_args = DPOConfig(output_dir=self.tmp_dir, loss_type="udpo", label_smoothing=0.8, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, loss_type="udpo", label_smoothing=0.8)
 
         with pytest.raises(ValueError, match=r"must lie in \[0.0, 0.5\) for the `'udpo'` loss"):
             DPOTrainer(
@@ -772,7 +758,6 @@ class TestDPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             loss_type=["sigmoid", "bco_pair", "sft"],  # this specific combination is used in MPO
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -797,7 +782,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
             use_weighting=True,
         )
         trainer = DPOTrainer(
@@ -826,7 +810,6 @@ class TestDPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             loss_type=["sigmoid", "sft"],
-            report_to="none",
             use_weighting=True,
         )
         trainer = DPOTrainer(
@@ -852,7 +835,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
             ld_alpha=0.5,
         )
         trainer = DPOTrainer(
@@ -882,7 +864,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
             f_divergence_type=f_divergence_type,
         )
         trainer = DPOTrainer(
@@ -907,12 +888,7 @@ class TestDPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
         # These losses are not built on the chosen-rejected reward difference, so a non-default value is rejected.
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            loss_type=loss_type,
-            f_divergence_type="js_divergence",
-            report_to="none",
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, loss_type=loss_type, f_divergence_type="js_divergence")
 
         with pytest.raises(ValueError, match="is only supported for the following loss types"):
             DPOTrainer(
@@ -927,7 +903,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         # When specifying a ref model, it's usually because we want it to be a different checkpoint, but for testing
         # purposes we will just just use the same checkpoint
@@ -962,7 +937,6 @@ class TestDPOTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             sync_ref_model=True,
             ref_model_sync_steps=2,  # reduce sync steps to ensure a sync happens
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -989,7 +963,7 @@ class TestDPOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype=torch.bfloat16, attn_implementation="eager"
         )
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert trainer.ref_model.dtype == torch.bfloat16
@@ -1002,7 +976,6 @@ class TestDPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             model_init_kwargs={"dtype": torch.float16},
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1034,7 +1007,7 @@ class TestDPOTrainer(TrlTestCase):
             torch.manual_seed(global_seed)  # a different global RNG state, as in two separate runs
             trainer = DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=DPOConfig(output_dir=self.tmp_dir, report_to="none"),
+                args=DPOConfig(output_dir=self.tmp_dir),
                 train_dataset=dataset,
                 peft_config=LoraConfig(),
             )
@@ -1055,7 +1028,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
 
         trainer = DPOTrainer(
@@ -1094,7 +1066,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
 
         trainer = DPOTrainer(
@@ -1125,7 +1096,7 @@ class TestDPOTrainer(TrlTestCase):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         model = get_peft_model(model, LoraConfig())
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
 
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1142,7 +1113,7 @@ class TestDPOTrainer(TrlTestCase):
         with torch.no_grad():
             expected_logits = model(input_ids).logits
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
 
         corda_config = CordaConfig() if init_lora_weights == "corda" else None
         peft_config = LoraConfig(
@@ -1180,7 +1151,7 @@ class TestDPOTrainer(TrlTestCase):
                     param.fill_(0.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert "ref" in trainer.model.peft_config
@@ -1216,7 +1187,7 @@ class TestDPOTrainer(TrlTestCase):
                     param.fill_(0.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert "ref" in trainer.model.peft_config
@@ -1247,7 +1218,7 @@ class TestDPOTrainer(TrlTestCase):
                     param.fill_(2.5)
 
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
         assert "ref" in trainer.model.peft_config
@@ -1274,7 +1245,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1317,7 +1287,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(model=model, args=training_args, train_dataset=dataset)
 
@@ -1354,7 +1323,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
 
@@ -1384,12 +1352,7 @@ class TestDPOTrainer(TrlTestCase):
         # Reference precomputation runs outside `compute_loss`, so it has to enter autocast itself. Without that the
         # backbone would silently run in fp32 under bf16 training.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            bf16=True,
-            per_device_train_batch_size=2,
-            report_to="none",
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, bf16=True, per_device_train_batch_size=2)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -1409,11 +1372,7 @@ class TestDPOTrainer(TrlTestCase):
     def test_train_with_precomputed_ref_logps(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            per_device_train_batch_size=2,
-            max_steps=1,
-            precompute_ref_log_probs=True,
-            report_to="none",
+            output_dir=self.tmp_dir, per_device_train_batch_size=2, max_steps=1, precompute_ref_log_probs=True
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1431,7 +1390,6 @@ class TestDPOTrainer(TrlTestCase):
             per_device_train_batch_size=2,
             max_steps=3,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
@@ -1461,7 +1419,7 @@ class TestDPOTrainer(TrlTestCase):
     @require_peft
     def test_peft_ref_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         ref_model = AutoModelForCausalLM.from_pretrained(
             "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32"
         )
@@ -1480,7 +1438,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1522,9 +1479,7 @@ class TestDPOTrainer(TrlTestCase):
 
         # `max_steps` lets the iterable-train case reach the precompute check instead of failing earlier on the
         # missing dataset length required by the learning-rate scheduler.
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir, max_steps=1, report_to="none", precompute_ref_log_probs=True
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, max_steps=1, precompute_ref_log_probs=True)
         with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported with `IterableDataset`"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -1540,7 +1495,6 @@ class TestDPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_steps=3,
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1575,7 +1529,6 @@ class TestDPOTrainer(TrlTestCase):
                 )
             },
             bf16=True,  # flash_attention_2 only supports bf16 and fp16
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen3ForCausalLM", args=training_args, train_dataset=dataset
@@ -1600,7 +1553,7 @@ class TestDPOTrainer(TrlTestCase):
         # have, so the tokenized prompt is not a prefix of the tokenized prompt+completion
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Olmo3ForCausalLM",
             args=training_args,
@@ -1619,7 +1572,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
 
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
@@ -1671,12 +1623,7 @@ class TestDPOTrainer(TrlTestCase):
             }
         )
 
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            max_length=6,
-            truncation_mode="keep_start",
-            report_to="none",
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, max_length=6, truncation_mode="keep_start")
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -1693,7 +1640,6 @@ class TestDPOTrainer(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             per_device_train_batch_size=2,  # toolcall sequences are longer than standard data, reduce batch size to avoid OOM
             max_length=512,  # toolcall sequences are longer than standard data, limit length to avoid OOM
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1715,7 +1661,7 @@ class TestDPOTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
         dataset = dataset.add_column("tools", [[]] * len(dataset))
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-LlamaForCausalLM-3.2", args=training_args, train_dataset=dataset
         )
@@ -1726,7 +1672,7 @@ class TestDPOTrainer(TrlTestCase):
     def test_train_with_eval(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1741,7 +1687,7 @@ class TestDPOTrainer(TrlTestCase):
     def test_train_with_multiple_eval_dataset(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1767,7 +1713,7 @@ class TestDPOTrainer(TrlTestCase):
                 train_dataset = DatasetDict({"train": train_dataset})
 
         # Iterable (streaming) datasets have no length, so `max_steps` is required.
-        training_args = DPOConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, max_steps=3 if streaming else -1)
 
         if train_dataset_type == "none":
             with pytest.raises(ValueError, match="`train_dataset` is required"):
@@ -1819,7 +1765,7 @@ class TestDPOTrainer(TrlTestCase):
             else:  # "dict_of_dataset" or "dict_of_iterable_dataset"
                 eval_dataset = {"data1": eval_split, "data2": eval_split}
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1845,12 +1791,7 @@ class TestDPOTrainer(TrlTestCase):
             assert eval_pred.predictions.shape[-1] == trainer.model.config.vocab_size
             return {"my_metric": 0.123}
 
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir,
-            eval_strategy="steps",
-            eval_steps=3,
-            report_to="none",
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, eval_strategy="steps", eval_steps=3)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
             args=training_args,
@@ -1867,7 +1808,7 @@ class TestDPOTrainer(TrlTestCase):
     def test_logits_metrics_match_full_logits(self):
         # `logits/*` and `mean_token_accuracy` come from the fused LM head's kernel; check them against the full logits
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=4, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, per_device_train_batch_size=4)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
         )
@@ -1897,7 +1838,6 @@ class TestDPOTrainer(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
-            report_to="none",
         )
         assert training_args.gradient_checkpointing
         trainer = DPOTrainer(
@@ -1923,7 +1863,6 @@ class TestDPOTrainer(TrlTestCase):
             output_dir=self.tmp_dir,
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             fp16=True,
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
@@ -1976,9 +1915,7 @@ class TestDPOTrainer(TrlTestCase):
     def test_train_peft_and_quantization(self, compute_dtype, adapter_dtype):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
-        training_args = DPOConfig(
-            output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16, report_to="none"
-        )
+        training_args = DPOConfig(output_dir=self.tmp_dir, learning_rate=0.1, fp16=compute_dtype == torch.float16)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -2017,7 +1954,7 @@ class TestDPOTrainer(TrlTestCase):
     def test_train_peft_dora_and_quantization(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, learning_rate=0.1, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir, learning_rate=0.1)
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,
@@ -2061,7 +1998,7 @@ class TestDPOTrainer(TrlTestCase):
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.
         dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-MistralForCausalLM-0.2", args=training_args, train_dataset=dataset
         )
@@ -2278,7 +2215,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            report_to="none",
         )
         trainer = DPOTrainer(model=model_id, args=training_args, train_dataset=dataset)
 
@@ -2339,7 +2275,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             # On the language model only, which transformers does not check (#8862)
             model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-            report_to="none",
         )
         with pytest.raises(ValueError, match="FlashAttention"):
             DPOTrainer(
@@ -2367,7 +2302,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # so that batches mix text-only and image+text examples
-            report_to="none",
         )
         trainer = DPOTrainer(
             model=model_id,
@@ -2399,7 +2333,7 @@ class TestDPOTrainerVLM(TrlTestCase):
     def test_train_vlm_text_only_data(self, model_id, dataset_config):
         dataset = load_dataset("trl-internal-testing/zen", dataset_config, split="train")
 
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         trainer = DPOTrainer(
             model=model_id,
             args=training_args,
@@ -2439,7 +2373,6 @@ class TestDPOTrainerVLM(TrlTestCase):
         training_args = DPOConfig(
             output_dir=self.tmp_dir,
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
@@ -2459,7 +2392,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             max_length=37,  # total_len=38, prompt_len=34 — truncates completion, not image tokens
             per_device_train_batch_size=2,
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2477,7 +2409,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,
             pad_to_multiple_of=128,
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2506,7 +2437,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            report_to="none",
         )
         trainer = DPOTrainer(
             model=model,
@@ -2548,7 +2478,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             learning_rate=1.0,  # use higher lr because gradients are tiny and default lr can stall updates
             max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
-            report_to="none",
         )
         trainer = DPOTrainer(
             model=model,
@@ -2575,12 +2504,7 @@ class TestDPOTrainerVLM(TrlTestCase):
         # Image tokens live at the start of the sequence (in the prompt); keep_end would drop them.
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
         with pytest.warns(FutureWarning, match="keep_end.*deprecated"):
-            training_args = DPOConfig(
-                output_dir=self.tmp_dir,
-                max_length=32,
-                truncation_mode="keep_end",
-                report_to="none",
-            )
+            training_args = DPOConfig(output_dir=self.tmp_dir, max_length=32, truncation_mode="keep_end")
         with pytest.raises(ValueError, match="`truncation_mode='keep_end'` is not supported for vision datasets"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2590,7 +2514,7 @@ class TestDPOTrainerVLM(TrlTestCase):
 
     def test_vision_dataset_with_text_model_raises(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = DPOConfig(output_dir=self.tmp_dir)
         with pytest.raises(ValueError, match="vision-related.*vision-language model"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
@@ -2600,7 +2524,7 @@ class TestDPOTrainerVLM(TrlTestCase):
 
     def test_precompute_ref_log_probs_raises_for_vision(self):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_preference", split="train")
-        training_args = DPOConfig(output_dir=self.tmp_dir, report_to="none", precompute_ref_log_probs=True)
+        training_args = DPOConfig(output_dir=self.tmp_dir, precompute_ref_log_probs=True)
         with pytest.raises(ValueError, match="precompute_ref_log_probs.*not supported for vision datasets"):
             DPOTrainer(
                 model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2618,7 +2542,6 @@ class TestDPOTrainerVLM(TrlTestCase):
                 output_dir=self.tmp_dir,
                 max_length=None,  # for VLMs, truncating can remove image tokens, leading to errors
                 pad_token="<|fim_pad|>",
-                report_to="none",
             )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
@@ -2661,7 +2584,6 @@ class TestDPOTrainerVLM(TrlTestCase):
             output_dir=self.tmp_dir,
             per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
             max_steps=3,
-            report_to="none",
         )
         trainer = DPOTrainer(
             model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",

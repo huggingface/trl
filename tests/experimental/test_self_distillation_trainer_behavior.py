@@ -50,7 +50,7 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
         args.update(args_overrides)
         trainer = SDFTTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            args=SDFTConfig(output_dir=self.tmp_dir, report_to="none", **args),
+            args=SDFTConfig(output_dir=self.tmp_dir, **args),
             train_dataset=Dataset.from_dict({"prompt": ["Solve 2+2."]}),
         )
         trainer.model.train()  # the loss is logged under the mode of the model it is computed for
@@ -147,7 +147,6 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
             max_steps=1,
             num_generations=1,
             teacher_model_kind="live",
-            report_to="none",
         )
 
         trainer = SDFTTrainer(
@@ -168,7 +167,6 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
             max_steps=1,
             num_generations=1,
             teacher_model_kind="base",
-            report_to="none",
         )
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         model = get_peft_model(
@@ -209,7 +207,7 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
         )
 
         update_rate = 0.5
-        args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
+        args = TrainingArguments(output_dir=self.tmp_dir)
         callback = PEFTAdapterEMACallback(
             model=model,
             teacher_adapter_name="teacher",
@@ -254,7 +252,6 @@ class TestSelfDistillationTrainerBehavior(TrlTestCase):
             max_steps=1,
             num_generations=1,
             teacher_model_kind=teacher_model_kind,
-            report_to="none",
         )
 
         trainer = SDFTTrainer(

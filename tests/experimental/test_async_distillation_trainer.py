@@ -793,7 +793,7 @@ class TestBetaRange:
     @pytest.mark.parametrize("beta", [-0.1, 1.1, 2.0, {"default": 1.1}])
     def test_out_of_range_beta_raises(self, beta):
         with pytest.raises(ValueError, match=r"`beta` must be in \[0.0, 1.0\]"):
-            AsyncDistillationConfig(output_dir="/tmp/unused", report_to="none", beta=beta)
+            AsyncDistillationConfig(output_dir="/tmp/unused", beta=beta)
 
 
 class TestNarrowTop1ActualSupport:
@@ -1129,9 +1129,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="device_map"):
             AsyncDistillationTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-                args=AsyncDistillationConfig(
-                    output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}, report_to="none"
-                ),
+                args=AsyncDistillationConfig(output_dir=self.tmp_dir, model_init_kwargs={"device_map": "auto"}),
                 train_dataset=dataset,
             )
 
@@ -1149,7 +1147,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             vllm_server_timeout=5.0,
             token_budget=160,
             fsdp=fsdp,
-            report_to="none",
         )
         trainer = AsyncDistillationTrainer(
             model=model_id,
@@ -1375,7 +1372,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
             token_budget=2 * longest,
             logging_steps=1,
-            report_to="none",
         )
         trainer = AsyncDistillationTrainer(
             model=model,
@@ -1418,7 +1414,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
             token_budget=160,
             logging_steps=1,
-            report_to="none",
         )
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
@@ -1451,7 +1446,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             vllm_server_timeout=5.0,  # short timeout so test fails fast if queue runs dry
             token_budget=160,
             logging_steps=1,
-            report_to="none",
             model_init_kwargs={"dtype": "float32"},
         )
         trainer = AsyncDistillationTrainer(
@@ -1483,7 +1477,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
-            args=AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none"),
+            args=AsyncDistillationConfig(output_dir=self.tmp_dir),
             train_dataset=dataset,
         )
         assert isinstance(trainer.model, transformers.Qwen3VLForConditionalGeneration)
@@ -1505,7 +1499,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             args=AsyncDistillationConfig(
                 output_dir=self.tmp_dir,
                 model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
-                report_to="none",
             ),
             train_dataset=dataset,
         )
@@ -1517,7 +1510,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         with pytest.raises(ValueError, match="not a Mixture-of-Experts model"):
             AsyncDistillationTrainer(
                 model=model_id,
-                args=AsyncDistillationConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.01, report_to="none"),
+                args=AsyncDistillationConfig(output_dir=self.tmp_dir, router_aux_loss_coef=0.01),
                 train_dataset=dataset,
             )
 
@@ -1535,7 +1528,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 max_completion_length=8,
                 token_budget=160,
                 vllm_server_timeout=5.0,
-                report_to="none",
                 **overrides,
             )
             return AsyncDistillationTrainer(
@@ -1572,7 +1564,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
             vllm_server_timeout=5.0,
             token_budget=160,
             beta=beta,
-            report_to="none",
         )
         trainer = AsyncDistillationTrainer(
             model=model_id,
@@ -1593,9 +1584,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
         trainer = AsyncDistillationTrainer(
             model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
-            args=AsyncDistillationConfig(
-                output_dir=self.tmp_dir, dtype="bfloat16", teacher_top_k=TEACHER_TOP_K, report_to="none"
-            ),
+            args=AsyncDistillationConfig(output_dir=self.tmp_dir, dtype="bfloat16", teacher_top_k=TEACHER_TOP_K),
             train_dataset=dataset,
         )
         collator = DataCollatorForRollout(pad_token_id=0, num_processes=1)
@@ -1641,7 +1630,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 args=AsyncDistillationConfig(
                     output_dir=self.tmp_dir,
                     model_init_kwargs={"attn_implementation": attn_implementation},
-                    report_to="none",
                 ),
                 train_dataset=dataset,
             )
@@ -1665,7 +1653,7 @@ class TestAsyncDistillationTrainer(TrlTestCase):
     )
     def test_packed_recurrent_layers_require_min_transformers(self, model_id, fake_version, match):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
-        training_args = AsyncDistillationConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncDistillationConfig(output_dir=self.tmp_dir)
         with patch("transformers.__version__", fake_version), pytest.raises(ValueError, match=match):
             AsyncDistillationTrainer(
                 model=model_id,
@@ -1718,7 +1706,6 @@ class TestAsyncDistillationTrainer(TrlTestCase):
                 beta=betas,
                 teacher_top_k=TEACHER_TOP_K,
                 router_aux_loss_coef=0.0,
-                report_to="none",
             ),
             train_dataset=dataset,
         )
@@ -1770,7 +1757,7 @@ def _checkpoint_trainer(output_dir, dataset_start_index=0):
     dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_completion", split="train")
     trainer = AsyncDistillationTrainer(
         model=model_id,
-        args=AsyncDistillationConfig(output_dir=output_dir, report_to="none"),
+        args=AsyncDistillationConfig(output_dir=output_dir),
         train_dataset=dataset,
     )
     trainer.rollout_worker._loop_kwargs["dataset_start_index"] = dataset_start_index
@@ -2018,7 +2005,6 @@ class TestAsyncDistillationTrainerPeft(TrlTestCase):
             token_budget=160,
             vllm_server_base_url=fake.url,
             vllm_server_timeout=5.0,
-            report_to="none",
             **config_kwargs,
         )
         with (
