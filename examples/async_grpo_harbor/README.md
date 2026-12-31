@@ -41,7 +41,9 @@ subsequent sessions receive the new proxy URL.
 For HF Sandbox, pass `--sandbox hf-sandbox --split harness-hub/scale800-harbor --harness pi`
 to the launcher and supply a Jobs-capable `HF_TOKEN` as a secret. Custom datasets need a prebuilt
 `[environment].docker_image` in each selected task's `task.toml`. Before training, the first
-selected task must produce a finite verifier reward (zero is valid) and a trainable trace.
+selected task must produce a finite verifier reward (zero is valid) and a trainable trace. The trainer
+checks the task images without Harbor installed, so pass `--split` as a Hub dataset or a local directory,
+not a Harbor registry name.
 
 For models and LoRA targets vLLM can serve, pass `--vllm-lora --lora-r 32` to sync only
 the adapter. The launcher sizes the serving cache from `--lora-r` and `--max-staleness`.
