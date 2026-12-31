@@ -1630,13 +1630,14 @@ class TestAsyncGRPOTrainer(TrlTestCase):
 
     @pytest.mark.parametrize("target_modules", [["q_proj", "v_proj", "lm_head"], r".*_head$"])
     @require_peft
-    def test_peft_lm_head_raises(self, target_modules):
-        # The chunked projection reads `lm_head.weight` directly, so a LoRA adapter on `lm_head` is silently
-        # ignored and never trained. The trainer must fail fast instead of training a silently-frozen head (#4612).
-        # The check is on the module rather than on `target_modules`, which a regex can match without naming the head.
+    def test_peft_lm_head_allowed(self, target_modules, make_vllm_server):
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
-        training_args = AsyncGRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        training_args = AsyncGRPOConfig(
+            output_dir=self.tmp_dir,
+            vllm_server_base_url=make_vllm_server("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5").url,
+            report_to="none",
+        )
         # `ensure_weight_tying=True` silences PEFT's weight-tying warning fired when lm_head is in the adapter on a
         # model with untied embeddings; once tying respects `tie_word_embeddings`, the flag itself warns that no tied
         # modules were found, so it must only be set on the affected range.
@@ -1646,20 +1647,21 @@ class TestAsyncGRPOTrainer(TrlTestCase):
             target_modules=target_modules,
             **({"ensure_weight_tying": True} if needs_ensure_weight_tying else {}),
         )
-        with pytest.raises(ValueError, match="lm_head"):
-            AsyncGRPOTrainer(
-                model=model,
-                reward_funcs=str_length_reward,
-                args=training_args,
-                train_dataset=dataset,
-                peft_config=lora_config,
-            )
+        trainer = AsyncGRPOTrainer(
+            model=model,
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+            peft_config=lora_config,
+        )
+        lm_head = trainer.model.get_output_embeddings()
+        assert any("lora_A" in n for n, _ in lm_head.named_parameters())
+        assert any("lora_B" in n for n, _ in lm_head.named_parameters())
 
     @require_peft
     def test_peft_modules_to_save_lm_head_allowed(self, make_vllm_server):
         # `modules_to_save=["lm_head"]` makes the head a fully trained copy (ModulesToSaveWrapper, not a tuner layer),
-        # so `lm_head.weight` resolves to the trained weight and the chunked projection trains it correctly. This is the documented
-        # workaround in the guard's error message, so it must stay unblocked.
+        # so `lm_head.weight` resolves to the trained weight and the chunked projection trains it correctly.
         model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", dtype="float32")
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
         training_args = AsyncGRPOConfig(
@@ -7101,6 +7103,8 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             ({"target_modules": None, "target_parameters": ["mlp.gate_proj.weight"]}, "is_3d_lora_weight"),
             ({"target_modules": ["q_proj", "lm_head"]}, "head or the embeddings"),
             ({"target_modules": ["q_proj", "embed_tokens"]}, "head or the embeddings"),
+            ({"target_modules": r".*_head$"}, "head or the embeddings"),
+            ({"target_modules": r".*embed.*"}, "head or the embeddings"),
         ],
     )
     def test_unservable_adapter_rejected(self, lora_kwargs, match):
@@ -7108,8 +7112,8 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             self._validate(**lora_kwargs)
 
     def test_regex_target_modules_do_not_crash(self):
-        # `target_modules` may be a regex string rather than a collection; iterating it character by character would
-        # both miss the check and never raise.
+        # `target_modules` may be a regex string rather than a collection; the head and embedding checks must match
+        # the adapted modules rather than the string itself.
         config = self._validate(target_modules=".*(q_proj|v_proj)$")
         assert config.target_modules == ".*(q_proj|v_proj)$"
 
@@ -7548,6 +7552,17 @@ class TestAsyncGRPOTrainerPeft(TrlTestCase):
         # The merged sync sends vLLM the base weights with the LoRA deltas merged in, which can't express a LoRA bias
         with pytest.raises(ValueError, match="LoRA adapters without `lora_bias` only"):
             self._build(server, self._lora_config(lora_bias=True))
+
+    # peft warns about this config before TRL raises (#8387)
+    @pytest.mark.filterwarnings("ignore:Model has `tie_word_embeddings=True`")
+    def test_merged_sync_and_lora_on_tied_embeddings_raises(self, server):
+        # vLLM holds tied embeddings as one tensor, and a LoRA delta applies to only one of the two
+        with pytest.raises(ValueError, match="can't target either of them"):
+            self._build(
+                server,
+                self._lora_config(target_modules=["q_proj", "embed_tokens", "lm_head"]),
+                model="trl-internal-testing/tiny-Qwen3ForCausalLM-Instruct-2507",
+            )
 
     def test_merged_sync_sends_merged_lora_weights(self, server):
         from peft.tuners.lora import LoraLayer

@@ -42,7 +42,8 @@ from accelerate.utils import align_module_device
 from datasets import IterableDataset
 from huggingface_hub import ModelCard, ModelCardData
 from packaging.version import Version
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Partial
+from torch.utils.checkpoint import get_device_states, set_device_states
 from torch.utils.data import Sampler
 from transformers import (
     AutoConfig,
@@ -74,6 +75,8 @@ if is_triton_available():
 
 if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel
+    from peft.tuners.lora import LoraLayer
+    from peft.tuners.tuners_utils import BaseTunerLayer
 
 
 if is_rich_available():
@@ -199,7 +202,7 @@ def disable_dropout_in_model(model: torch.nn.Module) -> None:
             module.p = 0
 
 
-def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
+def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter, fwd_module: torch.nn.Module | None = None):
     """
     Context manager that allgathers ZeRO-3 partitioned `lm_head` weight/bias for a fused loss.
 
@@ -218,6 +221,9 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
     Args:
         *params (`torch.nn.Parameter`):
             Parameters to gather (e.g., `lm_head.weight` and `lm_head.bias`). `None` values are ignored.
+        fwd_module (`torch.nn.Module`, *optional*):
+            When provided, registers the gathered parameters as external parameters of `fwd_module` so DeepSpeed ZeRO-3
+            keeps them gathered through `fwd_module`'s backward pass and `AccumulateGrad`.
     """
     from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 
@@ -229,10 +235,16 @@ def maybe_gather_lm_head_ctx(*params: torch.nn.Parameter):
 
     # Deduplicate by identity: with a shared reference (e.g., PEFT with no separate `ref_model`, or tied embeddings)
     # the same parameter is passed more than once, and ZeRO-3 mishandles duplicate entries in the gather list.
-    to_gather = {id(p): p for p in params if p is not None and p.ds_status != ZeroParamStatus.AVAILABLE}
+    # Parameters created outside `deepspeed.zero.Init()` (e.g., PEFT adapters before `deepspeed.initialize()`) have no
+    # `ds_status` attribute yet and are already locally available.
+    to_gather = {
+        id(p): p
+        for p in params
+        if p is not None and getattr(p, "ds_status", ZeroParamStatus.AVAILABLE) != ZeroParamStatus.AVAILABLE
+    }
     if not to_gather:
         return nullcontext()
-    return deepspeed.zero.GatheredParameters(list(to_gather.values()))
+    return deepspeed.zero.GatheredParameters(list(to_gather.values()), fwd_module=fwd_module)
 
 
 def get_callable_name(func: Callable) -> str:
@@ -1561,6 +1573,410 @@ def shutdown_event_loop_in_daemon(
 
 
 _CHUNKED_LOGPROB_CHUNK_SIZE = 32768
+_ADAPTER_LOGPROB_CHUNK_SIZE = 512
+
+
+def _project_adapter_chunk(
+    lm_head: torch.nn.Module,
+    call_params: dict[str, torch.Tensor],
+    chunk_hidden: torch.Tensor,
+) -> torch.Tensor:
+    autocast_enabled = torch.is_autocast_enabled(chunk_hidden.device.type)
+    base_weight = call_params["base_layer.weight"]
+    base_bias = call_params.get("base_layer.bias")
+    # Under FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` (no `torch.autocast`), `chunk_hidden` is bf16 while
+    # `full_tensor()` returns fp32 master weights; cast base weights to `chunk_hidden.dtype` like `_ChunkedLogProbFunction`.
+    if not autocast_enabled:
+        if base_weight.dtype != chunk_hidden.dtype:
+            base_weight = base_weight.to(chunk_hidden.dtype)
+        if base_bias is not None and base_bias.dtype != chunk_hidden.dtype:
+            base_bias = base_bias.to(chunk_hidden.dtype)
+    result = F.linear(chunk_hidden, base_weight, base_bias)
+    result_dtype = result.dtype
+
+    x = chunk_hidden
+    for adapter in lm_head.active_adapters:
+        if adapter not in lm_head.lora_A:
+            continue
+        lora_a_weight = call_params[f"lora_A.{adapter}.weight"]
+        lora_b_weight = call_params[f"lora_B.{adapter}.weight"]
+        lora_b_bias = call_params.get(f"lora_B.{adapter}.bias")
+        x = lm_head._cast_input_dtype(x, lora_a_weight.dtype)
+        dropout = lm_head.lora_dropout[adapter]  # `Identity` without dropout
+        x_drop = F.dropout(x, dropout.p, lm_head.training) if isinstance(dropout, torch.nn.Dropout) else x
+        lora_result = F.linear(F.linear(x_drop, lora_a_weight), lora_b_weight, lora_b_bias)
+        result = result + lora_result * lm_head.scaling[adapter]
+
+    return result.to(result_dtype)
+
+
+def _adapter_chunk_outputs(
+    lm_head: torch.nn.Module,
+    call_params: dict[str, torch.Tensor],
+    chunk_hidden: torch.Tensor,
+    chunk_targets: torch.Tensor,
+    chunk_support_ids: torch.Tensor | None,
+    chunk_score_ids: torch.Tensor | None,
+    temperature: float,
+    final_logit_softcapping: float | None,
+    logit_scale: float,
+    outputs: tuple[str, ...],
+    vocab_size: int | None,
+    compute_non_diff: bool,
+) -> tuple[torch.Tensor | None, ...]:
+    logits = _project_adapter_chunk(lm_head, call_params, chunk_hidden)
+    if vocab_size is not None:
+        logits = logits[:, :vocab_size]
+    z = logits.float() * logit_scale
+    if final_logit_softcapping is not None:
+        z = final_logit_softcapping * torch.tanh(z / final_logit_softcapping)
+    z = z * (1.0 / temperature)
+
+    log_z = torch.logsumexp(z, dim=-1)
+    if chunk_support_ids is not None:
+        vocab = z.shape[-1]
+        valid = (chunk_support_ids >= 0) & (chunk_support_ids < vocab)
+        in_support = torch.zeros((z.shape[0], vocab), device=z.device, dtype=torch.int8)
+        in_support.scatter_add_(1, chunk_support_ids.clamp(0, vocab - 1), valid.to(torch.int8))
+        norm_log_z = torch.logsumexp(z.masked_fill(in_support == 0, float("-inf")), dim=-1)
+    else:
+        norm_log_z = log_z
+
+    chunk_log_probs = z.gather(-1, chunk_targets.unsqueeze(-1)).squeeze(-1) - norm_log_z
+
+    chunk_entropy = None
+    if "entropy" in outputs:
+        p = (z - log_z.unsqueeze(-1)).exp()
+        chunk_entropy = log_z - (p * z).sum(dim=-1)
+
+    chunk_log_sum_sq_probs = None
+    chunk_mean_logits = None
+    chunk_is_top1 = None
+    if compute_non_diff:
+        with torch.no_grad():
+            if "log_sum_sq_probs" in outputs:
+                chunk_log_sum_sq_probs = torch.logsumexp(2.0 * z, dim=-1) - 2.0 * log_z
+            if "mean_logits" in outputs:
+                chunk_mean_logits = z.mean(dim=-1)
+            if "is_top1" in outputs:
+                chunk_is_top1 = z.argmax(dim=-1) == chunk_targets
+
+    chunk_score_log_probs = None
+    if chunk_score_ids is not None:
+        chunk_score_log_probs = (z.gather(-1, chunk_score_ids.clamp(min=0)) - norm_log_z.unsqueeze(-1)).masked_fill(
+            chunk_score_ids < 0, 0.0
+        )
+
+    return (
+        chunk_log_probs,
+        chunk_entropy,
+        chunk_log_sum_sq_probs,
+        chunk_mean_logits,
+        chunk_is_top1,
+        chunk_score_log_probs,
+    )
+
+
+class _ChunkedAdapterLogProbFunction(torch.autograd.Function):
+    """
+    Token-chunked per-token log-probabilities through a PEFT `BaseTunerLayer` `lm_head`, keeping peak logits memory at
+    `O(chunk_size * vocab)` while entering `maybe_gather_lm_head_ctx` once in forward and once in backward so ZeRO-3
+    collectives remain rank-consistent even when per-rank valid token counts differ.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        targets: torch.Tensor,
+        support_ids: torch.Tensor | None,
+        score_ids: torch.Tensor | None,
+        lm_head: torch.nn.Module,
+        param_names: tuple[str, ...],
+        raw_params: tuple[torch.nn.Parameter, ...],
+        temperature: float,
+        chunk_size: int,
+        final_logit_softcapping: float | None,
+        logit_scale: float,
+        outputs: tuple[str, ...],
+        vocab_size: int | None,
+        *param_tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, ...]:
+        ctx.set_materialize_grads(False)
+        device = hidden.device
+        device_type = device.type
+        autocast_enabled = torch.is_autocast_enabled(device_type)
+        autocast_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else None
+        num_tokens = hidden.shape[0]
+        save_rng = (
+            any(ctx.needs_input_grad)
+            and lm_head.training
+            and any(isinstance(m, torch.nn.Dropout) and m.p > 0 for m in lm_head.modules())
+        )
+        rng_states: list[tuple[torch.Tensor, list[int], list[torch.Tensor]]] = []
+
+        # `_chunked_adapter_logprobs` wraps `.apply(...)` in `maybe_gather_lm_head_ctx` so ZeRO-3 params already have
+        # full shapes when PyTorch records `input_metadata` at `.apply(...)` entry.
+        with torch.no_grad():
+            call_params = dict(zip(param_names, param_tensors, strict=True))
+            if num_tokens == 0:
+                log_probs = torch.empty((0,), device=device, dtype=torch.float32)
+                entropy = torch.empty((0,), device=device, dtype=torch.float32) if "entropy" in outputs else None
+                log_sum_sq_probs = (
+                    torch.empty((0,), device=device, dtype=torch.float32) if "log_sum_sq_probs" in outputs else None
+                )
+                mean_logits = (
+                    torch.empty((0,), device=device, dtype=torch.float32) if "mean_logits" in outputs else None
+                )
+                is_top1 = torch.empty((0,), device=device, dtype=torch.bool) if "is_top1" in outputs else None
+                score_log_probs = (
+                    torch.empty((0, score_ids.shape[1]), device=device, dtype=torch.float32)
+                    if score_ids is not None
+                    else None
+                )
+            else:
+                chunks = []
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    if save_rng:
+                        devs, dev_states = get_device_states(hidden)
+                        rng_states.append((torch.get_rng_state(), devs, dev_states))
+                    chunks.append(
+                        _adapter_chunk_outputs(
+                            lm_head,
+                            call_params,
+                            hidden[start:end],
+                            targets[start:end],
+                            support_ids[start:end] if support_ids is not None else None,
+                            score_ids[start:end] if score_ids is not None else None,
+                            temperature,
+                            final_logit_softcapping,
+                            logit_scale,
+                            outputs,
+                            vocab_size,
+                            compute_non_diff=True,
+                        )
+                    )
+                if len(chunks) == 1:
+                    log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs = chunks[0]
+                else:
+                    log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs = (
+                        None if chunks[0][i] is None else torch.cat([c[i] for c in chunks], dim=0) for i in range(6)
+                    )
+
+        ctx.save_for_backward(hidden, targets, support_ids, score_ids, *param_tensors)
+        ctx.lm_head = lm_head
+        ctx.param_names = param_names
+        ctx.raw_params = raw_params
+        ctx.temperature = temperature
+        ctx.chunk_size = chunk_size
+        ctx.final_logit_softcapping = final_logit_softcapping
+        ctx.logit_scale = logit_scale
+        ctx.outputs = outputs
+        ctx.vocab_size = vocab_size
+        ctx.device_type = device_type
+        ctx.autocast_enabled = autocast_enabled
+        ctx.autocast_dtype = autocast_dtype
+        ctx.rng_states = rng_states
+        ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
+        return log_probs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
+
+    @staticmethod
+    def backward(ctx, grad_log_probs, grad_entropy, _grad_sq, _grad_mean, _grad_top1, grad_score):  # type: ignore
+        hidden, targets, support_ids, score_ids, *param_tensors = ctx.saved_tensors
+        lm_head = ctx.lm_head
+        param_names = ctx.param_names
+        raw_params = ctx.raw_params
+        needs_hidden_grad = ctx.needs_input_grad[0]
+        needs_param_grads = ctx.needs_input_grad[13:]
+        num_tokens = hidden.shape[0]
+        has_any_grad = grad_log_probs is not None or grad_entropy is not None or grad_score is not None
+
+        autocast_ctx = (
+            torch.autocast(ctx.device_type, dtype=ctx.autocast_dtype, enabled=True)
+            if ctx.autocast_enabled
+            else torch.autocast(ctx.device_type, enabled=False)
+        )
+        # Enter `maybe_gather_lm_head_ctx` exactly once across all ranks regardless of `num_tokens`.
+        with align_module_device(lm_head), maybe_gather_lm_head_ctx(*raw_params):
+            grad_hidden = (
+                torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden_grad else None
+            )
+            grad_params: list[torch.Tensor | None] = [None] * len(param_tensors)
+            if has_any_grad and (needs_hidden_grad or any(needs_param_grads)):
+                active_param_indices = [i for i, need in enumerate(needs_param_grads) if need]
+                base_call_params = {
+                    param_names[i]: param_tensors[i].detach()
+                    for i in range(len(param_tensors))
+                    if not needs_param_grads[i]
+                }
+                if num_tokens == 0:
+                    # Run a zero-token projection so active adapter params receive connected zero gradients (needed by
+                    # DDP/FSDP2/ZeRO-3) while inactive trainable adapters keep `None` gradients, matching `lm_head`.
+                    if active_param_indices:
+                        with torch.enable_grad(), autocast_ctx:
+                            diff_params = [
+                                param_tensors[i].detach().requires_grad_(True) for i in active_param_indices
+                            ]
+                            call_params = {
+                                **base_call_params,
+                                **{param_names[i]: p for i, p in zip(active_param_indices, diff_params, strict=True)},
+                            }
+                            zero_logits = _project_adapter_chunk(lm_head, call_params, hidden[:0].detach())
+                            if zero_logits.requires_grad:
+                                grads = torch.autograd.grad(zero_logits.sum(), diff_params, allow_unused=True)
+                                for i, g in zip(active_param_indices, grads, strict=True):
+                                    if g is not None:
+                                        grad_params[i] = g.float()
+                else:
+                    backward_outputs = ("entropy",) if grad_entropy is not None else ()
+                    chunk_size = ctx.chunk_size
+                    for chunk_idx, start in enumerate(range(0, num_tokens, chunk_size)):
+                        end = min(start + chunk_size, num_tokens)
+                        with torch.enable_grad(), autocast_ctx:
+                            chunk_hidden = hidden[start:end].detach().requires_grad_(needs_hidden_grad)
+                            diff_params = [
+                                param_tensors[i].detach().requires_grad_(True) for i in active_param_indices
+                            ]
+                            call_params = {
+                                **base_call_params,
+                                **{param_names[i]: p for i, p in zip(active_param_indices, diff_params, strict=True)},
+                            }
+
+                            if ctx.rng_states:
+                                cpu_state, devs, dev_states = ctx.rng_states[chunk_idx]
+                                rng_ctx = torch.random.fork_rng(devices=devs, device_type=ctx.device_type)
+                            else:
+                                rng_ctx = nullcontext()
+                            with rng_ctx:
+                                if ctx.rng_states:
+                                    torch.set_rng_state(cpu_state)
+                                    set_device_states(devs, dev_states, device_type=ctx.device_type)
+                                c_lp, c_ent, _, _, _, c_score = _adapter_chunk_outputs(
+                                    lm_head,
+                                    call_params,
+                                    chunk_hidden,
+                                    targets[start:end],
+                                    support_ids[start:end] if support_ids is not None else None,
+                                    score_ids[start:end]
+                                    if (score_ids is not None and grad_score is not None)
+                                    else None,
+                                    ctx.temperature,
+                                    ctx.final_logit_softcapping,
+                                    ctx.logit_scale,
+                                    backward_outputs,
+                                    ctx.vocab_size,
+                                    compute_non_diff=False,
+                                )
+
+                            terms = []
+                            if grad_log_probs is not None:
+                                terms.append((c_lp * grad_log_probs[start:end].float()).sum())
+                            if grad_entropy is not None and c_ent is not None:
+                                terms.append((c_ent * grad_entropy[start:end].float()).sum())
+                            if grad_score is not None and c_score is not None:
+                                terms.append((c_score * grad_score[start:end].float()).sum())
+                            chunk_obj = sum(terms)
+                            if chunk_obj.requires_grad:
+                                diff_inputs = ([chunk_hidden] if needs_hidden_grad else []) + diff_params
+                                grads = torch.autograd.grad(chunk_obj, diff_inputs, allow_unused=True)
+                                offset = 0
+                                if needs_hidden_grad:
+                                    if grads[0] is not None:
+                                        grad_hidden[start:end] = grads[0].float()
+                                    offset = 1
+                                for i, g in zip(active_param_indices, grads[offset:], strict=True):
+                                    if g is not None:
+                                        if grad_params[i] is None:
+                                            grad_params[i] = g.float()
+                                        else:
+                                            grad_params[i].add_(g.float())
+
+            out_grad_hidden = grad_hidden.to(hidden.dtype) if grad_hidden is not None else None
+            out_grad_params = tuple(
+                g.to(p.dtype) if g is not None else None for g, p in zip(grad_params, param_tensors, strict=True)
+            )
+
+        return (
+            out_grad_hidden,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            *out_grad_params,
+        )
+
+
+class _GatherAdapterParam(torch.autograd.Function):
+    """Gather an FSDP parameter while preserving unused gradients and averaging rank-local gradients.
+
+    `full_tensor()` assumes replicated gradients by default. Its unused-gradient path can also materialize a plain
+    tensor for a DTensor redistribution, so handle both cases explicitly.
+    """
+
+    @staticmethod
+    def forward(ctx, param):
+        ctx.set_materialize_grads(False)
+        ctx.mesh = param.device_mesh
+        ctx.placements = param.placements
+        return param.full_tensor()
+
+    @staticmethod
+    def backward(ctx, grad):
+        if grad is None:
+            return None
+        return DTensor.from_local(grad / ctx.mesh.size(), ctx.mesh, [Partial()] * ctx.mesh.ndim).redistribute(
+            placements=ctx.placements
+        )
+
+
+def _chunked_adapter_logprobs(
+    hidden: torch.Tensor,
+    lm_head: torch.nn.Module,
+    targets: torch.Tensor,
+    temperature: float,
+    chunk_size: int,
+    final_logit_softcapping: float | None,
+    logit_scale: float,
+    outputs: tuple[str, ...],
+    support_ids: torch.Tensor | None,
+    score_ids: torch.Tensor | None,
+    vocab_size: int | None,
+    fwd_module: torch.nn.Module | None = None,
+) -> tuple[torch.Tensor | None, ...]:
+    named_params = list(lm_head.named_parameters())
+    param_names = tuple(name for name, _ in named_params)
+    raw_params = tuple(p for _, p in named_params)
+    # Gather FSDP2 DTensors once. The backward averages rank-local contributions and leaves unused adapters as None.
+    param_tensors = tuple(_GatherAdapterParam.apply(p) if isinstance(p, DTensor) else p for p in raw_params)
+    # Gather ZeRO-3 parameters *outside* `.apply(...)` (matching `_ChunkedLogProbFunction`) so PyTorch autograd
+    # records full parameter shapes in `input_metadata` instead of partitioned `shape=[0]`, and register them as
+    # external parameters on `fwd_module` so ZeRO-3 keeps them gathered through backward `AccumulateGrad`.
+    with maybe_gather_lm_head_ctx(*raw_params, fwd_module=fwd_module):
+        return _ChunkedAdapterLogProbFunction.apply(
+            hidden,
+            targets,
+            support_ids,
+            score_ids,
+            lm_head,
+            param_names,
+            raw_params,
+            temperature,
+            chunk_size,
+            final_logit_softcapping,
+            logit_scale,
+            outputs,
+            vocab_size,
+            *param_tensors,
+        )
 
 
 @dataclass
@@ -1619,7 +2035,9 @@ def add_fused_lm_head(
     With `fused_lm_head=True`, the forward runs the backbone and projects through the LM head, in tiles, only the
     positions whose next-token label is not `-100`, and returns a [`FusedCausalLMOutput`]. Pre-shifted `shift_labels`,
     as passed under context or sequence parallelism, are scored without shifting. Without it, the forward is the
-    original one, so generation is unchanged. Add the head before wrapping the model with PEFT.
+    original one, so generation is unchanged. Works on the base model, whether added before or after wrapping it with
+    PEFT. Active adapters on the LM head must be LoRA or rsLoRA on a linear layer; DoRA and other tuners are not
+    supported by the fused projection.
 
     `support_ids`, a `(batch, seq_len, K)` tensor of token ids padded with `-1`, is the support each token was sampled
     from: the tokens left after top-k/top-p truncation. Given, the log-probabilities are normalized over that set
@@ -1722,13 +2140,21 @@ def add_fused_lm_head(
                 hidden_states = hidden_states.float()
                 autocast_ctx = torch.autocast(hidden_states.device.type, enabled=False)
 
-            weight, bias = lm_head.weight, lm_head.bias
-            # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
-            # head once before splitting tokens so every projection uses compatible tensor types.
-            if isinstance(weight, DTensor):
-                weight = weight.full_tensor()
-                if bias is not None:
-                    bias = bias.full_tensor()
+            use_adapter_path = (
+                is_peft_available()
+                and isinstance(lm_head, BaseTunerLayer)
+                and not lm_head.disable_adapters
+                and not lm_head.merged
+            )
+            if use_adapter_path and not (
+                isinstance(lm_head, LoraLayer)
+                and type(lm_head.get_base_layer()) is torch.nn.Linear
+                and not any(adapter in lm_head.lora_variant for adapter in lm_head.active_adapters)  # e.g., DoRA
+            ):
+                raise ValueError(
+                    "`fused_lm_head=True` supports only LoRA and rsLoRA on a linear `lm_head`. "
+                    "Remove or disable the unsupported `lm_head` adapter, or use a supported LoRA configuration."
+                )
             # On Triton devices, only the valid positions are scored. Elsewhere (e.g., Neuron), the number of valid positions
             # would change the tile shapes on every batch and trigger a recompilation, so every position is scored instead.
             compact = _use_triton(hidden_states.device)
@@ -1740,21 +2166,47 @@ def add_fused_lm_head(
             if score_ids is not None:
                 score_ids = score_ids.to(lm_head.weight.device)
                 score_ids = score_ids[mask] if compact else score_ids.masked_fill(~mask.unsqueeze(-1), 0).flatten(0, 1)
-            with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
-                per_token = _ChunkedLogProbFunction.apply(
-                    hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1)),
-                    weight,
-                    bias,
-                    labels[mask] if compact else labels.clamp(min=0).reshape(-1),
-                    temperature,
-                    _CHUNKED_LOGPROB_CHUNK_SIZE,
-                    final_logit_softcapping,
-                    logit_scale,
-                    outputs,
-                    support_ids,
-                    score_ids,
-                    vocab_size,
-                )
+            flat_hidden = hidden_states[mask] if compact else hidden_states.reshape(-1, hidden_states.size(-1))
+            flat_labels = labels[mask] if compact else labels.clamp(min=0).reshape(-1)
+            if use_adapter_path:
+                with autocast_ctx:
+                    per_token = _chunked_adapter_logprobs(
+                        flat_hidden,
+                        lm_head,
+                        flat_labels,
+                        temperature,
+                        _ADAPTER_LOGPROB_CHUNK_SIZE,
+                        final_logit_softcapping,
+                        logit_scale,
+                        outputs,
+                        support_ids,
+                        score_ids,
+                        vocab_size,
+                        fwd_module=self,
+                    )
+            else:
+                weight, bias = lm_head.weight, lm_head.bias
+                # FSDP2 exposes sharded parameters as DTensors, while the backbone output is a regular tensor. Gather the
+                # head once before splitting tokens so every projection uses compatible tensor types.
+                if isinstance(weight, DTensor):
+                    weight = weight.full_tensor()
+                    if bias is not None:
+                        bias = bias.full_tensor()
+                with autocast_ctx, maybe_gather_lm_head_ctx(weight, bias):
+                    per_token = _ChunkedLogProbFunction.apply(
+                        flat_hidden,
+                        weight,
+                        bias,
+                        flat_labels,
+                        temperature,
+                        _CHUNKED_LOGPROB_CHUNK_SIZE,
+                        final_logit_softcapping,
+                        logit_scale,
+                        outputs,
+                        support_ids,
+                        score_ids,
+                        vocab_size,
+                    )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an
             # all-masked microbatch contribute a differentiable zero instead of failing in `backward()`.

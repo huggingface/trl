@@ -3158,10 +3158,8 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`--enable-mixed-moe-lora-format`. vLLM does not inspect the checkpoint, so a wrong declaration loads "
             f"the weights into the wrong stacked buffers and silently produces garbage. Sync merged weights instead."
         )
-    target_modules = peft_config.target_modules or []
-    if isinstance(target_modules, str):  # a regex matching module names, rather than a collection of them
-        target_modules = [target_modules]
-    if any("lm_head" in module or "embed_tokens" in module for module in target_modules):
+    embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
+    if any(isinstance(m, BaseTunerLayer) for m in embeddings):
         raise ValueError(
             f"`target_modules={peft_config.target_modules}` targets the head or the embeddings. vLLM restricts LoRA "
             f"on those layers and drops the head delta from `prompt_logprobs` entirely "
@@ -3637,8 +3635,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         model.config.get_text_config().pad_token_id = processing_class.pad_token_id
         model.generation_config.pad_token_id = processing_class.pad_token_id
 
-        # PEFT. Placed after `add_fused_lm_head`, which reads the bare `lm_head` and would otherwise have to
-        # traverse `base_model.model` to find it.
+        # PEFT
         if peft_config is not None:
             if not is_peft_available():
                 raise ImportError(
@@ -3667,15 +3664,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "Prompt-learning PEFT methods (PromptTuning, PrefixTuning, P-Tuning) are not supported. The trainer "
                 "syncs weights to the vLLM server, and these methods add virtual tokens instead, so the server would "
                 "generate without them. Use a weight-based adapter such as LoRA instead."
-            )
-
-        if is_peft_model(model) and isinstance(model.get_output_embeddings(), BaseTunerLayer):
-            # The log-probabilities are computed by multiplying the hidden states by `lm_head.weight` directly, so an
-            # adapter on the LM head would be ignored and never trained.
-            raise ValueError(
-                "Applying a PEFT adapter to `lm_head` is not supported: the log-probabilities are computed from "
-                "`lm_head.weight` directly, so the adapter would never be trained. Remove `'lm_head'` from your "
-                "`target_modules`."
             )
 
         # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
@@ -3931,6 +3919,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 raise ValueError(
                     "Syncing merged weights to vLLM supports LoRA adapters without `lora_bias` only: vLLM receives the "
                     "base weights with the LoRA deltas merged in."
+                )
+            # vLLM holds tied word embeddings as one tensor, so a LoRA adapter can't target them, since its delta applies
+            # to only one of the two
+            embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
+            if embeddings[0].weight is embeddings[1].weight and any(isinstance(m, LoraLayer) for m in embeddings):
+                raise ValueError(
+                    "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
+                    "adapter can't target either of them. Remove them from `target_modules`."
                 )
         # Create worker and queue on rank 0
         if self.accelerator.is_main_process:
