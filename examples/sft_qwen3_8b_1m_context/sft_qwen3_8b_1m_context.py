@@ -51,7 +51,7 @@ SEQ_LEN = 1_048_576
 # `offload` for gradient checkpointing was added in transformers 5.17.0.
 if Version(transformers.__version__) < Version("5.17.0"):
     raise RuntimeError(
-        f"This example needs gradient checkpointing `offload`, which requires transformers>=5.17.0. "
+        "This example needs gradient checkpointing `offload`, which requires transformers>=5.17.0. "
         f"Got {transformers.__version__}."
     )
 

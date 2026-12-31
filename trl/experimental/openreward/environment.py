@@ -352,7 +352,7 @@ def _bind_tool_method(cls: type, spec: dict[str, Any]) -> None:
     src = (
         f"def {tool_name}(self, {', '.join(params_src)}) -> str:\n"
         f"    {docstring!r}\n"
-        f"    _kwargs = dict(locals()); _kwargs.pop('self', None)\n"
+        "    _kwargs = dict(locals()); _kwargs.pop('self', None)\n"
         f"    return self._call_ors_tool({tool_name!r}, _kwargs)\n"
     )
     ns: dict[str, Any] = {}

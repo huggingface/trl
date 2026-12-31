@@ -808,7 +808,7 @@ class VLLMClient:
         device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if device.type != "cuda":
             raise NotImplementedError(
-                f"Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
+                "Weight synchronization runs on vLLM's NCCL weight-transfer engine, which needs a CUDA device, got "
                 f"`'{device}'`. Generation through the server is unaffected."
             )
         return device

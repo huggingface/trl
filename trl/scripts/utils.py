@@ -296,7 +296,7 @@ class TrlParser(HfArgumentParser):
             if "config" in dataclass_type.__dataclass_fields__:
                 raise ValueError(
                     f"Dataclass {dataclass_type.__name__} has a field named `config`. This field is reserved for the "
-                    f"config file path and should not be used in the dataclass."
+                    "config file path and should not be used in the dataclass."
                 )
 
         super().__init__(dataclass_types=dataclass_types, **kwargs)

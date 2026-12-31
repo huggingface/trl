@@ -171,7 +171,7 @@ class CPOTrainer(_BaseTrainer):
                     dtype = getattr(torch, dtype)
                 if dtype != "auto" and not isinstance(dtype, torch.dtype):
                     raise ValueError(
-                        f"Invalid `dtype` passed to the `CPOConfig`. Expected a string with either `torch.dtype` or "
+                        "Invalid `dtype` passed to the `CPOConfig`. Expected a string with either `torch.dtype` or "
                         f"`'auto'`, but got {dtype}."
                     )
                 model_init_kwargs["dtype"] = dtype
@@ -198,7 +198,7 @@ class CPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):

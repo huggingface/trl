@@ -2766,7 +2766,7 @@ class TestGRPOTrainer(TrlTestCase):
         for loss in losses:
             assert torch.isfinite(loss).all(), (
                 f"NaN or inf reached the loss in {vllm_importance_sampling_mode} mode: an unscorable token must "
-                f"contribute a neutral importance ratio instead of poisoning the update"
+                "contribute a neutral importance ratio instead of poisoning the update"
             )
 
         # The raw sampling logprobs feed another consumer: the logged divergence. It must stay a real number

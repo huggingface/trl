@@ -92,8 +92,8 @@ class ServerDistillationConfig(DistillationConfig):
         if self.beta == 0 and self.loss_top_k < 1:
             raise ValueError(
                 f"`loss_top_k` must be positive with `beta=0` (got `loss_top_k={self.loss_top_k}`). The pure forward "
-                f"server path only has access to the teacher's top-k logprobs, so it cannot compute the exact "
-                f"full-vocabulary loss when `loss_top_k=0`."
+                "server path only has access to the teacher's top-k logprobs, so it cannot compute the exact "
+                "full-vocabulary loss when `loss_top_k=0`."
             )
         if self.reverse_kl_top_1_mode == "argmax":
             raise ValueError(

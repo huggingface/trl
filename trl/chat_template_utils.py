@@ -1282,9 +1282,9 @@ def add_response_schema(processing_class: ProcessingClassT) -> ProcessingClassT:
         tokenizer.response_template = template
     elif schema is None:
         raise ValueError(
-            f"Response parsing for this chat template is only provided as a new-style `response_template`, which "
+            "Response parsing for this chat template is only provided as a new-style `response_template`, which "
             f"requires transformers >= 5.13 (installed: {transformers.__version__}). Please upgrade transformers, or "
-            f"manually set a legacy `response_schema` on the tokenizer or processor."
+            "manually set a legacy `response_schema` on the tokenizer or processor."
         )
     else:
         tokenizer.response_schema = schema

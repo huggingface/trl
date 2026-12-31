@@ -2326,7 +2326,7 @@ class GOLDTrainer(SFTTrainer):
                     if len(prompt_ids) > prompt_max_length:
                         raise ValueError(
                             f"A tokenized VLM prompt has {len(prompt_ids)} tokens (including expanded image "
-                            f"tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
+                            "tokens), exceeding the prompt budget of `max_length` - `max_completion_length` = "
                             f"{self.args.max_length} - {max_completion_length} = {prompt_max_length}. Increase `max_length` or set it to `None`."
                         )
 

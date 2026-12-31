@@ -443,7 +443,7 @@ class GRPOTrainer(_BaseTrainer):
                 )
             if not isinstance(peft_config, PeftConfig):
                 raise TypeError(
-                    f"`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
+                    "`peft_config` must be a `peft.PeftConfig` instance (e.g., `peft.LoraConfig`), "
                     f"got {type(peft_config).__name__}."
                 )
             if is_peft_model(model):
@@ -924,7 +924,7 @@ class GRPOTrainer(_BaseTrainer):
         if coef and not hasattr(text_config, "output_router_logits"):
             raise ValueError(
                 f"`router_aux_loss_coef` is set to {coef} but {type(model).__name__} is not a Mixture-of-Experts model "
-                f"that returns its router logits, so there is no auxiliary loss to weight."
+                "that returns its router logits, so there is no auxiliary loss to weight."
             )
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
         self.scale_rewards = args.scale_rewards
@@ -1018,7 +1018,7 @@ class GRPOTrainer(_BaseTrainer):
         # workers would shard and interleave it, splitting the num_generations groups. Map-style train keeps its workers.
         if isinstance(train_dataset, IterableDataset) and args.dataloader_num_workers != 0:
             logger.warning(
-                f"Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
+                "Iterable datasets require `dataloader_num_workers=0` to preserve prompt grouping; overriding the "
                 f"provided value ({args.dataloader_num_workers})."
             )
             args.dataloader_num_workers = 0
@@ -1046,7 +1046,7 @@ class GRPOTrainer(_BaseTrainer):
         if self.loss_type == "vespo" and self.use_vllm and self.vllm_importance_sampling_correction:
             if self.vllm_importance_sampling_mode not in ["token_truncate", "token_mask"]:
                 raise ValueError(
-                    f"VESPO loss requires `vllm_importance_sampling_mode` to be either `'token_truncate'` or "
+                    "VESPO loss requires `vllm_importance_sampling_mode` to be either `'token_truncate'` or "
                     f"`'token_mask'`. Got: {self.vllm_importance_sampling_mode}."
                 )
 
@@ -1855,7 +1855,7 @@ class GRPOTrainer(_BaseTrainer):
                         raise ValueError(
                             f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            f"function returns exactly one reward per completion."
+                            "function returns exactly one reward per completion."
                         )
                     rewards_per_func[:, i] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
@@ -1873,7 +1873,7 @@ class GRPOTrainer(_BaseTrainer):
                         raise ValueError(
                             f"The reward function `'{reward_func_name}'` returned {len(rewards)} rewards, but "
                             f"{len(prompts)} were expected (one per prompt-completion pair). Make sure the reward "
-                            f"function returns exactly one reward per completion."
+                            "function returns exactly one reward per completion."
                         )
                     return i, rewards
 

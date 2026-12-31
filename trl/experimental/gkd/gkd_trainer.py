@@ -181,8 +181,8 @@ class GKDTrainer(SFTTrainer):
             raise ValueError(
                 f"The student model has `vocab_size` {student_vocab_size} but the teacher model has "
                 f"`vocab_size` {teacher_vocab_size}. GKD compares the teacher's full next-token "
-                f"distribution, which requires a shared vocabulary. Use a teacher with the same `vocab_size`, or "
-                f"GOLD for cross-tokenizer distillation."
+                "distribution, which requires a shared vocabulary. Use a teacher with the same `vocab_size`, or "
+                "GOLD for cross-tokenizer distillation."
             )
 
         # Disable dropout in the model
