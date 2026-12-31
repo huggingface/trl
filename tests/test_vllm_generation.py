@@ -39,7 +39,7 @@ from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl.distributed import DistributedBackend
-from trl.generation.vllm_generation import VLLMGeneration
+from trl.generation.vllm_generation import VLLMGeneration, select_adapter_sync
 from trl.trainer.utils import create_model_from_path
 
 from .testing_utils import TrlTestCase, require_bitsandbytes, require_peft, require_torch_accelerator, require_vllm
@@ -51,6 +51,24 @@ if is_bitsandbytes_available():
 if is_peft_available():
     from peft import LoraConfig, get_peft_model
     from peft.tuners.lora import LoraLayer
+
+
+@require_peft
+class TestSelectAdapterSync(TrlTestCase):
+    @pytest.mark.parametrize(
+        ("exclude_modules", "lora_sync"),
+        [(r".*vision_tower.*", True), (None, False)],
+        ids=["text-model-only", "vision-tower"],
+    )
+    def test_vlm_needs_lora_in_text_model_only(self, exclude_modules, lora_sync):
+        # vLLM applies an adapter to the text model only, so the merged weights are synced when it covers more than that
+        model = AutoModelForImageTextToText.from_pretrained("trl-internal-testing/tiny-Gemma3ForConditionalGeneration")
+        model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"], exclude_modules=exclude_modules))
+        server_info = {
+            "lora_config": {"max_lora_rank": 16, "max_loras": 2},
+            "parallel_config": {"data_parallel_size": 1},
+        }
+        assert select_adapter_sync(server_info, model, max_staleness=0) is lora_sync
 
 
 class TestVLLMGenerationDTensor(TrlTestCase):

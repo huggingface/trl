@@ -293,10 +293,9 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
         text_params = {id(param) for param in text_model.parameters()}
         if any(param.requires_grad and id(param) not in text_params for param in base_model.parameters()):
             raise ValueError(
-                f"`target_modules={peft_config.target_modules}` trains LoRA layers outside the text model. vLLM "
-                f"applies an adapter to the text model only by default and silently drops the other deltas, so the "
-                f"trainer and the server would disagree on the logprobs of prompts with images. Sync merged weights "
-                f"instead."
+                f"`target_modules={peft_config.target_modules}` also adds LoRA outside the text model, where vLLM "
+                "ignores it, so the server would sample from a different policy than the one being trained. To sync "
+                "only the adapter, exclude these layers with `exclude_modules`."
             )
     return peft_config
 
