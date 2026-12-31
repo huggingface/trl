@@ -3135,6 +3135,11 @@ class GRPOTrainer(_BaseTrainer):
         elif self.importance_sampling_level == "sequence":
             log_importance_weights = (log_ratio * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
             log_importance_weights = log_importance_weights.unsqueeze(-1)
+            if entropy_mask is not None:
+                # Keep the sequence-level ratio in the forward pass and for clipping, but let each token carry
+                # its own gradient so that the entropy mask filters token gradients instead of scaling the
+                # whole completion.
+                log_importance_weights = log_importance_weights.detach() + (log_ratio - log_ratio.detach())
         else:
             raise ValueError(
                 f"Unknown importance sampling level: {self.importance_sampling_level}. Possible values are `'token'` "

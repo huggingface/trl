@@ -3217,6 +3217,64 @@ class TestGRPOTrainer(TrlTestCase):
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    def test_top_entropy_quantile_filters_token_gradients_with_sequence_is(self):
+        # Regression test: with sequence-level importance sampling, the ratio is broadcast to every completion
+        # position. Applying the entropy mask after that broadcast scales the whole completion and leaves a
+        # non-zero direct policy gradient on below-threshold tokens. The sequence-level ratio must still be used
+        # in the forward pass (and for clipping), while the entropy mask filters the per-token gradient.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,
+            num_generations=2,
+            max_completion_length=4,
+            loss_type="grpo",
+            importance_sampling_level="sequence",
+            top_entropy_quantile=0.5,
+            beta=0.0,
+            entropy_coef=0.0,
+            max_steps=1,
+            seed=42,
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        below_threshold_grads = []
+        selected_grads = []
+
+        def observe(module, args, kwargs, output):
+            if not torch.is_grad_enabled() or getattr(output, "log_probs", None) is None:
+                return
+            labels = kwargs.get("labels")
+            if labels is None:
+                return
+            valid = labels[:, 1:] != -100
+            entropy = output.entropy.detach()
+            threshold = torch.quantile(entropy[valid].float(), 1 - training_args.top_entropy_quantile)
+            below = valid & (entropy < threshold)
+
+            def collect(grad):
+                below_threshold_grads.append(grad[below].detach().clone())
+                selected_grads.append(grad[valid & ~below].detach().clone())
+
+            output.log_probs.register_hook(collect)
+
+        handle = trainer.model.register_forward_hook(observe, with_kwargs=True)
+        try:
+            trainer.train()
+        finally:
+            handle.remove()
+
+        below = torch.cat(below_threshold_grads)
+        selected = torch.cat(selected_grads)
+        assert below.numel() > 0, "expected some tokens below the entropy threshold"
+        assert torch.all(below == 0), f"below-threshold tokens got a gradient: {below.abs().max()}"
+        assert torch.any(selected != 0), "selected tokens should get a gradient"
+
     @require_vllm
     def test_train_vllm(self):
         """Test that training works with vLLM for generation."""
