@@ -73,6 +73,7 @@ class TestLogCompletionsCallback(TrlTestCase):
         json_path = os.path.join(wandb.run.dir, completions_path)
         with open(json_path, encoding="utf-8") as f:
             completions = json.load(f)
+        wandb.finish()
 
         # Check that the columns are correct
         assert "step" in completions["columns"]
