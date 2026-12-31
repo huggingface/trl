@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Gemma4 rope validation fails when passing text_config as a dict through AutoConfig,
-# so the config is loaded first and then mutated in place.
-
 import torch
 from transformers import AutoConfig, AutoProcessor, Gemma4ForConditionalGeneration, GenerationConfig
 
@@ -72,11 +69,7 @@ processor.image_seq_length = IMAGE_TOKENS  # top-level Gemma4Processor attribute
 processor.image_processor.image_seq_length = IMAGE_TOKENS  # nested Gemma4ImageProcessor attribute
 processor.image_processor.max_soft_tokens = IMAGE_TOKENS
 
-config = AutoConfig.from_pretrained(MODEL_ID)
-for k, v in text_config.items():
-    setattr(config.text_config, k, v)
-for k, v in vision_config.items():
-    setattr(config.vision_config, k, v)
+config = AutoConfig.from_pretrained(MODEL_ID, text_config=text_config, vision_config=vision_config)
 
 model = Gemma4ForConditionalGeneration(config).to(dtype=torch.bfloat16)
 smoke_test(model, processor)
