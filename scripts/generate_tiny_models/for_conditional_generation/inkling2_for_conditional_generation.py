@@ -71,11 +71,7 @@ vision_config = {
     "text_hidden_size": text_config["hidden_size"],
 }
 
-config = AutoConfig.from_pretrained(MODEL_ID)
-for k, v in text_config.items():
-    setattr(config.text_config, k, v)
-for k, v in vision_config.items():
-    setattr(config.vision_config, k, v)
+config = AutoConfig.from_pretrained(MODEL_ID, text_config=text_config, vision_config=vision_config)
 quantization_config = config.quantization_config
 del config.quantization_config  # the model is built in bf16, its experts are quantized below
 
