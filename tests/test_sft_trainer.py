@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import os
 import pathlib
@@ -39,7 +40,7 @@ from transformers.utils import is_peft_available
 
 import trl.trainer.utils as trainer_utils
 from trl import SFTConfig, SFTTrainer
-from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+from trl.trainer.sft_trainer import DataCollatorForLanguageModeling, DataCollatorForVisionLanguageModeling
 
 from .testing_utils import (
     TrlTestCase,
@@ -312,6 +313,311 @@ class TestDataCollatorForLanguageModeling(TrlTestCase):
         assert len(result) == 2
         assert torch.equal(result[0], torch.tensor([0, 1, 0, 1]))
         assert torch.equal(result[1], torch.arange(3))
+
+
+class TestDataCollatorForVisionLanguageModeling(TrlTestCase):
+    @pytest.mark.parametrize(
+        "processor_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+                id="gemma4-26b-a4b",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
+                id="gemma4-unified",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.10.0"),
+                    reason="Gemma4Unified models were introduced in transformers-5.10.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Idefics2ForConditionalGeneration", id="idefics2"),
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Glm5NextForConditionalGeneration",
+                id="glm5.3-flash",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.18.0"),
+                    reason="The tiny GLM-5.3-Flash model's indexed_attention layer type needs transformers-5.18.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Inkling2ForConditionalGeneration",
+                id="inkling2",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.23.0"),
+                    reason="Inkling 2 models were introduced in transformers-5.23.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Inkling2LoopForConditionalGeneration",
+                id="inkling2-loop",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.24.0"),
+                    reason="Inkling 2 Mini models were introduced in transformers-5.24.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-InternVLForConditionalGeneration", id="internvl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+                id="lfm2.5-vl",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="LFM2.5-VL requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
+            pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
+            pytest.param(
+                "trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+                id="mistral3",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.0.0"),
+                    reason="Mistral Medium 3.5 tokenizer requires transformers>=5.0.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MistralLarge4ForConditionalGeneration",
+                id="mistral-large4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.22.0"),
+                    reason="Mistral Large 4 was introduced in transformers-5.22.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration",
+                id="muse-glimmer",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.15.0"),
+                    reason="Muse Glimmer was introduced in transformers-5.15.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MuseSparkForConditionalGeneration",
+                id="muse-spark",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.20.0"),
+                    reason="Muse Spark Open was introduced in transformers-5.20.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration",
+                id="qwen3-vl",
+                marks=[
+                    pytest.mark.skipif(
+                        Version(transformers.__version__) < Version("4.57.0"),
+                        reason="Qwen3-VL series were introduced in transformers-4.57.0",
+                    ),
+                ],
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8",
+                id="qwen3.8",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink",
+                id="qwen3.5-nothink",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think",
+                id="qwen3.5-think",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6",
+                id="qwen3.6-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.2.0"),
+                    reason="Qwen3.5 models were introduced in transformers-5.2.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.16.0"),
+                    reason="Qwen4-Exp models were introduced in transformers-5.16.0",
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-MiniCPMV4_7ForConditionalGeneration-4.7",
+                id="minicpm-v4.7",
+                marks=pytest.mark.skip(
+                    reason="Padding-free training is rejected for MiniCPM-V 4.7 by the multimodal-RoPE guard, and its "
+                    "processor concatenates the image slices on the last dimension"
+                ),
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.26.0"),
+                    reason="Qwen4 models were introduced in transformers-5.26.0",
+                ),
+            ),
+            pytest.param("trl-internal-testing/tiny-SmolVLMForConditionalGeneration", id="smolvlm"),
+        ],
+    )
+    @pytest.mark.parametrize("completion_only_loss", [False, True])
+    @require_vision
+    def test_padding_free(self, processor_id, completion_only_loss):
+        """Padding-free batches concatenate the examples into one row, restart position IDs at each example, mask the
+        first token of each example in the labels, and emit the sequence boundaries the text collator emits."""
+        dataset_name = (
+            "conversational_prompt_completion" if completion_only_loss else "conversational_language_modeling"
+        )
+        dataset = load_dataset("trl-internal-testing/zen-image", dataset_name, split="train")
+        processor = AutoProcessor.from_pretrained(processor_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, completion_only_loss=completion_only_loss)
+
+        # An example of a different length, so that padding-free and padded batches differ, and of a different image
+        # shape when the processor produces one, so that the image padding is exercised
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        first = singles[0]
+        different_lengths = [
+            i for i, single in enumerate(singles[1:], 1) if single["input_ids"].shape != first["input_ids"].shape
+        ]
+        second = next(
+            (i for i in different_lengths if singles[i]["pixel_values"].shape != first["pixel_values"].shape),
+            different_lengths[0],
+        )
+        examples = [copy.deepcopy(dataset[0]), copy.deepcopy(dataset[second])]
+        single = [first, singles[second]]
+
+        padded = collator(copy.deepcopy(examples))
+        collator.padding_free = True
+        result = collator(copy.deepcopy(examples))
+
+        lengths = [sample["input_ids"].shape[1] for sample in single]
+        assert lengths[0] != lengths[1]
+        assert result["input_ids"].shape == (1, sum(lengths))
+        assert "attention_mask" not in result
+        assert set(result) == (set(padded) - {"attention_mask"}) | {
+            "position_ids",
+            "cu_seq_lens_q",
+            "cu_seq_lens_k",
+            "max_length_q",
+            "max_length_k",
+            "seq_idx",
+        }
+
+        # Position IDs restart at each example
+        torch.testing.assert_close(
+            result["position_ids"], torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+        )
+        # Sequence boundaries index the flattened row
+        cu_seq_lens = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+        assert torch.equal(result["cu_seq_lens_q"], result["cu_seq_lens_k"])
+        assert torch.equal(result["cu_seq_lens_q"][:3], cu_seq_lens)
+        assert (result["cu_seq_lens_q"][3:] == sum(lengths)).all()
+        assert result["cu_seq_lens_q"].numel() % 16 == 0
+        assert result["max_length_q"] == result["max_length_k"] == max(lengths)
+        torch.testing.assert_close(
+            result["seq_idx"],
+            torch.cat([torch.full((length,), i, dtype=torch.int32) for i, length in enumerate(lengths)]).unsqueeze(0),
+        )
+
+        # Token and image tensors are the padded batch's rows concatenated
+        token_keys = {"input_ids", "labels", "token_type_ids", "mm_token_type_ids"} & set(result)
+        for key in token_keys:
+            expected = padded[key][padded["attention_mask"].bool()].unsqueeze(0)
+            if key == "labels":
+                # The first token of each example is masked in the labels
+                expected[result["position_ids"] == 0] = -100
+            torch.testing.assert_close(result[key], expected)
+        for key in set(padded) - {"input_ids", "labels", "attention_mask", "token_type_ids", "mm_token_type_ids"}:
+            if isinstance(padded[key], torch.Tensor):
+                torch.testing.assert_close(result[key], padded[key], check_dtype=False)
+            else:
+                assert result[key] == padded[key]
+
+        # First token of each example is masked in the labels
+        assert result["labels"][result["position_ids"] == 0].eq(-100).all()
+        if completion_only_loss:
+            assert 0 < (result["labels"] != -100).sum() < result["labels"].numel()
+
+    @pytest.mark.parametrize(
+        "processor_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", id="qwen2.5-vl"),
+            pytest.param("trl-internal-testing/tiny-Qwen2VLForConditionalGeneration", id="qwen2-vl"),
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+                id="gemma4",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+        ],
+    )
+    @require_vision
+    def test_pad_to_multiple_of_and_padding_free(self, processor_id):
+        """The flattened row is padded to a multiple of `pad_to_multiple_of`, and the padding forms its own sequence."""
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        processor = AutoProcessor.from_pretrained(processor_id)
+        examples = [copy.deepcopy(dataset[0]), copy.deepcopy(dataset[1])]
+        collator = DataCollatorForVisionLanguageModeling(processor, max_length=None)
+        lengths = [collator([copy.deepcopy(example)])["input_ids"].shape[1] for example in examples]
+        collator.padding_free = True
+        collator.pad_to_multiple_of = 64
+
+        result = collator(copy.deepcopy(examples))
+
+        total_length = sum(lengths)
+        padded_length = result["input_ids"].shape[1]
+        assert padded_length % 64 == 0
+        assert padded_length >= total_length
+        if padded_length == total_length:  # already a multiple, pick a larger one
+            collator.pad_to_multiple_of = 2 * padded_length
+            result = collator(copy.deepcopy(examples))
+            padded_length = result["input_ids"].shape[1]
+        # Padding tokens
+        torch.testing.assert_close(
+            result["input_ids"][:, total_length:],
+            torch.full((1, padded_length - total_length), processor.tokenizer.pad_token_id),
+        )
+        # The padding is one sequence, not one per padding token
+        torch.testing.assert_close(
+            result["position_ids"][:, total_length:], torch.arange(padded_length - total_length).unsqueeze(0)
+        )
+        torch.testing.assert_close(
+            result["labels"][:, total_length:], torch.full((1, padded_length - total_length), -100)
+        )
+        # Sequence boundaries index the padded row, the empty sequences come after it
+        assert torch.equal(
+            result["cu_seq_lens_q"][:4],
+            torch.tensor([0, lengths[0], total_length, padded_length], dtype=torch.int32),
+        )
+        assert result["max_length_q"] == result["cu_seq_lens_q"][:4].diff().max().item()
+        assert result["seq_idx"][0, total_length:].eq(2).all()
 
 
 class TestSFTTrainer(TrlTestCase):
@@ -1946,6 +2252,180 @@ class TestSFTTrainer(TrlTestCase):
             SFTTrainer(
                 model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
             )
+
+    @require_vision
+    def test_padding_free_vision(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            padding_free=True,
+            max_length=None,
+            per_device_train_batch_size=2,
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-Idefics3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=dataset,
+        )
+
+        assert isinstance(trainer.data_collator, DataCollatorForVisionLanguageModeling)
+        assert trainer.data_collator.padding_free
+        batch = next(iter(trainer.get_train_dataloader()))
+        assert "attention_mask" not in batch
+        assert "cu_seq_lens_q" in batch
+        assert "seq_idx" in batch
+
+    @require_vision
+    def test_padding_free_vision_rejects_multimodal_rope(self):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        training_args = SFTConfig(output_dir=self.tmp_dir, padding_free=True, max_length=None, report_to="none")
+
+        with pytest.raises(ValueError, match="multimodal RoPE"):
+            SFTTrainer(
+                model="trl-internal-testing/tiny-Qwen2VLForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Gemma3ForConditionalGeneration", id="gemma3"),
+            pytest.param(
+                "trl-internal-testing/tiny-Gemma4ForConditionalGeneration-26B-A4B",
+                id="gemma4-26b-a4b",
+                marks=pytest.mark.skipif(
+                    Version(transformers.__version__) < Version("5.5.0"),
+                    reason="Gemma4 models were introduced in transformers-5.5.0",
+                ),
+            ),
+        ],
+    )
+    @require_vision
+    def test_padding_free_vision_rejects_packed_image_mask(self, model_id):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        training_args = SFTConfig(output_dir=self.tmp_dir, padding_free=True, max_length=None, report_to="none")
+
+        with pytest.raises(ValueError, match="padding_free=False"):
+            SFTTrainer(model=model_id, args=training_args, train_dataset=dataset)
+
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_padding_free_vision_rejects_llava_flash_attention(self):
+        if torch.version.hip:
+            attn_implementation = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            attn_implementation = "kernels-community/flash-attn4"
+        else:
+            attn_implementation = "kernels-community/flash-attn3"
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            padding_free=True,
+            max_length=None,
+            model_init_kwargs={"attn_implementation": attn_implementation},
+            bf16=True,  # FlashAttention only supports bf16 and fp16
+            report_to="none",
+        )
+
+        with pytest.raises(ValueError, match="LLaVA"):
+            SFTTrainer(
+                model="trl-internal-testing/tiny-LlavaForConditionalGeneration",
+                args=training_args,
+                train_dataset=dataset,
+            )
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-LlavaForConditionalGeneration", id="llava"),
+        ],
+    )
+    @require_vision
+    def test_padding_free_vision_matches_examples_alone(self, model_id):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, max_length=None)
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        collator.padding_free = True
+        batch = collator([copy.deepcopy(dataset[0]), copy.deepcopy(dataset[1])])
+        lengths = [single["input_ids"].shape[1] for single in singles]
+        model = (
+            AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.float32, attn_implementation="sdpa")
+            .to(torch_device)
+            .eval()
+        )
+
+        def move(batch):
+            return {
+                k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in batch.items() if k != "labels"
+            }
+
+        with torch.no_grad():
+            packed_logits = model(**move(batch), use_cache=False).logits
+            alone_logits = [model(**move(single), use_cache=False).logits for single in singles]
+
+        offset = 0
+        for alone, length in zip(alone_logits, lengths, strict=True):
+            torch.testing.assert_close(
+                packed_logits[:, offset : offset + length], alone[:, :length], atol=1e-5, rtol=0
+            )
+            offset += length
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            pytest.param("trl-internal-testing/tiny-Idefics3ForConditionalGeneration", id="idefics3"),
+            pytest.param("trl-internal-testing/tiny-LlavaNextForConditionalGeneration", id="llava-next"),
+        ],
+    )
+    @require_vision
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+        reason="FlashAttention requires Ampere or newer GPU, XPU, or ROCm",
+    )
+    def test_padding_free_vision_matches_examples_alone_flash_attention(self, model_id):
+        # LLaVA is rejected with FlashAttention, so it has no FlashAttention parity test below
+        attn_implementation = (
+            "kernels-community/aiter-flash-attn@v2" if torch.version.hip else "kernels-community/flash-attn2"
+        )
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train[:2]")
+        processor = AutoProcessor.from_pretrained(model_id)
+        collator = DataCollatorForVisionLanguageModeling(processor, max_length=None)
+        singles = [collator([copy.deepcopy(example)]) for example in dataset]
+        collator.padding_free = True
+        batch = collator([copy.deepcopy(dataset[0]), copy.deepcopy(dataset[1])])
+        lengths = [single["input_ids"].shape[1] for single in singles]
+        model = (
+            AutoModelForImageTextToText.from_pretrained(
+                model_id, dtype=torch.bfloat16, attn_implementation=attn_implementation
+            )
+            .to(torch_device)
+            .eval()
+        )
+
+        def move(batch):
+            return {
+                k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in batch.items() if k != "labels"
+            }
+
+        with torch.no_grad():
+            packed_logits = model(**move(batch), use_cache=False).logits
+            alone_logits = [model(**move(single), use_cache=False).logits for single in singles]
+
+        offset = 0
+        for alone, length in zip(alone_logits, lengths, strict=True):
+            torch.testing.assert_close(
+                packed_logits[:, offset : offset + length], alone[:, :length], atol=0.02, rtol=0
+            )
+            offset += length
 
     def test_train_with_iterable_dataset(self):
         dataset = load_dataset(
