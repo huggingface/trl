@@ -1277,12 +1277,13 @@ class SDPOTrainer(_BaseTrainer):
                 self.args.distillation_is_clip,
             )
 
-        # Mask in fp32 so an empty row zeros the scaled gradient before it is cast back to fp16.
-        mask = distillation_logits.loss_mask
-        loss = (per_token_loss.float() * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
+        loss = (per_token_loss * distillation_logits.loss_mask).sum(-1) / distillation_logits.loss_mask.sum(-1).clamp(
+            min=1.0
+        )
         loss = loss.mean()
 
         mode = "train" if model.training else "eval"
+        mask = distillation_logits.loss_mask
 
         def global_masked_mean(x):
             local_sum, local_count = (x * mask).sum().float(), mask.sum().float()
@@ -1501,7 +1502,7 @@ class SDPOTrainer(_BaseTrainer):
         logits = model(**model_inputs).logits
         logits = logits[:, :-1, :]
         logits = logits[:, -logits_to_keep:, :]
-        return logits / self.temperature
+        return logits.float() / self.temperature
 
     def _get_teacher_context_for_self_distillation(self):
         """Return the context manager that routes the teacher forward to the correct weights.

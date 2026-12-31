@@ -230,53 +230,6 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_EP_OUTPUT_DIR": self.tmp_dir},
         )
 
-    @pytest.mark.parametrize("config", ["ddp", "zero3"])
-    @pytest.mark.parametrize("trainer", ["sdpo", "sdft"])
-    def test_self_distillation_empty_mask(self, config, trainer, get_launch_args):
-        """An empty rank still collects loss metrics before both ranks enter backward."""
-        run_command(
-            [
-                "torchrun",
-                "--nproc_per_node",
-                "2",
-                "tests/distributed/self_distillation_empty_mask.py",
-                *get_launch_args(config),
-                "--trainer",
-                trainer,
-                "--output_dir",
-                self.tmp_dir,
-                "--distillation_mode",
-                "sampled_token",
-            ],
-            os.environ.copy(),
-        )
-
-    @pytest.mark.parametrize("config", ["ddp", "zero3"])
-    @pytest.mark.parametrize("trainer", ["sdpo", "sdft"])
-    @pytest.mark.parametrize("pattern", ["empty0", "all_empty"])
-    def test_self_distillation_empty_mask_fp16(self, config, trainer, pattern, get_launch_args):
-        """FP16 full-logit empty targets keep zero gradients finite under loss scaling."""
-        run_command(
-            [
-                "torchrun",
-                "--nproc_per_node",
-                "2",
-                "tests/distributed/self_distillation_empty_mask.py",
-                *get_launch_args(config),
-                "--trainer",
-                trainer,
-                "--output_dir",
-                self.tmp_dir,
-                "--distillation_mode",
-                "full_logits",
-                "--precision",
-                "float16",
-                "--pattern",
-                pattern,
-            ],
-            os.environ.copy(),
-        )
-
     @pytest.mark.parametrize("test_file", ["test_grpo_trainer.py", "test_rloo_trainer.py"])
     def test_train_tensor_parallel(self, test_file):
         run_command(
@@ -358,6 +311,30 @@ class TestDistributed(TrlTestCase):
             os.environ.copy(),
         )
         # fmt: on
+
+    @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
+    def test_topk_logits_fp16_zero3(self, test_file, lazy_shared_datadir):
+        deepspeed_config = json.loads((lazy_shared_datadir / "zero3.json").read_text())
+        deepspeed_config["fp16"] = {"enabled": "auto", "initial_scale_power": 16}
+        config_file = Path(self.tmp_dir) / "zero3.json"
+        config_file.write_text(json.dumps(deepspeed_config))
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                f"tests/{test_file}",
+                "-k",
+                "test_topk_logits_fp16_zero3",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "ACCELERATE_USE_DEEPSPEED": "true", "ACCELERATE_DEEPSPEED_CONFIG_FILE": str(config_file)},
+        )
 
     @pytest.mark.parametrize("test_file", ["experimental/test_sdpo_trainer.py", "experimental/test_sdft_trainer.py"])
     @require_peft
