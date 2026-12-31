@@ -132,6 +132,11 @@ if is_trackio_available():
     import trackio
 
 
+# A token's own work (norms, projections, MLP, LM head) takes about as long as attending to this many earlier tokens:
+# 15k to 38k on Qwen3 0.6B to 8B, on H100 and B300. Rows balance within about 1% of their best from half to twice it.
+TOKEN_COST = 24_576
+
+
 class TreeRow:
     """
     One DP rank's forward: its samples folded into a prefix trie, so a token shared by several samples is forwarded
@@ -165,6 +170,9 @@ class TreeRow:
                   └── 30 ──┬── 60  70         chain_depths  = [0, 2, 3]    depth of its first token
                            └── 60  80
     ```
+
+    The row's `load` estimates the time of its forward and backward, in units of one query attending to one key: each
+    unique token costs `TOKEN_COST` for its own work, plus `depth + 1` for the keys it attends to.
     """
 
     def __init__(self):
@@ -220,9 +228,10 @@ class TreeRow:
         return len(self.tokens) + novel <= budget and self.trained + int(sample["completion_mask"].sum()) <= budget
 
     def cost(self, sample: dict[str, Any]) -> int:
-        """Load `add(sample)` would add to the row: `depth + 1` for each of its tokens not already in the trie."""
+        """Load `add(sample)` would add to the row: `TOKEN_COST + depth + 1` per token not already in the trie."""
         n, shared = len(sample["input_ids"]), self._walk(sample["input_ids"])[0]
-        return (n * (n + 1) - shared * (shared + 1)) // 2  # sum of depth + 1 over depths shared..n - 1
+        # TOKEN_COST + depth + 1 summed over depths shared..n - 1
+        return (n - shared) * TOKEN_COST + (n * (n + 1) - shared * (shared + 1)) // 2
 
     def add(self, sample: dict[str, Any]) -> None:
         input_ids = sample["input_ids"]
@@ -2808,6 +2817,7 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "sampler_log_probs": sample.sampler_log_probs,
                 "advantage": sample.advantage,
                 "group_id": sample.group_id,
+                "model_version": sample.model_version,
                 "metrics": sample.metrics,  # per-sample rewards; aggregated by the collator, never sent to the model
             }
 
@@ -2815,24 +2825,38 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
 class TokenBudgetBatcher(torch.utils.data.IterableDataset):
     """Token-budgeted dynamic batcher (the planner) wrapping [`RolloutQueueDataset`].
 
-    Keeps `num_processes` open rows (one per DP rank) and pulls single samples from the source one at a time, dropping
-    each into the row with the smallest running attention cost that still fits within `token_budget` forwarded tokens.
-    When the next sample fits in no row, the current micro-batch is emitted — a list of `num_processes` groups, already
-    partitioned per rank — and a fresh one is started with that sample. The number of samples per row is therefore
-    dynamic: short samples pack many per row, long ones pack few, while every row stays within `token_budget` tokens.
-    This keeps the rows cost-balanced so no rank straggles at the per-micro-batch all-reduce. It does not bound peak
-    memory: attention gathers one K/V path per distinct sample, whose summed length can far exceed the row's tokens
-    when many samples share a long prefix.
+    Plans one optimizer step at a time: it pulls samples until they fill the step's `gradient_accumulation_steps ×
+    num_processes` rows of `token_budget` forwarded tokens, splits them across those rows, then emits the rows as
+    `gradient_accumulation_steps` micro-batches — each a list of `num_processes` rows, one per DP rank. The number of
+    samples per row is therefore dynamic: short samples pack many per row, long ones pack few, while every row stays
+    within `token_budget` tokens.
+
+    Each row keeps its own trie of the samples the step has taken so far, and a sample is taken only while it fits one
+    of them, stopping the fill at the first that fits none. A prefix shared by every row therefore counts once per row:
+    each rank forwards its own copy.
+
+    The split balances the rows' estimated time ([`TreeRow`]'s `load`) so no rank straggles at the per-micro-batch
+    all-reduce. Samples are placed longest first, each into the row it leaves the least loaded, so the short ones even
+    out what the long ones leave, and none takes a row past its share of the step's load, a row's share being the
+    average load of the rows the fill built, counted with each row's own copy of every shared prefix and with the
+    sample that closed the step. A sample joins a row already holding its `group_id`, where its prompt is, as long as
+    that row stays within its share. The rows are emitted most loaded first, so each micro-batch holds rows of similar
+    load: a micro-batch takes as long as its most loaded row.
+
+    It does not bound peak memory: attention gathers one K/V path per distinct sample, whose summed length can far
+    exceed the row's tokens when many samples share a long prefix.
 
     The budget counts *unique* tokens, so it fits more samples than their raw length suggests: a sample costs only what
     it does not already share with its row. It also bounds the row's loss terms, which packing does not shrink —
     otherwise rows that share everything would add no tokens and the row would never close. A sample's standalone
     length upper-bounds both, so the drop rule below stays correct.
 
-    Every emitted micro-batch has all `num_processes` rows non-empty (a rank forwarding zero tokens would desync
-    FSDP/EP collectives): a micro-batch is only closed once every row holds at least one sample. A sample longer than
-    `token_budget` fits in no row, so it is dropped with a warning; set `token_budget` >= the vLLM server's
-    `max_model_len` (the cap on prompt + completion) to avoid dropping samples.
+    A sample that fits in no row, or only past its row's share, waits for the next step, where it is placed first. Its
+    staleness is checked again there, against the policy version the trainer has reached, and it is dropped if it has
+    gone past `max_staleness` meanwhile. Every emitted micro-batch has all `num_processes` rows non-empty (a rank
+    forwarding zero tokens would desync FSDP/EP collectives). A sample longer than `token_budget` fits in no row, so it
+    is dropped with a warning; set `token_budget` >= the vLLM server's `max_model_len` (the cap on prompt + completion)
+    to avoid dropping samples.
 
     Args:
         dataset ([`RolloutQueueDataset`]):
@@ -2842,17 +2866,37 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
         token_budget (`int`):
             Maximum tokens forwarded in a single row (one rank's forward).
         metrics (`dict`):
-            The trainer's metric sink, appended to when a sample is dropped for exceeding the budget.
+            The trainer's metric sink, appended to when a sample is dropped for exceeding the budget or going stale.
+        model_version_fn (`Callable[[], int]`):
+            Returns the trainer's current policy version, to check the staleness of carried samples.
+        max_staleness (`int`):
+            Maximum number of weight update steps a carried sample can lag behind `model_version_fn()` before being
+            dropped.
+        gradient_accumulation_steps (`int`, *optional*, defaults to `1`):
+            Number of micro-batches in an optimizer step, all split at once.
     """
 
-    def __init__(self, dataset: "RolloutQueueDataset", num_processes: int, token_budget: int, metrics: dict):
+    def __init__(
+        self,
+        dataset: "RolloutQueueDataset",
+        num_processes: int,
+        token_budget: int,
+        metrics: dict,
+        model_version_fn: Callable[[], int],
+        max_staleness: int,
+        gradient_accumulation_steps: int = 1,
+    ):
         self.dataset = dataset
         self.num_processes = num_processes
         self.token_budget = token_budget
-        self.metrics = metrics  # the trainer's sink, for the drop counter below
+        self.metrics = metrics  # the trainer's sink, for the drop counters below
+        self.gradient_accumulation_steps = gradient_accumulation_steps
+        self.model_version_fn = model_version_fn
+        self.max_staleness = max_staleness
 
     def __iter__(self):
-        rows = [TreeRow() for _ in range(self.num_processes)]
+        num_rows = self.num_processes * self.gradient_accumulation_steps
+        gate, fresh, carried = [TreeRow() for _ in range(num_rows)], [], []
         for sample in self.dataset:
             n = len(sample["input_ids"])
             if n > self.token_budget:
@@ -2864,40 +2908,79 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
                 )
                 self.metrics["batch/dropped_oversize_count"].append(1.0)
                 continue
-            while True:
-                placed_row = self._place(rows, sample)
-                if placed_row is not None:
-                    placed_row.add(sample)
-                    break
-                # No more place in rows
-                yield rows
-                rows = [TreeRow() for _ in range(self.num_processes)]
+            # The step is full: the sample fits no row, and every row holds a sample, since an empty row fits any
+            # sample within the budget
+            if not self._gate_add(gate, sample):
+                rows, carried = self._split(gate, carried, fresh + [sample])
+                rows.sort(key=lambda row: row.load, reverse=True)
+                for i in range(0, num_rows, self.num_processes):
+                    yield rows[i : i + self.num_processes]
+                # The next step starts here, one step after the samples it carries were pulled: check them again
+                # against the policy the trainer runs now and drop the ones that went stale while they waited
+                gate, fresh, kept = [TreeRow() for _ in range(num_rows)], [], []
+                for leftover in carried:
+                    if not self._drop_if_stale(leftover):
+                        kept.append(leftover)
+                        self._gate_add(gate, leftover)
+                carried = kept
+            else:
+                fresh.append(sample)
 
-    def _place(self, rows: list[TreeRow], sample: dict[str, Any]) -> TreeRow | None:
-        """Pick the row `sample` belongs in, or `None` when the micro-batch has to close first.
+    def _gate_add(self, gate: list[TreeRow], sample: dict[str, Any]) -> bool:
+        """Add `sample` to the gate row it leaves the most loaded among those it fits, preferring its group's rows.
 
-        A sample is cheapest in a row that already holds its `group_id`, so those rows get first refusal — all of them,
-        since an earlier split can leave one group on several rows. When none of them has room, the sample goes to the
-        least loaded row it fits in. Once every rank is busy, it only does so if that does not raise the most loaded
-        row: the micro-batch takes as long as that row, so the split is free, whereas closing would add a micro-batch.
+        Returns whether it fit a row. A row holding the sample's `group_id` already has its prompt, so its cost there
+        is the lowest, and filling the rows that share most with the sample keeps one row free of them for a sample
+        that shares nothing.
         """
+        fitting = [row for row in gate if row.fits(sample, self.token_budget)]
+        if not fitting:
+            return False
+        home = [row for row in fitting if sample["group_id"] in row.groups]
+        max(home or fitting, key=lambda row: row.load + row.cost(sample)).add(sample)
+        return True
 
-        def least_loaded(candidates: list[TreeRow]) -> TreeRow | None:
-            return min(
-                (row for row in candidates if row.fits(sample, self.token_budget)),
-                key=lambda row: row.load,
-                default=None,
-            )
+    def _drop_if_stale(self, sample: dict[str, Any]) -> bool:
+        """Whether `sample` has gone past `max_staleness` at the trainer's current version; count it if so."""
+        staleness = self.model_version_fn() - sample["model_version"]
+        if staleness <= self.max_staleness:
+            return False
+        logger.info(f"dropping stale carried sample (staleness={staleness}, max={self.max_staleness})")
+        self.metrics["sample/dropped_stale_count"].append(1.0)
+        return True
 
-        home = [row for row in rows if sample["group_id"] in row.groups]
-        placed = least_loaded(home)
-        if placed is not None:
-            return placed
-        placed = least_loaded(rows)
-        if placed is not None and home and all(row.samples for row in rows):
-            if placed.load + placed.cost(sample) > max(row.load for row in rows):
-                return None
-        return placed
+    def _split(
+        self, gate: list[TreeRow], carried: list[dict[str, Any]], fresh: list[dict[str, Any]]
+    ) -> tuple[list[TreeRow], list[dict[str, Any]]]:
+        """Split the step's samples across as many rows as `gate`; return the rows and the samples for the next step.
+
+        The samples carried from the previous step go first, so none waits twice, then the others longest first, each
+        into the row it leaves the least loaded among those it fits, unless that takes the row past its share of the
+        step's load once every row holds a sample. A sample joins the first row holding its group instead when that row
+        stays within its share, so a group splits only where its row is full, unless the samples left are only enough
+        for the empty rows: an empty row is the least loaded, so every row gets a sample.
+        """
+        samples = carried + sorted(fresh, key=lambda sample: len(sample["input_ids"]), reverse=True)
+        # A row holds its own copy of every shared prefix, so the share is the average load of the gate's rows, counting
+        # the sample that fit none of them (the last of `fresh`), and at least the heaviest sample on its own; one token
+        # of slack, so a row is not held back for less
+        step_load = sum(row.load for row in gate) + TreeRow().cost(fresh[-1])
+        share = max(step_load / len(gate), max(TreeRow().cost(s) for s in samples)) + TOKEN_COST
+        rows, leftovers = [TreeRow() for _ in gate], []
+        for i, sample in enumerate(samples):
+            fitting = [row for row in rows if row.fits(sample, self.token_budget)]
+            empty = sum(not row.samples for row in rows)
+            home = [
+                row for row in fitting if sample["group_id"] in row.groups and row.load + row.cost(sample) <= share
+            ]
+            least = min(fitting, key=lambda row: row.load + row.cost(sample), default=None)
+            if home and len(samples) - i > empty:
+                home[0].add(sample)
+            elif least is not None and (empty or least.load + least.cost(sample) <= share):
+                least.add(sample)
+            else:
+                leftovers.append(sample)
+        return rows, leftovers
 
 
 class _EmptyIterableDataset(torch.utils.data.IterableDataset):
@@ -2919,8 +3002,8 @@ class DataCollatorForRollout(DataCollatorMixin):
     Each row is a [`TreeRow`], so a token shared by several of its samples is forwarded once.
 
     The micro-batch arrives already partitioned into `num_processes` rows by the upstream planner
-    ([`TokenBudgetBatcher`]) — which balances each row's attention cost to avoid stragglers at the gradient all-reduce
-    — so the collator only packs and tensorizes the given rows.
+    ([`TokenBudgetBatcher`]) — which balances each row's cost to avoid stragglers at the gradient all-reduce — so the
+    collator only packs and tensorizes the given rows.
 
     Args:
         pad_token_id (`int`):
@@ -4026,7 +4109,15 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 * self.args.token_budget
             )
             self.rollout_worker.token_allowance.value = self._rollout_dataset.lookahead_tokens
-            dataset = TokenBudgetBatcher(dataset, num_processes, self.args.token_budget, self._metrics["train"])
+            dataset = TokenBudgetBatcher(
+                dataset,
+                num_processes,
+                self.args.token_budget,
+                self._metrics["train"],
+                model_version_fn=lambda: self.model_version,
+                max_staleness=self.args.max_staleness,
+                gradient_accumulation_steps=self.args.gradient_accumulation_steps,
+            )
         else:
             dataset = _EmptyIterableDataset()
 
