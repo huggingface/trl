@@ -1141,7 +1141,7 @@ class SDFTTrainer(_BaseTrainer):
         logits = model(**model_inputs).logits
         logits = logits[:, :-1, :]
         logits = logits[:, -logits_to_keep:, :]
-        return logits / self.temperature
+        return logits.float() / self.temperature
 
     def _get_teacher_context_for_self_distillation(self):
         """Return the context manager that routes the teacher forward to the correct weights.
