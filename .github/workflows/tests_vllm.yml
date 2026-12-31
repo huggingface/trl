@@ -113,7 +113,8 @@ jobs:
             files="$files tests/test_async_grpo_trainer.py tests/experimental/test_async_distillation_trainer.py"
           fi
           # One process per test, since colocated vLLM engines keep their GPU memory until the process exits
-          pytest --collect-only -q -k "vllm" $files | grep "::" | xargs -d '\n' -I{} timeout 30m pytest -v -rsx {}
+          # `|| exit 1`: xargs skips the remaining tests when one is killed by a signal (#9285)
+          pytest --collect-only -q -k "vllm" $files | grep "::" | xargs -d '\n' -I{} bash -c 'timeout 30m pytest -v -rsx "$1" || exit 1' _ {}
           touch .pytest-completed-trainers
 
       - name: Check that pytest completed for the trainers
