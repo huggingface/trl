@@ -664,6 +664,8 @@ For this, TRL provides an experimental **black-box (loop-owning)** path built on
 > [!NOTE]
 > This path requires `openenv>=0.7.0`, the first release with the `TrainingTrace` capture API: `pip install "openenv>=0.7.0"`.
 
+The same session factories can also be distilled from a teacher instead of trained with a reward: see [Distilling agents that own their loop](async_distillation_trainer#distilling-agents-that-own-their-loop-harnesses) with `HarnessAsyncDistillationTrainer`.
+
 ### How it works
 
 TRL does not sample each turn here. The agent runs to completion on its own, and TRL reads back what it did:
