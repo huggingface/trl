@@ -98,11 +98,14 @@ class TrainingCommand(Command):
             return 0
 
         nproc_per_node = max(torch.accelerator.device_count(), 1)
-        if not launch_args and nproc_per_node == 1:
+        # Launchers such as Kubeflow Trainer set `PET_*` variables that torchrun reads. Running the script directly
+        # would ignore them, and each node would train alone (https://github.com/huggingface/trl/issues/9347).
+        pet_variables = any(name.startswith("PET_") for name in os.environ)
+        if not launch_args and nproc_per_node == 1 and not pet_variables:
             # A single process needs no rendezvous: run the script as `python script.py` would.
             subprocess.run([sys.executable, training_script, *training_script_args], check=True)
             return 0
-        if "--nproc_per_node" not in launch_args:
+        if "--nproc_per_node" not in launch_args and "PET_NPROC_PER_NODE" not in os.environ:
             launch_args = ["--nproc_per_node", str(nproc_per_node), *launch_args]
         main([*launch_args, training_script, *training_script_args])
         return 0

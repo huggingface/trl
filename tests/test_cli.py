@@ -191,6 +191,32 @@ class TestCLI(TrlTestCase):
         assert "--nproc_per_node" not in torchrun_args.training_script_args
         assert "--report_to" in torchrun_args.training_script_args
 
+    def test_sft_pet_variables(self):
+        # Kubeflow Trainer launches every node with `PET_*` variables. The script must go through torchrun, which reads
+        # them, instead of running directly and letting each node train alone (https://github.com/huggingface/trl/issues/9347).
+        from trl.cli import main
+
+        command = f"trl sft --output_dir {self.tmp_dir} --model_name_or_path trl-internal-testing/tiny-Qwen2ForCausalLM-2.5 --dataset_name trl-internal-testing/zen --dataset_config standard_language_modeling --report_to none"
+        pet_variables = {
+            "PET_NNODES": "2",
+            "PET_NPROC_PER_NODE": "1",
+            "PET_NODE_RANK": "0",
+            "PET_MASTER_ADDR": "127.0.0.1",
+            "PET_MASTER_PORT": "29500",
+        }
+        with (
+            patch.dict(os.environ, pet_variables),
+            patch("torch.distributed.run.run") as mock_run,
+            patch("sys.argv", command.split(" ")),
+        ):
+            main()
+
+        torchrun_args = mock_run.call_args.args[0]
+        assert torchrun_args.nnodes == "2"
+        assert torchrun_args.nproc_per_node == "1"
+        assert torchrun_args.node_rank == 0
+        assert torchrun_args.training_script.endswith("sft.py")
+
     @pytest.mark.parametrize(
         "launch_args, expected_launch_args",
         [
