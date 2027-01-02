@@ -2417,6 +2417,47 @@ class TestDistillationTrainer(TrlTestCase):
             )
 
     @pytest.mark.skipif("TRL_TEST_DISTILLATION_CONFIG" not in os.environ, reason="launched by tests/distributed")
+    def test_distributed_teacher_cpu_offload(self):
+        # The processes share the offloaded teacher, and it stays out of ZeRO-3: the training must not change
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        trainers = []
+        for teacher_cpu_offload in [False, True]:
+            training_args = DistillationConfig(
+                output_dir=self.tmp_dir,
+                learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+                per_device_train_batch_size=4,
+                max_completion_length=8,  # reduce the completion length to reduce memory usage
+                optim="sgd",  # the update stays proportional to the gradient, so rounding differences stay small
+                bf16=False,
+                model_init_kwargs={"dtype": "float32"},
+                teacher_model_init_kwargs={"dtype": "float32"},
+                teacher_cpu_offload=teacher_cpu_offload,
+                save_strategy="no",
+                report_to="none",
+                **json.loads(os.environ["TRL_TEST_DISTILLATION_CONFIG"]),
+            )
+            trainer = DistillationTrainer(
+                model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+                teacher_model="trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+                args=training_args,
+                train_dataset=dataset,
+            )
+            set_seed(42)  # generation is sampled, so seed right before training to make runs comparable
+            trainer.train()
+            trainers.append(trainer)
+
+        on_device, offloaded = trainers
+        assert on_device.accelerator.num_processes == 2
+        assert all(param.device.type == "meta" for param in offloaded.teacher_models[None].parameters())
+        on_device_params = on_device.accelerator.get_state_dict(on_device.model_wrapped)
+        offloaded_params = offloaded.accelerator.get_state_dict(offloaded.model_wrapped)
+        # ZeRO-3 consolidates the weights on rank zero.
+        if on_device.accelerator.is_main_process:
+            for name, param in on_device_params.items():
+                torch.testing.assert_close(offloaded_params[name].cpu(), param.cpu(), rtol=1e-5, atol=1e-7, msg=name)
+
+    @pytest.mark.skipif("TRL_TEST_DISTILLATION_CONFIG" not in os.environ, reason="launched by tests/distributed")
     def test_distributed_teacher_routing(self):
         # Each rank holds different teacher IDs, so a teacher may have no rows on a rank. With the same teacher under
         # both IDs, this must match a single ID.

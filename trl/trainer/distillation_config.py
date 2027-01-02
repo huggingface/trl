@@ -56,8 +56,9 @@ class DistillationConfig(_BaseConfig):
             Omitted teachers use the default loading kwargs.
         teacher_cpu_offload (`bool`, *optional*, defaults to `False`):
             Whether to keep the teacher weights in CPU memory and move each layer to the accelerator only for its
-            forward. Reduces accelerator memory at the cost of a slower teacher forward. With DeepSpeed, the teacher is
-            kept out of ZeRO, so every process holds a full copy of it in CPU memory. Not supported with FSDP.
+            forward. Reduces accelerator memory at the cost of a slower teacher forward. The processes
+            of a node share a single copy of the teacher. With DeepSpeed, the teacher is kept out of ZeRO. Not
+            supported with FSDP.
         disable_dropout (`bool`, *optional*, defaults to `False`):
             Whether to disable dropout in the student model during training.
 
@@ -236,9 +237,9 @@ class DistillationConfig(_BaseConfig):
         default=False,
         metadata={
             "help": "Whether to keep the teacher weights in CPU memory and move each layer to the accelerator only "
-            "for its forward. Reduces accelerator memory at the cost of a slower teacher forward. With DeepSpeed, the "
-            "teacher is kept out of ZeRO, so every process holds a full copy of it in CPU memory. Not supported with "
-            "FSDP."
+            "for its forward. Reduces accelerator memory at the cost of a slower teacher forward. The processes of a "
+            "node share a single copy of the teacher. With DeepSpeed, the teacher is kept out of ZeRO. Not supported "
+            "with FSDP."
         },
     )
     disable_dropout: bool = field(

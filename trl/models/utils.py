@@ -13,6 +13,10 @@
 # limitations under the License.
 
 import itertools
+import math
+import mmap
+import os
+import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -23,7 +27,7 @@ import torch
 import torch.nn as nn
 import transformers
 from accelerate import Accelerator, cpu_offload
-from accelerate.utils import fsdp2_prepare_model
+from accelerate.utils import fsdp2_prepare_model, gather_object
 from accelerate.utils.fsdp_utils import get_parameters_from_modules
 from packaging.version import Version
 from torch.distributed.fsdp import FSDPModule
@@ -285,19 +289,53 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
     return model
 
 
+def _copy_to_pinned_memory(model: PreTrainedModel, accelerator: Accelerator) -> dict[str, torch.Tensor]:
+    """Copies the weights to pinned CPU memory, which makes the transfers to the GPU faster, once per node."""
+    state_dict = model.state_dict()
+    # Lay out the weights in a single buffer. Tied weights share their storage, so they are stored once.
+    offsets, size = {}, 0
+    for tensor in state_dict.values():
+        if tensor.data_ptr() not in offsets:
+            offsets[tensor.data_ptr()] = size
+            size += math.ceil(tensor.nbytes / 64) * 64  # keep every tensor aligned
+
+    if accelerator.num_processes == 1:
+        buffer = torch.empty(size, dtype=torch.uint8)
+    else:
+        # The processes of a node map the same anonymous file, created by the local main process. Unlike a file in
+        # `/dev/shm`, it is not limited by the shared memory size of the container, and it disappears with them.
+        fd = None
+        if accelerator.is_local_main_process:
+            fd = os.memfd_create("cpu_offload")
+            os.ftruncate(fd, size)
+        paths = gather_object([f"/proc/{os.getpid()}/fd/{fd}"])
+        with open(paths[accelerator.process_index - accelerator.local_process_index], "r+b") as file:
+            buffer = torch.frombuffer(mmap.mmap(file.fileno(), size), dtype=torch.uint8)
+        accelerator.wait_for_everyone()
+        if accelerator.is_local_main_process:
+            os.close(fd)
+
+    # `pin_memory()` would make a private copy, so pin the buffer in place, until the model is garbage collected
+    cudart = torch.cuda.cudart()
+    torch.cuda.check_error(int(cudart.cudaHostRegister(buffer.data_ptr(), size, 0)))
+    weakref.finalize(model, cudart.cudaHostUnregister, buffer.data_ptr())
+
+    pinned_state_dict = {}
+    for name, tensor in state_dict.items():
+        offset = offsets[tensor.data_ptr()]
+        pinned_state_dict[name] = buffer[offset : offset + tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+        if accelerator.is_local_main_process:
+            pinned_state_dict[name].copy_(tensor)
+    accelerator.wait_for_everyone()
+    return pinned_state_dict
+
+
 def prepare_cpu_offload(model: PreTrainedModel, accelerator: Accelerator) -> PreTrainedModel:
     """Keeps the weights of a frozen model in CPU memory and moves each layer to the accelerator for its forward."""
     model.eval()
     # Autocast caches the cast weights that require grad, which would keep the whole model on the accelerator
     model.requires_grad_(False)
-    # Pinned memory makes the transfers faster. Tied weights share their storage, so they are copied once.
-    pin_memory = accelerator.device.type != "cpu"
-    copies = {}
-    state_dict = {}
-    for name, tensor in model.state_dict().items():
-        if tensor.data_ptr() not in copies:
-            copies[tensor.data_ptr()] = tensor.cpu().pin_memory() if pin_memory else tensor.cpu()
-        state_dict[name] = copies[tensor.data_ptr()]
+    state_dict = _copy_to_pinned_memory(model, accelerator) if accelerator.device.type == "cuda" else None
     return cpu_offload(model, execution_device=accelerator.device, state_dict=state_dict)
 
 

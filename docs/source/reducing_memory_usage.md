@@ -184,7 +184,7 @@ training_args = DistillationConfig(
 
 The weights are copied to the GPU on every teacher forward, so each step is slower. The copy takes the same time whatever the batch size, so its relative cost is lower with large batches and long sequences. Load the teacher in half precision, as above, to halve it.
 
-It works on a single GPU, with DDP, and with every DeepSpeed ZeRO stage. Under ZeRO-3, the student is sharded but the teacher is not: pass the teacher as a model ID, so that the trainer loads it outside ZeRO-3. Every process keeps its own copy of the teacher, so CPU memory must hold one copy per GPU. FSDP is not supported.
+It works on a single GPU, with DDP, and with every DeepSpeed ZeRO stage. Under ZeRO-3, the student is sharded but the teacher is not: pass the teacher as a model ID, so that the trainer loads it outside ZeRO-3. The processes of a node share a single copy of the teacher, so CPU memory must hold it once per node, whatever the number of GPUs. FSDP is not supported.
 
 ## Padding sequences to a multiple
 

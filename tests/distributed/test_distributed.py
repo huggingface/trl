@@ -75,7 +75,6 @@ def get_launch_args(lazy_shared_datadir):
 
 @require_torch_multi_accelerator
 class TestDistributed(TrlTestCase):
-    @pytest.mark.parametrize("teacher_cpu_offload", [False, True], ids=["on_device", "cpu_offload"])
     @pytest.mark.parametrize(
         "config",
         [
@@ -96,13 +95,13 @@ class TestDistributed(TrlTestCase):
             ),
         ],
     )
-    def test_distillation_multi_teacher(self, config, teacher_cpu_offload, lazy_shared_datadir):
-        config_kwargs = {"teacher_cpu_offload": teacher_cpu_offload}
+    def test_distillation_multi_teacher(self, config, lazy_shared_datadir):
+        config_kwargs = {}
         if config in ("zero2", "zero3"):
             deepspeed_config = json.loads((lazy_shared_datadir / f"{config}.json").read_text())
             if config == "zero3":
                 deepspeed_config["zero_optimization"]["stage3_gather_16bit_weights_on_model_save"] = True
-            config_kwargs["deepspeed"] = deepspeed_config
+            config_kwargs = {"deepspeed": deepspeed_config}
         run_command(
             [
                 "torchrun",
@@ -113,6 +112,51 @@ class TestDistributed(TrlTestCase):
                 "tests/test_distillation_trainer.py",
                 "-k",
                 "test_distributed_teacher_routing",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_DISTILLATION_CONFIG": json.dumps(config_kwargs)},
+        )
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            "ddp",
+            pytest.param(
+                "zero2",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) == Version("5.1.0"),
+                    reason="Upstream incompatibility: deepspeed and transformers==5.1.0 (see transformers#43780)",
+                ),
+            ),
+            pytest.param(
+                "zero3",
+                marks=pytest.mark.xfail(
+                    Version(transformers.__version__) == Version("5.1.0"),
+                    reason="Upstream incompatibility: deepspeed and transformers==5.1.0 (see transformers#43780)",
+                ),
+            ),
+        ],
+    )
+    def test_distillation_teacher_cpu_offload(self, config, lazy_shared_datadir):
+        config_kwargs = {}
+        if config in ("zero2", "zero3"):
+            deepspeed_config = json.loads((lazy_shared_datadir / f"{config}.json").read_text())
+            if config == "zero3":
+                deepspeed_config["zero_optimization"]["stage3_gather_16bit_weights_on_model_save"] = True
+            config_kwargs = {"deepspeed": deepspeed_config}
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_distillation_trainer.py",
+                "-k",
+                "test_distributed_teacher_cpu_offload",
                 "-x",
                 "-q",
                 "-p",
