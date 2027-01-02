@@ -54,6 +54,11 @@ class DistillationConfig(_BaseConfig):
             teacher model from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from teacher
             ID to loading kwargs instead, e.g., `{"math": {"dtype": "bfloat16"}, "code": {"revision": "main"}}`.
             Omitted teachers use the default loading kwargs.
+        teacher_cpu_offload (`bool`, *optional*, defaults to `False`):
+            Whether to keep the teacher weights in CPU memory and move each block to the accelerator only for its
+            forward. Reduces accelerator memory at the cost of a slower teacher forward. Once loaded, the processes of
+            a node share a single copy of the teacher. With DeepSpeed, the teacher is kept out of ZeRO. An instantiated
+            teacher is emptied, and cannot be reused afterwards. Not supported with FSDP.
         disable_dropout (`bool`, *optional*, defaults to `False`):
             Whether to disable dropout in the student model during training.
 
@@ -226,6 +231,15 @@ class DistillationConfig(_BaseConfig):
             "teacher model from a string. When `teacher_model_name_or_path` is a mapping, provide a mapping from "
             "teacher ID to loading kwargs instead, e.g., `{'math': {'dtype': 'bfloat16'}, 'code': {'revision': "
             "'main'}}`. Omitted teachers use the default loading kwargs."
+        },
+    )
+    teacher_cpu_offload: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to keep the teacher weights in CPU memory and move each block to the accelerator only "
+            "for its forward. Reduces accelerator memory at the cost of a slower teacher forward. Once loaded, the "
+            "processes of a node share a single copy of the teacher. With DeepSpeed, the teacher is kept out of ZeRO. "
+            "An instantiated teacher is emptied, and cannot be reused afterwards. Not supported with FSDP."
         },
     )
     disable_dropout: bool = field(
