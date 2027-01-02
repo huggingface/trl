@@ -289,14 +289,14 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
     return model
 
 
-def _copy_to_pinned_memory(model: PreTrainedModel, accelerator: Accelerator) -> dict[str, torch.Tensor]:
-    """Copies the weights to pinned CPU memory, which makes the transfers to the GPU faster, once per node."""
-    state_dict = model.state_dict()
-    # Lay out the weights in a single buffer. Tied weights share their storage, so they are stored once.
+def _move_to_pinned_memory(model: PreTrainedModel, accelerator: Accelerator) -> dict[str, torch.Tensor]:
+    """Moves the weights to pinned CPU memory, which makes the transfers to the GPU faster, once per node."""
+    state_dict = model.state_dict(keep_vars=True)
+    # Lay out the weights in a single buffer. Tied weights are the same parameter, so they are stored once.
     offsets, size = {}, 0
     for tensor in state_dict.values():
-        if tensor.data_ptr() not in offsets:
-            offsets[tensor.data_ptr()] = size
+        if id(tensor) not in offsets:
+            offsets[id(tensor)] = size
             size += math.ceil(tensor.nbytes / 64) * 64  # keep every tensor aligned
 
     if accelerator.num_processes == 1:
@@ -315,18 +315,20 @@ def _copy_to_pinned_memory(model: PreTrainedModel, accelerator: Accelerator) -> 
         if accelerator.is_local_main_process:
             os.close(fd)
 
-    # `pin_memory()` would make a private copy, so pin the buffer in place, until the model is garbage collected
+    pinned_state_dict = {}
+    for name, tensor in state_dict.items():
+        offset = offsets[id(tensor)]
+        pinned_state_dict[name] = buffer[offset : offset + tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+        if accelerator.is_local_main_process:
+            pinned_state_dict[name].copy_(tensor.detach())
+        tensor.data = pinned_state_dict[name]  # free the original right away, to never hold the model twice
+    accelerator.wait_for_everyone()
+
+    # `pin_memory()` would make a private copy, so pin the buffer in place, until the model is garbage collected. Pinning
+    # allocates the whole buffer, so it comes after the originals are freed.
     cudart = torch.cuda.cudart()
     torch.cuda.check_error(int(cudart.cudaHostRegister(buffer.data_ptr(), size, 0)))
     weakref.finalize(model, cudart.cudaHostUnregister, buffer.data_ptr())
-
-    pinned_state_dict = {}
-    for name, tensor in state_dict.items():
-        offset = offsets[tensor.data_ptr()]
-        pinned_state_dict[name] = buffer[offset : offset + tensor.nbytes].view(tensor.dtype).view(tensor.shape)
-        if accelerator.is_local_main_process:
-            pinned_state_dict[name].copy_(tensor)
-    accelerator.wait_for_everyone()
     return pinned_state_dict
 
 
@@ -335,7 +337,7 @@ def prepare_cpu_offload(model: PreTrainedModel, accelerator: Accelerator) -> Pre
     model.eval()
     # Autocast caches the cast weights that require grad, which would keep the whole model on the accelerator
     model.requires_grad_(False)
-    state_dict = _copy_to_pinned_memory(model, accelerator) if accelerator.device.type == "cuda" else None
+    state_dict = _move_to_pinned_memory(model, accelerator) if accelerator.device.type == "cuda" else None
     return cpu_offload(model, execution_device=accelerator.device, state_dict=state_dict)
 
 
