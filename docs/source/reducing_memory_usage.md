@@ -168,6 +168,24 @@ training_args = SFTConfig(..., activation_offloading=True)
 
 Under the hood, activation offloading implements PyTorch's [`saved_tensors_hooks`](https://pytorch.org/tutorials/intermediate/autograd_saved_tensors_hooks_tutorial.html#hooks-for-autograd-saved-tensors) to intercept activations during the forward pass. It intelligently manages which tensors to offload based on size and context, avoiding offloading output tensors that would be inefficient. For performance optimization, it can, via a flag (which is true by default), use CUDA streams to overlap computation with CPU-GPU transfers.
 
+## Teacher CPU offloading
+
+In [`DistillationTrainer`], the frozen teacher often takes more GPU memory than the student. Set `teacher_cpu_offload=True` to keep its weights in CPU memory and move each layer to the GPU only for its forward:
+
+```python
+from trl import DistillationConfig
+
+training_args = DistillationConfig(
+    ...,
+    teacher_cpu_offload=True,
+    teacher_model_init_kwargs={"dtype": "bfloat16"},
+)
+```
+
+The weights are copied to the GPU on every teacher forward, so each step is slower. The copy takes the same time whatever the batch size, so its relative cost is lower with large batches and long sequences. Load the teacher in half precision, as above, to halve it.
+
+It works on a single GPU, with DDP, and with every DeepSpeed ZeRO stage. Under ZeRO-3, the student is sharded but the teacher is not: pass the teacher as a model ID, so that the trainer loads it outside ZeRO-3. Every process keeps its own copy of the teacher, so CPU memory must hold one copy per GPU. FSDP is not supported.
+
 ## Padding sequences to a multiple
 
 > [!TIP]

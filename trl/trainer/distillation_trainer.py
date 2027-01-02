@@ -46,6 +46,7 @@ from transformers import (
     is_trackio_available,
     is_wandb_available,
 )
+from transformers.integrations.deepspeed import set_hf_deepspeed_config, unset_hf_deepspeed_config
 from transformers.utils import is_peft_available, is_rich_available
 
 from ..chat_template_utils import (
@@ -65,7 +66,12 @@ from ..import_utils import is_jmespath_available, is_vllm_available
 from ..kernels.chunked_divergence import ChunkedDivergenceFunction
 from ..kernels.chunked_logprob import _use_triton
 from ..models import prepare_deepspeed
-from ..models.utils import _ForwardRedirection, prepare_fsdp_teacher, unwrap_model_for_generation
+from ..models.utils import (
+    _ForwardRedirection,
+    prepare_cpu_offload,
+    prepare_fsdp_teacher,
+    unwrap_model_for_generation,
+)
 from .base_trainer import _BaseTrainer
 from .distillation_config import DistillationConfig
 from .utils import (
@@ -803,10 +809,19 @@ class DistillationTrainer(_BaseTrainer):
                 # Distributed training requires device_map=None ("auto" fails)
                 if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
                     init_kwargs["device_map"] = None
+                if args.teacher_cpu_offload:
+                    init_kwargs["device_map"] = None  # load on the CPU, where the weights stay
                 init_kwargs.setdefault("trust_remote_code", args.trust_remote_code)
                 loaded_teacher = next((m for path, kw, m in loaded if path == teacher and kw == init_kwargs), None)
                 if loaded_teacher is None:
+                    # `from_pretrained` shards the weights when ZeRO-3 is enabled, but an offloaded teacher needs them
+                    # whole
+                    load_outside_zero3 = args.teacher_cpu_offload and args.deepspeed_plugin is not None
+                    if load_outside_zero3:
+                        unset_hf_deepspeed_config()
                     loaded_teacher = create_model_from_path(teacher, **init_kwargs)
+                    if load_outside_zero3:
+                        set_hf_deepspeed_config(args.deepspeed_plugin.hf_ds_config)
                     loaded.append((teacher, init_kwargs, loaded_teacher))
                 teacher_models[teacher_id] = loaded_teacher
             elif teacher_id in teacher_models_init_kwargs:
@@ -907,6 +922,8 @@ class DistillationTrainer(_BaseTrainer):
                 "FSDP is not supported with a `teacher_model` mapping. Use DDP or DeepSpeed for multi-teacher "
                 "distillation."
             )
+        if args.teacher_cpu_offload and self._dist.is_fsdp:
+            raise ValueError("`teacher_cpu_offload` is not supported with FSDP. Use DDP or DeepSpeed instead.")
         self.teacher_models = {}
         for teacher_id, teacher in teacher_models.items():
             # A teacher shared by several IDs is prepared once
@@ -943,7 +960,9 @@ class DistillationTrainer(_BaseTrainer):
                     "Please set `attn_implementation` to `'sdpa'`, `'eager'` or `'flex_attention'` in "
                     "`teacher_model_init_kwargs` instead."
                 )
-            if self.is_deepspeed_enabled:
+            if args.teacher_cpu_offload:
+                self.teacher_models[teacher_id] = prepare_cpu_offload(teacher, self.accelerator)
+            elif self.is_deepspeed_enabled:
                 self.teacher_models[teacher_id] = prepare_deepspeed(teacher, self.accelerator)
             # The head is read outside the redirected forward: FSDP2 can gather its DTensor, while FSDP1
             # exposes a flat shard there.

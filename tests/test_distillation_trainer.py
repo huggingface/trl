@@ -891,6 +891,50 @@ class TestDistillationTrainer(TrlTestCase):
             else:
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @pytest.mark.parametrize(
+        ("model_id", "teacher_model_id"),
+        [
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen3ForCausalLM",
+                "trl-internal-testing/tiny-Qwen3MoeForCausalLM",
+                id="qwen3-moe",
+            ),
+            # The teacher ties its LM head to its embeddings
+            pytest.param(
+                "trl-internal-testing/tiny-GemmaForCausalLM",
+                "trl-internal-testing/tiny-Gemma2ForCausalLM",
+                id="gemma2",
+            ),
+        ],
+    )
+    def test_train_with_teacher_cpu_offload(self, model_id, teacher_model_id):
+        """Offloading the teacher keeps its weights off the accelerator and leaves the training unchanged."""
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+
+        trainers = []
+        for teacher_cpu_offload in [False, True]:
+            training_args = DistillationConfig(
+                output_dir=self.tmp_dir,
+                learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+                per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+                max_completion_length=8,  # reduce the completion length to reduce memory usage
+                teacher_cpu_offload=teacher_cpu_offload,
+                report_to="none",
+            )
+            trainer = DistillationTrainer(
+                model=model_id, teacher_model=teacher_model_id, args=training_args, train_dataset=dataset
+            )
+            previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+            set_seed(42)  # generation is sampled, so seed right before training to make runs comparable
+            trainer.train()
+            trainers.append(trainer)
+
+        on_device, offloaded = trainers
+        assert all(param.device.type == "meta" for param in offloaded.teacher_models[None].parameters())
+        for name, param in on_device.model.named_parameters():
+            assert not torch.equal(param, previous_trainable_params[name]), f"Parameter {name} has not changed."
+            torch.testing.assert_close(offloaded.model.get_parameter(name), param, rtol=0, atol=0, msg=name)
+
     def test_train_with_offloaded_teacher_lm_head(self):
         """A teacher whose LM head is offloaded to the CPU, with its weights on meta outside its forward, trains."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")

@@ -75,6 +75,7 @@ def get_launch_args(lazy_shared_datadir):
 
 @require_torch_multi_accelerator
 class TestDistributed(TrlTestCase):
+    @pytest.mark.parametrize("teacher_cpu_offload", [False, True], ids=["on_device", "cpu_offload"])
     @pytest.mark.parametrize(
         "config",
         [
@@ -95,13 +96,13 @@ class TestDistributed(TrlTestCase):
             ),
         ],
     )
-    def test_distillation_multi_teacher(self, config, lazy_shared_datadir):
-        config_kwargs = {}
+    def test_distillation_multi_teacher(self, config, teacher_cpu_offload, lazy_shared_datadir):
+        config_kwargs = {"teacher_cpu_offload": teacher_cpu_offload}
         if config in ("zero2", "zero3"):
             deepspeed_config = json.loads((lazy_shared_datadir / f"{config}.json").read_text())
             if config == "zero3":
                 deepspeed_config["zero_optimization"]["stage3_gather_16bit_weights_on_model_save"] = True
-            config_kwargs = {"deepspeed": deepspeed_config}
+            config_kwargs["deepspeed"] = deepspeed_config
         run_command(
             [
                 "torchrun",

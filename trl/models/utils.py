@@ -22,7 +22,7 @@ import accelerate
 import torch
 import torch.nn as nn
 import transformers
-from accelerate import Accelerator
+from accelerate import Accelerator, cpu_offload
 from accelerate.utils import fsdp2_prepare_model
 from accelerate.utils.fsdp_utils import get_parameters_from_modules
 from packaging.version import Version
@@ -283,6 +283,22 @@ def prepare_deepspeed(model: "Module", accelerator: "Accelerator"):
     model, *_ = deepspeed.initialize(model=model, config=config_kwargs)
     model.eval()
     return model
+
+
+def prepare_cpu_offload(model: PreTrainedModel, accelerator: Accelerator) -> PreTrainedModel:
+    """Keeps the weights of a frozen model in CPU memory and moves each layer to the accelerator for its forward."""
+    model.eval()
+    # Autocast caches the cast weights that require grad, which would keep the whole model on the accelerator
+    model.requires_grad_(False)
+    # Pinned memory makes the transfers faster. Tied weights share their storage, so they are copied once.
+    pin_memory = accelerator.device.type != "cpu"
+    copies = {}
+    state_dict = {}
+    for name, tensor in model.state_dict().items():
+        if tensor.data_ptr() not in copies:
+            copies[tensor.data_ptr()] = tensor.cpu().pin_memory() if pin_memory else tensor.cpu()
+        state_dict[name] = copies[tensor.data_ptr()]
+    return cpu_offload(model, execution_device=accelerator.device, state_dict=state_dict)
 
 
 def prepare_fsdp_teacher(model, accelerator: Accelerator, **prepare_model_kwargs):
