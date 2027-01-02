@@ -935,6 +935,39 @@ class TestDistillationTrainer(TrlTestCase):
             assert not torch.equal(param, previous_trainable_params[name]), f"Parameter {name} has not changed."
             torch.testing.assert_close(offloaded.model.get_parameter(name), param, rtol=0, atol=0, msg=name)
 
+    def test_teacher_cpu_offload_with_instantiated_teacher(self):
+        """Offloading empties an instantiated teacher: it trains once, and raises when passed to another trainer."""
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        teacher_model = AutoModelForCausalLM.from_pretrained(
+            "trl-internal-testing/tiny-Qwen3MoeForCausalLM", device_map=torch_device
+        )
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+            per_device_train_batch_size=3,  # reduce the batch size to reduce memory usage
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            teacher_cpu_offload=True,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+            teacher_model=teacher_model,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+        trainer.train()
+        for n, param in previous_trainable_params.items():
+            assert not torch.equal(param, trainer.model.get_parameter(n)), f"Parameter {n} has not changed."
+
+        with pytest.raises(ValueError, match="already offloaded"):
+            DistillationTrainer(
+                model="trl-internal-testing/tiny-Qwen3ForCausalLM",
+                teacher_model=teacher_model,
+                args=training_args,
+                train_dataset=dataset,
+            )
+
     def test_train_with_offloaded_teacher_lm_head(self):
         """A teacher whose LM head is offloaded to the CPU, with its weights on meta outside its forward, trains."""
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
@@ -2425,7 +2458,7 @@ class TestDistillationTrainer(TrlTestCase):
         for teacher_cpu_offload in [False, True]:
             training_args = DistillationConfig(
                 output_dir=self.tmp_dir,
-                learning_rate=0.1,  # use higher lr because gradients are tiny and default lr can stall updates
+                learning_rate=10.0,  # gradients are tiny: make the updates much larger than the tolerance below
                 per_device_train_batch_size=4,
                 max_completion_length=8,  # reduce the completion length to reduce memory usage
                 optim="sgd",  # the update stays proportional to the gradient, so rounding differences stay small
@@ -2455,7 +2488,7 @@ class TestDistillationTrainer(TrlTestCase):
         # ZeRO-3 consolidates the weights on rank zero.
         if on_device.accelerator.is_main_process:
             for name, param in on_device_params.items():
-                torch.testing.assert_close(offloaded_params[name].cpu(), param.cpu(), rtol=1e-5, atol=1e-7, msg=name)
+                torch.testing.assert_close(offloaded_params[name].cpu(), param.cpu(), rtol=1e-5, atol=1e-6, msg=name)
 
     @pytest.mark.skipif("TRL_TEST_DISTILLATION_CONFIG" not in os.environ, reason="launched by tests/distributed")
     def test_distributed_teacher_routing(self):
@@ -3269,6 +3302,29 @@ class TestDistillationTrainerVLM(TrlTestCase):
         train_loss = trainer.state.log_history[-1]["train_loss"]
         assert train_loss is not None
         assert torch.isfinite(torch.tensor(train_loss))
+
+    @pytest.mark.skipif(
+        Version(transformers.__version__) < Version("5.0.0"), reason="LFM2.5-VL requires transformers>=5.0.0"
+    )
+    def test_train_vlm_with_teacher_cpu_offload(self):
+        """The vision tower of LFM2.5-VL reads the weights of its submodules outside their forward."""
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+        training_args = DistillationConfig(
+            output_dir=self.tmp_dir,
+            per_device_train_batch_size=2,  # VLM training is memory intensive, reduce batch size to avoid OOM
+            max_completion_length=8,  # reduce the completion length to reduce memory usage
+            teacher_cpu_offload=True,
+            report_to="none",
+        )
+        trainer = DistillationTrainer(
+            model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            teacher_model="trl-internal-testing/tiny-Lfm2VlForConditionalGeneration-2.5",
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.train()
+        assert torch.isfinite(torch.tensor(trainer.state.log_history[-1]["train_loss"]))
 
     @pytest.mark.parametrize(
         "dataset_name, dataset_config",

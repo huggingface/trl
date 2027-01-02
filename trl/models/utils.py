@@ -325,20 +325,33 @@ def _move_to_pinned_memory(model: PreTrainedModel, accelerator: Accelerator) -> 
     accelerator.wait_for_everyone()
 
     # `pin_memory()` would make a private copy, so pin the buffer in place, until the model is garbage collected. Pinning
-    # allocates the whole buffer, so it comes after the originals are freed.
+    # allocates the whole buffer, so it comes after the originals are freed. The finalizer holds the buffer, which must
+    # not be freed while it is pinned.
     cudart = torch.cuda.cudart()
     torch.cuda.check_error(int(cudart.cudaHostRegister(buffer.data_ptr(), size, 0)))
-    weakref.finalize(model, cudart.cudaHostUnregister, buffer.data_ptr())
+    weakref.finalize(model, lambda buffer: cudart.cudaHostUnregister(buffer.data_ptr()), buffer)
     return pinned_state_dict
 
 
 def prepare_cpu_offload(model: PreTrainedModel, accelerator: Accelerator) -> PreTrainedModel:
-    """Keeps the weights of a frozen model in CPU memory and moves each layer to the accelerator for its forward."""
+    """Keeps the weights of a frozen model in CPU memory and moves each block to the accelerator for its forward."""
+    # Offloaded weights are on meta, and weights sharded by ZeRO-3 are empty
+    if any(param.is_meta or param.numel() == 0 for param in model.parameters()):
+        raise ValueError(
+            f"The weights of {model.__class__.__name__} cannot be offloaded: they are already offloaded, e.g. by a "
+            "previous trainer, or sharded by ZeRO-3. Pass the model as a model ID instead, so that the trainer loads it."
+        )
     model.eval()
     # Autocast caches the cast weights that require grad, which would keep the whole model on the accelerator
     model.requires_grad_(False)
     state_dict = _move_to_pinned_memory(model, accelerator) if accelerator.device.type == "cuda" else None
-    return cpu_offload(model, execution_device=accelerator.device, state_dict=state_dict)
+    return cpu_offload(
+        model,
+        execution_device=accelerator.device,
+        state_dict=state_dict,
+        # Some blocks read the weights of their submodules directly, so move each block as a whole
+        preload_module_classes=model._no_split_modules,
+    )
 
 
 def prepare_fsdp_teacher(model, accelerator: Accelerator, **prepare_model_kwargs):

@@ -819,9 +819,11 @@ class DistillationTrainer(_BaseTrainer):
                     load_outside_zero3 = args.teacher_cpu_offload and args.deepspeed_plugin is not None
                     if load_outside_zero3:
                         unset_hf_deepspeed_config()
-                    loaded_teacher = create_model_from_path(teacher, **init_kwargs)
-                    if load_outside_zero3:
-                        set_hf_deepspeed_config(args.deepspeed_plugin.hf_ds_config)
+                    try:
+                        loaded_teacher = create_model_from_path(teacher, **init_kwargs)
+                    finally:
+                        if load_outside_zero3:
+                            set_hf_deepspeed_config(args.deepspeed_plugin.hf_ds_config)
                     loaded.append((teacher, init_kwargs, loaded_teacher))
                 teacher_models[teacher_id] = loaded_teacher
             elif teacher_id in teacher_models_init_kwargs:

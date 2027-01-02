@@ -170,7 +170,7 @@ Under the hood, activation offloading implements PyTorch's [`saved_tensors_hooks
 
 ## Teacher CPU offloading
 
-In [`DistillationTrainer`], the frozen teacher often takes more GPU memory than the student. Set `teacher_cpu_offload=True` to keep its weights in CPU memory and move each layer to the GPU only for its forward:
+In [`DistillationTrainer`], the frozen teacher often takes more GPU memory than the student. Set `teacher_cpu_offload=True` to keep its weights in CPU memory and move each transformer block to the GPU only for its forward:
 
 ```python
 from trl import DistillationConfig
@@ -182,9 +182,35 @@ training_args = DistillationConfig(
 )
 ```
 
-The weights are copied to the GPU on every teacher forward, so each step is slower. The copy takes the same time whatever the batch size, so its relative cost is lower with large batches and long sequences. Load the teacher in half precision, as above, to halve it.
+It works on a single GPU, with DDP, and with DeepSpeed ZeRO. With DeepSpeed, ZeRO only applies to the student: the teacher stays whole in CPU memory.
 
-It works on a single GPU, with DDP, and with every DeepSpeed ZeRO stage. Under ZeRO-3, the student is sharded but the teacher is not: pass the teacher as a model ID, so that the trainer loads it outside ZeRO-3. The processes of a node share a single copy of the teacher, so CPU memory must hold it once per node, whatever the number of GPUs. FSDP is not supported.
+With several GPUs, the processes of a node share a single CPU copy of the teacher.
+
+Offloading saves GPU memory, but its effect on speed depends on the setup:
+
+- Single GPU, DDP, ZeRO-1 and ZeRO-2: each step is slower, because the weights are copied to the GPU on every teacher forward. But the copy takes the same time whatever the batch size and sequence length, so its relative cost is lower with large batches and long sequences.
+- ZeRO-3: the step time is about the same, likely because the teacher weights have to be fetched on every forward in both cases: from the other GPUs without offloading, and from the CPU with it.
+
+Limitations:
+
+- An instantiated teacher can only be used once, because Accelerate's `cpu_offload` replaces its weights with empty `meta` tensors. Use the model ID to pass the same teacher to several trainers:
+
+  ```python
+  # Recommended: each trainer loads the teacher again
+  DistillationTrainer(..., teacher_model="Qwen/Qwen3-8B")
+  DistillationTrainer(..., teacher_model="Qwen/Qwen3-8B")
+
+  # An instantiated teacher works once, then raises an error
+  teacher = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B")
+  DistillationTrainer(..., teacher_model=teacher)
+  DistillationTrainer(..., teacher_model=teacher)  # ValueError
+  ```
+
+- FSDP is not supported yet, and is left for future work.
+- Two kinds of teachers are not supported, because Accelerate's `cpu_offload` leaves the weights on the `meta` device (no data) between forwards:
+  - Idefics3: its forward moves the inputs to `self.device`, which is then `meta`, so their values are lost.
+  - 4-bit bitsandbytes: the quantization state is moved to `meta` along with the weights, and Accelerate does not restore it.
+- Offloading does not reduce the CPU memory peak while loading, because each process loads its own copy of the teacher before moving it to the shared one. The teacher takes up to (GPUs per node) x (teacher size) at the peak, and only one copy afterwards. With Qwen3-4B (8GB) on 2 GPUs (ZeRO-2), the total peak was about 22GB with and without offloading.
 
 ## Padding sequences to a multiple
 
